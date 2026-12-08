@@ -11,6 +11,8 @@ option(BLACKFOLD_BUILD_TESTS "Build unit tests and loopback latency benchmark" O
 
 add_library(blackfold_core STATIC
     src/transport/tcp_transport.cpp
+    src/loader/safetensors.cpp
+    src/tokenizer/bpe_tokenizer.cpp
 )
 target_include_directories(blackfold_core PUBLIC include)
 target_compile_options(blackfold_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -23,13 +25,24 @@ if(BLACKFOLD_ENABLE_CUDA)
     set(CMAKE_CUDA_ARCHITECTURES "120a;121a" CACHE STRING "Blackwell CUDA architectures" FORCE)
     add_library(blackfold_cuda STATIC
         kernels/cuda/blackwell_probe.cu
+        kernels/cuda/qwen4_gemv.cu
+        kernels/cuda/qwen4_layers.cu
     )
     target_include_directories(blackfold_cuda PUBLIC include kernels/cuda)
     target_compile_options(blackfold_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math=false;-lineinfo>
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
     target_link_libraries(blackfold_core PUBLIC blackfold_cuda)
     target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_HAS_CUDA=1)
+
+    add_library(blackfold_engine STATIC
+        src/engine/qwen4_engine.cu
+    )
+    target_link_libraries(blackfold_engine PUBLIC blackfold_core)
+
+    add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
+    target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(blackfold-worker
@@ -52,8 +65,19 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_wire_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME wire_test COMMAND blackfold_wire_test)
 
+    add_executable(blackfold_loader_tokenizer_test tests/loader_tokenizer_test.cpp)
+    target_link_libraries(blackfold_loader_tokenizer_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_loader_tokenizer_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME loader_tokenizer_test COMMAND blackfold_loader_tokenizer_test)
+
     add_executable(blackfold_loopback_bench tests/loopback_bench.cpp)
     target_link_libraries(blackfold_loopback_bench PRIVATE blackfold_core)
     target_compile_options(blackfold_loopback_bench PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME loopback_bench COMMAND blackfold_loopback_bench --iters 200)
+
+    if(BLACKFOLD_ENABLE_CUDA)
+        add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)
+        target_link_libraries(blackfold_qwen4_kernels_test PRIVATE blackfold_core)
+        add_test(NAME qwen4_kernels_test COMMAND blackfold_qwen4_kernels_test)
+    endif()
 endif()

@@ -1,0 +1,1220 @@
+// Qwen4-35B-A3B layer kernels for Blackwell (sm_120a / sm_121a), CUDA 13.0.
+//
+// Embedding, hyper-connections, Gated DeltaNet, indexed sparse attention (QSA), per-layer n-gram
+// embedding (PLE), MoE routing + NVFP4 experts, and greedy argmax.  HC / GDN / PLE / MoE-route /
+// MoE-mix arithmetic is ported op-for-op from TensorFold's verified Qwen4 kernels; every row of a
+// multi-row launch runs exactly the arithmetic of a one-row launch.
+#include "blackfold/qwen4_kernels.hpp"
+#include "qwen4_ops.cuh"
+
+namespace bf::qwen4 {
+namespace {
+
+using namespace dev;
+
+constexpr int kInvalid = static_cast<int>(cudaErrorInvalidValue);
+
+inline int last_error() { return static_cast<int>(cudaGetLastError()); }
+
+inline unsigned blocks_for(long long n, int threads) { return static_cast<unsigned>((n + threads - 1) / threads); }
+
+// Carves 256-byte aligned regions out of a workspace (or just measures when base is null).
+struct Carver {
+  char* base;
+  size_t off = 0;
+  template <typename T>
+  T* take(size_t count) {
+    off = (off + 255) & ~size_t(255);
+    T* p = base ? reinterpret_cast<T*>(base + off) : nullptr;
+    off += count * sizeof(T);
+    return p;
+  }
+};
+
+// =============================================================================================
+// Embedding
+// =============================================================================================
+__global__ void __launch_bounds__(256) embed_kernel(const int32_t* __restrict__ tokens,
+                                                    const uint16_t* __restrict__ table, uint16_t* __restrict__ out,
+                                                    int hidden, int streams, int vocab) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= hidden) return;
+  const int tok = tokens[r];
+  const uint16_t v = (tok >= 0 && tok < vocab) ? table[static_cast<long long>(tok) * hidden + d] : uint16_t(0);
+  for (int s = 0; s < streams; ++s) out[(static_cast<long long>(r) * streams + s) * hidden + d] = v;
+}
+
+// =============================================================================================
+// Hyper-connections
+// =============================================================================================
+__global__ void __launch_bounds__(512) rmsnorm_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+                                                      uint16_t* __restrict__ y, int width, float eps, int centered) {
+  __shared__ float scratch[32];
+  const long long row = static_cast<long long>(blockIdx.x) * width;
+  float ss = 0.0f;
+  for (int d = threadIdx.x; d < width; d += blockDim.x) {
+    const float v = bf2f(x[row + d]);
+    ss = __fmaf_rn(v, v, ss);
+  }
+  ss = block_sum_serial(ss, scratch);
+  const float rinv = rms_scale(ss, width, eps);
+  for (int d = threadIdx.x; d < width; d += blockDim.x) {
+    const float n = __fmul_rn(bf2f(x[row + d]), rinv);
+    float o;
+    if (!w) o = n;
+    else if (centered) o = __fmul_rn(n, __fadd_rn(1.0f, bf2f(w[d])));
+    else o = __fmul_rn(rbf(n), bf2f(w[d]));
+    y[row + d] = f2bf(o);
+  }
+}
+
+__global__ void __launch_bounds__(512) rmsnorm_streams_kernel(const uint16_t* __restrict__ x,
+                                                              const uint16_t* __restrict__ w,
+                                                              uint16_t* __restrict__ y, int hidden, int streams,
+                                                              float eps, int centered) {
+  __shared__ float scratch[32];
+  const int r = blockIdx.x;
+  const int s = blockIdx.y;
+  const long long base = (static_cast<long long>(r) * streams + s) * hidden;
+  const long long wbase = static_cast<long long>(s) * hidden;
+  float ss = 0.0f;
+  for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+    const float v = bf2f(x[base + d]);
+    ss = __fmaf_rn(v, v, ss);
+  }
+  ss = block_sum_serial(ss, scratch);
+  const float rinv = rms_scale(ss, hidden, eps);
+  for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+    const float n = __fmul_rn(bf2f(x[base + d]), rinv);
+    float o;
+    if (!w) o = n;
+    else if (centered) o = __fmul_rn(n, __fadd_rn(1.0f, bf2f(w[wbase + d])));
+    else o = __fmul_rn(rbf(n), bf2f(w[wbase + d]));
+    y[base + d] = f2bf(o);
+  }
+}
+
+// tf_hc_activation.
+__global__ void __launch_bounds__(256) hc_act_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+                                                     long long count, int streams, int injection) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float divided = rbf(__fdiv_rn(bf2f(x[i]), static_cast<float>(streams)));
+  const float value = injection ? __fmul_rn(2.0f, rbf(hc_sigmoid(divided))) : hc_silu(divided);
+  y[i] = f2bf(value);
+}
+
+__global__ void __launch_bounds__(256) hc_mix_kernel(const uint16_t* __restrict__ h, const uint16_t* __restrict__ coef,
+                                                     uint16_t* __restrict__ out, int hidden, int streams) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= hidden) return;
+  float acc = 0.0f;
+  for (int s = 0; s < streams; ++s)
+    acc = __fmaf_rn(bf2f(coef[r * streams + s]), bf2f(h[(static_cast<long long>(r) * streams + s) * hidden + d]),
+                    acc);
+  out[static_cast<long long>(r) * hidden + d] = f2bf(acc);
+}
+
+__global__ void __launch_bounds__(256) hc_mix_gated_kernel(const uint16_t* __restrict__ normed,
+                                                           const uint16_t* __restrict__ up,
+                                                           uint16_t* __restrict__ out, int hidden, int streams) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= hidden) return;
+  const long long row = static_cast<long long>(r) * streams * hidden;
+  float total = 0.0f;
+  for (int s = 0; s < streams; ++s) {
+    const long long at = row + static_cast<long long>(s) * hidden + d;
+    total = __fadd_rn(total, rbf(__fmul_rn(rbf(hc_sigmoid(bf2f(up[at]))), bf2f(normed[at]))));
+  }
+  out[static_cast<long long>(r) * hidden + d] = f2bf(rbf(__fdiv_rn(total, static_cast<float>(streams))));
+}
+
+// tf_hc_branch.
+__global__ void __launch_bounds__(256) hc_writeback_kernel(const uint16_t* h, const uint16_t* __restrict__ branch,
+                                                           const uint16_t* __restrict__ inject, uint16_t* h_out,
+                                                           long long count, int hidden, int streams, int round_mid) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const long long row = i / (static_cast<long long>(hidden) * streams);
+  const long long d = i % hidden, s = (i / hidden) % streams;
+  const float x = bf2f(branch[row * hidden + d]), g = bf2f(inject[row * streams + s]), residual = bf2f(h[i]);
+  h_out[i] = f2bf(round_mid ? __fadd_rn(residual, rbf(__fmul_rn(x, g))) : __fmaf_rn(x, g, residual));
+}
+
+// =============================================================================================
+// Gated DeltaNet — one value head per block (qwen4_gdn_chain), no FMA contraction.
+// =============================================================================================
+constexpr int DK = 128, DV = 128, TAPS = 4;
+
+__device__ __forceinline__ float gdn_sigmoid(float x) {
+  const float e = expf(-fabsf(x));
+  return __fdiv_rn(x < 0.0f ? e : 1.0f, __fadd_rn(1.0f, e));
+}
+__device__ __forceinline__ float gdn_silu(float x) {
+  const float e = expf(-fabsf(x));
+  return __fdiv_rn(x < 0.0f ? __fmul_rn(x, e) : x, __fadd_rn(1.0f, e));
+}
+__device__ __forceinline__ float gdn_softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+__device__ __forceinline__ void gdn_update(float (&s)[4][4], const float (&kk)[4], const float* vrow, int warp,
+                                           float g, float beta) {
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float kv = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      s[j][i] = __fmul_rn(s[j][i], g);
+      kv = __fadd_rn(kv, __fmul_rn(s[j][i], kk[i]));
+    }
+    kv = warp_sum(kv);
+    const float delta = __fmul_rn(__fsub_rn(vrow[warp * 4 + j], kv), beta);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[j][i] = __fadd_rn(s[j][i], __fmul_rn(kk[i], delta));
+  }
+}
+
+__global__ void __launch_bounds__(1024)
+    gdn_step_kernel(const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ zp, const uint16_t* __restrict__ bp,
+                    const uint16_t* __restrict__ ap, const uint16_t* __restrict__ cs, const void* __restrict__ cw,
+                    const float* __restrict__ a_log, const float* __restrict__ dt_bias, const void* __restrict__ norm_w,
+                    float eps, int rows, uint16_t* __restrict__ out, float* state, float* __restrict__ state_hist,
+                    int NK, int NV, int gate_sigmoid, int flags) {
+  const int C = 2 * NK * DK + NV * DV;
+  const int hv = blockIdx.x, hk = hv / (NV / NK);
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  __shared__ float qs[DK], ks[DK], vs[DV], ys[DV];
+  __shared__ float gates[2], rinv;
+  int c = -1;
+  if (t < DK) c = hk * DK + t;
+  else if (t < 2 * DK) c = NK * DK + hk * DK + (t - DK);
+  else if (t < 2 * DK + DV) c = 2 * NK * DK + hv * DV + (t - 2 * DK);
+  const size_t sbase = static_cast<size_t>(hv) * DV * DK;
+  const size_t hist_stride = static_cast<size_t>(NV) * DV * DK;
+  float s[4][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[j][i] = state[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i];
+
+  for (int r = 0; r < rows; ++r) {
+    if (c >= 0) {
+      float acc = 0.0f;
+#pragma unroll
+      for (int tap = 0; tap < TAPS; ++tap) {
+        const int at = r + tap;
+        const float x = at < TAPS - 1 ? bf2f(cs[static_cast<size_t>(at) * C + c])
+                                      : bf2f(qkv[static_cast<size_t>(at - (TAPS - 1)) * C + c]);
+        const float wv = (flags & 1) ? static_cast<const float*>(cw)[c * TAPS + tap]
+                                     : bf2f(static_cast<const uint16_t*>(cw)[c * TAPS + tap]);
+        acc = __fadd_rn(acc, __fmul_rn(wv, x));
+      }
+      const float conv = (flags & 8) ? rbf(acc) : acc;
+      const float act = rbf(gdn_silu(conv));
+      if (t < DK) qs[t] = act;
+      else if (t < 2 * DK) ks[t - DK] = act;
+      else vs[t - 2 * DK] = act;
+    }
+    __syncthreads();
+    if (warp < 2) {
+      float* xv = warp == 0 ? qs : ks;
+      float v4[4], ss = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        v4[i] = xv[lane * 4 + i];
+        ss = __fadd_rn(ss, __fmul_rn(v4[i], v4[i]));
+      }
+      ss = warp_sum(ss);
+      float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ss, 1e-6f)));
+      if (warp == 0) inv = __fmul_rn(inv, __fdiv_rn(1.0f, __fsqrt_rn(static_cast<float>(DK))));
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 4; ++i) xv[lane * 4 + i] = __fmul_rn(v4[i], inv);
+    } else if (warp == 2 && lane == 0) {
+      const float bv = bf2f(bp[static_cast<size_t>(r) * NV + hv]);
+      const float av = bf2f(ap[static_cast<size_t>(r) * NV + hv]);
+      gates[0] = expf(-__fmul_rn(expf(a_log[hv]), gdn_softplus(__fadd_rn(av, dt_bias[hv]))));
+      gates[1] = rbf(gdn_sigmoid(bv));
+    }
+    __syncthreads();
+    const float g = gates[0], beta = gates[1];
+    float kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kk[i] = ks[lane * 4 + i];
+      qq[i] = qs[lane * 4 + i];
+    }
+    gdn_update(s, kk, vs, warp, g, beta);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float o = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) o = __fadd_rn(o, __fmul_rn(s[j][i], qq[i]));
+      o = warp_sum(o);
+      if (lane == 0) ys[warp * 4 + j] = rbf(o);
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float ss = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float yv = ys[lane * 4 + i];
+        ss = __fadd_rn(ss, __fmul_rn(yv, yv));
+      }
+      ss = warp_sum(ss);
+      if (lane == 0) rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, static_cast<float>(DV)), eps)));
+    }
+    __syncthreads();
+    if (t < DV) {
+      const float nw = (flags & 2) ? static_cast<const float*>(norm_w)[t] : bf2f(static_cast<const uint16_t*>(norm_w)[t]);
+      const float weighted = __fmul_rn(rbf(__fmul_rn(ys[t], rinv)), nw);
+      const float yn = (flags & 4) ? weighted : rbf(weighted);
+      const float zv = bf2f(zp[static_cast<size_t>(r) * NV * DV + hv * DV + t]);
+      const float o = rbf(__fmul_rn(yn, gate_sigmoid ? gdn_sigmoid(zv) : gdn_silu(zv)));
+      out[static_cast<size_t>(r) * NV * DV + hv * DV + t] = f2bf(o);
+    }
+    if (state_hist != nullptr) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          state_hist[static_cast<size_t>(r) * hist_stride + sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 +
+                     i] = s[j][i];
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) state[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
+}
+
+// Advances the conv tail by `rows` inputs; each thread owns one channel.
+__global__ void __launch_bounds__(256) gdn_conv_tail_kernel(const uint16_t* __restrict__ qkv, uint16_t* tail, int rows,
+                                                            int C) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  uint16_t old[TAPS - 1], nv[TAPS - 1];
+#pragma unroll
+  for (int i = 0; i < TAPS - 1; ++i) old[i] = tail[static_cast<size_t>(i) * C + c];
+#pragma unroll
+  for (int i = 0; i < TAPS - 1; ++i) {
+    const int src = rows + i;
+    nv[i] = src < TAPS - 1 ? old[src] : qkv[static_cast<size_t>(src - (TAPS - 1)) * C + c];
+  }
+#pragma unroll
+  for (int i = 0; i < TAPS - 1; ++i) tail[static_cast<size_t>(i) * C + c] = nv[i];
+}
+
+// =============================================================================================
+// QSA (indexed sparse attention)
+// =============================================================================================
+constexpr int kQsaMaxHeadDim = 512;
+constexpr int kQsaMaxIndexDim = 256;
+
+struct QsaWs {
+  uint16_t* qn;    // [rows, heads, D]
+  uint16_t* iq;    // [rows, index_heads, ID]
+  float* scores;   // [rows, max_blocks]
+  int32_t* sel;    // [rows, budget]
+  int32_t* cnt;    // [rows]
+  float* probs;    // [rows, heads, max_attend]
+};
+
+inline int qsa_max_blocks(int max_ctx, const QsaConfig& c) {
+  return c.budget > 0 ? (max_ctx + c.compress_ratio - 1) / c.compress_ratio : 1;
+}
+inline int qsa_max_attend(int max_ctx, const QsaConfig& c) { return c.budget > 0 ? c.budget : max_ctx; }
+
+QsaWs qsa_carve(void* base, size_t* bytes, int rows, int max_ctx, const QsaConfig& c) {
+  Carver cv{static_cast<char*>(base)};
+  QsaWs w;
+  w.qn = cv.take<uint16_t>(static_cast<size_t>(rows) * c.heads * c.head_dim);
+  w.iq = cv.take<uint16_t>(static_cast<size_t>(rows) * (c.index_heads > 0 ? c.index_heads : 1) * c.index_head_dim);
+  w.scores = cv.take<float>(static_cast<size_t>(rows) * qsa_max_blocks(max_ctx, c));
+  w.sel = cv.take<int32_t>(static_cast<size_t>(rows) * (c.budget > 0 ? c.budget : 1));
+  w.cnt = cv.take<int32_t>(static_cast<size_t>(rows));
+  w.probs = cv.take<float>(static_cast<size_t>(rows) * c.heads * qsa_max_attend(max_ctx, c));
+  if (bytes) *bytes = cv.off;
+  return w;
+}
+
+struct QsaPrepArgs {
+  const uint16_t* q_gate;
+  const uint16_t* k_new;
+  const uint16_t* v_new;
+  const uint16_t* index_qk;
+  const uint16_t* q_norm_w;
+  const uint16_t* k_norm_w;
+  const uint16_t* iq_norm_w;
+  const uint16_t* ik_norm_w;
+  uint16_t* k_cache;
+  uint16_t* v_cache;
+  uint16_t* ik_cache;
+  uint16_t* qn;
+  uint16_t* iq;
+  int pos0, max_ctx;
+  int H, KV, D, rot, IH, ID;
+  float theta, eps;
+  int centered;
+};
+
+__device__ __forceinline__ float qsa_norm_apply(float x, float rinv, const uint16_t* w, int d, int centered) {
+  const float n = __fmul_rn(x, rinv);
+  if (!w) return rbf(n);
+  if (centered) return rbf(__fmul_rn(n, __fadd_rn(1.0f, bf2f(w[d]))));
+  return rbf(__fmul_rn(rbf(n), bf2f(w[d])));
+}
+
+// One block per (slot, row): slots = q heads, k heads, v heads, indexer q heads, indexer k.
+__global__ void __launch_bounds__(256) qsa_prep_kernel(QsaPrepArgs a) {
+  __shared__ float sm[kQsaMaxHeadDim];
+  __shared__ float scratch[32];
+  const int slot = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
+  const int pos = a.pos0 + r;
+  const uint16_t* src;
+  const uint16_t* nw = nullptr;
+  uint16_t* dst;
+  int width = a.D;
+  bool norm = true, rope = false;
+  if (slot < a.H) {
+    src = a.q_gate + (static_cast<long long>(r) * a.H + slot) * 2 * a.D;
+    nw = a.q_norm_w;
+    dst = a.qn + (static_cast<long long>(r) * a.H + slot) * a.D;
+    rope = true;
+  } else if (slot < a.H + a.KV) {
+    const int kvh = slot - a.H;
+    src = a.k_new + (static_cast<long long>(r) * a.KV + kvh) * a.D;
+    nw = a.k_norm_w;
+    dst = a.k_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
+    rope = true;
+  } else if (slot < a.H + 2 * a.KV) {
+    const int kvh = slot - a.H - a.KV;
+    src = a.v_new + (static_cast<long long>(r) * a.KV + kvh) * a.D;
+    dst = a.v_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
+    norm = false;
+  } else if (slot < a.H + 2 * a.KV + a.IH) {
+    const int ih = slot - a.H - 2 * a.KV;
+    src = a.index_qk + (static_cast<long long>(r) * (a.IH + 1) + ih) * a.ID;
+    nw = a.iq_norm_w;
+    dst = a.iq + (static_cast<long long>(r) * a.IH + ih) * a.ID;
+    width = a.ID;
+  } else {
+    src = a.index_qk + (static_cast<long long>(r) * (a.IH + 1) + a.IH) * a.ID;
+    nw = a.ik_norm_w;
+    dst = a.ik_cache + static_cast<long long>(pos) * a.ID;
+    width = a.ID;
+  }
+  if (!norm) {
+    for (int d = t; d < width; d += blockDim.x) dst[d] = src[d];
+    return;
+  }
+  float ss = 0.0f;
+  for (int d = t; d < width; d += blockDim.x) {
+    const float v = bf2f(src[d]);
+    ss = __fmaf_rn(v, v, ss);
+  }
+  ss = block_sum_serial(ss, scratch);
+  const float rinv = rms_scale(ss, width, a.eps);
+  for (int d = t; d < width; d += blockDim.x) sm[d] = qsa_norm_apply(bf2f(src[d]), rinv, nw, d, a.centered);
+  __syncthreads();
+  const int half = a.rot / 2;
+  for (int d = t; d < width; d += blockDim.x) {
+    float y = sm[d];
+    if (rope && d < a.rot) {
+      const int i = d < half ? d : d - half;
+      const float inv_freq = __fdiv_rn(1.0f, powf(a.theta, __fdiv_rn(static_cast<float>(2 * i), static_cast<float>(a.rot))));
+      const float ang = __fmul_rn(static_cast<float>(pos), inv_freq);
+      const float cv = rbf(cosf(ang)), sv = rbf(sinf(ang));
+      const float partner = d < half ? -sm[d + half] : sm[d - half];
+      y = rbf(__fadd_rn(rbf(__fmul_rn(y, cv)), rbf(__fmul_rn(partner, sv))));
+    }
+    dst[d] = f2bf(y);
+  }
+}
+
+__device__ __forceinline__ bool qsa_dense(int pos, int budget) { return budget <= 0 || pos + 1 <= budget; }
+
+// One warp per (indexer block, row).
+__global__ void __launch_bounds__(256) qsa_score_kernel(const uint16_t* __restrict__ iq, const uint16_t* __restrict__ ikc,
+                                                        float* __restrict__ scores, int max_blocks, int pos0, int budget,
+                                                        int C, int IH, int ID) {
+  const int r = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int pos = pos0 + r;
+  if (qsa_dense(pos, budget)) return;
+  const int nb = pos / C + 1;
+  const int b = blockIdx.x * 8 + warp;
+  if (b >= nb) return;
+  constexpr int kPer = kQsaMaxIndexDim / 32;
+  const int t0 = b * C, t1 = min(b * C + C - 1, pos);
+  const float cnt = static_cast<float>(t1 - t0 + 1);
+  float kc[kPer];
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    const int d = lane + 32 * i;
+    float sum = 0.0f;
+    if (d < ID)
+      for (int tok = t0; tok <= t1; ++tok) sum = __fadd_rn(sum, bf2f(ikc[static_cast<long long>(tok) * ID + d]));
+    kc[i] = __fdiv_rn(sum, cnt);
+  }
+  float score = 0.0f;
+  for (int h = 0; h < IH; ++h) {
+    const uint16_t* q = iq + (static_cast<long long>(r) * IH + h) * ID;
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+      const int d = lane + 32 * i;
+      if (d < ID) dot = __fmaf_rn(bf2f(q[d]), kc[i], dot);
+    }
+    dot = warp_sum(dot);
+    score = __fadd_rn(score, fmaxf(dot, 0.0f));
+  }
+  if (lane == 0) scores[static_cast<long long>(r) * max_blocks + b] = score;
+}
+
+// Larger score -> larger key; NaN -> 0 (lowest); +0 == -0.
+__device__ __forceinline__ uint32_t order_key(float f) {
+  uint32_t u = __float_as_uint(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;
+  if ((u & 0x7fffffffu) == 0u) u = 0u;
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exclusive block scan of ints (blockDim.x a multiple of 32, <= 1024).
+__device__ __forceinline__ int block_excl_scan(int v, int* wsum, int& total) {
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  int inc = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int n = __shfl_up_sync(kFull, inc, o);
+    if (lane >= o) inc += n;
+  }
+  if (lane == 31) wsum[w] = inc;
+  __syncthreads();
+  if (w == 0) {
+    int s = lane < nw ? wsum[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int n = __shfl_up_sync(kFull, s, o);
+      if (lane >= o) s += n;
+    }
+    wsum[lane] = s;
+  }
+  __syncthreads();
+  const int prefix = w > 0 ? wsum[w - 1] : 0;
+  total = wsum[nw - 1];
+  __syncthreads();
+  return prefix + inc - v;
+}
+
+// Exact top-(budget / C) block selection by 4-pass radix select; ties -> lower block index.
+__global__ void __launch_bounds__(1024) qsa_select_kernel(const float* __restrict__ scores, int max_blocks,
+                                                          int32_t* __restrict__ sel, int32_t* __restrict__ cnt,
+                                                          int pos0, int budget, int C) {
+  __shared__ unsigned hist[256];
+  __shared__ int wsum[32];
+  __shared__ unsigned s_prefix, s_mask;
+  __shared__ int s_need;
+  const int r = blockIdx.x, tid = threadIdx.x;
+  const int pos = pos0 + r;
+  if (qsa_dense(pos, budget)) {
+    if (tid == 0) cnt[r] = pos + 1;
+    return;
+  }
+  const int nb = pos / C + 1, K = budget / C;
+  const float* sc = scores + static_cast<long long>(r) * max_blocks;
+  auto key_of = [&](int b) -> uint32_t { return b == nb - 1 ? 0xffffffffu : order_key(sc[b]); };
+  if (tid == 0) {
+    s_prefix = 0u;
+    s_mask = 0u;
+    s_need = K;
+  }
+  for (int pass = 0; pass < 4; ++pass) {
+    const int shift = 24 - 8 * pass;
+    for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0u;
+    __syncthreads();
+    const uint32_t prefix = s_prefix, mask = s_mask;
+    for (int b = tid; b < nb; b += blockDim.x) {
+      const uint32_t k = key_of(b);
+      if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned cum = 0u;
+      const unsigned need = static_cast<unsigned>(s_need);
+      for (int bin = 255; bin >= 0; --bin) {
+        const unsigned hcount = hist[bin];
+        if (cum + hcount >= need) {
+          s_need = static_cast<int>(need - cum);
+          s_prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+          s_mask = mask | (255u << shift);
+          break;
+        }
+        cum += hcount;
+      }
+    }
+    __syncthreads();
+  }
+  const uint32_t T = s_prefix;
+  const int take_eq = s_need;
+  int32_t* out = sel + static_cast<long long>(r) * budget;
+  int carry_eq = 0, carry_sel = 0;
+  for (int base = 0; base < nb; base += blockDim.x) {
+    const int b = base + tid;
+    const uint32_t k = b < nb ? key_of(b) : 0u;
+    const int eq = (b < nb && k == T) ? 1 : 0;
+    int tot_eq = 0, tot_sel = 0;
+    const int eq_rank = carry_eq + block_excl_scan(eq, wsum, tot_eq);
+    const int s = (b < nb && (k > T || (eq && eq_rank < take_eq))) ? 1 : 0;
+    const int idx = carry_sel + block_excl_scan(s, wsum, tot_sel);
+    if (s) {
+      for (int i = 0; i < C; ++i) {
+        const int tok = b * C + i;
+        out[idx * C + i] = tok <= pos ? tok : -1;
+      }
+    }
+    carry_eq += tot_eq;
+    carry_sel += tot_sel;
+  }
+  // The block holding pos is the last selected one; only its tail can be past pos.
+  if (tid == 0) cnt[r] = (K - 1) * C + pos % C + 1;
+}
+
+// One block per (head, row): scores -> softmax -> P·V, then the sigmoid output gate.
+__global__ void __launch_bounds__(256) qsa_attn_kernel(const uint16_t* __restrict__ qn, const uint16_t* __restrict__ q_gate,
+                                                       const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+                                                       const int32_t* __restrict__ sel, const int32_t* __restrict__ cnt,
+                                                       float* probs, uint16_t* __restrict__ out, int pos0, int max_ctx,
+                                                       int budget, int max_attend, int H, int KV, int D) {
+  __shared__ float qs[kQsaMaxHeadDim];
+  __shared__ float scratch[32];
+  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const int warps = blockDim.x >> 5;
+  const int pos = pos0 + r;
+  const bool dense = qsa_dense(pos, budget);
+  const int n = dense ? pos + 1 : cnt[r];
+  const int32_t* tl = sel + static_cast<long long>(r) * (budget > 0 ? budget : 1);
+  for (int d = t; d < D; d += blockDim.x) qs[d] = bf2f(qn[(static_cast<long long>(r) * H + h) * D + d]);
+  __syncthreads();
+  const int kvh = h / (H / KV);
+  const uint16_t* kb = kc + static_cast<long long>(kvh) * max_ctx * D;
+  const uint16_t* vb = vc + static_cast<long long>(kvh) * max_ctx * D;
+  float* pr = probs + (static_cast<long long>(r) * H + h) * max_attend;
+  const float scale = __fdiv_rn(1.0f, __fsqrt_rn(static_cast<float>(D)));
+  float lmax = -__int_as_float(0x7f800000);
+  for (int j = warp; j < n; j += warps) {
+    const int tok = dense ? j : tl[j];
+    const uint16_t* krow = kb + static_cast<long long>(tok) * D;
+    const bool vec = aligned_to(krow, 16);
+    float dot = 0.0f;
+    for (int d = lane * 8; d < D; d += 256) {
+      float kf[8];
+      load_bf16x8(krow + d, vec, kf);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) dot = __fmaf_rn(qs[d + i], kf[i], dot);
+    }
+    dot = warp_sum(dot);
+    const float sv = __fmul_rn(dot, scale);
+    if (lane == 0) pr[j] = sv;
+    lmax = fmaxf(lmax, sv);
+  }
+  const float m = block_max_serial(lmax, scratch);
+  float sum = 0.0f;
+  for (int j = t; j < n; j += blockDim.x) {
+    const float e = expf(__fsub_rn(pr[j], m));
+    pr[j] = e;
+    sum = __fadd_rn(sum, e);
+  }
+  const float total = block_sum_serial(sum, scratch);
+  const long long grow = static_cast<long long>(r) * H * 2 * D + static_cast<long long>(h) * 2 * D + D;
+  for (int d = t; d < D; d += blockDim.x) {
+    float acc = 0.0f;
+    for (int j = 0; j < n; ++j) {
+      const int tok = dense ? j : tl[j];
+      acc = __fmaf_rn(pr[j], bf2f(vb[static_cast<long long>(tok) * D + d]), acc);
+    }
+    const float o = rbf(__fdiv_rn(acc, total));
+    const float sg = rbf(hc_sigmoid(bf2f(q_gate[grow + d])));
+    out[(static_cast<long long>(r) * H + h) * D + d] = f2bf(__fmul_rn(o, sg));
+  }
+}
+
+// =============================================================================================
+// PLE
+// =============================================================================================
+__global__ void __launch_bounds__(128) ple_gather_kernel(const int32_t* __restrict__ ngram, PleTable tb,
+                                                         uint16_t* __restrict__ emb) {
+  __shared__ long long s_index;
+  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
+  if (t == 0) {
+    int n = tb.head_order[h];
+    n = n < 1 ? 1 : (n > tb.max_n ? tb.max_n : n);
+    unsigned long long mix = 0ull;
+    for (int i = 0; i < n; ++i)
+      mix ^= static_cast<unsigned long long>(static_cast<long long>(ngram[static_cast<long long>(r) * tb.max_n + i])) *
+             static_cast<unsigned long long>(tb.multipliers[i]);
+    const long long v = tb.vocab_sizes[h];
+    long long rem = static_cast<long long>(mix) % v;
+    if (rem < 0) rem += v;
+    s_index = tb.offsets[h] + rem;
+  }
+  __syncthreads();
+  const long long index = s_index;
+  const long long shard = index / tb.rows_per_shard, row = index - shard * tb.rows_per_shard;
+  uint16_t* dst = emb + (static_cast<long long>(r) * tb.heads + h) * tb.head_dim;
+  const bool ok = index >= 0 && shard < tb.n_shards;
+  const uint8_t* w = ok ? tb.shard_weight[shard] + row * (tb.head_dim / 2) : nullptr;
+  const uint8_t* s = ok ? tb.shard_scale[shard] + row * (tb.head_dim / 16) : nullptr;
+  const float gs = ok ? tb.shard_global_scale[shard] : 0.0f;
+  for (int d = t; d < tb.head_dim; d += blockDim.x) {
+    if (!ok) {
+      dst[d] = 0;
+      continue;
+    }
+    const uint32_t code = (static_cast<uint32_t>(w[d >> 1]) >> ((d & 1) * 4)) & 15u;
+    const float v = __fmul_rn(__fmul_rn(fp4_to_f(code), e4m3_to_f(s[d >> 4])), gs);
+    dst[d] = f2bf(v);
+  }
+}
+
+// qwen4_ple_gate with separate key / value buffers.
+__global__ void __launch_bounds__(512) ple_gate_kernel(const uint16_t* __restrict__ KEYS, const uint16_t* __restrict__ VALS,
+                                                       const uint16_t* __restrict__ H, const float* __restrict__ NK,
+                                                       const float* __restrict__ NQ, uint16_t* __restrict__ GATED,
+                                                       float* __restrict__ PSS, float eps, int D, int S) {
+  __shared__ float scratch[32];
+  const int r = blockIdx.x;
+  const float fd = static_cast<float>(D);
+  for (int s = 0; s < S; ++s) {
+    const long long row = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D;
+    float kss = 0.0f, qss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      const float kv = bf2f(KEYS[row + d]), hv = bf2f(H[row + d]);
+      kss = __fmaf_rn(kv, kv, kss);
+      qss = __fmaf_rn(hv, hv, qss);
+    }
+    kss = block_sum_serial(kss, scratch);
+    qss = block_sum_serial(qss, scratch);
+    const float krinv = rms_scale(kss, D, eps);
+    const float qrinv = rms_scale(qss, D, eps);
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      const float kn = rbf(__fmul_rn(__fmul_rn(bf2f(KEYS[row + d]), krinv), NK[s * D + d]));
+      const float qn = rbf(__fmul_rn(__fmul_rn(bf2f(H[row + d]), qrinv), NQ[s * D + d]));
+      dot = __fadd_rn(dot, rbf(__fmul_rn(kn, qn)));
+    }
+    dot = block_sum_serial(dot, scratch);
+    float gate = rbf(__fdiv_rn(rbf(dot), __fsqrt_rn(fd)));
+    const float mag = __fsqrt_rn(fmaxf(fabsf(gate), 1e-6f));
+    gate = rbf(gate > 0.0f ? mag : (gate < 0.0f ? -mag : 0.0f));
+    const float sg = bsig(gate);
+    float gss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      const float gv = rbf(__fmul_rn(sg, bf2f(VALS[static_cast<long long>(r) * D + d])));
+      GATED[row + d] = f2bf(gv);
+      gss = __fmaf_rn(gv, gv, gss);
+    }
+    gss = block_sum_serial(gss, scratch);
+    if (threadIdx.x == 0) PSS[static_cast<long long>(r) * S + s] = gss;
+  }
+}
+
+// qwen4_ple_conv.
+__global__ void __launch_bounds__(256) ple_conv_kernel(const uint16_t* __restrict__ GATED, const float* __restrict__ PSS,
+                                                       const float* __restrict__ NC, const uint16_t* __restrict__ TAIL,
+                                                       const float* __restrict__ CW, const uint16_t* Hin, uint16_t* HOUT,
+                                                       uint16_t* __restrict__ NROW, float eps, int D, int S, int taps,
+                                                       int dil) {
+  const int r = blockIdx.y;
+  const int w = S * D, nt = (taps - 1) * dil;
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= w) return;
+  const int s = e / D;
+  const float fd = static_cast<float>(D);
+  float acc = 0.0f;
+  for (int t = 0; t < taps; ++t) {
+    const int at = r + t * dil;
+    float xv;
+    if (at < nt) {
+      xv = bf2f(TAIL[static_cast<long long>(at) * w + e]);
+    } else {
+      const int rr = at - nt;
+      const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[rr * S + s], fd), eps)));
+      xv = rbf(__fmul_rn(__fmul_rn(bf2f(GATED[static_cast<long long>(rr) * w + e]), rinv), NC[e]));
+    }
+    acc = __fmaf_rn(CW[static_cast<long long>(e) * taps + t], xv, acc);
+  }
+  const float act = bsilu(rbf(acc));
+  const long long at = static_cast<long long>(r) * w + e;
+  const float g = bf2f(GATED[at]);
+  const float ple = rbf(__fadd_rn(g, act));
+  HOUT[at] = f2bf(__fadd_rn(bf2f(Hin[at]), ple));
+  const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[r * S + s], fd), eps)));
+  NROW[at] = f2bf(__fmul_rn(__fmul_rn(g, rinv), NC[e]));
+}
+
+// tail[i] = (tail ++ nrow)[rows + i]; ascending i never overwrites a still-needed entry.
+__global__ void __launch_bounds__(256) ple_tail_kernel(const uint16_t* __restrict__ NROW, uint16_t* TAIL, int rows,
+                                                       int w, int nt) {
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= w) return;
+  for (int i = 0; i < nt; ++i) {
+    const int src = rows + i;
+    TAIL[static_cast<long long>(i) * w + e] =
+        src < nt ? TAIL[static_cast<long long>(src) * w + e] : NROW[static_cast<long long>(src - nt) * w + e];
+  }
+}
+
+// =============================================================================================
+// MoE
+// =============================================================================================
+constexpr int kMaxTopK = 8;
+
+// q4_route with a runtime top_k.
+__global__ void __launch_bounds__(32) moe_route_kernel(const uint16_t* __restrict__ logits, int32_t* __restrict__ picks,
+                                                       uint16_t* __restrict__ weights, int E, int top_k) {
+  if (threadIdx.x != 0) return;
+  const int row = blockIdx.x;
+  int ids[kMaxTopK];
+  float values[kMaxTopK];
+  for (int j = 0; j < top_k; ++j) {
+    values[j] = -__int_as_float(0x7f800000);
+    ids[j] = -1;
+  }
+  for (int i = 0; i < E; ++i) {
+    const float v = bf2f(logits[static_cast<long long>(row) * E + i]);
+    for (int j = 0; j < top_k; ++j)
+      if (ids[j] < 0 || v > values[j] || (isnan(v) && !isnan(values[j]))) {
+        for (int k = top_k - 1; k > j; --k) {
+          values[k] = values[k - 1];
+          ids[k] = ids[k - 1];
+        }
+        values[j] = v;
+        ids[j] = i;
+        break;
+      }
+  }
+  const float hi = values[0];
+  float sum = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    values[j] = expf(__fsub_rn(values[j], hi));
+    sum = __fadd_rn(sum, values[j]);
+  }
+  for (int j = 0; j < top_k; ++j) {
+    picks[row * top_k + j] = ids[j];
+    weights[row * top_k + j] = f2bf(__fdiv_rn(values[j], sum));
+  }
+}
+
+// One warp per (intermediate column, row-slot): NVFP4 gate & up, SwiGLU in FP32, BF16 out.
+__global__ void __launch_bounds__(256) moe_gate_up_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ picks,
+                                                          ExpertTable tb, uint16_t* __restrict__ hbuf, int top_k,
+                                                          int hidden, int inter) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int n = blockIdx.x * 8 + warp;
+  if (n >= inter) return;
+  const int slot = blockIdx.y, r = slot / top_k;
+  const int e = picks[slot];
+  uint16_t* dst = hbuf + static_cast<long long>(slot) * inter + n;
+  if (e < 0 || e >= tb.num_experts) {
+    if (lane == 0) *dst = 0;
+    return;
+  }
+  const uint16_t* xr = x + static_cast<long long>(r) * hidden;
+  const long long wrow = hidden / 2, srow = hidden / 16;
+  float g[1] = {0.0f}, u[1] = {0.0f};
+  warp_dot<kNVFP4, 1>(xr, hidden, 1, tb.gate_w[e] + n * wrow, tb.gate_s[e] + n * srow, hidden, lane, g);
+  warp_dot<kNVFP4, 1>(xr, hidden, 1, tb.up_w[e] + n * wrow, tb.up_s[e] + n * srow, hidden, lane, u);
+  const float gv = __fmul_rn(g[0], tb.gate_gs[e]);
+  const float uv = __fmul_rn(u[0], tb.up_gs[e]);
+  if (lane == 0) *dst = f2bf(__fmul_rn(hc_silu(gv), uv));
+}
+
+__global__ void __launch_bounds__(256) moe_down_kernel(const uint16_t* __restrict__ hbuf, const int32_t* __restrict__ picks,
+                                                       ExpertTable tb, uint16_t* __restrict__ eout, int hidden,
+                                                       int inter) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int n = blockIdx.x * 8 + warp;
+  if (n >= hidden) return;
+  const int slot = blockIdx.y;
+  const int e = picks[slot];
+  uint16_t* dst = eout + static_cast<long long>(slot) * hidden + n;
+  if (e < 0 || e >= tb.num_experts) {
+    if (lane == 0) *dst = 0;
+    return;
+  }
+  float acc[1] = {0.0f};
+  warp_dot<kNVFP4, 1>(hbuf + static_cast<long long>(slot) * inter, inter, 1,
+                      tb.down_w[e] + static_cast<long long>(n) * (inter / 2),
+                      tb.down_s[e] + static_cast<long long>(n) * (inter / 16), inter, lane, acc);
+  if (lane == 0) *dst = f2bf(__fmul_rn(acc[0], tb.down_gs[e]));
+}
+
+// qwen4_dense_act: bf16(bf16(silu(gate)) * up).
+__global__ void __launch_bounds__(256) dense_act_kernel(const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
+                                                        uint16_t* __restrict__ out, long long count) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  out[i] = f2bf(__fmul_rn(rbf(hc_silu(bf2f(gate[i]))), bf2f(up[i])));
+}
+
+// q4_mix with a runtime top_k; shared / sgate may be null (no shared expert).
+__global__ void __launch_bounds__(128) moe_mix_kernel(const uint16_t* __restrict__ experts,
+                                                      const uint16_t* __restrict__ weights,
+                                                      const uint16_t* __restrict__ shared,
+                                                      const uint16_t* __restrict__ sgate, uint16_t* __restrict__ out,
+                                                      int d, int top_k) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+  if (x >= d) return;
+  float sum = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    const long long slot = static_cast<long long>(row) * top_k + j;
+    const float product = __fmul_rn(bf2f(experts[slot * d + x]), bf2f(weights[slot]));
+    sum = __fadd_rn(sum, rbf(product));
+  }
+  const long long i = static_cast<long long>(row) * d + x;
+  float value = rbf(sum);
+  if (shared) {
+    const float g = rbf(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-bf2f(sgate[row])))));
+    const float gated = rbf(__fmul_rn(bf2f(shared[i]), g));
+    value = __fadd_rn(value, gated);
+  }
+  out[i] = f2bf(value);
+}
+
+struct MoeWs {
+  uint16_t* h;      // [rows*top_k, inter]
+  uint16_t* eo;     // [rows*top_k, hidden]
+  uint16_t* sg;     // [rows, shared_inter]
+  uint16_t* su;     // [rows, shared_inter]
+  uint16_t* sa;     // [rows, shared_inter]
+  uint16_t* so;     // [rows, hidden]
+  uint16_t* sgate;  // [rows]
+};
+
+MoeWs moe_carve(void* base, size_t* bytes, int rows, int hidden, int inter, int shared_inter, int top_k) {
+  Carver cv{static_cast<char*>(base)};
+  MoeWs w;
+  const size_t slots = static_cast<size_t>(rows) * top_k;
+  w.h = cv.take<uint16_t>(slots * inter);
+  w.eo = cv.take<uint16_t>(slots * hidden);
+  w.sg = cv.take<uint16_t>(static_cast<size_t>(rows) * shared_inter);
+  w.su = cv.take<uint16_t>(static_cast<size_t>(rows) * shared_inter);
+  w.sa = cv.take<uint16_t>(static_cast<size_t>(rows) * shared_inter);
+  w.so = cv.take<uint16_t>(static_cast<size_t>(rows) * hidden);
+  w.sgate = cv.take<uint16_t>(static_cast<size_t>(rows));
+  if (bytes) *bytes = cv.off;
+  return w;
+}
+
+// =============================================================================================
+// Argmax
+// =============================================================================================
+__device__ __forceinline__ uint32_t bf16_order_key(uint32_t u) {
+  if ((u & 0x7fffu) > 0x7f80u) return 0x10000u;  // NaN above everything
+  if ((u & 0x7fffu) == 0u) u = 0u;              // -0 == +0
+  return (u & 0x8000u) ? (~u & 0x7fffu) : (u | 0x8000u);
+}
+
+__global__ void __launch_bounds__(1024) argmax_kernel(const uint16_t* __restrict__ logits, int32_t* __restrict__ ids,
+                                                      int vocab) {
+  __shared__ unsigned long long sbest[32];
+  const int r = blockIdx.x;
+  const uint16_t* row = logits + static_cast<long long>(r) * vocab;
+  unsigned long long best = 0ull;
+  for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+    const unsigned long long packed = (static_cast<unsigned long long>(bf16_order_key(row[i])) << 32) |
+                                      static_cast<unsigned long long>(0xffffffffu - static_cast<uint32_t>(i));
+    best = packed > best ? packed : best;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const unsigned long long other = __shfl_xor_sync(kFull, best, o);
+    best = other > best ? other : best;
+  }
+  if ((threadIdx.x & 31) == 0) sbest[threadIdx.x >> 5] = best;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned long long b = 0ull;
+    for (int w = 0; w < static_cast<int>(blockDim.x >> 5); ++w) b = sbest[w] > b ? sbest[w] : b;
+    ids[r] = static_cast<int32_t>(0xffffffffu - static_cast<uint32_t>(b & 0xffffffffull));
+  }
+}
+
+}  // namespace
+
+// =============================================================================================
+// Launchers
+// =============================================================================================
+int launch_embed_lookup(const int32_t* tokens, const uint16_t* table, uint16_t* out, int rows, int hidden,
+                        int streams, int vocab, Stream stream) {
+  if (!tokens || !table || !out || rows <= 0 || hidden <= 0 || streams <= 0 || vocab <= 0) return kInvalid;
+  embed_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(tokens, table, out, hidden, streams, vocab);
+  return last_error();
+}
+
+int launch_hc_norm(const uint16_t* x, const uint16_t* w, uint16_t* y, int rows, int width, float eps, int centered,
+                   Stream stream) {
+  if (!x || !y || rows <= 0 || width <= 0) return kInvalid;
+  rmsnorm_kernel<<<rows, 512, 0, stream>>>(x, w, y, width, eps, centered);
+  return last_error();
+}
+
+int launch_hc_norm_streams(const uint16_t* x, const uint16_t* w, uint16_t* y, int rows, int hidden, int streams,
+                           float eps, int centered, Stream stream) {
+  if (!x || !y || rows <= 0 || hidden <= 0 || streams <= 0) return kInvalid;
+  rmsnorm_streams_kernel<<<dim3(rows, streams), 512, 0, stream>>>(x, w, y, hidden, streams, eps, centered);
+  return last_error();
+}
+
+int launch_hc_act(const uint16_t* x, uint16_t* y, long long count, int streams, int injection, Stream stream) {
+  if (!x || !y || count <= 0 || streams <= 0) return kInvalid;
+  hc_act_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(x, y, count, streams, injection);
+  return last_error();
+}
+
+int launch_hc_mix(const uint16_t* h, const uint16_t* coef, uint16_t* out, int rows, int hidden, int streams,
+                  Stream stream) {
+  if (!h || !coef || !out || rows <= 0 || hidden <= 0 || streams <= 0) return kInvalid;
+  hc_mix_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(h, coef, out, hidden, streams);
+  return last_error();
+}
+
+int launch_hc_mix_gated(const uint16_t* normed, const uint16_t* up, uint16_t* out, int rows, int hidden, int streams,
+                        Stream stream) {
+  if (!normed || !up || !out || rows <= 0 || hidden <= 0 || streams <= 0) return kInvalid;
+  hc_mix_gated_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(normed, up, out, hidden, streams);
+  return last_error();
+}
+
+int launch_hc_writeback(const uint16_t* h, const uint16_t* branch, const uint16_t* inject, uint16_t* h_out,
+                        int rows, int hidden, int streams, int round_mid, Stream stream) {
+  if (!h || !branch || !inject || !h_out || rows <= 0 || hidden <= 0 || streams <= 0) return kInvalid;
+  const long long count = static_cast<long long>(rows) * streams * hidden;
+  hc_writeback_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(h, branch, inject, h_out, count, hidden, streams,
+                                                                  round_mid);
+  return last_error();
+}
+
+int launch_gdn_step(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                    uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
+                    const void* norm_w, float eps, float* state, float* state_hist, uint16_t* out, int rows,
+                    int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream) {
+  if (!qkv || !z || !b || !a || !conv_tail || !conv_w || !a_log || !dt_bias || !norm_w || !state || !out)
+    return kInvalid;
+  if (rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) return kInvalid;
+  const int C = 2 * num_k_heads * DK + num_v_heads * DV;
+  gdn_step_kernel<<<num_v_heads, 1024, 0, stream>>>(qkv, z, b, a, conv_tail, conv_w, a_log, dt_bias, norm_w, eps, rows,
+                                                    out, state, state_hist, num_k_heads, num_v_heads, gate_sigmoid,
+                                                    flags);
+  gdn_conv_tail_kernel<<<blocks_for(C, 256), 256, 0, stream>>>(qkv, conv_tail, rows, C);
+  return last_error();
+}
+
+size_t qsa_workspace_bytes(int rows, int max_ctx, const QsaConfig& cfg) {
+  size_t bytes = 0;
+  qsa_carve(nullptr, &bytes, rows, max_ctx, cfg);
+  return bytes;
+}
+
+int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
+                    const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
+                    const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                    uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
+                    int max_ctx, const QsaConfig& c, Stream stream) {
+  if (!q_gate || !k_new || !v_new || !k_cache || !v_cache || !out || !workspace) return kInvalid;
+  if (rows <= 0 || pos0 < 0 || pos0 + rows > max_ctx) return kInvalid;
+  if (c.heads <= 0 || c.kv_heads <= 0 || (c.heads % c.kv_heads) != 0) return kInvalid;
+  if (c.head_dim <= 0 || c.head_dim > kQsaMaxHeadDim || (c.head_dim % 8) != 0) return kInvalid;
+  if (c.rotary_dim < 0 || c.rotary_dim > c.head_dim || (c.rotary_dim % 2) != 0) return kInvalid;
+  const bool sparse = c.budget > 0;
+  if (sparse) {
+    if (!index_qk || !idx_k_cache || c.index_heads <= 0 || c.index_head_dim <= 0 ||
+        c.index_head_dim > kQsaMaxIndexDim || c.compress_ratio <= 0 || (c.budget % c.compress_ratio) != 0 ||
+        c.budget < c.compress_ratio)
+      return kInvalid;
+  }
+  QsaWs ws = qsa_carve(workspace, nullptr, rows, max_ctx, c);
+  int32_t* sel = sel_tok_out ? sel_tok_out : ws.sel;
+  int32_t* cnt = sel_cnt_out ? sel_cnt_out : ws.cnt;
+
+  QsaPrepArgs pa{};
+  pa.q_gate = q_gate;
+  pa.k_new = k_new;
+  pa.v_new = v_new;
+  pa.index_qk = index_qk;
+  pa.q_norm_w = q_norm_w;
+  pa.k_norm_w = k_norm_w;
+  pa.iq_norm_w = idx_q_norm_w;
+  pa.ik_norm_w = idx_k_norm_w;
+  pa.k_cache = k_cache;
+  pa.v_cache = v_cache;
+  pa.ik_cache = idx_k_cache;
+  pa.qn = ws.qn;
+  pa.iq = ws.iq;
+  pa.pos0 = pos0;
+  pa.max_ctx = max_ctx;
+  pa.H = c.heads;
+  pa.KV = c.kv_heads;
+  pa.D = c.head_dim;
+  pa.rot = c.rotary_dim;
+  pa.IH = sparse ? c.index_heads : 0;
+  pa.ID = c.index_head_dim;
+  pa.theta = c.rope_theta;
+  pa.eps = c.eps;
+  pa.centered = c.centered_norm;
+  const int slots = c.heads + 2 * c.kv_heads + (sparse ? c.index_heads + 1 : 0);
+  qsa_prep_kernel<<<dim3(slots, rows), 256, 0, stream>>>(pa);
+
+  const int max_blocks = qsa_max_blocks(max_ctx, c);
+  if (sparse) {
+    qsa_score_kernel<<<dim3(blocks_for(max_blocks, 8), rows), 256, 0, stream>>>(
+        ws.iq, idx_k_cache, ws.scores, max_blocks, pos0, c.budget, c.compress_ratio, c.index_heads, c.index_head_dim);
+  }
+  qsa_select_kernel<<<rows, 1024, 0, stream>>>(ws.scores, max_blocks, sel, cnt, pos0, c.budget,
+                                               sparse ? c.compress_ratio : 1);
+  qsa_attn_kernel<<<dim3(c.heads, rows), 256, 0, stream>>>(ws.qn, q_gate, k_cache, v_cache, sel, cnt, ws.probs, out,
+                                                           pos0, max_ctx, c.budget, qsa_max_attend(max_ctx, c),
+                                                           c.heads, c.kv_heads, c.head_dim);
+  return last_error();
+}
+
+int launch_ple_gather(const int32_t* ngram_tokens, const PleTable& t, uint16_t* emb, int rows, Stream stream) {
+  if (!ngram_tokens || !emb || rows <= 0 || !t.shard_weight || !t.shard_scale || !t.shard_global_scale ||
+      !t.multipliers || !t.offsets || !t.vocab_sizes || !t.head_order || t.heads <= 0 || t.head_dim <= 0 ||
+      (t.head_dim % 16) != 0 || t.max_n <= 0 || t.n_shards <= 0 || t.rows_per_shard <= 0)
+    return kInvalid;
+  ple_gather_kernel<<<dim3(t.heads, rows), 128, 0, stream>>>(ngram_tokens, t, emb);
+  return last_error();
+}
+
+namespace {
+struct PleMixWs {
+  uint16_t* gated;
+  float* pss;
+  uint16_t* nrow;
+};
+PleMixWs ple_mix_carve(Carver& cv, int rows, int streams, int hidden) {
+  PleMixWs w;
+  const size_t wide = static_cast<size_t>(rows) * streams * hidden;
+  w.gated = cv.take<uint16_t>(wide);
+  w.pss = cv.take<float>(static_cast<size_t>(rows) * streams);
+  w.nrow = cv.take<uint16_t>(wide);
+  return w;
+}
+}  // namespace
+
+size_t ple_mix_workspace_bytes(int rows, int streams, int hidden) {
+  Carver cv{nullptr};
+  ple_mix_carve(cv, rows, streams, hidden);
+  return cv.off;
+}
+
+int launch_ple_mix(const uint16_t* keys, const uint16_t* vals, const uint16_t* h, const float* norm_key,
+                   const float* norm_query, const float* norm_conv, const float* conv_w, uint16_t* tail,
+                   uint16_t* h_out, void* workspace, float eps, int rows, int streams, int hidden, int taps,
+                   int dilation, Stream stream) {
+  if (!keys || !vals || !h || !norm_key || !norm_query || !norm_conv || !conv_w || !h_out || !workspace)
+    return kInvalid;
+  if (rows <= 0 || streams <= 0 || hidden <= 0 || taps <= 0 || dilation <= 0) return kInvalid;
+  const int nt = (taps - 1) * dilation;
+  if (nt > 0 && !tail) return kInvalid;
+  Carver cv{static_cast<char*>(workspace)};
+  PleMixWs ws = ple_mix_carve(cv, rows, streams, hidden);
+  const int w = streams * hidden;
+  ple_gate_kernel<<<rows, 512, 0, stream>>>(keys, vals, h, norm_key, norm_query, ws.gated, ws.pss, eps, hidden, streams);
+  ple_conv_kernel<<<dim3(blocks_for(w, 256), rows), 256, 0, stream>>>(ws.gated, ws.pss, norm_conv, tail, conv_w, h,
+                                                                      h_out, ws.nrow, eps, hidden, streams, taps,
+                                                                      dilation);
+  if (nt > 0) ple_tail_kernel<<<blocks_for(w, 256), 256, 0, stream>>>(ws.nrow, tail, rows, w, nt);
+  return last_error();
+}
+
+size_t ple_step_workspace_bytes(int rows, int streams, int hidden, int emb_dim) {
+  Carver cv{nullptr};
+  cv.take<uint16_t>(static_cast<size_t>(rows) * emb_dim);
+  cv.take<uint16_t>(static_cast<size_t>(rows) * streams * hidden);
+  cv.take<uint16_t>(static_cast<size_t>(rows) * hidden);
+  cv.take<char>(ple_mix_workspace_bytes(rows, streams, hidden));
+  return cv.off;
+}
+
+int launch_ple_step(const int32_t* ngram_tokens, const PleTable& table, const Weight& key_proj,
+                    const Weight& value_proj, const uint16_t* h, const float* norm_key, const float* norm_query,
+                    const float* norm_conv, const float* conv_w, uint16_t* tail, uint16_t* h_out, void* workspace,
+                    float eps, int rows, int streams, int hidden, int taps, int dilation, Stream stream) {
+  if (!workspace || rows <= 0) return kInvalid;
+  const int emb_dim = table.heads * table.head_dim;
+  Carver cv{static_cast<char*>(workspace)};
+  uint16_t* emb = cv.take<uint16_t>(static_cast<size_t>(rows) * emb_dim);
+  uint16_t* keys = cv.take<uint16_t>(static_cast<size_t>(rows) * streams * hidden);
+  uint16_t* vals = cv.take<uint16_t>(static_cast<size_t>(rows) * hidden);
+  void* mix_ws = cv.take<char>(ple_mix_workspace_bytes(rows, streams, hidden));
+  int err = launch_ple_gather(ngram_tokens, table, emb, rows, stream);
+  if (err) return err;
+  err = launch_gemv(key_proj, emb, keys, nullptr, rows, streams * hidden, emb_dim, stream);
+  if (err) return err;
+  err = launch_gemv(value_proj, emb, vals, nullptr, rows, hidden, emb_dim, stream);
+  if (err) return err;
+  return launch_ple_mix(keys, vals, h, norm_key, norm_query, norm_conv, conv_w, tail, h_out, mix_ws, eps, rows,
+                        streams, hidden, taps, dilation, stream);
+}
+
+int launch_moe_route(const uint16_t* logits, int32_t* picks, uint16_t* weights, int rows, int n_experts, int top_k,
+                     Stream stream) {
+  if (!logits || !picks || !weights || rows <= 0 || n_experts <= 0 || top_k <= 0 || top_k > kMaxTopK ||
+      top_k > n_experts)
+    return kInvalid;
+  moe_route_kernel<<<rows, 32, 0, stream>>>(logits, picks, weights, n_experts, top_k);
+  return last_error();
+}
+
+size_t moe_workspace_bytes(int rows, int hidden, int inter, int shared_inter, int top_k) {
+  size_t bytes = 0;
+  moe_carve(nullptr, &bytes, rows, hidden, inter, shared_inter, top_k);
+  return bytes;
+}
+
+int launch_moe_nvfp4_forward(const uint16_t* x, const int32_t* picks, const uint16_t* weights,
+                             const ExpertTable& experts, const Weight& shared_gate, const Weight& shared_up,
+                             const Weight& shared_down, const Weight& shared_expert_gate, uint16_t* out,
+                             void* workspace, int rows, int hidden, int inter, int shared_inter, int top_k,
+                             Stream stream) {
+  if (!x || !picks || !weights || !out || !workspace || rows <= 0 || top_k <= 0 || top_k > kMaxTopK) return kInvalid;
+  if (hidden <= 0 || inter <= 0 || (hidden % 16) != 0 || (inter % 16) != 0) return kInvalid;
+  if (!experts.gate_w || !experts.gate_s || !experts.gate_gs || !experts.up_w || !experts.up_s || !experts.up_gs ||
+      !experts.down_w || !experts.down_s || !experts.down_gs)
+    return kInvalid;
+  const bool has_shared = shared_gate.weight != nullptr;
+  if (has_shared && (!shared_up.weight || !shared_down.weight || !shared_expert_gate.weight || shared_inter <= 0))
+    return kInvalid;
+  MoeWs ws = moe_carve(workspace, nullptr, rows, hidden, inter, has_shared ? shared_inter : 0, top_k);
+  const unsigned slots = static_cast<unsigned>(rows * top_k);
+  moe_gate_up_kernel<<<dim3(blocks_for(inter, 8), slots), 256, 0, stream>>>(x, picks, experts, ws.h, top_k, hidden,
+                                                                            inter);
+  moe_down_kernel<<<dim3(blocks_for(hidden, 8), slots), 256, 0, stream>>>(ws.h, picks, experts, ws.eo, hidden, inter);
+  int err = last_error();
+  if (err) return err;
+  if (has_shared) {
+    if ((err = launch_gemv(shared_gate, x, ws.sg, nullptr, rows, shared_inter, hidden, stream))) return err;
+    if ((err = launch_gemv(shared_up, x, ws.su, nullptr, rows, shared_inter, hidden, stream))) return err;
+    const long long count = static_cast<long long>(rows) * shared_inter;
+    dense_act_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(ws.sg, ws.su, ws.sa, count);
+    if ((err = last_error())) return err;
+    if ((err = launch_gemv(shared_down, ws.sa, ws.so, nullptr, rows, hidden, shared_inter, stream))) return err;
+    if ((err = launch_gemv(shared_expert_gate, x, ws.sgate, nullptr, rows, 1, hidden, stream))) return err;
+  }
+  moe_mix_kernel<<<dim3(blocks_for(hidden, 128), rows), 128, 0, stream>>>(
+      ws.eo, weights, has_shared ? ws.so : nullptr, has_shared ? ws.sgate : nullptr, out, hidden, top_k);
+  return last_error();
+}
+
+int launch_argmax_bf16(const uint16_t* logits, int32_t* ids, int rows, int vocab, Stream stream) {
+  if (!logits || !ids || rows <= 0 || vocab <= 0) return kInvalid;
+  argmax_kernel<<<rows, 1024, 0, stream>>>(logits, ids, vocab);
+  return last_error();
+}
+
+}  // namespace bf::qwen4

@@ -1,0 +1,246 @@
+// Host launch API for the Qwen4-35B-A3B Blackwell kernels (kernels/cuda/qwen4_*.cu).
+//
+// The header does not need the CUDA toolkit: tensors are raw device pointers (BF16 as uint16_t
+// bit patterns), streams are `bf::qwen4::Stream` (ABI-identical to cudaStream_t), and every
+// launcher returns the cudaError_t value as an int (0 == cudaSuccess, 1 == cudaErrorInvalidValue
+// for rejected arguments).  All launchers are asynchronous on the given stream.
+//
+// Conventions shared by every kernel:
+//   * "rows" is the number of tokens in the step (1 for decode, W for a verify window).  Each
+//     row's arithmetic is independent of `rows`, so a W-row launch is bit-identical to W
+//     one-row launches.
+//   * Activations are BF16 unless stated; reductions run in FP32 in a fixed order.
+//   * Weight matrices are row-major [N, K] (PyTorch Linear layout).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+struct CUstream_st;
+
+namespace bf::qwen4 {
+
+using Stream = CUstream_st*;  // == cudaStream_t
+
+enum class WeightFormat : int {
+  BF16 = 0,   // weight: BF16 [N, K]
+  MXFP8 = 1,  // weight: E4M3 [N, K], scale: UE8M0 [N, K/32] (OCP MX, group 32)
+  NVFP4 = 2,  // weight: U8 [N, K/2] (low nibble = even k), scale: E4M3 [N, K/16], global_scale (weight_scale_2)
+};
+
+// One quantized (or BF16) linear weight.
+struct Weight {
+  WeightFormat format = WeightFormat::BF16;
+  const void* weight = nullptr;
+  const uint8_t* scale = nullptr;  // MXFP8 / NVFP4 only
+  float global_scale = 1.0f;       // NVFP4 only
+};
+
+// ---------------------------------------------------------------------------------------------
+// GEMV / skinny GEMM:  y[rows, N] = x[rows, K] · W[N, K]^T
+//   One warp per output column; up to 8 activation rows share each weight load.  y is BF16
+//   (round-to-nearest-even of the FP32 sum); y_f32 (optional, may be null) receives the FP32 sum.
+// ---------------------------------------------------------------------------------------------
+int launch_gemv_bf16(const uint16_t* x, const uint16_t* w, uint16_t* y, float* y_f32, int rows, int n, int k,
+                     Stream stream);
+// k % 32 == 0.
+int launch_gemv_mxfp8(const uint16_t* x, const uint8_t* w, const uint8_t* scale, uint16_t* y, float* y_f32,
+                      int rows, int n, int k, Stream stream);
+// k % 16 == 0.
+int launch_gemv_nvfp4(const uint16_t* x, const uint8_t* w, const uint8_t* scale, float global_scale, uint16_t* y,
+                      float* y_f32, int rows, int n, int k, Stream stream);
+// Dispatch on w.format.
+int launch_gemv(const Weight& w, const uint16_t* x, uint16_t* y, float* y_f32, int rows, int n, int k,
+                Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Embedding: out[r, s, :] = table[token[r], :] for s < streams (HC initial state [rows, 4, hidden]).
+// Out-of-range token ids produce zeros.
+// ---------------------------------------------------------------------------------------------
+int launch_embed_lookup(const int32_t* tokens, const uint16_t* table, uint16_t* out, int rows, int hidden,
+                        int streams, int vocab, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Hyper-connections (4-stream residual).
+// ---------------------------------------------------------------------------------------------
+// RMSNorm over `width` per row (width = 8192 for the flattened HC state, 2048 for a stream).
+//   centered != 0:  y = bf16(x * rinv * (1 + w))        (Qwen3-Next / Qwen4 zero-centred weights)
+//   centered == 0:  y = bf16(bf16(x * rinv) * w)        (classic weights)
+//   w may be null (no affine).  rinv = 1 / sqrt(mean(x^2) + eps).
+int launch_hc_norm(const uint16_t* x, const uint16_t* w, uint16_t* y, int rows, int width, float eps, int centered,
+                   Stream stream);
+
+// Per-stream HC RMSNorm (Flash Next / Qwen4 exact): normalizes each stream s in [0, streams)
+// independently over `hidden` using w[s*hidden + d] (centered: 1 + w[s*hidden + d]).
+int launch_hc_norm_streams(const uint16_t* x, const uint16_t* w, uint16_t* y, int rows, int hidden, int streams,
+                           float eps, int centered, Stream stream);
+
+// Mixer-logit activation (TensorFold tf_hc_activation), elementwise on `count` values:
+//   d = bf16(x / streams);  injection ? bf16(2 * bf16(sigmoid(d))) : bf16(silu(d)).
+int launch_hc_act(const uint16_t* x, uint16_t* y, long long count, int streams, int injection, Stream stream);
+
+// Pre-mix: out[r, d] = bf16( sum_s coef[r, s] * h[r, s, d] )   (FP32 fma chain in stream order).
+int launch_hc_mix(const uint16_t* h, const uint16_t* coef, uint16_t* out, int rows, int hidden, int streams,
+                  Stream stream);
+
+// Qwen4 / Flash Next exact gated pre-mix (fn_hc_mix_h):
+//   up [rows, streams*hidden], normed [rows, streams*hidden] -> out [rows, hidden]
+//   out[r, d] = bf16( (sum_s bf16(bf16(sigmoid(up[r, s, d])) * normed[r, s, d])) / streams )
+int launch_hc_mix_gated(const uint16_t* normed, const uint16_t* up, uint16_t* out, int rows, int hidden, int streams,
+                        Stream stream);
+
+// Write-back / injection (TensorFold tf_hc_branch), in place allowed (h_out == h):
+//   round_mid ? bf16(h + bf16(branch * inject)) : bf16(fma(branch, inject, h))
+//   h, h_out: [rows, streams, hidden]; branch: [rows, hidden]; inject: [rows, streams].
+int launch_hc_writeback(const uint16_t* h, const uint16_t* branch, const uint16_t* inject, uint16_t* h_out,
+                        int rows, int hidden, int streams, int round_mid, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Gated DeltaNet (linear attention) step — port of TensorFold qwen4_gdn_chain.
+//   key_dim = value_dim = 128, conv kernel = 4 (fixed); num_k_heads | num_v_heads.
+//   qkv     [rows, C]  C = 2*NK*128 + NV*128 (8192): conv1d input (q | k | v channels)
+//   z       [rows, NV*128] output-gate projection
+//   b, a    [rows, NV] beta / decay projections (in_proj_b, in_proj_a)
+//   conv_tail [3, C] previous conv inputs (BF16), advanced in place by `rows`
+//   conv_w  [C, 4]   BF16 (flags bit0: FP32)
+//   a_log, dt_bias [NV] FP32
+//   norm_w  [128]    BF16 (flags bit1: FP32)
+//   state   [NV, 128(v), 128(k)] FP32, updated in place to the state after the last row
+//   state_hist (optional) [rows, NV, 128, 128]: the state after each row (verify rollback)
+//   out     [rows, NV*128] BF16
+//   gate_sigmoid: 1 = sigmoid output gate (Qwen4), 0 = SiLU.
+//   flags bit2: skip the BF16 rounding of the normed*weight product; bit3: round conv sum to BF16.
+// ---------------------------------------------------------------------------------------------
+int launch_gdn_step(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                    uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
+                    const void* norm_w, float eps, float* state, float* state_hist, uint16_t* out, int rows,
+                    int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Indexed sparse attention (QSA) step.
+// ---------------------------------------------------------------------------------------------
+struct QsaConfig {
+  int heads = 16;
+  int kv_heads = 2;
+  int head_dim = 256;         // <= 512, % 8 == 0
+  int rotary_dim = 64;        // partial rotary (factor 0.25), rotate-half pairing
+  float rope_theta = 10000000.0f;
+  int index_heads = 4;
+  int index_head_dim = 128;   // <= 256
+  int budget = 2048;          // attended tokens once pos + 1 > budget; 0 = always dense
+  int compress_ratio = 4;     // indexer block size in tokens; budget % compress_ratio == 0
+  float eps = 1e-6f;
+  int centered_norm = 1;      // q_norm / k_norm / indexer norms use (1 + w)
+};
+
+// Per row r (absolute position pos = pos0 + r):
+//  1. q,gate = split(q_gate[r, h, 0:2D]); q = RMSNorm(q) ; k = RMSNorm(k_new) ; partial RoPE on the
+//     first rotary_dim dims (BF16 cos/sin, mrope sections collapse to one position for text);
+//     k, v appended to the BF16 caches at pos.  Indexer q (index_heads) / k (1 head) normalised;
+//     indexer k appended to idx_k_cache at pos.
+//  2. If budget > 0 and pos + 1 > budget: each compress_ratio-token block b of [0, pos] is scored
+//     sum_h relu(q_idx_h · mean(k_idx over the block)); the top budget/compress_ratio blocks
+//     (ties -> lower block; the block holding pos is always kept) give the attended tokens.
+//     Otherwise attention is dense over [0, pos].
+//  3. Exact softmax attention (FP32, scale 1/sqrt(D)), GQA heads/kv_heads, then
+//     out = bf16(bf16(attn) * bf16(sigmoid(gate))).
+// Buffers:
+//   q_gate [rows, heads, 2*D]; k_new / v_new [rows, kv_heads, D];
+//   index_qk [rows, (index_heads + 1) * index_head_dim] (may be null when budget == 0);
+//   k_cache / v_cache [kv_heads, max_ctx, D]; idx_k_cache [max_ctx, index_head_dim];
+//   out [rows, heads, D]; sel_tok_out (optional) [rows, budget], sel_cnt_out (optional) [rows]:
+//   the attended token list in ascending order (written only for sparse rows; count always).
+// pos0 + rows <= max_ctx.
+size_t qsa_workspace_bytes(int rows, int max_ctx, const QsaConfig& cfg);
+int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
+                    const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
+                    const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                    uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
+                    int max_ctx, const QsaConfig& cfg, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Per-layer n-gram embedding (PLE, layer 1).
+// ---------------------------------------------------------------------------------------------
+// N-gram hash table backed by NVFP4 shards.  For head h (n = head_order[h] tokens):
+//   mix   = XOR_{i<n} (uint64)ngram_tokens[r, i] * (uint64)multipliers[i]     (wrapping)
+//   index = offsets[h] + python_mod((int64)mix, vocab_sizes[h])
+//   shard = index / rows_per_shard, row = index % rows_per_shard
+//   emb[r, h*head_dim + d] = bf16((fp4 * e4m3(scale[row, d/16])) * shard_global_scale[shard])
+// ngram_tokens[r, i] is the token at position pos - i (caller pads before the sequence start).
+// All tables are device-visible arrays (shard pointers may be host-registered mmaps on GB10).
+struct PleTable {
+  const uint8_t* const* shard_weight = nullptr;  // [n_shards] -> U8 [rows_per_shard, head_dim/2]
+  const uint8_t* const* shard_scale = nullptr;   // [n_shards] -> E4M3 [rows_per_shard, head_dim/16]
+  const float* shard_global_scale = nullptr;     // [n_shards]
+  const int64_t* multipliers = nullptr;          // [max_n]  (layer_multipliers)
+  const int64_t* offsets = nullptr;              // [heads]  (ngram_heads_offsets)
+  const int64_t* vocab_sizes = nullptr;          // [heads]  (ngram_heads_vocab_sizes)
+  const int32_t* head_order = nullptr;           // [heads]  n-gram length per head (1..max_n)
+  int heads = 16;
+  int head_dim = 128;                            // % 16 == 0
+  int max_n = 3;
+  int n_shards = 128;
+  long long rows_per_shard = 1250028;
+};
+
+int launch_ple_gather(const int32_t* ngram_tokens, const PleTable& table, uint16_t* emb, int rows, Stream stream);
+
+// Gate + dilated conv + residual injection (TensorFold qwen4_ple_gate / qwen4_ple_conv):
+//   keys [rows, S*D] (key_proj(emb)), vals [rows, D] (value_proj(emb)), h [rows, S, D] HC state.
+//   norm_key / norm_query / norm_conv [S*D] FP32 weights; conv_w [S*D, taps] FP32.
+//   tail [(taps-1)*dilation, S*D] BF16 normalised gated rows of earlier tokens, advanced in place.
+//   h_out may alias h.  Workspace: ple_mix_workspace_bytes.
+size_t ple_mix_workspace_bytes(int rows, int streams, int hidden);
+int launch_ple_mix(const uint16_t* keys, const uint16_t* vals, const uint16_t* h, const float* norm_key,
+                   const float* norm_query, const float* norm_conv, const float* conv_w, uint16_t* tail,
+                   uint16_t* h_out, void* workspace, float eps, int rows, int streams, int hidden, int taps,
+                   int dilation, Stream stream);
+
+// Full PLE step: gather -> key_proj / value_proj GEMVs -> launch_ple_mix.
+size_t ple_step_workspace_bytes(int rows, int streams, int hidden, int emb_dim);
+int launch_ple_step(const int32_t* ngram_tokens, const PleTable& table, const Weight& key_proj,
+                    const Weight& value_proj, const uint16_t* h, const float* norm_key, const float* norm_query,
+                    const float* norm_conv, const float* conv_w, uint16_t* tail, uint16_t* h_out, void* workspace,
+                    float eps, int rows, int streams, int hidden, int taps, int dilation, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// MoE.
+// ---------------------------------------------------------------------------------------------
+// Router (TensorFold q4_route): top_k (1..8) largest logits, ties -> lower expert, NaN ranks
+// highest; weights = softmax over the selected logits (norm_topk_prob).  logits [rows, n_experts]
+// BF16 -> picks [rows, top_k] int32, weights [rows, top_k] BF16.
+int launch_moe_route(const uint16_t* logits, int32_t* picks, uint16_t* weights, int rows, int n_experts, int top_k,
+                     Stream stream);
+
+// Routed NVFP4 experts (ModelOpt, group 16), device arrays indexed by expert id.
+struct ExpertTable {
+  const uint8_t* const* gate_w = nullptr;  // [E] -> U8 [inter, hidden/2]
+  const uint8_t* const* gate_s = nullptr;  // [E] -> E4M3 [inter, hidden/16]
+  const float* gate_gs = nullptr;          // [E]
+  const uint8_t* const* up_w = nullptr;
+  const uint8_t* const* up_s = nullptr;
+  const float* up_gs = nullptr;
+  const uint8_t* const* down_w = nullptr;  // [E] -> U8 [hidden, inter/2]
+  const uint8_t* const* down_s = nullptr;  // [E] -> E4M3 [hidden, inter/16]
+  const float* down_gs = nullptr;
+  int num_experts = 256;
+};
+
+// out[r] = bf16( bf16(sum_j bf16(expert_j(x_r) * w_rj)) + bf16(shared(x_r) * bf16(sigmoid(sg(x_r)))) )
+//   expert_j(x) = bf16(down · bf16(silu(gate·x) * (up·x)))     (FP32 gate/up sums)
+//   shared(x)   = bf16(down · bf16(bf16(silu(bf16(gate·x))) * bf16(up·x)))
+// The shared expert is skipped when shared_gate.weight is null.  x [rows, hidden] BF16.
+size_t moe_workspace_bytes(int rows, int hidden, int inter, int shared_inter, int top_k);
+int launch_moe_nvfp4_forward(const uint16_t* x, const int32_t* picks, const uint16_t* weights,
+                             const ExpertTable& experts, const Weight& shared_gate, const Weight& shared_up,
+                             const Weight& shared_down, const Weight& shared_expert_gate, uint16_t* out,
+                             void* workspace, int rows, int hidden, int inter, int shared_inter, int top_k,
+                             Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Greedy argmax over BF16 logits [rows, vocab] -> ids [rows]; ties -> lowest index, +0 == -0,
+// NaN ranks highest (torch.argmax semantics).
+// ---------------------------------------------------------------------------------------------
+int launch_argmax_bf16(const uint16_t* logits, int32_t* ids, int rows, int vocab, Stream stream);
+
+}  // namespace bf::qwen4

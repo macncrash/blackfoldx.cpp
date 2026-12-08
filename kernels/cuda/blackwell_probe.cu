@@ -1,6 +1,7 @@
 // Blackwell-only SM120a / SM121a device probe (M0 build gate).
 // M1 adds Qwen4-35B-A3B NVFP4 experts, W8A16 ring GEMV, GDN, HC, PLE, QSA, and DFlash2.
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <cstdio>
 
 namespace bf {
@@ -10,7 +11,11 @@ __global__ void blackwell_noop_kernel(uint32_t* out) {
 #error "Blackfold requires NVIDIA Blackwell (sm_120a / sm_121a)"
 #endif
   if (threadIdx.x == 0 && blockIdx.x == 0) {
+#ifdef __CUDA_ARCH__
     *out = __CUDA_ARCH__;
+#else
+    *out = 0;
+#endif
   }
 }
 

@@ -67,6 +67,14 @@ struct RuntimeModelConfig {
   std::vector<std::string> layer_types;
 };
 
+// Page-aligned mmap of one safetensors shard. `base` is valid until the
+// owning SafetensorsStore is destroyed (cudaHostRegister read-only on GB10).
+struct MappedShard {
+  std::string filename;
+  const void* base = nullptr;
+  size_t len = 0;
+};
+
 // Memory-maps a single .safetensors file or a sharded directory
 // (model.safetensors.index.json + model-*-of-*.safetensors). Move-only.
 class SafetensorsStore {
@@ -84,6 +92,7 @@ class SafetensorsStore {
   size_t tensor_count() const;
   size_t shard_count() const;
   const RuntimeModelConfig& config() const;
+  std::vector<MappedShard> mapped_shards() const;
 
  private:
   struct Impl;

@@ -9,20 +9,26 @@
 namespace bf {
 
 struct Qwen4EngineOptions {
-  int max_ctx = 8192;        // KV cache capacity (tokens) for M1
-  int max_batch_rows = 64;   // Max rows per prefill chunk
-  bool pin_pcores = true;    // Pin host thread to GB10 X925 P-cores (5-9,15-19)
-  int override_top_k = 0;    // 0 = use config.json num_experts_per_tok (4 or 8)
+  int max_ctx = 8192;            // KV cache capacity (tokens)
+  int max_batch_rows = 64;       // Max rows per prefill chunk
+  bool pin_pcores = true;        // Pin host thread to GB10 X925 P-cores (5-9,15-19)
+  int override_top_k = 0;        // 0 = use config.json num_experts_per_tok (4 or 8)
+  bool quantize_w8a16 = true;    // Online BF16 -> W8A16 INT8 for lm_head, HC, shared, routers
+  bool use_cuda_graph = true;    // Capture entire 40-layer W=1 decode step into one CUDA Graph
+  bool zero_copy_ple = true;     // Register mmap'd PLE shards read-only on GB10 unified memory
 };
 
 struct Qwen4Stats {
   double load_ms = 0.0;
+  double graph_capture_ms = 0.0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   int prompt_tokens = 0;
   int generated_tokens = 0;
   size_t device_weight_bytes = 0;
   size_t device_kv_bytes = 0;
+  bool ple_zero_copy_active = false;
+  bool cuda_graph_active = false;
 };
 
 class Qwen4Engine {

@@ -1,35 +1,348 @@
-// Blackfold M0 Worker: speaks bf_transport binary framing over persistent TCP.
-// Replaces HTTP/JSON on the worker hop. M1 swaps FixtureGenerator for the
-// Blackwell SM120a/SM121a Qwen4-35B-A3B CUDA graph engine.
+// Blackfold worker: bf_transport over persistent TCP.
+// Without --model (or without a CUDA build) this is the M0 fixture stream.
+// With BLACKFOLD_HAS_CUDA and --model DIR, Qwen4Engine is loaded once and
+// every generated token is flushed immediately as an Opcode::Token frame.
 
 #include <atomic>
+#include <algorithm>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#ifdef BLACKFOLD_HAS_CUDA
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+#include <signal.h>
+
+#include "blackfold/pcore_pin.hpp"
 #include "blackfold/qwen4_config.hpp"
 #include "blackfold/transport.hpp"
 #include "blackfold/wire.hpp"
 
+#ifdef BLACKFOLD_HAS_CUDA
+#include <mutex>
+
+#include "blackfold/qwen4_engine.hpp"
+#include "blackfold/tokenizer.hpp"
+#endif
+
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<uint32_t> g_active_slots{0};
+std::atomic<uint32_t> g_ewma_tps_x10{2000};  // 200.0 tok/s until a real decode lands
 
-void handle_signal(int) { g_stop.store(true, std::memory_order_relaxed); }
+struct WorkerOptions {
+  std::string bind_host = "127.0.0.1";
+  uint16_t port = 9110;
+  std::string model_dir;
+  int max_ctx = 8192;
+  int top_k = 0;
+  bool thinking = false;
+};
+
+void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
+
+void install_signals() {
+  struct sigaction sa {};
+  sa.sa_handler = handle_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // no SA_RESTART: accept wakes so SIGTERM can exit
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+  std::signal(SIGPIPE, SIG_IGN);
+}
+
+bool send_err(bf::TcpTransport& conn, const bf::Frame& req, const std::string& msg) {
+  bf::FrameHeader err{};
+  err.opcode = bf::Opcode::Err;
+  err.req_id = req.header.req_id;
+  err.session_hash = req.header.session_hash;
+  return conn.send_frame(err, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+}
+
+bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
+  const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  const bool is_delta = (req.header.flags & bf::wire_flags::kDelta) != 0;
+
+  if (is_text) {
+    const std::string reply =
+        "Blackfold M0 (Qwen4-35B-A3B target, " +
+        std::to_string(bf::Qwen4_35B_A3B_Config::kNumLayers) + "L / " +
+        std::to_string(bf::Qwen4_35B_A3B_Config::kNumExperts) + "E) " +
+        (is_delta ? "[DELTA] " : "") + "received " + std::to_string(req.payload.size()) +
+        " bytes.";
+    uint32_t seq = 0;
+    constexpr size_t kChunk = 12;
+    for (size_t off = 0; off < reply.size(); off += kChunk) {
+      const size_t n = std::min(kChunk, reply.size() - off);
+      bf::FrameHeader tok{};
+      tok.opcode = bf::Opcode::Token;
+      tok.flags = bf::wire_flags::kText;
+      tok.req_id = req.header.req_id;
+      tok.session_hash = req.header.session_hash;
+      tok.seq = seq++;
+      if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(reply.data() + off), n)) {
+        return false;
+      }
+    }
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = seq;
+    return conn.send_frame(eos, nullptr, 0);
+  }
+
+  constexpr uint32_t kTokens = 16;
+  for (uint32_t i = 0; i < kTokens; ++i) {
+    uint8_t body[12]{};
+    bf::write_u32_le(body + 0, 1000u + i);
+    bf::write_u64_le(body + 4, bf::steady_now_ns());
+    bf::FrameHeader tok{};
+    tok.opcode = bf::Opcode::Token;
+    tok.req_id = req.header.req_id;
+    tok.session_hash = req.header.session_hash;
+    tok.seq = i;
+    if (!conn.send_frame(tok, body, sizeof(body))) return false;
+  }
+  bf::FrameHeader eos{};
+  eos.opcode = bf::Opcode::Eos;
+  eos.flags = bf::wire_flags::kEos;
+  eos.req_id = req.header.req_id;
+  eos.session_hash = req.header.session_hash;
+  eos.seq = kTokens;
+  return conn.send_frame(eos, nullptr, 0);
+}
+
+#ifdef BLACKFOLD_HAS_CUDA
+
+std::atomic<bool> g_ewma_seeded{false};
+
+void note_ewma_tps(double tps) {
+  if (!(tps >= 0.0) || tps > 1.0e9) return;
+  const auto sample = static_cast<uint32_t>(tps * 10.0 + 0.5);
+  const uint32_t prev = g_ewma_tps_x10.load(std::memory_order_relaxed);
+  const bool seeded = g_ewma_seeded.load(std::memory_order_relaxed);
+  const uint32_t next = seeded ? (sample * 2u + prev * 8u) / 10u : sample;
+  g_ewma_tps_x10.store(next, std::memory_order_relaxed);
+  g_ewma_seeded.store(true, std::memory_order_relaxed);
+}
+
+struct SlotGuard {
+  explicit SlotGuard(std::atomic<uint32_t>& n) : n_(n) {
+    n_.fetch_add(1, std::memory_order_relaxed);
+  }
+  ~SlotGuard() { n_.fetch_sub(1, std::memory_order_relaxed); }
+  SlotGuard(const SlotGuard&) = delete;
+  SlotGuard& operator=(const SlotGuard&) = delete;
+  std::atomic<uint32_t>& n_;
+};
+
+bool consume_cancel(bf::TcpTransport& conn) {
+  if (!conn.is_open()) return true;
+  pollfd pfd{};
+  pfd.fd = conn.fd();
+  pfd.events = POLLIN;
+  if (::poll(&pfd, 1, 0) <= 0) return false;
+  uint8_t hdr[bf::kFrameHeaderBytes];
+  const ssize_t n = ::recv(conn.fd(), hdr, sizeof(hdr), MSG_PEEK);
+  if (n < static_cast<ssize_t>(sizeof(hdr))) return false;
+  bf::FrameHeader h{};
+  if (!bf::decode_header(hdr, h)) return false;
+  if (h.opcode != bf::Opcode::Cancel || h.payload_len != 0) return false;
+  uint8_t discard[bf::kFrameHeaderBytes];
+  const ssize_t got = ::recv(conn.fd(), discard, sizeof(discard), 0);
+  return got == static_cast<ssize_t>(sizeof(discard));
+}
+
+int clamp_max_tokens(uint32_t raw) {
+  if (raw == 0) return 256;
+  if (raw > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    return std::numeric_limits<int>::max();
+  }
+  return static_cast<int>(raw);
+}
+
+struct GpuRuntime {
+  bf::BpeTokenizer tok;
+  bf::Qwen4Engine engine;
+  std::mutex mu;
+  bool cli_thinking = false;
+  bool ready = false;
+};
+
+GpuRuntime& gpu() {
+  static GpuRuntime g;
+  return g;
+}
+
+struct TextReq {
+  std::string text;
+  int max_tokens = 256;
+  bool thinking = false;
+};
+
+// Optional kText prefix: 'B','F','R','1' | u32le max_tokens | u16le flags | u16le reserved.
+// max_tokens 0 keeps FrameHeader::seq (itself 0 means 256). kReasoning enables thinking.
+TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
+  TextReq out;
+  out.thinking = cli_thinking || (req.header.flags & bf::wire_flags::kReasoning) != 0;
+  uint32_t mt = req.header.seq;
+  const uint8_t* p = req.payload.data();
+  const size_t n = req.payload.size();
+  std::string_view body(reinterpret_cast<const char*>(p), n);
+  if (n >= 12 && p[0] == 'B' && p[1] == 'F' && p[2] == 'R' && p[3] == '1') {
+    const uint32_t pref = bf::read_u32_le(p + 4);
+    const uint16_t fl = bf::read_u16_le(p + 8);
+    if (pref > 0) mt = pref;
+    if ((fl & bf::wire_flags::kReasoning) != 0) out.thinking = true;
+    body = std::string_view(reinterpret_cast<const char*>(p + 12), n - 12);
+  }
+  out.max_tokens = clamp_max_tokens(mt);
+  out.text.assign(body.data(), body.size());
+  if (!out.thinking && out.text.find("<think>") == std::string::npos &&
+      out.text.find("<|im_start|>assistant") != std::string::npos) {
+    out.text.append("<think>\n\n</think>\n\n");
+  }
+  return out;
+}
+
+bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
+  const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  std::vector<uint32_t> ids;
+  int max_tokens = 256;
+  if (is_text) {
+    TextReq text = decode_text_request(req, gpu().cli_thinking);
+    max_tokens = text.max_tokens;
+    ids = gpu().tok.encode(text.text, true);
+  } else {
+    max_tokens = clamp_max_tokens(req.header.seq);
+    if (req.payload.size() % 4 != 0) {
+      send_err(conn, req, "token payload is not a multiple of 4");
+      return conn.is_open();
+    }
+    ids.resize(req.payload.size() / 4);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      ids[i] = bf::read_u32_le(req.payload.data() + i * 4);
+    }
+  }
+  if (ids.empty()) {
+    send_err(conn, req, "empty prompt");
+    return conn.is_open();
+  }
+
+  bool dropped = false;
+  std::string err;
+  std::vector<uint32_t> generated;
+  bool gen_ok = false;
+  {
+    std::lock_guard<std::mutex> lock(gpu().mu);
+    SlotGuard slot(g_active_slots);
+    gpu().engine.reset();
+    uint32_t seq = 0;
+    gen_ok = gpu().engine.generate_greedy(
+        ids, max_tokens,
+        [&](uint32_t tid) {
+          if (consume_cancel(conn)) return false;
+          if (is_text) {
+            const std::string piece = gpu().tok.decode_token(tid);
+            bf::FrameHeader tok{};
+            tok.opcode = bf::Opcode::Token;
+            tok.flags = bf::wire_flags::kText;
+            tok.req_id = req.header.req_id;
+            tok.session_hash = req.header.session_hash;
+            tok.seq = seq++;
+            if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()),
+                                 piece.size())) {
+              dropped = true;
+              return false;
+            }
+          } else {
+            uint8_t body[12]{};
+            bf::write_u32_le(body + 0, tid);
+            bf::write_u64_le(body + 4, bf::steady_now_ns());
+            bf::FrameHeader tok{};
+            tok.opcode = bf::Opcode::Token;
+            tok.req_id = req.header.req_id;
+            tok.session_hash = req.header.session_hash;
+            tok.seq = seq++;
+            if (!conn.send_frame(tok, body, sizeof(body))) {
+              dropped = true;
+              return false;
+            }
+          }
+          return true;
+        },
+        generated, err);
+    if (gen_ok) {
+      const bf::Qwen4Stats& st = gpu().engine.stats();
+      if (st.generated_tokens > 1 && st.decode_ms > 0.0) {
+        const double tps = (static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms;
+        note_ewma_tps(tps);
+      }
+    }
+  }
+
+  if (dropped || !conn.is_open()) return false;
+  if (!gen_ok) {
+    send_err(conn, req, err.empty() ? "generation failed" : err);
+    return conn.is_open();
+  }
+  bf::FrameHeader eos{};
+  eos.opcode = bf::Opcode::Eos;
+  eos.flags = bf::wire_flags::kEos;
+  eos.req_id = req.header.req_id;
+  eos.session_hash = req.header.session_hash;
+  eos.seq = static_cast<uint32_t>(generated.size());
+  return conn.send_frame(eos, nullptr, 0);
+}
+
+bool load_engine(const WorkerOptions& opt) {
+  std::string err;
+  if (!gpu().tok.load(opt.model_dir, err)) {
+    std::cerr << "blackfold-worker: tokenizer: " << err << "\n";
+    return false;
+  }
+  bf::Qwen4EngineOptions eopt;
+  eopt.max_ctx = opt.max_ctx > 0 ? opt.max_ctx : 8192;
+  eopt.override_top_k = opt.top_k;
+  eopt.pin_pcores = true;
+  if (!gpu().engine.load(opt.model_dir, eopt, err)) {
+    std::cerr << "blackfold-worker: engine: " << err << "\n";
+    return false;
+  }
+  gpu().cli_thinking = opt.thinking;
+  gpu().ready = true;
+  const bf::Qwen4Stats& st = gpu().engine.stats();
+  const double gib =
+      static_cast<double>(st.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
+  std::cerr << "blackfold-worker ready | load " << (st.load_ms / 1000.0) << " s | weights " << gib
+            << " GiB | top_k=" << gpu().engine.top_k() << " | max_ctx=" << eopt.max_ctx
+            << " | thinking=" << (opt.thinking ? 1 : 0) << "\n";
+  return true;
+}
+
+#endif  // BLACKFOLD_HAS_CUDA
 
 void serve_router_conn(bf::TcpTransport conn) {
+  bf::pin_to_gb10_pcores(true);
   bf::Frame req;
-  while (!g_stop.load(std::memory_order_relaxed) && conn.recv_frame(req)) {
+  while (!g_stop.load(std::memory_order_acquire) && conn.recv_frame(req)) {
     const auto op = req.header.opcode;
     if (op == bf::Opcode::Heartbeat) {
-      // Reply with heartbeat payload: [u32 active_slots][u32 ewma_tps_x10]
       uint8_t hb[8]{};
-      bf::write_u32_le(hb + 0, 0u);
-      bf::write_u32_le(hb + 4, 2000u);  // 200.0 tok/s fixture placeholder
+      bf::write_u32_le(hb + 0, g_active_slots.load(std::memory_order_relaxed));
+      bf::write_u32_le(hb + 4, g_ewma_tps_x10.load(std::memory_order_relaxed));
       bf::FrameHeader resp{};
       resp.opcode = bf::Opcode::Heartbeat;
       resp.flags = bf::wire_flags::kHeartbeat;
@@ -37,109 +350,79 @@ void serve_router_conn(bf::TcpTransport conn) {
       if (!conn.send_frame(resp, hb, sizeof(hb))) break;
       continue;
     }
-
     if (op == bf::Opcode::Cancel) {
-      // In M2/M3 this sets the mapped pinned cancel_flag for the active CUDA Graph WHILE node.
       continue;
     }
-
     if (op != bf::Opcode::Req) {
-      const char* msg = "unsupported opcode";
-      bf::FrameHeader err{};
-      err.opcode = bf::Opcode::Err;
-      err.req_id = req.header.req_id;
-      if (!conn.send_frame(err, reinterpret_cast<const uint8_t*>(msg), std::strlen(msg))) break;
+      if (!send_err(conn, req, "unsupported opcode")) break;
       continue;
     }
-
-    // M0 deterministic stream: emit token chunks with zero buffering.
-    const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
-    const bool is_delta = (req.header.flags & bf::wire_flags::kDelta) != 0;
-
-    if (is_text) {
-      const std::string reply =
-          "Blackfold M0 (Qwen4-35B-A3B target, " +
-          std::to_string(bf::Qwen4_35B_A3B_Config::kNumLayers) + "L / " +
-          std::to_string(bf::Qwen4_35B_A3B_Config::kNumExperts) + "E) " +
-          (is_delta ? "[DELTA] " : "") + "received " + std::to_string(req.payload.size()) +
-          " bytes.";
-      uint32_t seq = 0;
-      constexpr size_t kChunk = 12;
-      for (size_t off = 0; off < reply.size(); off += kChunk) {
-        size_t n = std::min(kChunk, reply.size() - off);
-        bf::FrameHeader tok{};
-        tok.opcode = bf::Opcode::Token;
-        tok.flags = bf::wire_flags::kText;
-        tok.req_id = req.header.req_id;
-        tok.session_hash = req.header.session_hash;
-        tok.seq = seq++;
-        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(reply.data() + off), n)) {
-          return;
-        }
-      }
-      bf::FrameHeader eos{};
-      eos.opcode = bf::Opcode::Eos;
-      eos.flags = bf::wire_flags::kEos;
-      eos.req_id = req.header.req_id;
-      eos.session_hash = req.header.session_hash;
-      eos.seq = seq;
-      if (!conn.send_frame(eos, nullptr, 0)) return;
-    } else {
-      // Binary u32 token-ID fast path (native benchmark harness).
-      constexpr uint32_t kTokens = 16;
-      for (uint32_t i = 0; i < kTokens; ++i) {
-        uint8_t body[12]{};
-        bf::write_u32_le(body + 0, 1000u + i);           // token_id
-        bf::write_u64_le(body + 4, bf::steady_now_ns()); // t_token_ready_ns
-        bf::FrameHeader tok{};
-        tok.opcode = bf::Opcode::Token;
-        tok.req_id = req.header.req_id;
-        tok.session_hash = req.header.session_hash;
-        tok.seq = i;
-        if (!conn.send_frame(tok, body, sizeof(body))) return;
-      }
-      bf::FrameHeader eos{};
-      eos.opcode = bf::Opcode::Eos;
-      eos.flags = bf::wire_flags::kEos;
-      eos.req_id = req.header.req_id;
-      eos.session_hash = req.header.session_hash;
-      eos.seq = kTokens;
-      if (!conn.send_frame(eos, nullptr, 0)) return;
+#ifdef BLACKFOLD_HAS_CUDA
+    if (gpu().ready) {
+      if (!serve_engine(conn, req)) return;
+      continue;
     }
+#endif
+    if (!serve_fixture(conn, req)) return;
   }
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::signal(SIGINT, handle_signal);
-  std::signal(SIGTERM, handle_signal);
+  install_signals();
 
-  std::string bind_host = "127.0.0.1";
-  uint16_t port = 9110;
+  WorkerOptions opt;
   for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
+    const std::string a = argv[i];
     if (a == "--bind" && i + 1 < argc) {
-      bind_host = argv[++i];
+      opt.bind_host = argv[++i];
     } else if (a == "--port" && i + 1 < argc) {
-      port = static_cast<uint16_t>(std::atoi(argv[++i]));
+      opt.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    } else if (a == "--model" && i + 1 < argc) {
+      opt.model_dir = argv[++i];
+    } else if (a == "--max-ctx" && i + 1 < argc) {
+      opt.max_ctx = std::atoi(argv[++i]);
+    } else if (a == "--top-k" && i + 1 < argc) {
+      opt.top_k = std::atoi(argv[++i]);
+    } else if (a == "--thinking") {
+      opt.thinking = true;
     } else if (a == "-h" || a == "--help") {
-      std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110]\n";
+      std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
+                   "[--model DIR] [--max-ctx 8192] [--top-k 0] [--thinking]\n";
       return 0;
     }
   }
 
+  bf::pin_to_gb10_pcores(true);
+
+  bool engine_ready = false;
+#ifdef BLACKFOLD_HAS_CUDA
+  if (!opt.model_dir.empty()) {
+    if (!load_engine(opt)) return 1;
+    engine_ready = true;
+  }
+#else
+  if (!opt.model_dir.empty()) {
+    std::cerr << "blackfold-worker: built without CUDA; --model ignored, M0 fixture mode\n";
+  }
+#endif
+
   bf::TcpListener listener;
-  if (!listener.bind_and_listen(bind_host, port)) {
-    std::cerr << "blackfold-worker: failed to bind " << bind_host << ":" << port << "\n";
+  if (!listener.bind_and_listen(opt.bind_host, opt.port)) {
+    std::cerr << "blackfold-worker: failed to bind " << opt.bind_host << ":" << opt.port << "\n";
     return 1;
   }
-  std::cerr << "blackfold-worker M0 listening on " << bind_host << ":" << listener.bound_port()
-            << " (bf_transport v" << static_cast<int>(bf::kWireVersion) << ")\n";
+  std::cerr << "blackfold-worker " << (engine_ready ? "M2" : "M0") << " listening on "
+            << opt.bind_host << ":" << listener.bound_port() << " (bf_transport v"
+            << static_cast<int>(bf::kWireVersion) << ")\n";
 
-  while (!g_stop.load(std::memory_order_relaxed)) {
+  while (!g_stop.load(std::memory_order_acquire)) {
     bf::TcpTransport conn = listener.accept();
-    if (!conn.is_open()) continue;
+    if (!conn.is_open()) {
+      if (g_stop.load(std::memory_order_acquire)) break;
+      continue;
+    }
     std::thread(serve_router_conn, std::move(conn)).detach();
   }
   return 0;

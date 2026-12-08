@@ -28,6 +28,7 @@ struct SvEq {
 };
 
 struct Shard {
+  std::string path;
   int fd = -1;
   void* map = nullptr;
   size_t len = 0;
@@ -35,7 +36,7 @@ struct Shard {
   Shard() = default;
   Shard(const Shard&) = delete;
   Shard& operator=(const Shard&) = delete;
-  Shard(Shard&& o) noexcept : fd(o.fd), map(o.map), len(o.len) {
+  Shard(Shard&& o) noexcept : path(std::move(o.path)), fd(o.fd), map(o.map), len(o.len) {
     o.fd = -1;
     o.map = nullptr;
     o.len = 0;
@@ -43,6 +44,7 @@ struct Shard {
   Shard& operator=(Shard&& o) noexcept {
     if (this != &o) {
       release();
+      path = std::move(o.path);
       fd = o.fd;
       map = o.map;
       len = o.len;
@@ -930,6 +932,7 @@ struct SafetensorsStore::Impl {
     ::madvise(p, len, MADV_SEQUENTIAL);
 #endif
     Shard shard;
+    shard.path = path;
     shard.fd = fd;
     shard.map = p;
     shard.len = len;
@@ -1121,6 +1124,22 @@ size_t SafetensorsStore::shard_count() const {
 const RuntimeModelConfig& SafetensorsStore::config() const {
   static const RuntimeModelConfig kEmpty;
   return impl_ ? impl_->config : kEmpty;
+}
+
+std::vector<MappedShard> SafetensorsStore::mapped_shards() const {
+  std::vector<MappedShard> out;
+  if (!impl_) {
+    return out;
+  }
+  out.reserve(impl_->shards.size());
+  for (const Shard& shard : impl_->shards) {
+    MappedShard mapped;
+    mapped.filename = shard.path;
+    mapped.base = shard.map;
+    mapped.len = shard.len;
+    out.push_back(std::move(mapped));
+  }
+  return out;
 }
 
 }  // namespace bf

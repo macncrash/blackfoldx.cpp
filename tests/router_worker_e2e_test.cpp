@@ -1,0 +1,529 @@
+// End-to-end OpenAI HTTP/SSE check against live blackfold-worker + blackfold-router.
+// Spawns both on ephemeral ports and tears the children down on the way out.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cctype>
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+
+namespace {
+
+struct Child {
+  pid_t pid = -1;
+  int log_fd = -1;
+  std::string log;
+
+  Child() = default;
+  Child(const Child&) = delete;
+  Child& operator=(const Child&) = delete;
+  ~Child() { stop(); }
+
+  void drain() {
+    if (log_fd < 0) return;
+    const int flags = ::fcntl(log_fd, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(log_fd, F_SETFL, flags | O_NONBLOCK);
+    char buf[1024];
+    while (true) {
+      const ssize_t n = ::read(log_fd, buf, sizeof(buf));
+      if (n > 0) {
+        log.append(buf, static_cast<size_t>(n));
+        continue;
+      }
+      break;
+    }
+  }
+
+  void stop() noexcept {
+    if (pid > 0) {
+      ::kill(pid, SIGTERM);
+      for (int i = 0; i < 50; ++i) {
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == pid) {
+          pid = -1;
+          break;
+        }
+        ::usleep(20 * 1000);
+      }
+      if (pid > 0) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+        pid = -1;
+      }
+    }
+    if (log_fd >= 0) {
+      drain();
+      ::close(log_fd);
+      log_fd = -1;
+    }
+  }
+};
+
+Child g_worker;
+Child g_router;
+
+void print_logs() {
+  g_worker.drain();
+  g_router.drain();
+  if (!g_worker.log.empty()) {
+    std::fprintf(stderr, "--- worker log ---\n%s\n", g_worker.log.c_str());
+  }
+  if (!g_router.log.empty()) {
+    std::fprintf(stderr, "--- router log ---\n%s\n", g_router.log.c_str());
+  }
+}
+
+#define BF_REQUIRE(cond)                                                                 \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "REQUIRE FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      print_logs();                                                                      \
+      g_worker.stop();                                                                   \
+      g_router.stop();                                                                   \
+      std::exit(1);                                                                      \
+    }                                                                                    \
+  } while (0)
+
+std::string json_escape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default: out.push_back(static_cast<char>(c)); break;
+    }
+  }
+  return out;
+}
+
+std::string expected_chatml() {
+  const std::string system = "You are a test.";
+  const std::string user = "Say \"hi\"\nnow";
+  std::string out;
+  out.append("<|im_start|>system\n");
+  out.append(system);
+  out.append("<|im_end|>\n<|im_start|>user\n");
+  out.append(user);
+  out.append("<|im_end|>\n<|im_start|>assistant\n");
+  out.append("<think>\n\n</think>\n\n");
+  return out;
+}
+
+std::string chat_body(bool stream) {
+  const std::string user = "Say \"hi\"\nnow";
+  std::ostringstream o;
+  o << "{"
+    << "\"model\":\"Qwen4-35B-A3B\","
+    << "\"stream\":" << (stream ? "true" : "false") << ","
+    << "\"max_tokens\":32,"
+    << "\"enable_thinking\":false,"
+    << "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"noop\","
+    << "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],"
+    << "\"messages\":["
+    << "{\"role\":\"system\",\"content\":\"You are a test.\"},"
+    << "{\"role\":\"user\",\"content\":\"" << json_escape(user) << "\"}"
+    << "]}";
+  return o.str();
+}
+
+pid_t spawn_child(const std::vector<std::string>& args, int& read_fd) {
+  int fds[2];
+  if (::pipe(fds) != 0) return -1;
+  ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    ::dup2(fds[1], STDOUT_FILENO);
+    ::dup2(fds[1], STDERR_FILENO);
+    ::close(fds[0]);
+    ::close(fds[1]);
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    ::execv(args[0].c_str(), argv.data());
+    std::perror("execv");
+    _exit(127);
+  }
+  ::close(fds[1]);
+  read_fd = fds[0];
+  return pid;
+}
+
+bool parse_listen_port(const std::string& log, uint16_t& port) {
+  const auto key = log.rfind("listening on ");
+  if (key == std::string::npos) return false;
+  const auto eol = log.find('\n', key);
+  if (eol == std::string::npos) return false;
+  const auto colon = log.rfind(':', eol);
+  if (colon == std::string::npos || colon < key) return false;
+  const int p = std::atoi(log.c_str() + colon + 1);
+  if (p <= 0 || p > 65535) return false;
+  port = static_cast<uint16_t>(p);
+  return true;
+}
+
+bool wait_for_port(Child& child, uint16_t& port) {
+  int waited = 0;
+  while (waited < 5000) {
+    int status = 0;
+    if (child.pid > 0 && ::waitpid(child.pid, &status, WNOHANG) == child.pid) {
+      child.pid = -1;
+      child.drain();
+      return false;
+    }
+    if (child.log_fd >= 0) {
+      pollfd pfd{};
+      pfd.fd = child.log_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 50) > 0) {
+        char buf[1024];
+        const ssize_t n = ::read(child.log_fd, buf, sizeof(buf));
+        if (n > 0) child.log.append(buf, static_cast<size_t>(n));
+      }
+    } else {
+      ::usleep(50 * 1000);
+    }
+    waited += 50;
+    if (parse_listen_port(child.log, port)) return true;
+  }
+  child.drain();
+  return false;
+}
+
+int connect_local(uint16_t port) {
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+      ::close(fd);
+      return -1;
+    }
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      int one = 1;
+      ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+      ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+      timeval tv{};
+      tv.tv_sec = 5;
+      tv.tv_usec = 0;
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      return fd;
+    }
+    ::close(fd);
+    ::usleep(50 * 1000);
+  }
+  return -1;
+}
+
+std::optional<size_t> header_content_length(const std::string& head) {
+  std::string lower = head;
+  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const auto pos = lower.find("content-length:");
+  if (pos == std::string::npos) return std::nullopt;
+  size_t i = pos + std::strlen("content-length:");
+  while (i < lower.size() && (lower[i] == ' ' || lower[i] == '\t')) ++i;
+  if (i >= lower.size() || lower[i] < '0' || lower[i] > '9') return std::nullopt;
+  char* end = nullptr;
+  const unsigned long long n = std::strtoull(lower.c_str() + i, &end, 10);
+  if (end == lower.c_str() + i) return std::nullopt;
+  return static_cast<size_t>(n);
+}
+
+std::string http_exchange(uint16_t port, const std::string& raw) {
+  const int fd = connect_local(port);
+  if (fd < 0) return {};
+  size_t off = 0;
+  while (off < raw.size()) {
+    const ssize_t n = ::send(fd, raw.data() + off, raw.size() - off, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return {};
+    }
+    if (n == 0) {
+      ::close(fd);
+      return {};
+    }
+    off += static_cast<size_t>(n);
+  }
+  std::string buf;
+  char tmp[8192];
+  while (true) {
+    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    buf.append(tmp, static_cast<size_t>(n));
+    const auto hend = buf.find("\r\n\r\n");
+    if (hend == std::string::npos) {
+      if (buf.size() > (1u << 20)) break;
+      continue;
+    }
+    if (const auto clen = header_content_length(buf.substr(0, hend))) {
+      if (buf.size() >= hend + 4 + *clen) break;
+    } else if (buf.find("data: [DONE]") != std::string::npos) {
+      break;
+    }
+    if (buf.size() > (8u << 20)) break;
+  }
+  ::close(fd);
+  return buf;
+}
+
+int http_status(const std::string& resp) {
+  if (resp.compare(0, 5, "HTTP/") != 0) return 0;
+  const auto sp = resp.find(' ');
+  if (sp == std::string::npos) return 0;
+  return std::atoi(resp.c_str() + sp + 1);
+}
+
+std::string http_body(const std::string& resp) {
+  const auto p = resp.find("\r\n\r\n");
+  if (p == std::string::npos) return {};
+  return resp.substr(p + 4);
+}
+
+bool parse_json_string_at(const std::string& s, size_t& i, std::string& out) {
+  if (i >= s.size() || s[i] != '"') return false;
+  ++i;
+  out.clear();
+  while (i < s.size()) {
+    const char c = s[i++];
+    if (c == '"') return true;
+    if (c != '\\') {
+      out.push_back(c);
+      continue;
+    }
+    if (i >= s.size()) return false;
+    const char e = s[i++];
+    if (e == 'n') out.push_back('\n');
+    else if (e == 'r') out.push_back('\r');
+    else if (e == 't') out.push_back('\t');
+    else if (e == 'u') {
+      if (i + 4 > s.size()) return false;
+      i += 4;
+    } else {
+      out.push_back(e);
+    }
+  }
+  return false;
+}
+
+bool json_string_field(const std::string& s, const std::string& key, std::string& out) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = 0;
+  while ((pos = s.find(needle, pos)) != std::string::npos) {
+    size_t i = pos + needle.size();
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= s.size() || s[i] != ':') {
+      pos += needle.size();
+      continue;
+    }
+    ++i;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i < s.size() && s[i] == '"') return parse_json_string_at(s, i, out);
+    pos += needle.size();
+  }
+  return false;
+}
+
+std::optional<unsigned long long> json_uint_last(const std::string& s, const char* key) {
+  const std::string needle = std::string("\"") + key + "\":";
+  const auto pos = s.rfind(needle);
+  if (pos == std::string::npos) return std::nullopt;
+  size_t i = pos + needle.size();
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  if (i >= s.size() || s[i] < '0' || s[i] > '9') return std::nullopt;
+  char* end = nullptr;
+  const unsigned long long n = std::strtoull(s.c_str() + i, &end, 10);
+  if (end == s.c_str() + i) return std::nullopt;
+  return n;
+}
+
+std::string assemble_sse(const std::string& body, bool& saw_done, bool& saw_stop) {
+  saw_done = body.find("data: [DONE]\n\n") != std::string::npos;
+  saw_stop = false;
+  std::string out;
+  size_t i = 0;
+  while (i < body.size()) {
+    size_t eol = body.find('\n', i);
+    if (eol == std::string::npos) eol = body.size();
+    std::string line = body.substr(i, eol - i);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    i = eol < body.size() ? eol + 1 : body.size();
+    if (line.rfind("data:", 0) != 0) continue;
+    std::string data = line.substr(5);
+    if (!data.empty() && data.front() == ' ') data.erase(data.begin());
+    if (data == "[DONE]") continue;
+    if (data.find("\"finish_reason\":\"stop\"") != std::string::npos) saw_stop = true;
+    std::string piece;
+    if (json_string_field(data, "content", piece)) out += piece;
+  }
+  return out;
+}
+
+std::string http_get(uint16_t port, const std::string& path) {
+  std::ostringstream req;
+  req << "GET " << path << " HTTP/1.1\r\n"
+      << "Host: 127.0.0.1\r\n"
+      << "Connection: close\r\n\r\n";
+  return http_exchange(port, req.str());
+}
+
+std::string http_post_json(uint16_t port, const std::string& path, const std::string& body) {
+  std::ostringstream req;
+  req << "POST " << path << " HTTP/1.1\r\n"
+      << "Host: 127.0.0.1\r\n"
+      << "Content-Type: application/json\r\n"
+      << "X-Session-Id: e2e-session\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n\r\n"
+      << body;
+  return http_exchange(port, req.str());
+}
+
+void check_usage(const std::string& body, const std::string& content, size_t prompt_bytes) {
+  const auto prompt_tokens = json_uint_last(body, "prompt_tokens");
+  const auto completion_tokens = json_uint_last(body, "completion_tokens");
+  const auto total_tokens = json_uint_last(body, "total_tokens");
+  BF_REQUIRE(prompt_tokens.has_value());
+  BF_REQUIRE(completion_tokens.has_value());
+  BF_REQUIRE(total_tokens.has_value());
+  BF_REQUIRE(*prompt_tokens == prompt_bytes / 4);
+  const unsigned long long expect_chunks = (content.size() + 11ull) / 12ull;
+  BF_REQUIRE(*completion_tokens == expect_chunks);
+  BF_REQUIRE(*total_tokens == *prompt_tokens + *completion_tokens);
+  BF_REQUIRE(expect_chunks > 0);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+
+  std::string worker_bin;
+  std::string router_bin;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--worker-bin" && i + 1 < argc) {
+      worker_bin = argv[++i];
+    } else if (a == "--router-bin" && i + 1 < argc) {
+      router_bin = argv[++i];
+    } else if (a == "-h" || a == "--help") {
+      std::fprintf(stderr,
+                   "usage: router_worker_e2e_test --worker-bin PATH --router-bin PATH\n");
+      return 0;
+    }
+  }
+  if (worker_bin.empty() || router_bin.empty()) {
+    std::fprintf(stderr, "usage: router_worker_e2e_test --worker-bin PATH --router-bin PATH\n");
+    return 2;
+  }
+
+  int worker_log = -1;
+  g_worker.pid = spawn_child({worker_bin, "--bind", "127.0.0.1", "--port", "0"}, worker_log);
+  g_worker.log_fd = worker_log;
+  BF_REQUIRE(g_worker.pid > 0);
+
+  uint16_t worker_port = 0;
+  BF_REQUIRE(wait_for_port(g_worker, worker_port));
+
+  int router_log = -1;
+  g_router.pid = spawn_child(
+      {router_bin, "--bind", "127.0.0.1", "--port", "0", "--model-name", "blackfold-e2e-model",
+       "--worker", "127.0.0.1:" + std::to_string(worker_port)},
+      router_log);
+  g_router.log_fd = router_log;
+  BF_REQUIRE(g_router.pid > 0);
+
+  uint16_t router_port = 0;
+  BF_REQUIRE(wait_for_port(g_router, router_port));
+
+  const std::string health = http_get(router_port, "/health");
+  BF_REQUIRE(http_status(health) == 200);
+  const std::string health_body = http_body(health);
+  BF_REQUIRE(health_body.find("\"status\":\"ok\"") != std::string::npos);
+  BF_REQUIRE(health_body.find("\"workers\":1") != std::string::npos);
+
+  const std::string models = http_get(router_port, "/v1/models");
+  BF_REQUIRE(http_status(models) == 200);
+  const std::string models_body = http_body(models);
+  BF_REQUIRE(models_body.find("\"id\":\"blackfold-e2e-model\"") != std::string::npos);
+  BF_REQUIRE(models_body.find("\"object\":\"list\"") != std::string::npos);
+
+  const std::string expect = expected_chatml();
+  const std::string marker = "received " + std::to_string(expect.size()) + " bytes";
+
+  const std::string plain = http_post_json(router_port, "/v1/chat/completions", chat_body(false));
+  BF_REQUIRE(http_status(plain) == 200);
+  const std::string plain_body = http_body(plain);
+  BF_REQUIRE(plain_body.find("\"object\":\"chat.completion\"") != std::string::npos);
+  BF_REQUIRE(plain_body.find("\"created\":") != std::string::npos);
+  BF_REQUIRE(plain_body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+  BF_REQUIRE(plain_body.find("\"model\":\"Qwen4-35B-A3B\"") != std::string::npos);
+  std::string plain_content;
+  BF_REQUIRE(json_string_field(plain_body, "content", plain_content));
+  BF_REQUIRE(plain_content.find("Blackfold M0") != std::string::npos);
+  BF_REQUIRE(plain_content.find(marker) != std::string::npos);
+  check_usage(plain_body, plain_content, expect.size());
+
+  const std::string streamed = http_post_json(router_port, "/v1/chat/completions", chat_body(true));
+  BF_REQUIRE(http_status(streamed) == 200);
+  BF_REQUIRE(streamed.find("text/event-stream") != std::string::npos);
+  const std::string sse = http_body(streamed);
+  BF_REQUIRE(sse.find("data: [DONE]\n\n") != std::string::npos);
+  const auto stop_at = sse.find("\"finish_reason\":\"stop\"");
+  const auto done_at = sse.find("data: [DONE]\n\n");
+  BF_REQUIRE(stop_at != std::string::npos && done_at != std::string::npos && stop_at < done_at);
+  bool saw_done = false;
+  bool saw_stop = false;
+  const std::string assembled = assemble_sse(sse, saw_done, saw_stop);
+  BF_REQUIRE(saw_done);
+  BF_REQUIRE(saw_stop);
+  BF_REQUIRE(assembled == plain_content);
+  BF_REQUIRE(sse.find("\"object\":\"chat.completion.chunk\"") != std::string::npos);
+  check_usage(sse, assembled, expect.size());
+
+  g_worker.stop();
+  g_router.stop();
+  BF_REQUIRE(g_worker.pid < 0);
+  BF_REQUIRE(g_router.pid < 0);
+
+  std::printf("router_worker_e2e_test: PASS (worker=%u router=%u prompt=%zu)\n",
+              static_cast<unsigned>(worker_port), static_cast<unsigned>(router_port), expect.size());
+  return 0;
+}

@@ -2,7 +2,10 @@
 //
 //   nvcc -std=c++20 -O2 -arch=sm_121a -Iinclude -Ikernels/cuda \
 //        tests/qwen4_kernels_test.cu kernels/cuda/qwen4_gemv.cu kernels/cuda/qwen4_layers.cu \
-//        -o qwen4_kernels_test && ./qwen4_kernels_test
+//        -o qwen4_kernels_test && ./qwen4_kernels_test [--bench]
+//
+// The run ends with a sustained-bandwidth check (W8A16 lm_head, MXFP8 GDN in_proj_qkv, NVFP4
+// MoE top-8): 10 iterations by default, 200 with --bench.  It reports GB/s and never fails.
 //
 // Each kernel is compared with a double-precision reference that rounds to BF16 at the same
 // points as the kernel (tolerance-based, since libm and FMA contraction differ between host and
@@ -207,6 +210,7 @@ struct HostWeight {
   std::vector<uint8_t> w;
   std::vector<uint8_t> s;
   float gs = 1.0f;
+  std::vector<float> rs;  // W8A16 row scales
   double at(int row, int col) const {
     const size_t i = size_t(row) * k + col;
     switch (fmt) {
@@ -216,6 +220,7 @@ struct HostWeight {
         const uint32_t code = (w[i / 2] >> ((i & 1) * 4)) & 15u;
         return h_fp4(code) * h_e4m3(s[size_t(row) * (k / 16) + col / 16]) * double(gs);
       }
+      case WeightFormat::W8A16: return double(static_cast<int8_t>(w[i])) * double(rs[row]);
     }
     return 0.0;
   }
@@ -229,7 +234,7 @@ static uint8_t rand_e4m3_finite(Rng& g) {
 static uint8_t rand_e4m3_scale(Rng& g) { return uint8_t(0x28u + g.below(0x19u)); }  // 0.25 .. 2.0
 
 static HostWeight make_weight(Rng& g, WeightFormat fmt, int n, int k, double bf_range = 0.05) {
-  HostWeight hw{fmt, n, k, {}, {}, 1.0f};
+  HostWeight hw{fmt, n, k, {}, {}, 1.0f, {}};
   const size_t nk = size_t(n) * k;
   if (fmt == WeightFormat::BF16) {
     hw.w.resize(2 * nk);
@@ -245,6 +250,11 @@ static HostWeight make_weight(Rng& g, WeightFormat fmt, int n, int k, double bf_
     for (auto& b : hw.s) b = uint8_t(118 + g.below(8));
     hw.s[0] = 255;  // NaN scale guard -> zero contribution
     if (hw.s.size() > 1) hw.s[1] = 0;  // 2^-127
+  } else if (fmt == WeightFormat::W8A16) {
+    hw.w.resize(nk);
+    for (auto& b : hw.w) b = uint8_t(int8_t(int(g.below(255)) - 127));  // -127 .. 127
+    hw.rs.resize(size_t(n));
+    for (auto& r : hw.rs) r = float(g.uni(1e-4, 1e-3));
   } else {
     hw.w.resize(nk / 2);
     for (auto& b : hw.w) b = uint8_t(g.next() & 0xffu);
@@ -257,12 +267,15 @@ static HostWeight make_weight(Rng& g, WeightFormat fmt, int n, int k, double bf_
 
 struct DevWeight {
   DevBuf<uint8_t> w, s;
+  DevBuf<float> rs;
   Weight view;
-  explicit DevWeight(const HostWeight& h) : w(h.w), s(h.s.empty() ? std::vector<uint8_t>(1, 0) : h.s) {
+  explicit DevWeight(const HostWeight& h)
+      : w(h.w), s(h.s.empty() ? std::vector<uint8_t>(1, 0) : h.s), rs(h.rs.empty() ? std::vector<float>(1, 0.0f) : h.rs) {
     view.format = h.fmt;
     view.weight = w.p;
     view.scale = h.s.empty() ? nullptr : s.p;
     view.global_scale = h.gs;
+    view.row_scale = h.rs.empty() ? nullptr : rs.p;
   }
 };
 
@@ -310,6 +323,87 @@ static void test_gemv_case(const char* label, WeightFormat fmt, int n, int k, ui
     std::snprintf(nm, sizeof nm, "M=1 row %d == M=6 row %d (fp32)", r, r);
     check_bits(nm, f1.get(), slice(outf6, size_t(r) * n, n));
   }
+  // Programmatic dependent launch must not change a bit.
+  const bool pdl = pdl_enabled();
+  set_pdl_enabled(!pdl);
+  DevBuf<uint16_t> yp(size_t(R) * n);
+  DevBuf<float> fp(size_t(R) * n);
+  const int rc = launch_gemv(dw.view, dx.p, yp.p, fp.p, R, n, k, nullptr);
+  set_pdl_enabled(pdl);
+  LAUNCH_OK(rc);
+  SYNC_OK();
+  check_bits(pdl ? "rows=6 PDL off == PDL on (fp32)" : "rows=6 PDL on == PDL off (fp32)", fp.get(), outf6);
+}
+
+// Two dependent GEMVs (y1 = W1 x, y2 = W2 y1) captured into a CUDA Graph with PDL, replayed, and
+// compared bit for bit with eager launches.
+static void test_gemv_graph_pdl() {
+  std::printf("  gemv chain in a CUDA Graph (PDL %s)\n", pdl_enabled() ? "on" : "off");
+  Rng g(17);
+  const int K = 2048, N1 = 1024, N2 = 777;
+  const HostWeight h1 = make_weight(g, WeightFormat::NVFP4, N1, K), h2 = make_weight(g, WeightFormat::W8A16, N2, N1);
+  DevWeight w1(h1), w2(h2);
+  DevBuf<uint16_t> dx(rand_bf16(g, K, -1, 1)), y1(N1), y2(N2), g1(N1), g2(N2);
+  LAUNCH_OK(launch_gemv(w1.view, dx.p, y1.p, nullptr, 1, N1, K, nullptr));
+  LAUNCH_OK(launch_gemv(w2.view, y1.p, y2.p, nullptr, 1, N2, N1, nullptr));
+  SYNC_OK();
+  cudaStream_t st;
+  CUDA_OK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  const int e1 = launch_gemv(w1.view, dx.p, g1.p, nullptr, 1, N1, K, st);
+  const int e2 = launch_gemv(w2.view, g1.p, g2.p, nullptr, 1, N2, N1, st);
+  CUDA_OK(cudaStreamEndCapture(st, &graph));
+  BF_REQUIRE(e1 == 0 && e2 == 0, "capture launches returned %d / %d", e1, e2);
+  CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  for (int i = 0; i < 3; ++i) CUDA_OK(cudaGraphLaunch(exec, st));
+  CUDA_OK(cudaStreamSynchronize(st));
+  check_bits("graph y1 == eager y1", g1.get(), y1.get());
+  check_bits("graph y2 (depends on y1) == eager y2", g2.get(), y2.get());
+  CUDA_OK(cudaGraphExecDestroy(exec));
+  CUDA_OK(cudaGraphDestroy(graph));
+  CUDA_OK(cudaStreamDestroy(st));
+}
+
+// launch_quantize_w8a16 against a host emulation (exact), then W8A16 GEMV vs the BF16 GEMV.
+static void test_quantize_w8a16() {
+  std::printf("  quantize bf16 -> w8a16\n");
+  Rng g(19);
+  const int N = 45, K = 777;
+  std::vector<uint16_t> w = rand_bf16(g, size_t(N) * K, -0.08, 0.08);
+  for (int k = 0; k < K; ++k) w[size_t(3) * K + k] = 0;  // all-zero row -> scale 1
+  w[size_t(5) * K + 9] = h_f2bf(-0.09f);                  // negative max magnitude
+  DevBuf<uint16_t> dw(w);
+  DevBuf<int8_t> dq(size_t(N) * K);
+  DevBuf<float> drs(static_cast<size_t>(N));
+  LAUNCH_OK(launch_quantize_w8a16(dw.p, dq.p, drs.p, N, K, nullptr));
+  SYNC_OK();
+  std::vector<int8_t> rq(size_t(N) * K);
+  std::vector<float> rrs(N);
+  for (int n = 0; n < N; ++n) {
+    float amax = 0.0f;
+    for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(h_bf2f(w[size_t(n) * K + k])));
+    const float sc = amax > 0.0f ? amax / 127.0f : 1.0f;
+    rrs[n] = sc;
+    for (int k = 0; k < K; ++k) {
+      const float v = std::rint(h_bf2f(w[size_t(n) * K + k]) / sc);
+      rq[size_t(n) * K + k] = static_cast<int8_t>(static_cast<int>(std::min(std::max(v, -127.0f), 127.0f)));
+    }
+  }
+  check_bits("w8a16 row scales", drs.get(), rrs);
+  check_bits("w8a16 int8 codes", dq.get(), rq);
+  Weight q;
+  q.format = WeightFormat::W8A16;
+  q.weight = dq.p;
+  q.row_scale = drs.p;
+  DevBuf<uint16_t> dx(rand_bf16(g, size_t(2) * K, -1, 1)), yq(size_t(2) * N), yb(size_t(2) * N);
+  LAUNCH_OK(launch_gemv(q, dx.p, yq.p, nullptr, 2, N, K, nullptr));
+  LAUNCH_OK(launch_gemv_bf16(dx.p, dw.p, yb.p, nullptr, 2, N, K, nullptr));
+  SYNC_OK();
+  const std::vector<float> fb = to_f(yb.get());
+  check_close("w8a16(quantized) gemv vs bf16 gemv", to_f(yq.get()), std::vector<double>(fb.begin(), fb.end()), 3e-2,
+              2e-2);
 }
 
 static void test_gemv() {
@@ -319,9 +413,17 @@ static void test_gemv() {
   test_gemv_case("mxfp8", WeightFormat::MXFP8, 131, 2048, 13);
   test_gemv_case("nvfp4", WeightFormat::NVFP4, 131, 2048, 14);
   test_gemv_case("nvfp4 K=512", WeightFormat::NVFP4, 64, 512, 15);
+  test_gemv_case("nvfp4 K=1040 (half chunk)", WeightFormat::NVFP4, 67, 1040, 16);
+  test_gemv_case("mxfp8 K=8192 (M>1 reads x from global)", WeightFormat::MXFP8, 67, 8192, 17);
+  test_gemv_case("w8a16", WeightFormat::W8A16, 131, 2048, 18);
+  test_gemv_case("w8a16 odd-K", WeightFormat::W8A16, 37, 1003, 19);
+  test_quantize_w8a16();
+  test_gemv_graph_pdl();
   // Argument validation.
   BF_REQUIRE(launch_gemv_mxfp8(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 33, nullptr) != 0,
              "mxfp8 must reject K %% 32 != 0");
+  BF_REQUIRE(launch_gemv_w8a16(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 16, nullptr) != 0,
+             "w8a16 must reject a null row scale");
 }
 
 // =============================================================================================
@@ -775,6 +877,115 @@ static void test_qsa() {
   }
 }
 
+// Device-position decode state: PLE n-gram prep, position / token helpers.
+static void test_decode_state() {
+  std::printf("[decode state]\n");
+  const int32_t eos = 248044;
+  const std::vector<int32_t> toks = {5, 17, eos, 7, 8, eos, eos, 9, 10, 11};
+  DevBuf<int32_t> dtok(1), dhist(std::vector<int32_t>{eos, eos}), dng(3), dpos(std::vector<int32_t>{3}), dcopy(1);
+  std::vector<int32_t> got, ref;
+  int32_t hist[2] = {eos, eos};
+  for (const int32_t tok : toks) {
+    CUDA_OK(cudaMemcpy(dtok.p, &tok, sizeof tok, cudaMemcpyHostToDevice));
+    LAUNCH_OK(launch_ple_decode_prep(dtok.p, dhist.p, dng.p, eos, nullptr));
+    SYNC_OK();
+    const std::vector<int32_t> ng = dng.get();
+    got.insert(got.end(), ng.begin(), ng.end());
+    // Host rule (qwen4_engine forward_chunk / ngram_geometry.zig).
+    ref.push_back(tok);
+    bool cut = false;
+    for (int j = 1; j < 3; ++j) {
+      const int32_t old = hist[2 - j];
+      ref.push_back(cut ? eos : old);
+      cut = cut || old == eos;
+    }
+    hist[0] = hist[1];
+    hist[1] = tok;
+  }
+  check_bits("ple_decode_prep n-grams (eos cut rule)", got, ref);
+  check_bits("ple_decode_prep history", dhist.get(), std::vector<int32_t>{hist[0], hist[1]});
+  LAUNCH_OK(launch_advance_pos(dpos.p, 1, nullptr));
+  LAUNCH_OK(launch_advance_pos(dpos.p, 1, nullptr));
+  LAUNCH_OK(launch_advance_pos(dpos.p, -2, nullptr));
+  LAUNCH_OK(launch_advance_pos(dpos.p, 5, nullptr));
+  LAUNCH_OK(launch_copy_token(dpos.p, dcopy.p, nullptr));
+  SYNC_OK();
+  check_bits("advance_pos 3 +1 +1 -2 +5 == 8", dpos.get(), std::vector<int32_t>{8});
+  check_bits("copy_token", dcopy.get(), std::vector<int32_t>{8});
+}
+
+// launch_qsa_decode_devpos + launch_advance_pos captured once into a CUDA Graph and replayed for
+// every token must reproduce the host-position path bit for bit (dense and sparse steps).
+static void test_qsa_devpos() {
+  std::printf("[qsa device-position graph decode]\n");
+  QsaConfig c;
+  c.budget = 16;
+  c.compress_ratio = 4;
+  const int max_ctx = 48, steps = 44;
+  const int H = c.heads, KV = c.kv_heads, D = c.head_dim, IH = c.index_heads, ID = c.index_head_dim;
+  const size_t QG = size_t(H) * 2 * D, KN = size_t(KV) * D, IQK = size_t(IH + 1) * ID, OUT = size_t(H) * D;
+  Rng g(52);
+  const std::vector<uint16_t> qg = rand_bf16(g, max_ctx * QG, -3, 3);
+  const std::vector<uint16_t> kn = rand_bf16(g, max_ctx * KN, -2, 2);
+  const std::vector<uint16_t> vn = rand_bf16(g, max_ctx * KN, -2, 2);
+  const std::vector<uint16_t> iqk = rand_bf16(g, max_ctx * IQK, -2, 2);
+  const std::vector<uint16_t> qw = rand_bf16(g, D, -0.3, 0.3), kw = rand_bf16(g, D, -0.3, 0.3);
+  const std::vector<uint16_t> iqw = rand_bf16(g, ID, -0.3, 0.3), ikw = rand_bf16(g, ID, -0.3, 0.3);
+  DevBuf<uint16_t> dqg(qg), dkn(kn), dvn(vn), diqk(iqk), dqw(qw), dkw(kw), diqw(iqw), dikw(ikw);
+  DevBuf<uint8_t> wsA(qsa_workspace_bytes(1, max_ctx, c)), wsB(qsa_workspace_bytes(1, max_ctx, c));
+  DevBuf<uint16_t> outA(steps * OUT), outB(OUT);
+  QsaDev A(c, max_ctx), B(c, max_ctx);
+
+  for (int pos = 0; pos < steps; ++pos)
+    LAUNCH_OK(launch_qsa_step(dqg.p + pos * QG, dkn.p + pos * KN, dvn.p + pos * KN, diqk.p + pos * IQK, dqw.p, dkw.p,
+                              diqw.p, dikw.p, A.kc.p, A.vc.p, A.ikc.p, outA.p + pos * OUT, nullptr, nullptr, wsA.p, 1,
+                              pos, max_ctx, c, nullptr));
+  SYNC_OK();
+
+  // Static input slots the graph reads; refreshed before each replay.
+  DevBuf<uint16_t> sq(QG), sk(KN), sv(KN), si(IQK);
+  DevBuf<int32_t> dpos(std::vector<int32_t>{0});
+  cudaStream_t st;
+  CUDA_OK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  const int e1 = launch_qsa_decode_devpos(sq.p, sk.p, sv.p, si.p, dqw.p, dkw.p, diqw.p, dikw.p, B.kc.p, B.vc.p, B.ikc.p,
+                                          outB.p, wsB.p, dpos.p, max_ctx, c, st);
+  const int e2 = launch_advance_pos(dpos.p, 1, st);
+  CUDA_OK(cudaStreamEndCapture(st, &graph));
+  BF_REQUIRE(e1 == 0 && e2 == 0, "capture launches returned %d / %d", e1, e2);
+  if (e1 || e2) return;
+  CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  std::vector<uint16_t> gotB;
+  for (int pos = 0; pos < steps; ++pos) {
+    CUDA_OK(cudaMemcpyAsync(sq.p, dqg.p + pos * QG, QG * 2, cudaMemcpyDeviceToDevice, st));
+    CUDA_OK(cudaMemcpyAsync(sk.p, dkn.p + pos * KN, KN * 2, cudaMemcpyDeviceToDevice, st));
+    CUDA_OK(cudaMemcpyAsync(sv.p, dvn.p + pos * KN, KN * 2, cudaMemcpyDeviceToDevice, st));
+    CUDA_OK(cudaMemcpyAsync(si.p, diqk.p + pos * IQK, IQK * 2, cudaMemcpyDeviceToDevice, st));
+    CUDA_OK(cudaGraphLaunch(exec, st));
+    CUDA_OK(cudaStreamSynchronize(st));
+    const std::vector<uint16_t> o = outB.get();
+    gotB.insert(gotB.end(), o.begin(), o.end());
+  }
+  check_bits("graph devpos out == host pos0 out (44 steps)", gotB, outA.get());
+  check_bits("graph devpos k cache == host", B.kc.get(), A.kc.get());
+  check_bits("graph devpos v cache == host", B.vc.get(), A.vc.get());
+  check_bits("graph devpos idx k cache == host", B.ikc.get(), A.ikc.get());
+  check_bits("d_pos advanced to 44", dpos.get(), std::vector<int32_t>{steps});
+
+  // Past the end of the cache: zeros out, caches untouched.
+  const int32_t past = max_ctx;
+  CUDA_OK(cudaMemcpy(dpos.p, &past, sizeof past, cudaMemcpyHostToDevice));
+  CUDA_OK(cudaGraphLaunch(exec, st));
+  CUDA_OK(cudaStreamSynchronize(st));
+  check_bits("d_pos >= max_ctx -> zero output", outB.get(), std::vector<uint16_t>(OUT, 0));
+  check_bits("d_pos >= max_ctx -> k cache untouched", B.kc.get(), A.kc.get());
+  CUDA_OK(cudaGraphExecDestroy(exec));
+  CUDA_OK(cudaGraphDestroy(graph));
+  CUDA_OK(cudaStreamDestroy(st));
+}
+
 // =============================================================================================
 // PLE
 // =============================================================================================
@@ -1180,7 +1391,158 @@ static void test_argmax() {
   check_bits("argmax ids (lowest-index ties, -0 == +0)", ids.get(), ref);
 }
 
-int main() {
+// =============================================================================================
+// Sustained bandwidth (reported, never fails).  Weights are filled on the device and rotated
+// across enough copies / experts that each iteration streams from DRAM, not L2.  Iterations are
+// captured into one CUDA Graph so launch overhead is excluded.
+// =============================================================================================
+__global__ void bench_fill_kernel(uint32_t* p, size_t words, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) {
+    uint32_t z = static_cast<uint32_t>(i) * 0x9E3779B1u + seed;
+    z ^= z >> 15;
+    z *= 0x2C1B3C6Du;
+    z ^= z >> 12;
+    p[i] = z;
+  }
+}
+__global__ void bench_fill_f32_kernel(float* p, size_t n, float v) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) p[i] = v;
+}
+static void bench_fill(void* p, size_t bytes, uint32_t seed) {
+  bench_fill_kernel<<<1024, 256>>>(static_cast<uint32_t*>(p), bytes / 4, seed);
+  CUDA_OK(cudaGetLastError());
+}
+
+// Captures `iters` calls of body(i) into a graph, warms it once, then times one replay.
+template <class F>
+static double bench_graph_ms(int iters, F&& body) {
+  cudaStream_t st;
+  CUDA_OK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  int err = 0;
+  for (int i = 0; i < iters && !err; ++i) err = body(i, st);
+  CUDA_OK(cudaStreamEndCapture(st, &graph));
+  BF_REQUIRE(err == 0, "bench launch returned %d", err);
+  CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  CUDA_OK(cudaGraphLaunch(exec, st));
+  CUDA_OK(cudaStreamSynchronize(st));
+  cudaEvent_t e0, e1;
+  CUDA_OK(cudaEventCreate(&e0));
+  CUDA_OK(cudaEventCreate(&e1));
+  CUDA_OK(cudaEventRecord(e0, st));
+  CUDA_OK(cudaGraphLaunch(exec, st));
+  CUDA_OK(cudaEventRecord(e1, st));
+  CUDA_OK(cudaEventSynchronize(e1));
+  float ms = 0.0f;
+  CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+  CUDA_OK(cudaEventDestroy(e0));
+  CUDA_OK(cudaEventDestroy(e1));
+  CUDA_OK(cudaGraphExecDestroy(exec));
+  CUDA_OK(cudaGraphDestroy(graph));
+  CUDA_OK(cudaStreamDestroy(st));
+  return double(ms);
+}
+
+static void bench_report(const char* name, double bytes_per_iter, int iters, double ms) {
+  const double us = ms * 1e3 / iters;
+  const double gbs = bytes_per_iter * iters / (ms * 1e-3) / 1e9;
+  std::printf("    %-46s %9.1f us/iter %8.1f GB/s  (%5.1f%% of GB10 273 GB/s)\n", name, us, gbs, 100.0 * gbs / 273.0);
+}
+
+static void bench_bandwidth(int iters) {
+  std::printf("[bandwidth] %d iterations per kernel, CUDA Graph replay, PDL %s\n", iters,
+              pdl_enabled() ? "on" : "off");
+  // W8A16 lm_head [248320, 2048].
+  {
+    const int N = 248320, K = 2048;
+    DevBuf<int8_t> w(size_t(N) * K);
+    DevBuf<float> rs(static_cast<size_t>(N));
+    Rng g(7);
+    DevBuf<uint16_t> x(rand_bf16(g, K, -1, 1)), y(static_cast<size_t>(N));
+    bench_fill(w.p, size_t(N) * K, 1u);
+    bench_fill_f32_kernel<<<256, 256>>>(rs.p, size_t(N), 1e-3f);
+    SYNC_OK();
+    const double bytes = double(N) * K + 4.0 * N + 2.0 * N;
+    const double ms = bench_graph_ms(iters, [&](int, cudaStream_t st) {
+      return launch_gemv_w8a16(x.p, w.p, rs.p, y.p, nullptr, 1, N, K, st);
+    });
+    bench_report("w8a16 lm_head [248320, 2048] rows=1", bytes, iters, ms);
+  }
+  // MXFP8 GDN in_proj_qkv [8192, 2048], 16 rotating copies.
+  {
+    const int N = 8192, K = 2048, copies = 16;
+    const size_t wb = size_t(N) * K, sb = size_t(N) * (K / 32);
+    DevBuf<uint8_t> w(wb * copies), sc(sb * copies);
+    Rng g(8);
+    DevBuf<uint16_t> x(rand_bf16(g, K, -1, 1)), y(static_cast<size_t>(N));
+    bench_fill(w.p, wb * copies, 2u);
+    CUDA_OK(cudaMemset(sc.p, 127, sb * copies));  // UE8M0 1.0
+    SYNC_OK();
+    const double bytes = double(wb + sb);
+    const double ms = bench_graph_ms(iters, [&](int i, cudaStream_t st) {
+      const size_t c = size_t(i % copies);
+      return launch_gemv_mxfp8(x.p, w.p + c * wb, sc.p + c * sb, y.p, nullptr, 1, N, K, st);
+    });
+    bench_report("mxfp8 gdn in_proj_qkv [8192, 2048] rows=1", bytes, iters, ms);
+  }
+  // NVFP4 MoE: 256 experts, hidden 2048, inter 512, top_k 8 (routed only); expert set rotates.
+  {
+    const int E = 256, Hd = 2048, I = 512, top_k = 8, sets = E / top_k;
+    const size_t gw = size_t(I) * Hd / 2, gsb = size_t(I) * Hd / 16;  // gate / up
+    const size_t dwb = size_t(Hd) * I / 2, dsb = size_t(Hd) * I / 16;  // down
+    DevBuf<uint8_t> wgt(size_t(E) * (2 * gw + dwb)), scl(size_t(E) * (2 * gsb + dsb));
+    bench_fill(wgt.p, wgt.n, 3u);
+    CUDA_OK(cudaMemset(scl.p, 0x38, scl.n));  // E4M3 1.0
+    std::vector<const uint8_t*> pgw(E), pgs(E), puw(E), pus(E), pdw(E), pds(E);
+    for (int e = 0; e < E; ++e) {
+      uint8_t* wb = wgt.p + size_t(e) * (2 * gw + dwb);
+      uint8_t* sb = scl.p + size_t(e) * (2 * gsb + dsb);
+      pgw[e] = wb;
+      puw[e] = wb + gw;
+      pdw[e] = wb + 2 * gw;
+      pgs[e] = sb;
+      pus[e] = sb + gsb;
+      pds[e] = sb + 2 * gsb;
+    }
+    DevBuf<const uint8_t*> d_gw(pgw), d_gs(pgs), d_uw(puw), d_us(pus), d_dw(pdw), d_ds(pds);
+    DevBuf<float> d_g(std::vector<float>(E, 0.01f)), d_u(std::vector<float>(E, 0.01f)), d_d(std::vector<float>(E, 0.01f));
+    ExpertTable tb;
+    tb.gate_w = d_gw.p;
+    tb.gate_s = d_gs.p;
+    tb.gate_gs = d_g.p;
+    tb.up_w = d_uw.p;
+    tb.up_s = d_us.p;
+    tb.up_gs = d_u.p;
+    tb.down_w = d_dw.p;
+    tb.down_s = d_ds.p;
+    tb.down_gs = d_d.p;
+    tb.num_experts = E;
+    std::vector<int32_t> picks(size_t(sets) * top_k);
+    for (int sidx = 0; sidx < sets; ++sidx)
+      for (int j = 0; j < top_k; ++j) picks[size_t(sidx) * top_k + j] = (sidx * top_k + j * 37) % E;
+    Rng g(9);
+    DevBuf<int32_t> dpicks(picks);
+    DevBuf<uint16_t> wts(std::vector<uint16_t>(size_t(sets) * top_k, h_f2bf(0.125f)));
+    DevBuf<uint16_t> x(rand_bf16(g, Hd, -1, 1)), out(static_cast<size_t>(Hd));
+    DevBuf<uint8_t> ws(moe_workspace_bytes(1, Hd, I, 0, top_k));
+    SYNC_OK();
+    const Weight none;
+    const double bytes = double(top_k) * double(2 * gw + dwb + 2 * gsb + dsb);
+    const double ms = bench_graph_ms(iters, [&](int i, cudaStream_t st) {
+      const size_t sidx = size_t(i % sets);
+      return launch_moe_nvfp4_forward(x.p, dpicks.p + sidx * top_k, wts.p + sidx * top_k, tb, none, none, none, none,
+                                      out.p, ws.p, 1, Hd, I, 0, top_k, st);
+    });
+    bench_report("nvfp4 moe top_k=8 (E=256, 2048x512) rows=1", bytes, iters, ms);
+  }
+}
+
+int main(int argc, char** argv) {
+  bool bench = false;
+  for (int i = 1; i < argc; ++i)
+    if (std::strcmp(argv[i], "--bench") == 0) bench = true;
   int dev = 0;
   CUDA_OK(cudaGetDevice(&dev));
   cudaDeviceProp prop{};
@@ -1193,12 +1555,16 @@ int main() {
   test_hc();
   test_gdn();
   test_qsa();
+  test_decode_state();
+  test_qsa_devpos();
   test_ple_gather();
   test_ple_mix();
   test_ple_step();
   test_moe_route();
   test_moe_forward();
   test_argmax();
+  SYNC_OK();
+  bench_bandwidth(bench ? 200 : 10);
   SYNC_OK();
 
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

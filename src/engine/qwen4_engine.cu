@@ -1,15 +1,21 @@
-// M1 40-layer Qwen4-35B-A3B Blackwell CUDA engine (serial exact greedy decode + chunked prefill).
+// M2 40-layer Qwen4-35B-A3B Blackwell CUDA engine:
+//  - Online GPU W8A16 compression of BF16 lm_head, 80 HC mixers, shared experts, routers, PLE proj
+//  - Zero-copy cudaHostRegister(ReadOnly) PLE shards on GB10 unified memory (fallback to VRAM)
+//  - Multi-threaded P-core parallel staging & upload for <15s cold load
+//  - Full 40-layer static CUDA Graph capture for W=1 decode (d_pos + d_ple_hist2 + PDL)
 #include "blackfold/qwen4_engine.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackfold/pcore_pin.hpp"
@@ -66,12 +72,12 @@ struct DevAlloc {
     return true;
   }
 
-  bool upload(const void* src, size_t n, std::string& err) {
+  bool upload(const void* src, size_t n, cudaStream_t stream, std::string& err) {
     if (!alloc(n, err)) return false;
     if (n == 0) return true;
-    cudaError_t ce = cudaMemcpy(ptr, src, n, cudaMemcpyHostToDevice);
+    cudaError_t ce = cudaMemcpyAsync(ptr, src, n, cudaMemcpyHostToDevice, stream);
     if (ce != cudaSuccess) {
-      err = std::string("cudaMemcpy H2D failed: ") + cudaGetErrorString(ce);
+      err = std::string("cudaMemcpyAsync H2D failed: ") + cudaGetErrorString(ce);
       return false;
     }
     return true;
@@ -162,14 +168,25 @@ struct Qwen4Engine::Impl {
   Qwen4Stats stats;
 
   cudaStream_t stream = nullptr;
-  std::vector<DevAlloc> pool;  // Owns every device weight buffer
+  std::vector<DevAlloc> pool;
+  std::vector<void*> registered_host_ptrs;  // Unregistered in ~Impl()
+
+  // Reusable BF16 staging buffer on device for online W8A16 quantization (freed after load)
+  DevAlloc quant_stage;
+
+  // Pinned host scalars for low-latency decode I/O
+  int32_t* h_tok_in = nullptr;
+  int32_t* h_tok_out = nullptr;
+
+  // Static CUDA Graph for W=1 decode_step
+  cudaGraph_t decode_graph = nullptr;
+  cudaGraphExec_t decode_graph_exec = nullptr;
 
   const uint16_t* embed_w = nullptr;
   qwen4::Weight lm_head;
   HcWeights readout_hc;
   std::vector<LayerWeights> layers;
 
-  // Per-layer runtime states
   std::vector<GdnState> gdn_states;
   std::vector<QsaState> qsa_states;
   PleState ple_state;
@@ -177,7 +194,9 @@ struct Qwen4Engine::Impl {
   int top_k = 8;
   int pos = 0;
 
-  // Scratch activation buffers (sized for opts.max_batch_rows)
+  // Device-resident decode state (for static CUDA Graph replay)
+  DevAlloc d_pos;         // [1] int32
+  DevAlloc d_ple_hist2;   // [2] int32
   DevAlloc d_tokens;      // [R] int32
   DevAlloc d_ngram_toks;  // [R * 3] int32
   DevAlloc d_h;           // [R, S*D] BF16
@@ -189,8 +208,8 @@ struct Qwen4Engine::Impl {
   DevAlloc d_hc_inj;      // [R, S] BF16
   DevAlloc d_mixed;       // [R, D] BF16
   DevAlloc d_branch;      // [R, D] BF16
-  DevAlloc d_qkv;         // [R, C_gdn] BF16 (also reused for q_gate [R, 8192])
-  DevAlloc d_z;           // [R, NV*128] BF16 (also reused for attn_out [R, 4096])
+  DevAlloc d_qkv;         // [R, max(C_gdn, 2*H*D)] BF16
+  DevAlloc d_z;           // [R, max(NV*128, H*D)] BF16
   DevAlloc d_a;           // [R, NV] BF16
   DevAlloc d_b;           // [R, NV] BF16
   DevAlloc d_k_new;       // [R, kv_heads*head_dim] BF16
@@ -199,7 +218,7 @@ struct Qwen4Engine::Impl {
   DevAlloc d_router_log;  // [R, E] BF16
   DevAlloc d_picks;       // [R, top_k] int32
   DevAlloc d_weights;     // [R, top_k] BF16
-  DevAlloc d_logits;      // [1, vocab] BF16 (only last row needs LM head!)
+  DevAlloc d_logits;      // [1, vocab] BF16
   DevAlloc d_argmax_id;   // [1] int32
   DevAlloc d_qsa_ws;
   DevAlloc d_ple_ws;
@@ -208,17 +227,24 @@ struct Qwen4Engine::Impl {
   qwen4::QsaConfig qsa_cfg;
 
   ~Impl() {
+    if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
+    if (decode_graph) cudaGraphDestroy(decode_graph);
     if (stream) {
       cudaStreamSynchronize(stream);
       cudaStreamDestroy(stream);
       stream = nullptr;
+    }
+    if (h_tok_in) cudaFreeHost(h_tok_in);
+    if (h_tok_out) cudaFreeHost(h_tok_out);
+    for (void* p : registered_host_ptrs) {
+      cudaHostUnregister(p);
     }
   }
 
   template <typename T>
   const T* upload_raw(const void* src, size_t bytes, std::string& err) {
     DevAlloc a;
-    if (!a.upload(src, bytes, err)) return nullptr;
+    if (!a.upload(src, bytes, stream, err)) return nullptr;
     const T* p = static_cast<const T*>(a.ptr);
     stats.device_weight_bytes += bytes;
     pool.push_back(std::move(a));
@@ -261,20 +287,67 @@ struct Qwen4Engine::Impl {
       err = "unsupported dtype for f32 conversion: " + key;
       return nullptr;
     }
-    return upload_raw<float>(tmp.data(), count * sizeof(float), err);
+    // Synchronize before tmp goes out of scope (tiny vectors < 64 KB)
+    DevAlloc a;
+    if (!a.alloc(count * sizeof(float), err)) return nullptr;
+    if (cudaMemcpy(a.ptr, tmp.data(), count * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+      err = "cudaMemcpy f32 vector failed: " + key;
+      return nullptr;
+    }
+    const float* p = static_cast<const float*>(a.ptr);
+    stats.device_weight_bytes += count * sizeof(float);
+    pool.push_back(std::move(a));
+    return p;
   }
 
-  bool load_linear(const std::string& prefix, qwen4::Weight& out, std::string& err) {
+  bool load_linear(const std::string& prefix, qwen4::Weight& out, bool allow_w8a16, std::string& err) {
     const TensorView* w = store.find(prefix + ".weight");
     if (!w) {
       err = "missing weight: " + prefix + ".weight";
       return false;
     }
     if (w->dtype == DType::BF16) {
+      // Online GPU BF16 -> W8A16 INT8 compression for large matrices (saves 50% bytes & bandwidth!)
+      if (allow_w8a16 && opts.quantize_w8a16 && w->shape.size() == 2 &&
+          w->shape[0] >= 64 && w->shape[1] >= 256) {
+        const int n = static_cast<int>(w->shape[0]);
+        const int k = static_cast<int>(w->shape[1]);
+        if (quant_stage.bytes < w->nbytes) {
+          if (!quant_stage.alloc(w->nbytes, err)) return false;
+        }
+        if (cudaMemcpyAsync(quant_stage.ptr, w->data, w->nbytes, cudaMemcpyHostToDevice, stream) !=
+            cudaSuccess) {
+          err = "H2D staging failed for W8A16 " + prefix;
+          return false;
+        }
+        DevAlloc aq, asc;
+        if (!aq.alloc(static_cast<size_t>(n) * k, err) ||
+            !asc.alloc(static_cast<size_t>(n) * sizeof(float), err))
+          return false;
+        int rc = qwen4::launch_quantize_w8a16(static_cast<const uint16_t*>(quant_stage.ptr),
+                                              static_cast<int8_t*>(aq.ptr),
+                                              static_cast<float*>(asc.ptr), n, k, stream);
+        if (rc != 0) {
+          err = "launch_quantize_w8a16 failed for " + prefix + ": " +
+                cudaGetErrorString(static_cast<cudaError_t>(rc));
+          return false;
+        }
+        out.format = qwen4::WeightFormat::W8A16;
+        out.weight = aq.ptr;
+        out.scale = nullptr;
+        out.global_scale = 1.0f;
+        out.row_scale = static_cast<const float*>(asc.ptr);
+        stats.device_weight_bytes += aq.bytes + asc.bytes;
+        pool.push_back(std::move(aq));
+        pool.push_back(std::move(asc));
+        return true;
+      }
+
       out.format = qwen4::WeightFormat::BF16;
       out.weight = upload_raw<uint16_t>(w->data, w->nbytes, err);
       out.scale = nullptr;
       out.global_scale = 1.0f;
+      out.row_scale = nullptr;
       return out.weight != nullptr;
     }
     if (w->dtype == DType::F8_E4M3) {
@@ -288,6 +361,7 @@ struct Qwen4Engine::Impl {
       if (!out.weight) return false;
       out.scale = upload_raw<uint8_t>(s->data, s->nbytes, err);
       out.global_scale = 1.0f;
+      out.row_scale = nullptr;
       return out.scale != nullptr;
     }
     if (w->dtype == DType::U8) {
@@ -303,6 +377,7 @@ struct Qwen4Engine::Impl {
       out.scale = upload_raw<uint8_t>(s->data, s->nbytes, err);
       if (!out.scale) return false;
       std::memcpy(&out.global_scale, s2->data, sizeof(float));
+      out.row_scale = nullptr;
       return true;
     }
     err = "unsupported weight dtype for " + prefix;
@@ -312,86 +387,161 @@ struct Qwen4Engine::Impl {
   bool load_hc(const std::string& prefix, bool has_inject, HcWeights& hc, std::string& err) {
     hc.norm_w = upload_bf16_tensor(prefix + ".hc_norm.weight", err);
     if (!hc.norm_w) return false;
-    if (!load_linear(prefix + ".input_mix_weight_down", hc.down, err)) return false;
-    if (!load_linear(prefix + ".input_mix_weight_up", hc.up, err)) return false;
+    if (!load_linear(prefix + ".input_mix_weight_down", hc.down, /*allow_w8a16=*/true, err)) return false;
+    if (!load_linear(prefix + ".input_mix_weight_up", hc.up, /*allow_w8a16=*/true, err)) return false;
     hc.has_inject = has_inject;
     if (has_inject) {
-      if (!load_linear(prefix + ".block_inject_weight", hc.inject, err)) return false;
+      // block_inject_weight is tiny [4, 8192] (64 KB) — keep exact BF16
+      if (!load_linear(prefix + ".block_inject_weight", hc.inject, /*allow_w8a16=*/false, err)) return false;
     }
     return true;
   }
 
-  bool load_experts(int layer_idx, const std::string& lpre, qwen4::ExpertTable& tbl,
-                    std::string& err) {
+  // Parallel multi-threaded staging + async H2D upload across all 40 layers of NVFP4 experts!
+  bool load_all_experts_parallel(const std::string& pre, int L, std::string& err) {
     const int E = static_cast<int>(cfg.num_experts);
-    tbl.num_experts = E;
-    std::vector<const uint8_t*> gw(E), gs(E), uw(E), us(E), dw(E), ds(E);
-    std::vector<float> ggs(E), ugs(E), dgs(E);
+    const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
 
-    // Pack all 256 experts' gate/up/down into 6 contiguous device buffers per layer (fast + low frag).
-    auto pack_proj = [&](const char* proj, std::vector<const uint8_t*>& w_ptrs,
-                         std::vector<const uint8_t*>& s_ptrs, std::vector<float>& gs_vals) -> bool {
-      size_t total_w = 0, total_s = 0;
-      std::vector<const TensorView*> wtv(E), stv(E);
-      for (int e = 0; e < E; ++e) {
-        std::string p = lpre + ".mlp.experts." + std::to_string(e) + "." + proj;
-        wtv[e] = store.find(p + ".weight");
-        stv[e] = store.find(p + ".weight_scale");
-        const TensorView* s2 = store.find(p + ".weight_scale_2");
-        if (!wtv[e] || !stv[e] || !s2) {
-          err = "missing expert NVFP4 tensor at layer " + std::to_string(layer_idx) + " " + p;
-          return false;
-        }
-        std::memcpy(&gs_vals[e], s2->data, sizeof(float));
-        total_w += wtv[e]->nbytes;
-        total_s += stv[e]->nbytes;
-      }
-      DevAlloc aw, as;
-      if (!aw.alloc(total_w, err) || !as.alloc(total_s, err)) return false;
-      auto* wbase = static_cast<uint8_t*>(aw.ptr);
-      auto* sbase = static_cast<uint8_t*>(as.ptr);
-      // Stage contiguously on host to issue one fast H2D memcpy per projection per layer.
-      std::vector<uint8_t> hw(total_w), hs(total_s);
-      size_t wo = 0, so = 0;
-      for (int e = 0; e < E; ++e) {
-        std::memcpy(hw.data() + wo, wtv[e]->data, wtv[e]->nbytes);
-        std::memcpy(hs.data() + so, stv[e]->data, stv[e]->nbytes);
-        w_ptrs[e] = wbase + wo;
-        s_ptrs[e] = sbase + so;
-        wo += wtv[e]->nbytes;
-        so += stv[e]->nbytes;
-      }
-      if (cudaMemcpy(wbase, hw.data(), total_w, cudaMemcpyHostToDevice) != cudaSuccess ||
-          cudaMemcpy(sbase, hs.data(), total_s, cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "cudaMemcpy failed uploading experts at layer " + std::to_string(layer_idx);
-        return false;
-      }
-      stats.device_weight_bytes += total_w + total_s;
-      pool.push_back(std::move(aw));
-      pool.push_back(std::move(as));
-      return true;
+    struct LayerExpertPlan {
+      DevAlloc w_dev[3];
+      DevAlloc s_dev[3];
+      std::vector<const uint8_t*> w_ptrs[3];
+      std::vector<const uint8_t*> s_ptrs[3];
+      std::vector<float> gs[3];
+      std::vector<const TensorView*> wtv[3];
+      std::vector<const TensorView*> stv[3];
+      size_t total_w[3] = {0, 0, 0};
+      size_t total_s[3] = {0, 0, 0};
     };
 
-    if (!pack_proj("gate_proj", gw, gs, ggs)) return false;
-    if (!pack_proj("up_proj", uw, us, ugs)) return false;
-    if (!pack_proj("down_proj", dw, ds, dgs)) return false;
+    std::vector<LayerExpertPlan> plans(L);
+    for (int i = 0; i < L; ++i) {
+      std::string lpre = pre + "layers." + std::to_string(i);
+      auto& pl = plans[i];
+      for (int p = 0; p < 3; ++p) {
+        pl.w_ptrs[p].resize(E);
+        pl.s_ptrs[p].resize(E);
+        pl.gs[p].resize(E);
+        pl.wtv[p].resize(E);
+        pl.stv[p].resize(E);
+        for (int e = 0; e < E; ++e) {
+          std::string key = lpre + ".mlp.experts." + std::to_string(e) + "." + projs[p];
+          pl.wtv[p][e] = store.find(key + ".weight");
+          pl.stv[p][e] = store.find(key + ".weight_scale");
+          const TensorView* s2 = store.find(key + ".weight_scale_2");
+          if (!pl.wtv[p][e] || !pl.stv[p][e] || !s2) {
+            err = "missing expert NVFP4 tensor: " + key;
+            return false;
+          }
+          std::memcpy(&pl.gs[p][e], s2->data, sizeof(float));
+          pl.total_w[p] += pl.wtv[p][e]->nbytes;
+          pl.total_s[p] += pl.stv[p][e]->nbytes;
+        }
+        if (!pl.w_dev[p].alloc(pl.total_w[p], err) || !pl.s_dev[p].alloc(pl.total_s[p], err)) {
+          return false;
+        }
+        stats.device_weight_bytes += pl.total_w[p] + pl.total_s[p];
+      }
+    }
 
-    tbl.gate_w = upload_raw<const uint8_t*>(gw.data(), E * sizeof(const uint8_t*), err);
-    tbl.gate_s = upload_raw<const uint8_t*>(gs.data(), E * sizeof(const uint8_t*), err);
-    tbl.gate_gs = upload_raw<float>(ggs.data(), E * sizeof(float), err);
-    tbl.up_w = upload_raw<const uint8_t*>(uw.data(), E * sizeof(const uint8_t*), err);
-    tbl.up_s = upload_raw<const uint8_t*>(us.data(), E * sizeof(const uint8_t*), err);
-    tbl.up_gs = upload_raw<float>(ugs.data(), E * sizeof(float), err);
-    tbl.down_w = upload_raw<const uint8_t*>(dw.data(), E * sizeof(const uint8_t*), err);
-    tbl.down_s = upload_raw<const uint8_t*>(ds.data(), E * sizeof(const uint8_t*), err);
-    tbl.down_gs = upload_raw<float>(dgs.data(), E * sizeof(float), err);
-    return tbl.gate_w && tbl.down_gs;
+    // Parallel host-pack & direct H2D copy across 8 worker threads (saturates NVMe + LPDDR5X).
+    const int nthreads = std::min(8, L);
+    std::atomic<int> next_layer{0};
+    std::atomic<bool> failed{false};
+
+    auto worker_fn = [&]() {
+      if (opts.pin_pcores) pin_to_gb10_pcores(false);
+      cudaSetDevice(0);
+      cudaStream_t local_stream = nullptr;
+      if (cudaStreamCreateWithFlags(&local_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        failed.store(true);
+        return;
+      }
+      // Reuse thread-local pinned staging buffers (zero per-layer page-fault overhead!)
+      uint8_t* stage_w = nullptr;
+      uint8_t* stage_s = nullptr;
+      size_t stage_w_cap = 0, stage_s_cap = 0;
+
+      while (!failed.load()) {
+        int i = next_layer.fetch_add(1);
+        if (i >= L) break;
+        auto& pl = plans[i];
+        for (int p = 0; p < 3; ++p) {
+          if (pl.total_w[p] > stage_w_cap) {
+            if (stage_w) cudaFreeHost(stage_w);
+            if (cudaMallocHost(&stage_w, pl.total_w[p]) != cudaSuccess) {
+              failed.store(true);
+              break;
+            }
+            stage_w_cap = pl.total_w[p];
+          }
+          if (pl.total_s[p] > stage_s_cap) {
+            if (stage_s) cudaFreeHost(stage_s);
+            if (cudaMallocHost(&stage_s, pl.total_s[p]) != cudaSuccess) {
+              failed.store(true);
+              break;
+            }
+            stage_s_cap = pl.total_s[p];
+          }
+          auto* wbase = static_cast<uint8_t*>(pl.w_dev[p].ptr);
+          auto* sbase = static_cast<uint8_t*>(pl.s_dev[p].ptr);
+          size_t wo = 0, so = 0;
+          for (int e = 0; e < E; ++e) {
+            std::memcpy(stage_w + wo, pl.wtv[p][e]->data, pl.wtv[p][e]->nbytes);
+            std::memcpy(stage_s + so, pl.stv[p][e]->data, pl.stv[p][e]->nbytes);
+            pl.w_ptrs[p][e] = wbase + wo;
+            pl.s_ptrs[p][e] = sbase + so;
+            wo += pl.wtv[p][e]->nbytes;
+            so += pl.stv[p][e]->nbytes;
+          }
+          if (cudaMemcpyAsync(wbase, stage_w, pl.total_w[p], cudaMemcpyHostToDevice, local_stream) != cudaSuccess ||
+              cudaMemcpyAsync(sbase, stage_s, pl.total_s[p], cudaMemcpyHostToDevice, local_stream) != cudaSuccess ||
+              cudaStreamSynchronize(local_stream) != cudaSuccess) {
+            failed.store(true);
+            break;
+          }
+        }
+      }
+      if (stage_w) cudaFreeHost(stage_w);
+      if (stage_s) cudaFreeHost(stage_s);
+      cudaStreamDestroy(local_stream);
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(nthreads);
+    for (int t = 0; t < nthreads; ++t) threads.emplace_back(worker_fn);
+    for (auto& th : threads) th.join();
+    if (failed.load()) {
+      err = "parallel NVFP4 expert upload failed";
+      return false;
+    }
+
+    for (int i = 0; i < L; ++i) {
+      auto& pl = plans[i];
+      auto& tbl = layers[i].experts;
+      tbl.num_experts = E;
+      for (int p = 0; p < 3; ++p) {
+        pool.push_back(std::move(pl.w_dev[p]));
+        pool.push_back(std::move(pl.s_dev[p]));
+      }
+      tbl.gate_w = upload_raw<const uint8_t*>(pl.w_ptrs[0].data(), E * sizeof(const uint8_t*), err);
+      tbl.gate_s = upload_raw<const uint8_t*>(pl.s_ptrs[0].data(), E * sizeof(const uint8_t*), err);
+      tbl.gate_gs = upload_raw<float>(pl.gs[0].data(), E * sizeof(float), err);
+      tbl.up_w = upload_raw<const uint8_t*>(pl.w_ptrs[1].data(), E * sizeof(const uint8_t*), err);
+      tbl.up_s = upload_raw<const uint8_t*>(pl.s_ptrs[1].data(), E * sizeof(const uint8_t*), err);
+      tbl.up_gs = upload_raw<float>(pl.gs[1].data(), E * sizeof(float), err);
+      tbl.down_w = upload_raw<const uint8_t*>(pl.w_ptrs[2].data(), E * sizeof(const uint8_t*), err);
+      tbl.down_s = upload_raw<const uint8_t*>(pl.s_ptrs[2].data(), E * sizeof(const uint8_t*), err);
+      tbl.down_gs = upload_raw<float>(pl.gs[2].data(), E * sizeof(float), err);
+      if (!tbl.gate_w || !tbl.down_gs) return false;
+    }
+    return true;
   }
 
   bool load_ple(const std::string& lpre, PleWeights& ple, std::string& err) {
     const std::string ppre = lpre + ".ple";
-    if (!load_linear(ppre + ".key_proj", ple.key_proj, err)) return false;
-    if (!load_linear(ppre + ".value_proj", ple.value_proj, err)) return false;
+    if (!load_linear(ppre + ".key_proj", ple.key_proj, /*allow_w8a16=*/true, err)) return false;
+    if (!load_linear(ppre + ".value_proj", ple.value_proj, /*allow_w8a16=*/true, err)) return false;
     ple.norm_key = upload_as_f32(ppre + ".norm_key.weight", /*add_one=*/true, err);
     ple.norm_query = upload_as_f32(ppre + ".norm_query.weight", /*add_one=*/true, err);
     ple.norm_conv = upload_as_f32(ppre + ".norm_conv.weight", /*add_one=*/true, err);
@@ -419,6 +569,73 @@ struct Qwen4Engine::Impl {
     std::vector<int32_t> head_order(heads);
     for (int h = 0; h < heads; ++h) head_order[h] = 2 + (h / hpn);
 
+    // Attempt zero-copy cudaHostRegister(ReadOnly | Mapped) on shards holding PLE tensors!
+    auto shards = store.mapped_shards();
+    std::vector<std::pair<const uint8_t*, const uint8_t*>> reg_map;  // (host_base, dev_base)
+    std::vector<size_t> reg_lens;
+    bool zero_copy_ok = false;
+
+    if (opts.zero_copy_ple && !shards.empty()) {
+      // Find which mmap'd shards actually contain PLE tensors
+      const TensorView* s0 = store.find(epre + ".ngram_embedding.shard_0.weight");
+      if (s0) {
+        bool all_ok = true;
+        for (const auto& sh : shards) {
+          const auto* base = static_cast<const uint8_t*>(sh.base);
+          const auto* end = base + sh.len;
+          // Check if any PLE shard pointer falls inside [base, end)
+          bool has_ple_tensor = false;
+          for (int s = 0; s < n_shards; ++s) {
+            const TensorView* tw = store.find(epre + ".ngram_embedding.shard_" + std::to_string(s) + ".weight");
+            if (tw && tw->data >= base && tw->data < end) {
+              has_ple_tensor = true;
+              break;
+            }
+          }
+          if (!has_ple_tensor) continue;
+          cudaError_t ce = cudaHostRegister(const_cast<void*>(sh.base), sh.len,
+                                            cudaHostRegisterReadOnly | cudaHostRegisterMapped);
+          if (ce != cudaSuccess) {
+            (void)cudaGetLastError();  // Clear sticky CUDA error before fallback!
+            std::fprintf(stderr, "blackfold: PLE cudaHostRegister(%s, %zu) fallback: %s\n",
+                         sh.filename.c_str(), sh.len, cudaGetErrorString(ce));
+            all_ok = false;
+            break;
+          }
+          void* dptr = nullptr;
+          cudaError_t dce = cudaHostGetDevicePointer(&dptr, const_cast<void*>(sh.base), 0);
+          if (dce != cudaSuccess || !dptr) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "blackfold: PLE cudaHostGetDevicePointer fallback: %s\n",
+                         cudaGetErrorString(dce));
+            cudaHostUnregister(const_cast<void*>(sh.base));
+            all_ok = false;
+            break;
+          }
+          registered_host_ptrs.push_back(const_cast<void*>(sh.base));
+          reg_map.push_back({base, static_cast<const uint8_t*>(dptr)});
+          reg_lens.push_back(sh.len);
+        }
+        if (all_ok && !reg_map.empty()) {
+          zero_copy_ok = true;
+        } else {
+          for (void* p : registered_host_ptrs) cudaHostUnregister(p);
+          registered_host_ptrs.clear();
+          reg_map.clear();
+          reg_lens.clear();
+        }
+      }
+    }
+
+    auto host_to_dev = [&](const uint8_t* hptr) -> const uint8_t* {
+      for (size_t k = 0; k < reg_map.size(); ++k) {
+        if (hptr >= reg_map[k].first && hptr < reg_map[k].first + reg_lens[k]) {
+          return reg_map[k].second + (hptr - reg_map[k].first);
+        }
+      }
+      return nullptr;
+    };
+
     std::vector<const uint8_t*> sw(n_shards), ss(n_shards);
     long long rows_per_shard = 0;
     for (int s = 0; s < n_shards; ++s) {
@@ -430,11 +647,21 @@ struct Qwen4Engine::Impl {
         return false;
       }
       if (s == 0) rows_per_shard = tw->shape[0];
-      sw[s] = upload_raw<uint8_t>(tw->data, tw->nbytes, err);
-      if (!sw[s]) return false;
-      ss[s] = upload_raw<uint8_t>(ts->data, ts->nbytes, err);
-      if (!ss[s]) return false;
+      if (zero_copy_ok) {
+        sw[s] = host_to_dev(tw->data);
+        ss[s] = host_to_dev(ts->data);
+        if (!sw[s] || !ss[s]) {
+          zero_copy_ok = false;
+        }
+      }
+      if (!zero_copy_ok) {
+        sw[s] = upload_raw<uint8_t>(tw->data, tw->nbytes, err);
+        if (!sw[s]) return false;
+        ss[s] = upload_raw<uint8_t>(ts->data, ts->nbytes, err);
+        if (!ss[s]) return false;
+      }
     }
+    stats.ple_zero_copy_active = zero_copy_ok;
 
     ple.table.shard_weight = upload_raw<const uint8_t*>(sw.data(), n_shards * sizeof(const uint8_t*), err);
     ple.table.shard_scale = upload_raw<const uint8_t*>(ss.data(), n_shards * sizeof(const uint8_t*), err);
@@ -461,6 +688,11 @@ struct Qwen4Engine::Impl {
       err = "cudaStreamCreateWithFlags failed";
       return false;
     }
+    if (cudaMallocHost(&h_tok_in, sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&h_tok_out, sizeof(int32_t)) != cudaSuccess) {
+      err = "cudaMallocHost failed for decode scalars";
+      return false;
+    }
     if (!store.open(model_dir, err)) return false;
     cfg = store.config();
     if (cfg.hidden_size <= 0 || cfg.num_hidden_layers <= 0) {
@@ -474,7 +706,7 @@ struct Qwen4Engine::Impl {
     const std::string pre = "model.language_model.";
     embed_w = upload_bf16_tensor(pre + "embed_tokens.weight", err);
     if (!embed_w) return false;
-    if (!load_linear("lm_head", lm_head, err)) return false;
+    if (!load_linear("lm_head", lm_head, /*allow_w8a16=*/true, err)) return false;
     if (!load_hc(pre + "hyper_connection_mixer", /*has_inject=*/false, readout_hc, err)) return false;
 
     const int L = static_cast<int>(cfg.num_hidden_layers);
@@ -498,6 +730,7 @@ struct Qwen4Engine::Impl {
     qsa_cfg.eps = static_cast<float>(cfg.rms_norm_eps);
     qsa_cfg.centered_norm = 1;
 
+    // 1. Load non-expert layer weights & allocate KV/GDN states
     for (int i = 0; i < L; ++i) {
       std::string lpre = pre + "layers." + std::to_string(i);
       LayerWeights& lw = layers[i];
@@ -508,11 +741,11 @@ struct Qwen4Engine::Impl {
 
       if (lw.is_qsa) {
         std::string sp = lpre + ".self_attn";
-        if (!load_linear(sp + ".q_proj", lw.qsa.q_proj, err)) return false;
-        if (!load_linear(sp + ".k_proj", lw.qsa.k_proj, err)) return false;
-        if (!load_linear(sp + ".v_proj", lw.qsa.v_proj, err)) return false;
-        if (!load_linear(sp + ".o_proj", lw.qsa.o_proj, err)) return false;
-        if (!load_linear(sp + ".indexer.index_qk_proj", lw.qsa.index_qk, err)) return false;
+        if (!load_linear(sp + ".q_proj", lw.qsa.q_proj, true, err)) return false;
+        if (!load_linear(sp + ".k_proj", lw.qsa.k_proj, true, err)) return false;
+        if (!load_linear(sp + ".v_proj", lw.qsa.v_proj, true, err)) return false;
+        if (!load_linear(sp + ".o_proj", lw.qsa.o_proj, true, err)) return false;
+        if (!load_linear(sp + ".indexer.index_qk_proj", lw.qsa.index_qk, true, err)) return false;
         lw.qsa.q_norm = upload_bf16_tensor(sp + ".q_norm.weight", err);
         lw.qsa.k_norm = upload_bf16_tensor(sp + ".k_norm.weight", err);
         lw.qsa.idx_q_norm = upload_bf16_tensor(sp + ".indexer.q_layernorm.weight", err);
@@ -528,11 +761,11 @@ struct Qwen4Engine::Impl {
         stats.device_kv_bytes += 2 * kv_bytes + ik_bytes;
       } else {
         std::string lp = lpre + ".linear_attn";
-        if (!load_linear(lp + ".in_proj_qkv", lw.gdn.in_qkv, err)) return false;
-        if (!load_linear(lp + ".in_proj_z", lw.gdn.in_z, err)) return false;
-        if (!load_linear(lp + ".in_proj_a", lw.gdn.in_a, err)) return false;
-        if (!load_linear(lp + ".in_proj_b", lw.gdn.in_b, err)) return false;
-        if (!load_linear(lp + ".out_proj", lw.gdn.out_proj, err)) return false;
+        if (!load_linear(lp + ".in_proj_qkv", lw.gdn.in_qkv, true, err)) return false;
+        if (!load_linear(lp + ".in_proj_z", lw.gdn.in_z, true, err)) return false;
+        if (!load_linear(lp + ".in_proj_a", lw.gdn.in_a, false, err)) return false;
+        if (!load_linear(lp + ".in_proj_b", lw.gdn.in_b, false, err)) return false;
+        if (!load_linear(lp + ".out_proj", lw.gdn.out_proj, true, err)) return false;
         const TensorView* cw = store.find(lp + ".conv1d.weight");
         const TensorView* nw = store.find(lp + ".norm.weight");
         if (!cw || !nw) {
@@ -564,15 +797,21 @@ struct Qwen4Engine::Impl {
         stats.device_kv_bytes += pt_bytes;
       }
 
-      if (!load_linear(lpre + ".mlp.gate", lw.router, err)) return false;
-      if (!load_linear(lpre + ".mlp.shared_expert.gate_proj", lw.shared_gate, err)) return false;
-      if (!load_linear(lpre + ".mlp.shared_expert.up_proj", lw.shared_up, err)) return false;
-      if (!load_linear(lpre + ".mlp.shared_expert.down_proj", lw.shared_down, err)) return false;
-      if (!load_linear(lpre + ".mlp.shared_expert_gate", lw.shared_expert_gate, err)) return false;
-      if (!load_experts(i, lpre, lw.experts, err)) return false;
+      if (!load_linear(lpre + ".mlp.gate", lw.router, /*allow_w8a16=*/true, err)) return false;
+      if (!load_linear(lpre + ".mlp.shared_expert.gate_proj", lw.shared_gate, true, err)) return false;
+      if (!load_linear(lpre + ".mlp.shared_expert.up_proj", lw.shared_up, true, err)) return false;
+      if (!load_linear(lpre + ".mlp.shared_expert.down_proj", lw.shared_down, true, err)) return false;
+      if (!load_linear(lpre + ".mlp.shared_expert_gate", lw.shared_expert_gate, false, err)) return false;
     }
 
-    // Allocate reusable activation & workspace buffers
+    // Free W8A16 quantization staging buffer before uploading experts
+    cudaStreamSynchronize(stream);
+    quant_stage.reset();
+
+    // 2. Parallel multi-threaded upload of all 40 layers of NVFP4 experts
+    if (!load_all_experts_parallel(pre, L, err)) return false;
+
+    // 3. Allocate reusable activation & workspace buffers
     const int R = opts.max_batch_rows;
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
@@ -582,7 +821,9 @@ struct Qwen4Engine::Impl {
     const int MI = static_cast<int>(cfg.moe_intermediate_size);
     const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
 
-    if (!d_tokens.alloc(R * sizeof(int32_t), err) ||
+    if (!d_pos.alloc(sizeof(int32_t), err) ||
+        !d_ple_hist2.alloc(2 * sizeof(int32_t), err) ||
+        !d_tokens.alloc(R * sizeof(int32_t), err) ||
         !d_ngram_toks.alloc(R * 3 * sizeof(int32_t), err) ||
         !d_h.alloc(static_cast<size_t>(R) * W * 2, err) ||
         !d_normed.alloc(static_cast<size_t>(R) * W * 2, err) ||
@@ -614,7 +855,29 @@ struct Qwen4Engine::Impl {
     reset();
     cudaDeviceSynchronize();
     stats.load_ms = elapsed_ms(t0);
+
+    // 4. Pre-capture static 40-layer W=1 CUDA Graph!
+    if (opts.use_cuda_graph) {
+      auto tg0 = Clock::now();
+      if (!capture_decode_graph(err)) {
+        // Non-fatal fallback to eager decode if capture ever fails
+        std::fprintf(stderr, "blackfold: CUDA Graph capture fallback (%s)\n", err.c_str());
+        err.clear();
+        stats.cuda_graph_active = false;
+      } else {
+        stats.cuda_graph_active = true;
+        stats.graph_capture_ms = elapsed_ms(tg0);
+      }
+      reset();
+    }
+
     return true;
+  }
+
+  void sync_dev_state_from_host() {
+    int32_t p32 = static_cast<int32_t>(pos);
+    cudaMemcpyAsync(d_pos.ptr, &p32, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_ple_hist2.ptr, ple_state.hist, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
   }
 
   void reset() {
@@ -629,6 +892,7 @@ struct Qwen4Engine::Impl {
       if (g.conv_tail.ptr) cudaMemsetAsync(g.conv_tail.ptr, 0, g.conv_tail.bytes, stream);
       if (g.state.ptr) cudaMemsetAsync(g.state.ptr, 0, g.state.bytes, stream);
     }
+    sync_dev_state_from_host();
     cudaStreamSynchronize(stream);
   }
 
@@ -682,13 +946,9 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  bool forward_chunk(const uint32_t* tokens, int rows, bool compute_next, uint32_t& next_token,
-                     std::string& err) {
-    if (rows <= 0 || rows > opts.max_batch_rows || pos + rows > opts.max_ctx) {
-      err = "invalid chunk rows or max_ctx exceeded";
-      return false;
-    }
-
+  // Enqueues the full 40-layer forward pass for `rows` (if devpos_decode==true, rows MUST be 1
+  // and reads d_tokens[0], d_pos[0], d_ple_hist2[0..1] strictly on device — CUDA Graph safe!).
+  bool enqueue_forward(int rows, bool devpos_decode, bool compute_next, std::string& err) {
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
     const int V = static_cast<int>(cfg.vocab_size);
@@ -702,34 +962,19 @@ struct Qwen4Engine::Impl {
     const float eps = static_cast<float>(cfg.rms_norm_eps);
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
 
-    // Prepare token IDs and PLE 3-gram inputs on host (matches ngram_geometry.zig exact history rule)
-    std::vector<int32_t> h_toks(rows);
-    std::vector<int32_t> h_ngrams(static_cast<size_t>(rows) * 3);
-    for (int r = 0; r < rows; ++r) {
-      int32_t tok = static_cast<int32_t>(tokens[r]);
-      h_toks[r] = tok;
-      h_ngrams[r * 3 + 0] = tok;
-      bool cut = false;
-      for (int j = 1; j < 3; ++j) {
-        int32_t old = ple_state.hist[2 - j];
-        h_ngrams[r * 3 + j] = cut ? eos : old;
-        cut = cut || (old == eos);
-      }
-      ple_state.hist[0] = ple_state.hist[1];
-      ple_state.hist[1] = tok;
-    }
-
-    cudaMemcpyAsync(d_tokens.ptr, h_toks.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    if (ple_layer >= 0) {
-      cudaMemcpyAsync(d_ngram_toks.ptr, h_ngrams.data(), rows * 3 * sizeof(int32_t),
-                      cudaMemcpyHostToDevice, stream);
-    }
-
     auto check = [&](int rc, const char* what) -> bool {
       if (rc == 0) return true;
       err = std::string(what) + " failed (cuda rc=" + std::to_string(rc) + ")";
       return false;
     };
+
+    if (devpos_decode && ple_layer >= 0) {
+      if (!check(qwen4::launch_ple_decode_prep(static_cast<const int32_t*>(d_tokens.ptr),
+                                               static_cast<int32_t*>(d_ple_hist2.ptr),
+                                               static_cast<int32_t*>(d_ngram_toks.ptr), eos, stream),
+                 "ple_decode_prep"))
+        return false;
+    }
 
     if (!check(qwen4::launch_embed_lookup(static_cast<const int32_t*>(d_tokens.ptr), embed_w,
                                           static_cast<uint16_t*>(d_h.ptr), rows, D, S, V, stream),
@@ -777,18 +1022,33 @@ struct Qwen4Engine::Impl {
                                       (qsa_cfg.index_heads + 1) * qsa_cfg.index_head_dim, D, stream),
                    "qsa_idx"))
           return false;
-        if (!check(qwen4::launch_qsa_step(
-                       static_cast<const uint16_t*>(d_qkv.ptr),
-                       static_cast<const uint16_t*>(d_k_new.ptr),
-                       static_cast<const uint16_t*>(d_v_new.ptr),
-                       static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
-                       q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
-                       static_cast<uint16_t*>(qs.v_cache.ptr),
-                       static_cast<uint16_t*>(qs.idx_k_cache.ptr),
-                       static_cast<uint16_t*>(d_z.ptr), nullptr, nullptr, d_qsa_ws.ptr, rows, pos,
-                       opts.max_ctx, qsa_cfg, stream),
-                   "qsa_step"))
-          return false;
+        if (devpos_decode) {
+          if (!check(qwen4::launch_qsa_decode_devpos(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_k_new.ptr),
+                         static_cast<const uint16_t*>(d_v_new.ptr),
+                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                         q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
+                         static_cast<uint16_t*>(qs.v_cache.ptr),
+                         static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                         static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                         static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream),
+                     "qsa_decode_devpos"))
+            return false;
+        } else {
+          if (!check(qwen4::launch_qsa_step(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_k_new.ptr),
+                         static_cast<const uint16_t*>(d_v_new.ptr),
+                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                         q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
+                         static_cast<uint16_t*>(qs.v_cache.ptr),
+                         static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                         static_cast<uint16_t*>(d_z.ptr), nullptr, nullptr, d_qsa_ws.ptr, rows, pos,
+                         opts.max_ctx, qsa_cfg, stream),
+                     "qsa_step"))
+            return false;
+        }
         if (!check(qwen4::launch_gemv(q.o_proj, static_cast<const uint16_t*>(d_z.ptr),
                                       static_cast<uint16_t*>(d_branch.ptr), nullptr, rows, D,
                                       qsa_cfg.heads * qsa_cfg.head_dim, stream),
@@ -869,14 +1129,17 @@ struct Qwen4Engine::Impl {
         return false;
     }
 
-    pos += rows;
+    if (devpos_decode) {
+      if (!check(qwen4::launch_advance_pos(static_cast<int32_t*>(d_pos.ptr), 1, stream),
+                 "advance_pos"))
+        return false;
+    }
+
     if (!compute_next) return true;
 
-    // Only the final row needs readout HC + LM head + argmax!
-    const uint16_t* last_h = static_cast<const uint16_t*>(d_h.ptr) +
-                             static_cast<size_t>(rows - 1) * S * D;
-    // Copy last row into row 0 of d_h if rows > 1 so run_hc operates on 1 row cleanly
     if (rows > 1) {
+      const uint16_t* last_h = static_cast<const uint16_t*>(d_h.ptr) +
+                               static_cast<size_t>(rows - 1) * S * D;
       cudaMemcpyAsync(d_h.ptr, last_h, static_cast<size_t>(S) * D * 2, cudaMemcpyDeviceToDevice, stream);
     }
     if (!run_hc(readout_hc, 1, err)) return false;
@@ -888,15 +1151,110 @@ struct Qwen4Engine::Impl {
                                          static_cast<int32_t*>(d_argmax_id.ptr), 1, V, stream),
                "argmax"))
       return false;
+    return true;
+  }
 
-    int32_t host_id = 0;
-    cudaMemcpyAsync(&host_id, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+  bool capture_decode_graph(std::string& err) {
+    cudaStreamSynchronize(stream);
+    // Warm up once eagerly before capture so all CUDA module/lazy loads are resolved
+    *h_tok_in = 0;
+    cudaMemcpyAsync(d_tokens.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    if (!enqueue_forward(1, /*devpos_decode=*/true, /*compute_next=*/true, err)) return false;
+    cudaStreamSynchronize(stream);
+    reset();
+
+    cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaStreamBeginCapture failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    bool ok = enqueue_forward(1, /*devpos_decode=*/true, /*compute_next=*/true, err);
+    ce = cudaStreamEndCapture(stream, &decode_graph);
+    if (!ok || ce != cudaSuccess || !decode_graph) {
+      if (err.empty()) err = std::string("cudaStreamEndCapture failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    ce = cudaGraphInstantiate(&decode_graph_exec, decode_graph, 0);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaGraphInstantiate failed: ") + cudaGetErrorString(ce);
+      cudaGraphDestroy(decode_graph);
+      decode_graph = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+  bool prefill_chunk(const uint32_t* tokens, int rows, bool compute_next, uint32_t& next_token,
+                     std::string& err) {
+    if (rows <= 0 || rows > opts.max_batch_rows || pos + rows > opts.max_ctx) {
+      err = "invalid chunk rows or max_ctx exceeded";
+      return false;
+    }
+    const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
+    std::vector<int32_t> h_toks(rows);
+    std::vector<int32_t> h_ngrams(static_cast<size_t>(rows) * 3);
+    for (int r = 0; r < rows; ++r) {
+      int32_t tok = static_cast<int32_t>(tokens[r]);
+      h_toks[r] = tok;
+      h_ngrams[r * 3 + 0] = tok;
+      bool cut = false;
+      for (int j = 1; j < 3; ++j) {
+        int32_t old = ple_state.hist[2 - j];
+        h_ngrams[r * 3 + j] = cut ? eos : old;
+        cut = cut || (old == eos);
+      }
+      ple_state.hist[0] = ple_state.hist[1];
+      ple_state.hist[1] = tok;
+    }
+
+    cudaMemcpyAsync(d_tokens.ptr, h_toks.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    if (ple_layer >= 0) {
+      cudaMemcpyAsync(d_ngram_toks.ptr, h_ngrams.data(), rows * 3 * sizeof(int32_t),
+                      cudaMemcpyHostToDevice, stream);
+    }
+    if (!enqueue_forward(rows, /*devpos_decode=*/false, compute_next, err)) return false;
+    pos += rows;
+
+    if (!compute_next) return true;
+
+    // Sync updated pos & ple_hist2 to device so subsequent CUDA Graph decode steps start seamlessly!
+    sync_dev_state_from_host();
+    cudaMemcpyAsync(h_tok_out, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
       err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce);
       return false;
     }
-    next_token = static_cast<uint32_t>(host_id);
+    next_token = static_cast<uint32_t>(*h_tok_out);
+    return true;
+  }
+
+  bool decode_one(uint32_t token_id, uint32_t& next_token, std::string& err) {
+    if (pos + 1 > opts.max_ctx) {
+      err = "max_ctx exceeded";
+      return false;
+    }
+    *h_tok_in = static_cast<int32_t>(token_id);
+    cudaMemcpyAsync(d_tokens.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+    if (decode_graph_exec) {
+      cudaError_t ce = cudaGraphLaunch(decode_graph_exec, stream);
+      if (ce != cudaSuccess) {
+        err = std::string("cudaGraphLaunch failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+    } else {
+      if (!enqueue_forward(1, /*devpos_decode=*/true, /*compute_next=*/true, err)) return false;
+    }
+
+    cudaMemcpyAsync(h_tok_out, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    ++pos;
+    next_token = static_cast<uint32_t>(*h_tok_out);
     return true;
   }
 };
@@ -921,7 +1279,7 @@ bool Qwen4Engine::prefill(const std::vector<uint32_t>& tokens, uint32_t& next_to
   for (int off = 0; off < n; off += chunk) {
     int rows = std::min(chunk, n - off);
     bool last = (off + rows == n);
-    if (!impl_->forward_chunk(tokens.data() + off, rows, last, next_token, err)) return false;
+    if (!impl_->prefill_chunk(tokens.data() + off, rows, last, next_token, err)) return false;
   }
   impl_->stats.prefill_ms = elapsed_ms(t0);
   impl_->stats.prompt_tokens = n;
@@ -929,7 +1287,7 @@ bool Qwen4Engine::prefill(const std::vector<uint32_t>& tokens, uint32_t& next_to
 }
 
 bool Qwen4Engine::decode_step(uint32_t token_id, uint32_t& next_token, std::string& err) {
-  return impl_->forward_chunk(&token_id, 1, true, next_token, err);
+  return impl_->decode_one(token_id, next_token, err);
 }
 
 bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, int max_new_tokens,

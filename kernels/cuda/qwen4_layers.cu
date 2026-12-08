@@ -355,11 +355,15 @@ struct QsaPrepArgs {
   uint16_t* ik_cache;
   uint16_t* qn;
   uint16_t* iq;
+  const int32_t* dpos;  // when set, the step position is *dpos (graph decode) instead of pos0
   int pos0, max_ctx;
   int H, KV, D, rot, IH, ID;
   float theta, eps;
   int centered;
 };
+
+// Absolute position of row r: pos0 + r, or *dpos + r for device-position (graph) launches.
+__device__ __forceinline__ int qsa_pos(const int32_t* dpos, int pos0, int r) { return (dpos ? *dpos : pos0) + r; }
 
 __device__ __forceinline__ float qsa_norm_apply(float x, float rinv, const uint16_t* w, int d, int centered) {
   const float n = __fmul_rn(x, rinv);
@@ -373,7 +377,8 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaPrepArgs a) {
   __shared__ float sm[kQsaMaxHeadDim];
   __shared__ float scratch[32];
   const int slot = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
-  const int pos = a.pos0 + r;
+  const int pos = qsa_pos(a.dpos, a.pos0, r);
+  if (pos < 0 || pos >= a.max_ctx) return;  // device-position launch out of range: write nothing
   const uint16_t* src;
   const uint16_t* nw = nullptr;
   uint16_t* dst;
@@ -439,11 +444,12 @@ __device__ __forceinline__ bool qsa_dense(int pos, int budget) { return budget <
 
 // One warp per (indexer block, row).
 __global__ void __launch_bounds__(256) qsa_score_kernel(const uint16_t* __restrict__ iq, const uint16_t* __restrict__ ikc,
-                                                        float* __restrict__ scores, int max_blocks, int pos0, int budget,
-                                                        int C, int IH, int ID) {
+                                                        float* __restrict__ scores, int max_blocks,
+                                                        const int32_t* __restrict__ dpos, int pos0, int max_ctx,
+                                                        int budget, int C, int IH, int ID) {
   const int r = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int pos = pos0 + r;
-  if (qsa_dense(pos, budget)) return;
+  const int pos = qsa_pos(dpos, pos0, r);
+  if (pos < 0 || pos >= max_ctx || qsa_dense(pos, budget)) return;
   const int nb = pos / C + 1;
   const int b = blockIdx.x * 8 + warp;
   if (b >= nb) return;
@@ -512,13 +518,18 @@ __device__ __forceinline__ int block_excl_scan(int v, int* wsum, int& total) {
 // Exact top-(budget / C) block selection by 4-pass radix select; ties -> lower block index.
 __global__ void __launch_bounds__(1024) qsa_select_kernel(const float* __restrict__ scores, int max_blocks,
                                                           int32_t* __restrict__ sel, int32_t* __restrict__ cnt,
-                                                          int pos0, int budget, int C) {
+                                                          const int32_t* __restrict__ dpos, int pos0, int max_ctx,
+                                                          int budget, int C) {
   __shared__ unsigned hist[256];
   __shared__ int wsum[32];
   __shared__ unsigned s_prefix, s_mask;
   __shared__ int s_need;
   const int r = blockIdx.x, tid = threadIdx.x;
-  const int pos = pos0 + r;
+  const int pos = qsa_pos(dpos, pos0, r);
+  if (pos < 0 || pos >= max_ctx) {
+    if (tid == 0) cnt[r] = 0;
+    return;
+  }
   if (qsa_dense(pos, budget)) {
     if (tid == 0) cnt[r] = pos + 1;
     return;
@@ -586,13 +597,18 @@ __global__ void __launch_bounds__(1024) qsa_select_kernel(const float* __restric
 __global__ void __launch_bounds__(256) qsa_attn_kernel(const uint16_t* __restrict__ qn, const uint16_t* __restrict__ q_gate,
                                                        const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
                                                        const int32_t* __restrict__ sel, const int32_t* __restrict__ cnt,
-                                                       float* probs, uint16_t* __restrict__ out, int pos0, int max_ctx,
+                                                       float* probs, uint16_t* __restrict__ out,
+                                                       const int32_t* __restrict__ dpos, int pos0, int max_ctx,
                                                        int budget, int max_attend, int H, int KV, int D) {
   __shared__ float qs[kQsaMaxHeadDim];
   __shared__ float scratch[32];
   const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int warps = blockDim.x >> 5;
-  const int pos = pos0 + r;
+  const int pos = qsa_pos(dpos, pos0, r);
+  if (pos < 0 || pos >= max_ctx) {
+    for (int d = t; d < D; d += blockDim.x) out[(static_cast<long long>(r) * H + h) * D + d] = 0;
+    return;
+  }
   const bool dense = qsa_dense(pos, budget);
   const int n = dense ? pos + 1 : cnt[r];
   const int32_t* tl = sel + static_cast<long long>(r) * (budget > 0 ? budget : 1);
@@ -772,30 +788,41 @@ __global__ void __launch_bounds__(256) ple_tail_kernel(const uint16_t* __restric
 // =============================================================================================
 constexpr int kMaxTopK = 8;
 
-// q4_route with a runtime top_k.
+// Router ordering key of a BF16 logit: larger value -> larger key, NaN above everything, -0 == +0
+// (the order of q4_route's sequential insertion: v > values[j] || (isnan(v) && !isnan(values[j]))).
+__device__ __forceinline__ uint32_t route_key(uint32_t u) {
+  if ((u & 0x7fffu) > 0x7f80u) return 0x10000u;
+  if ((u & 0x7fffu) == 0u) u = 0u;
+  return (u & 0x8000u) ? (~u & 0x7fffu) : (u | 0x8000u);
+}
+
+// q4_route with a runtime top_k: one warp per row.  Round j picks the largest packed
+// (key, ~index) strictly below round j-1's winner, so ties go to the lower expert exactly as in
+// the sequential insertion sort; lane 0 then runs the original softmax arithmetic.
 __global__ void __launch_bounds__(32) moe_route_kernel(const uint16_t* __restrict__ logits, int32_t* __restrict__ picks,
                                                        uint16_t* __restrict__ weights, int E, int top_k) {
-  if (threadIdx.x != 0) return;
-  const int row = blockIdx.x;
+  const int row = blockIdx.x, lane = threadIdx.x;
+  const uint16_t* lr = logits + static_cast<long long>(row) * E;
   int ids[kMaxTopK];
-  float values[kMaxTopK];
+  unsigned long long last = ~0ull;
   for (int j = 0; j < top_k; ++j) {
-    values[j] = -__int_as_float(0x7f800000);
-    ids[j] = -1;
+    unsigned long long best = 0ull;
+    for (int i = lane; i < E; i += kWarp) {
+      const unsigned long long packed = (static_cast<unsigned long long>(route_key(lr[i])) << 32) |
+                                        static_cast<unsigned long long>(0xffffffffu - static_cast<uint32_t>(i));
+      if (packed < last && packed > best) best = packed;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const unsigned long long other = __shfl_xor_sync(kFull, best, o);
+      best = other > best ? other : best;
+    }
+    ids[j] = static_cast<int>(0xffffffffu - static_cast<uint32_t>(best & 0xffffffffull));
+    last = best;
   }
-  for (int i = 0; i < E; ++i) {
-    const float v = bf2f(logits[static_cast<long long>(row) * E + i]);
-    for (int j = 0; j < top_k; ++j)
-      if (ids[j] < 0 || v > values[j] || (isnan(v) && !isnan(values[j]))) {
-        for (int k = top_k - 1; k > j; --k) {
-          values[k] = values[k - 1];
-          ids[k] = ids[k - 1];
-        }
-        values[j] = v;
-        ids[j] = i;
-        break;
-      }
-  }
+  if (lane != 0) return;
+  float values[kMaxTopK];
+  for (int j = 0; j < top_k; ++j) values[j] = bf2f(lr[ids[j]]);
   const float hi = values[0];
   float sum = 0.0f;
   for (int j = 0; j < top_k; ++j) {
@@ -808,48 +835,83 @@ __global__ void __launch_bounds__(32) moe_route_kernel(const uint16_t* __restric
   }
 }
 
-// One warp per (intermediate column, row-slot): NVFP4 gate & up, SwiGLU in FP32, BF16 out.
-__global__ void __launch_bounds__(256) moe_gate_up_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ picks,
-                                                          ExpertTable tb, uint16_t* __restrict__ hbuf, int top_k,
-                                                          int hidden, int inter) {
+constexpr int kMoeThreads = 256;
+constexpr int kMoeGateUpCols = kMoeThreads / kWarp;  // one warp per intermediate column
+constexpr int kMoeDownGroup = 8;                      // lanes per hidden column in moe_down
+constexpr int kMoeDownCols = kMoeThreads / kMoeDownGroup;
+
+// One warp per (intermediate column, row-slot): NVFP4 gate & up streamed together (2 x 16 B per
+// lane per chunk), x staged in shared memory once per CTA, SwiGLU in FP32, BF16 out.
+__global__ void __launch_bounds__(kMoeThreads) moe_gate_up_kernel(const uint16_t* __restrict__ x,
+                                                                  const int32_t* __restrict__ picks, ExpertTable tb,
+                                                                  uint16_t* __restrict__ hbuf, int top_k, int hidden,
+                                                                  int inter, int use_smem) {
+  extern __shared__ uint4 smem_x4[];
+  pdl_wait();
+  pdl_trigger();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int n = blockIdx.x * 8 + warp;
-  if (n >= inter) return;
   const int slot = blockIdx.y, r = slot / top_k;
   const int e = picks[slot];
+  const bool ok = e >= 0 && e < tb.num_experts;
+  const uint16_t* xg = x + static_cast<long long>(r) * hidden;
+  const uint16_t* xr[1] = {xg};
+  bool xvec = aligned_to(xg, 16) && (hidden & 7) == 0;
+  if (use_smem && ok) {  // ok is uniform over the CTA
+    uint16_t* sx = reinterpret_cast<uint16_t*>(smem_x4);
+    stage_rows(sx, xg, hidden, 1, hidden);
+    xr[0] = sx;
+    xvec = true;
+  }
+  const int n = blockIdx.x * kMoeGateUpCols + warp;
+  if (n >= inter) return;
   uint16_t* dst = hbuf + static_cast<long long>(slot) * inter + n;
-  if (e < 0 || e >= tb.num_experts) {
+  if (!ok) {
     if (lane == 0) *dst = 0;
     return;
   }
-  const uint16_t* xr = x + static_cast<long long>(r) * hidden;
   const long long wrow = hidden / 2, srow = hidden / 16;
-  float g[1] = {0.0f}, u[1] = {0.0f};
-  warp_dot<kNVFP4, 1>(xr, hidden, 1, tb.gate_w[e] + n * wrow, tb.gate_s[e] + n * srow, hidden, lane, g);
-  warp_dot<kNVFP4, 1>(xr, hidden, 1, tb.up_w[e] + n * wrow, tb.up_s[e] + n * srow, hidden, lane, u);
-  const float gv = __fmul_rn(g[0], tb.gate_gs[e]);
-  const float uv = __fmul_rn(u[0], tb.up_gs[e]);
+  const uint8_t* const w[2] = {tb.gate_w[e] + n * wrow, tb.up_w[e] + n * wrow};
+  const uint8_t* const sc[2] = {tb.gate_s[e] + n * srow, tb.up_s[e] + n * srow};
+  float acc[2][1] = {{0.0f}, {0.0f}};
+  row_dot<kNVFP4, 1, 2, kWarp, 2>(xr, xvec, w, sc, hidden, lane, acc);
+  const float gv = __fmul_rn(group_sum<kWarp>(acc[0][0]), tb.gate_gs[e]);
+  const float uv = __fmul_rn(group_sum<kWarp>(acc[1][0]), tb.up_gs[e]);
   if (lane == 0) *dst = f2bf(__fmul_rn(hc_silu(gv), uv));
 }
 
-__global__ void __launch_bounds__(256) moe_down_kernel(const uint16_t* __restrict__ hbuf, const int32_t* __restrict__ picks,
-                                                       ExpertTable tb, uint16_t* __restrict__ eout, int hidden,
-                                                       int inter) {
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int n = blockIdx.x * 8 + warp;
-  if (n >= hidden) return;
+// kMoeDownGroup lanes per (hidden column, row-slot): K = inter is short (512 -> 16 chunks), so a
+// quarter warp gives each lane 2 chunks of 16 B; the row-slot's hbuf row is staged in shared
+// memory once per CTA and the 8-lane butterfly order is fixed.
+__global__ void __launch_bounds__(kMoeThreads) moe_down_kernel(const uint16_t* __restrict__ hbuf,
+                                                               const int32_t* __restrict__ picks, ExpertTable tb,
+                                                               uint16_t* __restrict__ eout, int hidden, int inter,
+                                                               int use_smem) {
+  extern __shared__ uint4 smem_x4[];
+  pdl_wait();
+  pdl_trigger();
   const int slot = blockIdx.y;
   const int e = picks[slot];
-  uint16_t* dst = eout + static_cast<long long>(slot) * hidden + n;
-  if (e < 0 || e >= tb.num_experts) {
-    if (lane == 0) *dst = 0;
-    return;
+  const bool ok = e >= 0 && e < tb.num_experts;
+  const uint16_t* hg = hbuf + static_cast<long long>(slot) * inter;
+  const uint16_t* xr[1] = {hg};
+  bool xvec = aligned_to(hg, 16) && (inter & 7) == 0;
+  if (use_smem && ok) {
+    uint16_t* sx = reinterpret_cast<uint16_t*>(smem_x4);
+    stage_rows(sx, hg, inter, 1, inter);
+    xr[0] = sx;
+    xvec = true;
   }
-  float acc[1] = {0.0f};
-  warp_dot<kNVFP4, 1>(hbuf + static_cast<long long>(slot) * inter, inter, 1,
-                      tb.down_w[e] + static_cast<long long>(n) * (inter / 2),
-                      tb.down_s[e] + static_cast<long long>(n) * (inter / 16), inter, lane, acc);
-  if (lane == 0) *dst = f2bf(__fmul_rn(acc[0], tb.down_gs[e]));
+  const int n = blockIdx.x * kMoeDownCols + static_cast<int>(threadIdx.x) / kMoeDownGroup;
+  const int sub = threadIdx.x & (kMoeDownGroup - 1);
+  float acc[1][1] = {{0.0f}};
+  if (ok && n < hidden) {
+    const uint8_t* const w[1] = {tb.down_w[e] + static_cast<long long>(n) * (inter / 2)};
+    const uint8_t* const sc[1] = {tb.down_s[e] + static_cast<long long>(n) * (inter / 16)};
+    row_dot<kNVFP4, 1, 1, kMoeDownGroup, 2>(xr, xvec, w, sc, inter, sub, acc);
+  }
+  const float sum = group_sum<kMoeDownGroup>(acc[0][0]);  // every lane takes part in the shuffles
+  if (sub == 0 && n < hidden)
+    eout[static_cast<long long>(slot) * hidden + n] = ok ? f2bf(__fmul_rn(sum, tb.down_gs[e])) : uint16_t(0);
 }
 
 // qwen4_dense_act: bf16(bf16(silu(gate)) * up).
@@ -1019,13 +1081,16 @@ size_t qsa_workspace_bytes(int rows, int max_ctx, const QsaConfig& cfg) {
   return bytes;
 }
 
-int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
-                    const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
-                    const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
-                    uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
-                    int max_ctx, const QsaConfig& c, Stream stream) {
+namespace {
+// Shared body of launch_qsa_step / launch_qsa_decode_devpos (dpos == nullptr: host pos0).
+int qsa_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
+               const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
+               const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out,
+               int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0, const int32_t* dpos,
+               int max_ctx, const QsaConfig& c, Stream stream) {
   if (!q_gate || !k_new || !v_new || !k_cache || !v_cache || !out || !workspace) return kInvalid;
-  if (rows <= 0 || pos0 < 0 || pos0 + rows > max_ctx) return kInvalid;
+  if (rows <= 0 || max_ctx <= 0) return kInvalid;
+  if (!dpos && (pos0 < 0 || pos0 + rows > max_ctx)) return kInvalid;
   if (c.heads <= 0 || c.kv_heads <= 0 || (c.heads % c.kv_heads) != 0) return kInvalid;
   if (c.head_dim <= 0 || c.head_dim > kQsaMaxHeadDim || (c.head_dim % 8) != 0) return kInvalid;
   if (c.rotary_dim < 0 || c.rotary_dim > c.head_dim || (c.rotary_dim % 2) != 0) return kInvalid;
@@ -1054,6 +1119,7 @@ int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_
   pa.ik_cache = idx_k_cache;
   pa.qn = ws.qn;
   pa.iq = ws.iq;
+  pa.dpos = dpos;
   pa.pos0 = pos0;
   pa.max_ctx = max_ctx;
   pa.H = c.heads;
@@ -1068,16 +1134,77 @@ int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_
   const int slots = c.heads + 2 * c.kv_heads + (sparse ? c.index_heads + 1 : 0);
   qsa_prep_kernel<<<dim3(slots, rows), 256, 0, stream>>>(pa);
 
+  // Every grid below is sized from max_ctx, never from the position, so one captured graph
+  // serves every decode step.
   const int max_blocks = qsa_max_blocks(max_ctx, c);
   if (sparse) {
     qsa_score_kernel<<<dim3(blocks_for(max_blocks, 8), rows), 256, 0, stream>>>(
-        ws.iq, idx_k_cache, ws.scores, max_blocks, pos0, c.budget, c.compress_ratio, c.index_heads, c.index_head_dim);
+        ws.iq, idx_k_cache, ws.scores, max_blocks, dpos, pos0, max_ctx, c.budget, c.compress_ratio, c.index_heads,
+        c.index_head_dim);
   }
-  qsa_select_kernel<<<rows, 1024, 0, stream>>>(ws.scores, max_blocks, sel, cnt, pos0, c.budget,
+  qsa_select_kernel<<<rows, 1024, 0, stream>>>(ws.scores, max_blocks, sel, cnt, dpos, pos0, max_ctx, c.budget,
                                                sparse ? c.compress_ratio : 1);
   qsa_attn_kernel<<<dim3(c.heads, rows), 256, 0, stream>>>(ws.qn, q_gate, k_cache, v_cache, sel, cnt, ws.probs, out,
-                                                           pos0, max_ctx, c.budget, qsa_max_attend(max_ctx, c),
+                                                           dpos, pos0, max_ctx, c.budget, qsa_max_attend(max_ctx, c),
                                                            c.heads, c.kv_heads, c.head_dim);
+  return last_error();
+}
+
+// Decode-state helpers (single thread).
+__global__ void ple_decode_prep_kernel(const int32_t* __restrict__ token, int32_t* __restrict__ hist,
+                                       int32_t* __restrict__ ngram, int32_t eos) {
+  const int32_t tok = *token;
+  ngram[0] = tok;
+  bool cut = false;
+  for (int j = 1; j < 3; ++j) {
+    const int32_t old = hist[2 - j];
+    ngram[j] = cut ? eos : old;
+    cut = cut || old == eos;
+  }
+  hist[0] = hist[1];
+  hist[1] = tok;
+}
+
+__global__ void advance_pos_kernel(int32_t* pos, int32_t delta) { *pos += delta; }
+
+__global__ void copy_token_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst) { *dst = *src; }
+}  // namespace
+
+int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
+                    const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
+                    const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                    uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
+                    int max_ctx, const QsaConfig& c, Stream stream) {
+  return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
+                    idx_k_cache, out, sel_tok_out, sel_cnt_out, workspace, rows, pos0, nullptr, max_ctx, c, stream);
+}
+
+int launch_qsa_decode_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                             const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                             const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
+                             uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
+                             const int32_t* d_pos, int max_ctx, const QsaConfig& c, Stream stream) {
+  if (!d_pos) return kInvalid;
+  return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
+                    idx_k_cache, out, nullptr, nullptr, workspace, 1, 0, d_pos, max_ctx, c, stream);
+}
+
+int launch_ple_decode_prep(const int32_t* d_token, int32_t* d_ple_hist2, int32_t* d_ngram_out, int32_t eos_id,
+                           Stream stream) {
+  if (!d_token || !d_ple_hist2 || !d_ngram_out) return kInvalid;
+  ple_decode_prep_kernel<<<1, 1, 0, stream>>>(d_token, d_ple_hist2, d_ngram_out, eos_id);
+  return last_error();
+}
+
+int launch_advance_pos(int32_t* d_pos, int32_t delta, Stream stream) {
+  if (!d_pos) return kInvalid;
+  advance_pos_kernel<<<1, 1, 0, stream>>>(d_pos, delta);
+  return last_error();
+}
+
+int launch_copy_token(const int32_t* src, int32_t* dst, Stream stream) {
+  if (!src || !dst) return kInvalid;
+  copy_token_kernel<<<1, 1, 0, stream>>>(src, dst);
   return last_error();
 }
 
@@ -1192,10 +1319,19 @@ int launch_moe_nvfp4_forward(const uint16_t* x, const int32_t* picks, const uint
     return kInvalid;
   MoeWs ws = moe_carve(workspace, nullptr, rows, hidden, inter, has_shared ? shared_inter : 0, top_k);
   const unsigned slots = static_cast<unsigned>(rows * top_k);
-  moe_gate_up_kernel<<<dim3(blocks_for(inter, 8), slots), 256, 0, stream>>>(x, picks, experts, ws.h, top_k, hidden,
-                                                                            inter);
-  moe_down_kernel<<<dim3(blocks_for(hidden, 8), slots), 256, 0, stream>>>(ws.h, picks, experts, ws.eo, hidden, inter);
-  int err = last_error();
+  const size_t gu_smem = static_cast<size_t>((hidden + 7) & ~7) * 2, dn_smem = static_cast<size_t>((inter + 7) & ~7) * 2;
+  const int gu_use = gu_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+  const int dn_use = dn_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+  int err = static_cast<int>(launch_maybe_pdl(moe_gate_up_kernel, dim3(blocks_for(inter, kMoeGateUpCols), slots),
+                                              dim3(kMoeThreads), gu_use ? gu_smem : 0u, stream, x, picks, experts,
+                                              ws.h, top_k, hidden, inter, gu_use));
+  if (err) return err;
+  err = static_cast<int>(launch_maybe_pdl(moe_down_kernel, dim3(blocks_for(hidden, kMoeDownCols), slots),
+                                          dim3(kMoeThreads), dn_use ? dn_smem : 0u, stream,
+                                          static_cast<const uint16_t*>(ws.h), picks, experts, ws.eo, hidden, inter,
+                                          dn_use));
+  if (err) return err;
+  err = last_error();
   if (err) return err;
   if (has_shared) {
     if ((err = launch_gemv(shared_gate, x, ws.sg, nullptr, rows, shared_inter, hidden, stream))) return err;

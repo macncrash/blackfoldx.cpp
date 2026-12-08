@@ -48,7 +48,11 @@ endif()
 add_executable(blackfold-worker
     src/worker/worker_main.cpp
 )
-target_link_libraries(blackfold-worker PRIVATE blackfold_core)
+if(BLACKFOLD_ENABLE_CUDA)
+    target_link_libraries(blackfold-worker PRIVATE blackfold_engine)
+else()
+    target_link_libraries(blackfold-worker PRIVATE blackfold_core)
+endif()
 target_compile_options(blackfold-worker PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(blackfold-router
@@ -74,6 +78,16 @@ if(BLACKFOLD_BUILD_TESTS)
     target_link_libraries(blackfold_loopback_bench PRIVATE blackfold_core)
     target_compile_options(blackfold_loopback_bench PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME loopback_bench COMMAND blackfold_loopback_bench --iters 200)
+
+    add_executable(blackfold_router_worker_e2e_test tests/router_worker_e2e_test.cpp)
+    target_link_libraries(blackfold_router_worker_e2e_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_router_worker_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(
+        NAME router_worker_e2e_test
+        COMMAND blackfold_router_worker_e2e_test
+                --worker-bin $<TARGET_FILE:blackfold-worker>
+                --router-bin $<TARGET_FILE:blackfold-router>
+    )
 
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)

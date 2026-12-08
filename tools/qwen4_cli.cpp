@@ -16,6 +16,9 @@ int main(int argc, char** argv) {
   int max_ctx = 4096;
   int top_k = 0;
   bool thinking = false;
+  bool use_w8a16 = true;
+  bool use_graph = true;
+  bool zero_copy_ple = true;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -26,10 +29,13 @@ int main(int argc, char** argv) {
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--top-k" && i + 1 < argc) top_k = std::atoi(argv[++i]);
     else if (a == "--thinking") thinking = true;
+    else if (a == "--no-w8a16") use_w8a16 = false;
+    else if (a == "--no-graph") use_graph = false;
+    else if (a == "--no-zero-copy-ple") zero_copy_ple = false;
     else if (a == "-h" || a == "--help") {
       std::fprintf(stderr,
                    "usage: blackfold-qwen4-cli --model DIR [--prompt TEXT] [--max-tokens 64] "
-                   "[--max-ctx 4096] [--top-k 0] [--thinking]\n");
+                   "[--max-ctx 4096] [--top-k 0] [--thinking] [--no-w8a16] [--no-graph] [--no-zero-copy-ple]\n");
       return 0;
     }
   }
@@ -49,6 +55,9 @@ int main(int argc, char** argv) {
   bf::Qwen4EngineOptions opts;
   opts.max_ctx = max_ctx;
   opts.override_top_k = top_k;
+  opts.quantize_w8a16 = use_w8a16;
+  opts.use_cuda_graph = use_graph;
+  opts.zero_copy_ple = zero_copy_ple;
   if (!engine.load(model_dir, opts, err)) {
     std::fprintf(stderr, "engine load failed: %s\n", err.c_str());
     return 1;
@@ -56,8 +65,10 @@ int main(int argc, char** argv) {
 
   const auto& st0 = engine.stats();
   std::fprintf(stderr,
-               "loaded Qwen4-35B-A3B (top_k=%d) in %.2f s | weights=%.2f GiB | state+kv=%.2f GiB\n",
-               engine.top_k(), st0.load_ms / 1000.0,
+               "loaded Qwen4-35B-A3B (top_k=%d, w8a16=%d, graph=%d [%.1fms], ple_zc=%d) in %.2f s "
+               "| weights=%.2f GiB | state+kv=%.2f GiB\n",
+               engine.top_k(), use_w8a16 ? 1 : 0, st0.cuda_graph_active ? 1 : 0,
+               st0.graph_capture_ms, st0.ple_zero_copy_active ? 1 : 0, st0.load_ms / 1000.0,
                static_cast<double>(st0.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(st0.device_kv_bytes) / (1024.0 * 1024.0 * 1024.0));
 

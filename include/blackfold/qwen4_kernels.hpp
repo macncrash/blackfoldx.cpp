@@ -26,6 +26,7 @@ enum class WeightFormat : int {
   BF16 = 0,   // weight: BF16 [N, K]
   MXFP8 = 1,  // weight: E4M3 [N, K], scale: UE8M0 [N, K/32] (OCP MX, group 32)
   NVFP4 = 2,  // weight: U8 [N, K/2] (low nibble = even k), scale: E4M3 [N, K/16], global_scale (weight_scale_2)
+  W8A16 = 3,  // weight: I8 [N, K] (per-row symmetric), row_scale: FP32 [N]; w[n, k] = q[n, k] * row_scale[n]
 };
 
 // One quantized (or BF16) linear weight.
@@ -34,12 +35,16 @@ struct Weight {
   const void* weight = nullptr;
   const uint8_t* scale = nullptr;  // MXFP8 / NVFP4 only
   float global_scale = 1.0f;       // NVFP4 only
+  const float* row_scale = nullptr;  // W8A16 only
 };
 
 // ---------------------------------------------------------------------------------------------
 // GEMV / skinny GEMM:  y[rows, N] = x[rows, K] · W[N, K]^T
-//   One warp per output column; up to 8 activation rows share each weight load.  y is BF16
-//   (round-to-nearest-even of the FP32 sum); y_f32 (optional, may be null) receives the FP32 sum.
+//   One warp per output column (grid-stride over columns); up to 8 activation rows share each
+//   128-bit weight load, and the activation rows are staged in shared memory once per CTA when
+//   they fit.  y is BF16 (round-to-nearest-even of the FP32 sum); y_f32 (optional, may be null)
+//   receives the FP32 sum.  Every lane owns a fixed set of 16-byte weight chunks and accumulates
+//   them in increasing k, so the result for a row does not depend on `rows` (batch invariance).
 // ---------------------------------------------------------------------------------------------
 int launch_gemv_bf16(const uint16_t* x, const uint16_t* w, uint16_t* y, float* y_f32, int rows, int n, int k,
                      Stream stream);
@@ -49,9 +54,26 @@ int launch_gemv_mxfp8(const uint16_t* x, const uint8_t* w, const uint8_t* scale,
 // k % 16 == 0.
 int launch_gemv_nvfp4(const uint16_t* x, const uint8_t* w, const uint8_t* scale, float global_scale, uint16_t* y,
                       float* y_f32, int rows, int n, int k, Stream stream);
+// Per-row symmetric INT8 weights with an FP32 row scale: y = row_scale[n] * sum_k x[k] * q[n, k].
+int launch_gemv_w8a16(const uint16_t* x, const int8_t* w, const float* row_scale, uint16_t* y, float* y_f32,
+                      int rows, int n, int k, Stream stream);
 // Dispatch on w.format.
 int launch_gemv(const Weight& w, const uint16_t* x, uint16_t* y, float* y_f32, int rows, int n, int k,
                 Stream stream);
+
+// Online BF16 -> W8A16 compression (lm_head, HC mixers, shared experts, routers), deterministic:
+//   row_scale[n] = max_k |w[n, k]| / 127  (1 when the row is all zero)
+//   q[n, k]      = clamp(rint(w[n, k] / row_scale[n]), -127, 127)
+// w [n, k] BF16 -> q [n, k] I8, row_scale [n] FP32.
+int launch_quantize_w8a16(const uint16_t* w, int8_t* q, float* row_scale, int n, int k, Stream stream);
+
+// Programmatic dependent launch (Blackwell / Hopper griddepcontrol).  When enabled (the default on
+// sm_90+ unless the environment sets BLACKFOLD_PDL=0) the GEMV / MoE launchers attach
+// cudaLaunchAttributeProgrammaticStreamSerialization so they can prefetch weights while the
+// previous kernel drains; they wait for it (griddepcontrol.wait) before touching activations or
+// writing outputs, so results are identical either way.  Valid inside CUDA Graph capture.
+void set_pdl_enabled(bool enabled);
+bool pdl_enabled();
 
 // ---------------------------------------------------------------------------------------------
 // Embedding: out[r, s, :] = table[token[r], :] for s < streams (HC initial state [rows, 4, hidden]).
@@ -157,6 +179,30 @@ int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_
                     const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
                     int max_ctx, const QsaConfig& cfg, Stream stream);
+
+// Graph-capturable rows = 1 decode step: identical to launch_qsa_step(rows = 1, pos0 = *d_pos)
+// (bit for bit), but the position is read on the device, so a captured CUDA Graph can be replayed
+// for every token without node updates.  The attended list / count go to the workspace
+// (qsa_workspace_bytes(1, max_ctx, cfg)).  A position outside [0, max_ctx) writes nothing to the
+// caches and zeros to `out`.
+int launch_qsa_decode_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                             const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                             const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
+                             uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
+                             const int32_t* d_pos, int max_ctx, const QsaConfig& cfg, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Device-resident decode state (CUDA Graph helpers, all single-thread kernels).
+// ---------------------------------------------------------------------------------------------
+// PLE 3-gram inputs for one decode token (ngram_geometry.zig history rule):
+//   ngram_out[0] = *d_token;  for j = 1, 2: ngram_out[j] = cut ? eos : hist[2 - j],
+//   cut |= (hist[2 - j] == eos);   then hist = {hist[1], *d_token}  (oldest first, in place).
+int launch_ple_decode_prep(const int32_t* d_token, int32_t* d_ple_hist2, int32_t* d_ngram_out, int32_t eos_id,
+                           Stream stream);
+// *d_pos += delta.
+int launch_advance_pos(int32_t* d_pos, int32_t delta, Stream stream);
+// *dst = *src (e.g. argmax id -> next step's token).
+int launch_copy_token(const int32_t* src, int32_t* dst, Stream stream);
 
 // ---------------------------------------------------------------------------------------------
 // Per-layer n-gram embedding (PLE, layer 1).

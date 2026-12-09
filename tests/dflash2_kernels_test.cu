@@ -5,6 +5,7 @@
 //   nvcc -std=c++20 -O2 -arch=sm_121a -Iinclude -Ikernels/cuda \
 //        tests/dflash2_kernels_test.cu kernels/cuda/qwen4_gemv.cu kernels/cuda/qwen4_layers.cu \
 //        kernels/cuda/dflash2_kernels.cu -o dflash2_kernels_test && ./dflash2_kernels_test
+//   (src/engine/parallel_upload.cu is #included below for the M4 NVFP4 uploader test.)
 //
 // Verify / commit launchers are compared bit for bit with the equivalent sequence of one-row
 // decode launches (the engine's ground truth); DFlash2 kernels are compared with CPU references
@@ -12,6 +13,7 @@
 // only correctly rounded FP32 operations, within a tolerance where libm (exp / pow / sin / cos)
 // or reduction order differs between host and device.  Exit status is non-zero on any failure.
 #include "blackfold/dflash2.hpp"
+#include "blackfold/parallel_upload.hpp"
 #include "blackfold/qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -22,8 +24,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
+#include <string>
 #include <vector>
+
+// The CMake test target links blackfold_core (kernels) only, not blackfold_engine, so the uploader
+// under test is compiled into this translation unit.  Define BLACKFOLD_TEST_LINKS_ENGINE when
+// linking against blackfold_engine instead.
+#ifndef BLACKFOLD_TEST_LINKS_ENGINE
+#include "../src/engine/parallel_upload.cu"
+#endif
 
 using namespace bf::qwen4;
 namespace df = bf::dflash2;
@@ -1058,6 +1069,695 @@ static void test_df_selector() {
   check_bits("prepare_draft_ids anchor + 7 x mask(248077)", dids.get(), want);
 }
 
+// =============================================================================================
+// M4. Online NVFP4 quantization, fused HC injection, chunked GDN prefill, multi-slot decode.
+// =============================================================================================
+static double gauss(Rng& g) {
+  const double u1 = std::max(g.uni(0.0, 1.0), 1e-300), u2 = g.uni(0.0, 1.0);
+  return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+}
+static float h_bits(uint32_t u) {
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+static float h_e4m3(uint8_t c) {
+  const uint32_t e = (c >> 3) & 15u, m = c & 7u;
+  if ((c & 0x7fu) == 0x7fu) return std::nanf("");
+  const float v = e == 0u ? float(m) * 0x1p-9f : h_bits(((e + 120u) << 23) | (m << 20));
+  return (c & 0x80u) ? -v : v;
+}
+// RNE, saturating to +-448 (the device __nv_cvt_float_to_fp8(.., __NV_SATFINITE, __NV_E4M3)).
+static uint8_t h_f_to_e4m3(float x) {
+  if (std::isnan(x)) return 0x7f;
+  const uint8_t sign = std::signbit(x) ? 0x80 : 0;
+  const float a = std::fabs(x);
+  if (a >= 448.0f) return uint8_t(sign | 0x7e);
+  int best = 0;
+  double bd = 1e300;
+  for (int c = 0; c < 0x7f; ++c) {
+    const double d = std::fabs(double(a) - double(h_e4m3(uint8_t(c))));
+    if (d < bd || (d == bd && (best & 1) && !(c & 1))) {
+      bd = d;
+      best = c;
+    }
+  }
+  return uint8_t(sign | best);
+}
+static float h_ue8m0(uint8_t u) { return u == 255 ? 0.0f : (u == 0 ? h_bits(0x00400000u) : h_bits(uint32_t(u) << 23)); }
+static uint32_t h_e2m1_mag(float y) {
+  return (y > 0.25f) + (y >= 0.75f) + (y > 1.25f) + (y >= 1.75f) + (y > 2.5f) + (y >= 3.5f) + (y > 5.0f);
+}
+static float h_fp4(uint32_t c) {
+  static const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  return (c & 8u) ? -mag[c & 7u] : mag[c & 7u];
+}
+// CPU ModelOpt NVFP4 quantizer mirroring the device kernel operation for operation.
+static void ref_nvfp4(const std::vector<float>& w, float gs, std::vector<uint8_t>& q, std::vector<uint8_t>& sc) {
+  const size_t nb = w.size() / 16;
+  q.assign(nb * 8, 0);
+  sc.assign(nb, 0);
+  for (size_t b = 0; b < nb; ++b) {
+    float bm = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+      const float a = std::fabs(w[b * 16 + i]);
+      if (a > bm) bm = a;
+    }
+    const uint8_t code = h_f_to_e4m3(f_div(bm, f_mul(6.0f, gs)));
+    sc[b] = code;
+    const float denom = f_mul(h_e4m3(code), gs);
+    if (!(denom > 0.0f)) continue;
+    for (int i = 0; i < 16; ++i) {
+      const float v = w[b * 16 + i];
+      const uint32_t mag = h_e2m1_mag(f_div(std::fabs(v), denom));
+      const uint32_t nib = mag | ((mag != 0u && v < 0.0f) ? 8u : 0u);
+      q[b * 8 + i / 2] |= uint8_t(nib << (4 * (i & 1)));
+    }
+  }
+}
+static std::vector<float> deq_nvfp4(const std::vector<uint8_t>& q, const std::vector<uint8_t>& sc, float gs) {
+  std::vector<float> w(q.size() * 2);
+  for (size_t i = 0; i < w.size(); ++i)
+    w[i] = h_fp4((q[i / 2] >> (4 * (i & 1))) & 15u) * h_e4m3(sc[i / 16]) * gs;
+  return w;
+}
+
+struct GemvAgreement {
+  double cos, rel_l2;
+};
+static GemvAgreement agreement(const std::vector<float>& got, const std::vector<double>& ref) {
+  double dot = 0, gg = 0, rr = 0, ee = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    dot += got[i] * ref[i];
+    gg += double(got[i]) * got[i];
+    rr += ref[i] * ref[i];
+    ee += (got[i] - ref[i]) * (got[i] - ref[i]);
+  }
+  return {dot / std::sqrt(gg * rr), std::sqrt(ee / rr)};
+}
+
+// Quantizes `wf` (already the exact source values) on the device, checks codes against the CPU
+// quantizer, the NVFP4 GEMV against the source-weight reference and rows=8 == 8 x rows=1.
+static void nvfp4_case(const char* label, const std::vector<float>& wf, const uint8_t* dsrc, const uint8_t* dsrc_s,
+                       bool mxfp8, int n, int k, Rng& g) {
+  DevBuf<float> damax(1);
+  if (mxfp8) LAUNCH_OK(launch_amax_mxfp8(dsrc, dsrc_s, damax.p, n, k, nullptr));
+  else LAUNCH_OK(launch_amax_bf16(reinterpret_cast<const uint16_t*>(dsrc), damax.p, (long long)n * k, nullptr));
+  SYNC_OK();
+  float ref_amax = 0.0f;
+  for (float v : wf) ref_amax = std::max(ref_amax, std::fabs(v));
+  const float amax = damax.get()[0];
+  char nm[128];
+  std::snprintf(nm, sizeof nm, "%s amax == CPU (%.6g)", label, double(ref_amax));
+  check_bits(nm, std::vector<float>{amax}, std::vector<float>{ref_amax});
+  const float gs = amax > 0.0f ? amax / (448.0f * 6.0f) : 1.0f;
+
+  DevBuf<uint8_t> dq(size_t(n) * k / 2), ds(size_t(n) * k / 16);
+  if (mxfp8) LAUNCH_OK(launch_quantize_nvfp4_mxfp8(dsrc, dsrc_s, dq.p, ds.p, gs, n, k, nullptr));
+  else LAUNCH_OK(launch_quantize_nvfp4_bf16(reinterpret_cast<const uint16_t*>(dsrc), dq.p, ds.p, gs, n, k, nullptr));
+  SYNC_OK();
+  std::vector<uint8_t> rq, rs;
+  ref_nvfp4(wf, gs, rq, rs);
+  std::snprintf(nm, sizeof nm, "%s E2M1 codes == CPU ModelOpt quantizer", label);
+  check_bits(nm, dq.get(), rq);
+  std::snprintf(nm, sizeof nm, "%s E4M3 block scales == CPU", label);
+  check_bits(nm, ds.get(), rs);
+
+  // Weight-space SNR of the round trip.
+  {
+    const std::vector<float> back = deq_nvfp4(rq, rs, gs);
+    double num = 0, den = 0;
+    for (size_t i = 0; i < wf.size(); ++i) {
+      num += double(back[i] - wf[i]) * (back[i] - wf[i]);
+      den += double(wf[i]) * wf[i];
+    }
+    std::printf("    %-52s rel RMS %.4f (SQNR %.2f dB)\n", label, std::sqrt(num / den), 10.0 * std::log10(den / num));
+  }
+
+  const int R = 8;
+  const std::vector<uint16_t> x = rand_bf16(g, size_t(R) * k, -1, 1);
+  DevBuf<uint16_t> dx(x), dy(size_t(R) * n), dy1(size_t(R) * n);
+  DevBuf<float> dyf(size_t(R) * n);
+  Weight wt;
+  wt.format = WeightFormat::NVFP4;
+  wt.weight = dq.p;
+  wt.scale = ds.p;
+  wt.global_scale = gs;
+  LAUNCH_OK(launch_gemv(wt, dx.p, dy.p, dyf.p, R, n, k, nullptr));
+  for (int r = 0; r < R; ++r)
+    LAUNCH_OK(launch_gemv(wt, dx.p + size_t(r) * k, dy1.p + size_t(r) * n, nullptr, 1, n, k, nullptr));
+  SYNC_OK();
+  std::vector<double> ref(size_t(R) * n);
+  for (int r = 0; r < R; ++r)
+    for (int j = 0; j < n; ++j) {
+      double acc = 0;
+      for (int i = 0; i < k; ++i) acc += double(h_bf2f(x[size_t(r) * k + i])) * wf[size_t(j) * k + i];
+      ref[size_t(r) * n + j] = acc;
+    }
+  const GemvAgreement ag = agreement(dyf.get(), ref);
+  std::printf("    %-52s cos %.5f  rel L2 %.4f\n", label, ag.cos, ag.rel_l2);
+  BF_REQUIRE(ag.cos > 0.995, "%s: cosine %.5f <= 0.995", label, ag.cos);
+  BF_REQUIRE(ag.rel_l2 < 0.10, "%s: rel L2 %.4f >= 0.10", label, ag.rel_l2);
+  std::snprintf(nm, sizeof nm, "%s NVFP4 gemv rows=8 == 8 x rows=1", label);
+  check_bits(nm, dy.get(), dy1.get());
+}
+
+// Random MXFP8 matrix: Gaussian values encoded to E4M3 under random UE8M0 block exponents.
+static void make_mxfp8(Rng& g, int n, int k, std::vector<uint8_t>& w, std::vector<uint8_t>& s, std::vector<float>& wf) {
+  w.resize(size_t(n) * k);
+  s.resize(size_t(n) * k / 32);
+  wf.resize(w.size());
+  for (size_t b = 0; b < s.size(); ++b) {
+    s[b] = uint8_t(127 - 12 + g.below(5));  // 2^-12 .. 2^-8
+    for (int i = 0; i < 32; ++i) {
+      const uint8_t c = h_f_to_e4m3(float(gauss(g) * 64.0));
+      w[b * 32 + i] = c;
+      wf[b * 32 + i] = f_mul(h_e4m3(c), h_ue8m0(s[b]));
+    }
+  }
+}
+
+static void test_nvfp4_quant() {
+  std::printf("[online NVFP4 quantization: BF16 / MXFP8 -> ModelOpt NVFP4]\n");
+  Rng g(901);
+  {
+    const int n = 384, k = 2048;
+    std::vector<uint16_t> w(size_t(n) * k);
+    for (auto& v : w) v = h_f2bf(float(gauss(g) * 0.02));
+    DevBuf<uint16_t> dw(w);
+    nvfp4_case("bf16 gaussian 384x2048", to_f(w), reinterpret_cast<const uint8_t*>(dw.p), nullptr, false, n, k, g);
+  }
+  {
+    const int n = 256, k = 4096;
+    std::vector<uint8_t> w, s;
+    std::vector<float> wf;
+    make_mxfp8(g, n, k, w, s, wf);
+    DevBuf<uint8_t> dw(w), ds(s);
+    nvfp4_case("mxfp8 gaussian 256x4096", wf, dw.p, ds.p, true, n, k, g);
+  }
+  {  // degenerate input: an all-zero matrix quantizes to zeros with global scale 1
+    const int n = 16, k = 32;
+    DevBuf<uint16_t> dw(size_t(n) * k);
+    DevBuf<float> damax(1);
+    LAUNCH_OK(launch_amax_bf16(dw.p, damax.p, (long long)n * k, nullptr));
+    DevBuf<uint8_t> dq(size_t(n) * k / 2), ds(size_t(n) * k / 16);
+    dq.set(0xff);
+    LAUNCH_OK(launch_quantize_nvfp4_bf16(dw.p, dq.p, ds.p, 1.0f, n, k, nullptr));
+    SYNC_OK();
+    BF_REQUIRE(damax.get()[0] == 0.0f, "zero matrix amax %g", double(damax.get()[0]));
+    check_bits("all-zero bf16 -> zero codes", dq.get(), std::vector<uint8_t>(size_t(n) * k / 2, 0));
+  }
+}
+
+static void test_nvfp4_uploader() {
+  std::printf("[ParallelUploader::upload_and_quantize_nvfp4_batch]\n");
+  Rng g(907);
+  const int n1 = 600, k1 = 2048, n2 = 300, k2 = 4096;
+  std::vector<uint16_t> w1(size_t(n1) * k1);
+  for (auto& v : w1) v = h_f2bf(float(gauss(g) * 0.03));
+  std::vector<uint8_t> w2, s2;
+  std::vector<float> wf2;
+  make_mxfp8(g, n2, k2, w2, s2, wf2);
+  DevBuf<uint8_t> q1(size_t(n1) * k1 / 2), sc1(size_t(n1) * k1 / 16), q2(size_t(n2) * k2 / 2),
+      sc2(size_t(n2) * k2 / 16);
+  float gs1 = 0.0f, gs2 = 0.0f;
+  std::vector<bf::Nvfp4QuantJob> jobs(2);
+  jobs[0].host_src = w1.data();
+  jobs[0].dev_q = q1.p;
+  jobs[0].dev_scale = sc1.p;
+  jobs[0].out_global_scale = &gs1;
+  jobs[0].n = n1;
+  jobs[0].k = k1;
+  jobs[1].is_mxfp8 = true;
+  jobs[1].host_src = w2.data();
+  jobs[1].host_scale = s2.data();
+  jobs[1].dev_q = q2.p;
+  jobs[1].dev_scale = sc2.p;
+  jobs[1].out_global_scale = &gs2;
+  jobs[1].n = n2;
+  jobs[1].k = k2;
+  bf::ParallelUploader up;
+  std::string err;
+  // 2 MiB chunks -> 1 MiB device stages: several row strips per matrix.
+  BF_REQUIRE(up.init(4, 2u << 20, err), "init: %s", err.c_str());
+  BF_REQUIRE(up.upload_and_quantize_nvfp4_batch(jobs, err), "upload_and_quantize_nvfp4_batch: %s", err.c_str());
+  up.shutdown();
+
+  // Reference: whole-matrix device amax + quantization.
+  DevBuf<uint16_t> dw1(w1);
+  DevBuf<uint8_t> dw2(w2), ds2(s2), rq1(q1.n), rs1(sc1.n), rq2(q2.n), rs2(sc2.n);
+  DevBuf<float> a1(1), a2(1);
+  LAUNCH_OK(launch_amax_bf16(dw1.p, a1.p, (long long)n1 * k1, nullptr));
+  LAUNCH_OK(launch_amax_mxfp8(dw2.p, ds2.p, a2.p, n2, k2, nullptr));
+  SYNC_OK();
+  const float rg1 = a1.get()[0] / (448.0f * 6.0f), rg2 = a2.get()[0] / (448.0f * 6.0f);
+  check_bits("uploader bf16 global_scale == amax/2688 (device amax)", std::vector<float>{gs1}, std::vector<float>{rg1});
+  check_bits("uploader mxfp8 global_scale == amax/2688 (device amax)", std::vector<float>{gs2},
+             std::vector<float>{rg2});
+  LAUNCH_OK(launch_quantize_nvfp4_bf16(dw1.p, rq1.p, rs1.p, rg1, n1, k1, nullptr));
+  LAUNCH_OK(launch_quantize_nvfp4_mxfp8(dw2.p, ds2.p, rq2.p, rs2.p, rg2, n2, k2, nullptr));
+  SYNC_OK();
+  check_bits("uploader bf16 strips q == whole-matrix quantize", q1.get(), rq1.get());
+  check_bits("uploader bf16 strips scale == whole-matrix quantize", sc1.get(), rs1.get());
+  check_bits("uploader mxfp8 strips q == whole-matrix quantize", q2.get(), rq2.get());
+  check_bits("uploader mxfp8 strips scale == whole-matrix quantize", sc2.get(), rs2.get());
+}
+
+// ---------------------------------------------------------------------------------------------
+static float time_ms(cudaStream_t st, int iters, const std::function<void()>& fn) {
+  cudaEvent_t a, b;
+  CUDA_OK(cudaEventCreate(&a));
+  CUDA_OK(cudaEventCreate(&b));
+  for (int i = 0; i < 3; ++i) fn();
+  CUDA_OK(cudaEventRecord(a, st));
+  for (int i = 0; i < iters; ++i) fn();
+  CUDA_OK(cudaEventRecord(b, st));
+  CUDA_OK(cudaEventSynchronize(b));
+  float ms = 0.0f;
+  CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+  CUDA_OK(cudaEventDestroy(a));
+  CUDA_OK(cudaEventDestroy(b));
+  return ms / float(iters);
+}
+
+static void test_hc_fused() {
+  std::printf("[HC: fused inject+act, vectorized norm_streams / mix_gated]\n");
+  Rng g(911);
+  const int R = 8, D = 2048, S = 4, W = D * S;
+  const float eps = 1e-6f;
+  const std::vector<uint16_t> normed = rand_bf16(g, size_t(R) * W, -2, 2), wi = rand_bf16(g, size_t(S) * W, -0.05, 0.05);
+  DevBuf<uint16_t> dn(normed), dwi(wi), dout(size_t(R) * S), dout1(size_t(R) * S), draw(size_t(R) * S),
+      dold(size_t(R) * S);
+  LAUNCH_OK(launch_hc_fused_inject_act(dn.p, dwi.p, dout.p, R, W, S, nullptr));
+  for (int r = 0; r < R; ++r)
+    LAUNCH_OK(launch_hc_fused_inject_act(dn.p + size_t(r) * W, dwi.p, dout1.p + size_t(r) * S, 1, W, S, nullptr));
+  LAUNCH_OK(launch_gemv_bf16(dn.p, dwi.p, draw.p, nullptr, R, S, W, nullptr));
+  LAUNCH_OK(launch_hc_act(draw.p, dold.p, (long long)R * S, S, 1, nullptr));
+  SYNC_OK();
+  check_bits("hc_fused_inject_act rows=8 == 8 x rows=1", dout.get(), dout1.get());
+  std::vector<double> ref(size_t(R) * S);
+  for (int r = 0; r < R; ++r)
+    for (int s = 0; s < S; ++s) {
+      double acc = 0;
+      for (int i = 0; i < W; ++i) acc += double(h_bf2f(normed[size_t(r) * W + i])) * h_bf2f(wi[size_t(s) * W + i]);
+      ref[size_t(r) * S + s] = 2.0 * sigm(rb(rb(acc) / S));
+    }
+  check_close("hc_fused_inject_act vs fp64 2*sigmoid(dot/4)", to_f(dout.get()), ref, 1e-2, 1e-2);
+  {
+    const std::vector<uint16_t> a = dout.get(), b = dold.get();
+    int diff = 0;
+    double worst = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      diff += a[i] != b[i];
+      worst = std::max(worst, std::fabs(double(h_bf2f(a[i])) - h_bf2f(b[i])));
+    }
+    std::printf("    %-52s %d/%zu differ, max |diff| %.3g\n", "fused vs gemv_bf16 + hc_act (old 2-kernel path)", diff,
+                a.size(), worst);
+    BF_REQUIRE(worst <= 0.016, "fused vs old path differs by %.4g (> 1 bf16 ulp at 2)", worst);
+  }
+
+  // hc_norm_streams (vectorized): fp64 reference, rows invariance, alignment invariance.
+  const std::vector<uint16_t> h = rand_bf16(g, size_t(R) * W + 8, -3, 3), nw = rand_bf16(g, size_t(W) + 8, -0.5, 0.5);
+  DevBuf<uint16_t> dh(h), dnw(nw), dy(size_t(R) * W + 8), dy1(size_t(R) * W + 8), dyu(size_t(R) * W + 8);
+  LAUNCH_OK(launch_hc_norm_streams(dh.p, dnw.p, dy.p, R, D, S, eps, 1, nullptr));
+  LAUNCH_OK(launch_hc_norm_streams(dh.p, dnw.p, dy1.p, 1, D, S, eps, 1, nullptr));
+  // Unaligned copies (scalar loads, same element ownership).
+  DevBuf<uint16_t> dhu(size_t(R) * W + 8), dnwu(size_t(W) + 8);
+  CUDA_OK(cudaMemcpy(dhu.p + 1, dh.p, size_t(R) * W * 2, cudaMemcpyDeviceToDevice));
+  CUDA_OK(cudaMemcpy(dnwu.p + 1, dnw.p, size_t(W) * 2, cudaMemcpyDeviceToDevice));
+  LAUNCH_OK(launch_hc_norm_streams(dhu.p + 1, dnwu.p + 1, dyu.p + 1, R, D, S, eps, 1, nullptr));
+  SYNC_OK();
+  {
+    std::vector<double> rf(size_t(R) * W);
+    for (int r = 0; r < R; ++r)
+      for (int s = 0; s < S; ++s) {
+        double ss = 0;
+        const size_t base = (size_t(r) * S + s) * D;
+        for (int d = 0; d < D; ++d) ss += double(h_bf2f(h[base + d])) * h_bf2f(h[base + d]);
+        const double rinv = 1.0 / std::sqrt(ss / D + eps);
+        for (int d = 0; d < D; ++d) rf[base + d] = h_bf2f(h[base + d]) * rinv * (1.0 + h_bf2f(nw[size_t(s) * D + d]));
+      }
+    const std::vector<uint16_t> y = dy.get(), yu = dyu.get();
+    check_close("hc_norm_streams (uint4) vs fp64", to_f(slice(y, 0, size_t(R) * W)), rf, 1e-3, 8e-3);
+    check_bits("hc_norm_streams rows=1 == row 0 of rows=8", slice(dy1.get(), 0, W), slice(y, 0, W));
+    check_bits("hc_norm_streams unaligned (scalar) == uint4 path", slice(yu, 1, size_t(R) * W),
+               slice(y, 0, size_t(R) * W));
+  }
+  // hc_mix_gated: vector kernel == scalar kernel (forced through an unaligned output).
+  const std::vector<uint16_t> upv = rand_bf16(g, size_t(R) * W, -4, 4);
+  DevBuf<uint16_t> dup(upv), dmix(size_t(R) * D), dmixu(size_t(R) * D + 8);
+  LAUNCH_OK(launch_hc_mix_gated(dy.p, dup.p, dmix.p, R, D, S, nullptr));
+  LAUNCH_OK(launch_hc_mix_gated(dy.p, dup.p, dmixu.p + 1, R, D, S, nullptr));
+  SYNC_OK();
+  check_bits("hc_mix_gated uint4 kernel == scalar kernel", dmix.get(), slice(dmixu.get(), 1, size_t(R) * D));
+
+  // Timing (80 HC calls / round at rows = 8).
+  cudaStream_t st;
+  CUDA_OK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const float t_old = time_ms(st, 200, [&] {
+    launch_gemv_bf16(dn.p, dwi.p, draw.p, nullptr, R, S, W, st);
+    launch_hc_act(draw.p, dold.p, (long long)R * S, S, 1, st);
+  });
+  const float t_new = time_ms(st, 200, [&] { launch_hc_fused_inject_act(dn.p, dwi.p, dout.p, R, W, S, st); });
+  const float t_norm = time_ms(st, 200, [&] { launch_hc_norm_streams(dh.p, dnw.p, dy.p, R, D, S, eps, 1, st); });
+  const float t_mix = time_ms(st, 200, [&] { launch_hc_mix_gated(dy.p, dup.p, dmix.p, R, D, S, st); });
+  std::printf("    timing rows=8: inject gemv+act %.2f us -> fused %.2f us; norm_streams %.2f us; mix_gated %.2f us\n",
+              t_old * 1e3f, t_new * 1e3f, t_norm * 1e3f, t_mix * 1e3f);
+  std::printf("    x80 calls/round: inject %.3f -> %.3f ms; norm+mix %.3f ms\n", t_old * 80, t_new * 80,
+              (t_norm + t_mix) * 80);
+  CUDA_OK(cudaStreamDestroy(st));
+}
+
+// ---------------------------------------------------------------------------------------------
+static void gdn_prefill_case(int rows, bool timing, bool fp64_ref) {
+  Rng g(1000 + rows);
+  const int NK = 16, NV = 32, C = 2 * NK * 128 + NV * 128, NVD = NV * 128;
+  const float eps = 1e-6f;
+  const std::vector<uint16_t> qkv = rand_bf16(g, size_t(rows) * C, -1, 1), z = rand_bf16(g, size_t(rows) * NVD, -2, 2),
+                              b = rand_bf16(g, size_t(rows) * NV, -2, 2), a = rand_bf16(g, size_t(rows) * NV, -2, 2),
+                              tail0 = rand_bf16(g, size_t(3) * C, -1, 1), cw = rand_bf16(g, size_t(C) * 4, -0.5, 0.5),
+                              nw = rand_bf16(g, 128, 0.5, 1.5);
+  const std::vector<float> alog = rand_f32(g, NV, -1.0, 0.5), dtb = rand_f32(g, NV, -1.0, 1.0),
+                           st0 = rand_f32(g, size_t(NV) * 128 * 128, -0.1, 0.1);
+  DevBuf<uint16_t> dqkv(qkv), dz(z), db(b), da(a), dcw(cw), dnw(nw), tailS(tail0), tailP(tail0),
+      outS(size_t(rows) * NVD), outP(size_t(rows) * NVD);
+  DevBuf<float> dalog(alog), ddtb(dtb), stS(st0), stP(st0);
+  DevBuf<uint8_t> ws(gdn_prefill_workspace_bytes(rows, NK, NV));
+  LAUNCH_OK(launch_gdn_step(dqkv.p, dz.p, db.p, da.p, tailS.p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, stS.p, nullptr,
+                            outS.p, rows, NK, NV, 1, 0, nullptr));
+  LAUNCH_OK(launch_gdn_prefill(dqkv.p, dz.p, db.p, da.p, tailP.p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, stP.p, outP.p,
+                               ws.p, rows, NK, NV, 1, 0, nullptr));
+  SYNC_OK();
+  char nm[112];
+  const std::vector<uint16_t> o1 = outS.get(), o2 = outP.get();
+  // Direct comparison with the sequential kernel.
+  {
+    double worst = 0;
+    size_t over = 0;
+    for (size_t i = 0; i < o1.size(); ++i) {
+      const double e = std::fabs(double(h_bf2f(o1[i])) - h_bf2f(o2[i]));
+      worst = std::max(worst, e);
+      over += e >= 5e-3;
+    }
+    std::printf("    gdn_prefill rows=%-4d out vs gdn_step: max|err| %.3g, %zu/%zu elements >= 5e-3\n", rows, worst, over,
+                o1.size());
+  }
+  // FP64 reference of the recurrence (BF16 rounding at the kernel's points): the chunked kernel must
+  // be as accurate as the sequential one (BF16 ulps vs FP64).
+  if (fp64_ref) {
+    const int D = 128;
+    std::vector<double> ref(size_t(rows) * NVD);
+    for (int hv = 0; hv < NV; ++hv) {
+      const int hk = hv / (NV / NK);
+      std::vector<double> S(size_t(D) * D);
+      for (size_t i = 0; i < S.size(); ++i) S[i] = st0[size_t(hv) * D * D + i];
+      for (int r = 0; r < rows; ++r) {
+        auto act = [&](int c) {
+          double acc = 0;
+          for (int tap = 0; tap < 4; ++tap) {
+            const int at = r + tap;
+            const double x = at < 3 ? h_bf2f(tail0[size_t(at) * C + c]) : h_bf2f(qkv[size_t(at - 3) * C + c]);
+            acc += double(h_bf2f(cw[size_t(c) * 4 + tap])) * x;
+          }
+          return rb(acc / (1.0 + std::exp(-acc)));
+        };
+        std::vector<double> q(D), k(D), v(D);
+        double qs = 0, ks = 0;
+        for (int d = 0; d < D; ++d) {
+          q[d] = act(hk * D + d);
+          k[d] = act(NK * D + hk * D + d);
+          v[d] = act(2 * NK * D + hv * D + d);
+          qs += q[d] * q[d];
+          ks += k[d] * k[d];
+        }
+        const double qi = 1.0 / std::sqrt(qs + 1e-6) / std::sqrt(double(D)), ki = 1.0 / std::sqrt(ks + 1e-6);
+        for (int d = 0; d < D; ++d) q[d] *= qi, k[d] *= ki;
+        const double av = h_bf2f(a[size_t(r) * NV + hv]) + dtb[hv];
+        const double g = std::exp(-std::exp(double(alog[hv])) * (av > 20 ? av : std::log1p(std::exp(av))));
+        const double beta = rb(sigm(h_bf2f(b[size_t(r) * NV + hv])));
+        std::vector<double> o(D);
+        for (int j = 0; j < D; ++j) {
+          double kv = 0;
+          for (int i = 0; i < D; ++i) kv += (S[size_t(j) * D + i] *= g) * k[i];
+          const double dl = (v[j] - kv) * beta;
+          double oj = 0;
+          for (int i = 0; i < D; ++i) {
+            S[size_t(j) * D + i] += k[i] * dl;
+            oj += S[size_t(j) * D + i] * q[i];
+          }
+          o[j] = rb(oj);
+        }
+        double ss = 0;
+        for (int j = 0; j < D; ++j) ss += o[j] * o[j];
+        const double rinv = 1.0 / std::sqrt(ss / D + eps);
+        for (int j = 0; j < D; ++j) {
+          const double yn = rb(rb(o[j] * rinv) * h_bf2f(nw[j]));
+          ref[size_t(r) * NVD + hv * D + j] = rb(yn * sigm(h_bf2f(z[size_t(r) * NVD + hv * D + j])));
+        }
+      }
+    }
+    double m1 = 0, m2 = 0, r1 = 0, r2 = 0, rr = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double e1 = h_bf2f(o1[i]) - ref[i], e2 = h_bf2f(o2[i]) - ref[i];
+      m1 = std::max(m1, std::fabs(e1));
+      m2 = std::max(m2, std::fabs(e2));
+      r1 += e1 * e1;
+      r2 += e2 * e2;
+      rr += ref[i] * ref[i];
+    }
+    std::printf("    gdn rows=%-4d out vs FP64: gdn_step max %.3g rel-L2 %.3g | gdn_prefill max %.3g rel-L2 %.3g\n", rows, m1,
+                std::sqrt(r1 / rr), m2, std::sqrt(r2 / rr));
+    std::snprintf(nm, sizeof nm, "gdn_prefill rows=%d out as accurate as gdn_step vs FP64", rows);
+    // Max error no worse than the sequential kernel's; relative L2 at the BF16 rounding floor.
+    BF_REQUIRE(m2 <= m1 + 1e-6 && std::sqrt(r2 / rr) < 5e-4, "%s: max %.4g vs %.4g, rel-L2 %.3g", nm, m2, m1,
+               std::sqrt(r2 / rr));
+  }
+  {
+    const std::vector<float> s1 = stS.get(), s2 = stP.get();
+    double worst = 0;
+    for (size_t i = 0; i < s1.size(); ++i) worst = std::max(worst, double(std::fabs(s1[i] - s2[i])));
+    std::printf("    gdn_prefill rows=%-4d state: max|err| %.3g\n", rows, worst);
+    BF_REQUIRE(worst < 5e-3, "gdn_prefill rows=%d state max err %.4g >= 5e-3", rows, worst);
+  }
+  std::snprintf(nm, sizeof nm, "gdn_prefill rows=%d conv_tail == gdn_step", rows);
+  check_bits(nm, tailP.get(), tailS.get());
+  if (timing) {
+    cudaStream_t st;
+    CUDA_OK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    const float ts = time_ms(st, 5, [&] {
+      launch_gdn_step(dqkv.p, dz.p, db.p, da.p, tailS.p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, stS.p, nullptr, outS.p,
+                      rows, NK, NV, 1, 0, st);
+    });
+    const float tp = time_ms(st, 5, [&] {
+      launch_gdn_prefill(dqkv.p, dz.p, db.p, da.p, tailP.p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, stP.p, outP.p, ws.p,
+                         rows, NK, NV, 1, 0, st);
+    });
+    std::printf("    timing rows=%d (one layer): gdn_step %.3f ms -> gdn_prefill %.3f ms (%.1fx); 30 layers %.1f -> %.1f ms\n",
+                rows, ts, tp, ts / tp, ts * 30, tp * 30);
+    CUDA_OK(cudaStreamDestroy(st));
+  }
+}
+
+static void test_gdn_prefill() {
+  std::printf("[chunked WY GDN prefill vs sequential gdn_step]\n");
+  gdn_prefill_case(130, false, true);
+  gdn_prefill_case(64, false, true);
+  gdn_prefill_case(5, false, true);
+  gdn_prefill_case(512, true, false);
+}
+
+// ---------------------------------------------------------------------------------------------
+static void test_batched_slots() {
+  std::printf("[multi-slot batched decode, batch = 4]\n");
+  const int B = 4;
+  // --- GDN
+  {
+    Rng g(1101);
+    const int NK = 16, NV = 32, C = 2 * NK * 128 + NV * 128, NVD = NV * 128;
+    const size_t SN = size_t(NV) * 128 * 128;
+    const float eps = 1e-6f;
+    const std::vector<uint16_t> qkv = rand_bf16(g, size_t(B) * C, -1, 1), z = rand_bf16(g, size_t(B) * NVD, -2, 2),
+                                b = rand_bf16(g, size_t(B) * NV, -2, 2), a = rand_bf16(g, size_t(B) * NV, -2, 2),
+                                cw = rand_bf16(g, size_t(C) * 4, -0.5, 0.5), nw = rand_bf16(g, 128, 0.5, 1.5);
+    const std::vector<float> alog = rand_f32(g, NV, -1.0, 0.5), dtb = rand_f32(g, NV, -1.0, 1.0);
+    DevBuf<uint16_t> dqkv(qkv), dz(z), db(b), da(a), dcw(cw), dnw(nw), outB(size_t(B) * NVD), outS(size_t(B) * NVD);
+    DevBuf<float> dalog(alog), ddtb(dtb);
+    std::vector<std::vector<uint16_t>> tails(B);
+    std::vector<std::vector<float>> states(B);
+    std::vector<DevBuf<uint16_t>*> tB, tS;
+    std::vector<DevBuf<float>*> sB, sS;
+    std::vector<uint16_t*> tp;
+    std::vector<float*> sp;
+    for (int r = 0; r < B; ++r) {
+      tails[r] = rand_bf16(g, size_t(3) * C, -1, 1);
+      states[r] = rand_f32(g, SN, -0.1, 0.1);
+      tB.push_back(new DevBuf<uint16_t>(tails[r]));
+      tS.push_back(new DevBuf<uint16_t>(tails[r]));
+      sB.push_back(new DevBuf<float>(states[r]));
+      sS.push_back(new DevBuf<float>(states[r]));
+      tp.push_back(tB.back()->p);
+      sp.push_back(sB.back()->p);
+    }
+    DevBuf<uint16_t*> dtp(tp);
+    DevBuf<float*> dsp(sp);
+    LAUNCH_OK(launch_gdn_step_batched(dqkv.p, dz.p, db.p, da.p, dtp.p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, dsp.p, outB.p,
+                                      B, NK, NV, 1, 0, nullptr));
+    for (int r = 0; r < B; ++r)
+      LAUNCH_OK(launch_gdn_step(dqkv.p + size_t(r) * C, dz.p + size_t(r) * NVD, db.p + size_t(r) * NV,
+                                da.p + size_t(r) * NV, tS[r]->p, dcw.p, dalog.p, ddtb.p, dnw.p, eps, sS[r]->p, nullptr,
+                                outS.p + size_t(r) * NVD, 1, NK, NV, 1, 0, nullptr));
+    SYNC_OK();
+    check_bits("gdn_step_batched out == 4 x gdn_step(rows=1)", outB.get(), outS.get());
+    std::vector<float> a1, a2;
+    std::vector<uint16_t> b1, b2;
+    for (int r = 0; r < B; ++r) {
+      const auto x1 = sB[r]->get(), x2 = sS[r]->get();
+      a1.insert(a1.end(), x1.begin(), x1.end());
+      a2.insert(a2.end(), x2.begin(), x2.end());
+      const auto y1 = tB[r]->get(), y2 = tS[r]->get();
+      b1.insert(b1.end(), y1.begin(), y1.end());
+      b2.insert(b2.end(), y2.begin(), y2.end());
+    }
+    check_bits("gdn_step_batched per-slot states == single-slot", a1, a2);
+    check_bits("gdn_step_batched per-slot conv tails == single-slot", b1, b2);
+    for (int r = 0; r < B; ++r) delete tB[r], delete tS[r], delete sB[r], delete sS[r];
+  }
+  // --- QSA
+  {
+    QsaConfig c;
+    const int max_ctx = 2080;
+    const int H = c.heads, KV = c.kv_heads, D = c.head_dim, IH = c.index_heads, ID = c.index_head_dim;
+    const size_t QG = size_t(H) * 2 * D, KN = size_t(KV) * D, IQK = size_t(IH + 1) * ID, OUT = size_t(H) * D;
+    const size_t KC = size_t(KV) * max_ctx * D, IC = size_t(max_ctx) * ID;
+    Rng g(1201);
+    const std::vector<uint16_t> qg = rand_bf16(g, B * QG, -3, 3), kn = rand_bf16(g, B * KN, -2, 2),
+                                vn = rand_bf16(g, B * KN, -2, 2), iqk = rand_bf16(g, B * IQK, -2, 2);
+    const std::vector<uint16_t> qw = rand_bf16(g, D, -0.3, 0.3), kw = rand_bf16(g, D, -0.3, 0.3),
+                                iqw = rand_bf16(g, ID, -0.3, 0.3), ikw = rand_bf16(g, ID, -0.3, 0.3);
+    DevBuf<uint16_t> dqg(qg), dkn(kn), dvn(vn), diqk(iqk), dqw(qw), dkw(kw), diqw(iqw), dikw(ikw), oB(B * OUT),
+        oS(B * OUT);
+    const std::vector<int32_t> pos = {12, 700, 2060, 2079};
+    std::vector<DevBuf<uint16_t>*> owned;
+    std::vector<uint16_t*> kt, vt, it;
+    std::vector<DevBuf<uint16_t>*> kS, vS, iS;
+    for (int r = 0; r < B; ++r) {
+      const auto k0 = rand_bf16(g, KC, -1.5, 1.5), v0 = rand_bf16(g, KC, -1.5, 1.5), i0 = rand_bf16(g, IC, -1.5, 1.5);
+      for (auto* v : {&k0, &v0, &i0}) owned.push_back(new DevBuf<uint16_t>(*v));
+      kt.push_back(owned[owned.size() - 3]->p);
+      vt.push_back(owned[owned.size() - 2]->p);
+      it.push_back(owned[owned.size() - 1]->p);
+      kS.push_back(new DevBuf<uint16_t>(k0));
+      vS.push_back(new DevBuf<uint16_t>(v0));
+      iS.push_back(new DevBuf<uint16_t>(i0));
+    }
+    DevBuf<uint16_t*> dkt(kt), dvt(vt), dit(it);
+    DevBuf<int32_t> dpos(pos), dp1(1);
+    DevBuf<uint8_t> wsB(qsa_workspace_bytes(B, max_ctx, c)), ws1(qsa_workspace_bytes(1, max_ctx, c));
+    LAUNCH_OK(launch_qsa_decode_batched(dqg.p, dkn.p, dvn.p, diqk.p, dqw.p, dkw.p, diqw.p, dikw.p, dkt.p, dvt.p, dit.p,
+                                        oB.p, wsB.p, dpos.p, B, max_ctx, c, nullptr));
+    for (int r = 0; r < B; ++r) {
+      dp1.upload(std::vector<int32_t>{pos[r]});
+      LAUNCH_OK(launch_qsa_decode_devpos(dqg.p + r * QG, dkn.p + r * KN, dvn.p + r * KN, diqk.p + r * IQK, dqw.p, dkw.p,
+                                         diqw.p, dikw.p, kS[r]->p, vS[r]->p, iS[r]->p, oS.p + r * OUT, ws1.p, dp1.p,
+                                         max_ctx, c, nullptr));
+      SYNC_OK();
+    }
+    SYNC_OK();
+    check_bits("qsa_decode_batched out (pos 12/700/2060/2079) == devpos", oB.get(), oS.get());
+    std::vector<uint16_t> c1, c2;
+    for (int r = 0; r < B; ++r) {
+      for (auto* p : {owned[3 * r], owned[3 * r + 1], owned[3 * r + 2]}) {
+        const auto t = p->get();
+        c1.insert(c1.end(), t.begin(), t.end());
+      }
+      for (auto* p : {kS[r], vS[r], iS[r]}) {
+        const auto t = p->get();
+        c2.insert(c2.end(), t.begin(), t.end());
+      }
+    }
+    check_bits("qsa_decode_batched per-slot k/v/idx caches == devpos", c1, c2);
+    for (auto* p : owned) delete p;
+    for (int r = 0; r < B; ++r) delete kS[r], delete vS[r], delete iS[r];
+  }
+  // --- PLE
+  {
+    Rng g(1301);
+    const int heads = 4, hd = 64, max_n = 3, n_shards = 2, emb = heads * hd;
+    const long long rps = 1000;
+    const int S = 4, D = 64, taps = 4, dil = 2, w = S * D, nt = (taps - 1) * dil;
+    const float eps = 1e-6f;
+    std::vector<DevBuf<uint8_t>*> owned;
+    std::vector<const uint8_t*> sw, ss;
+    std::vector<float> sgs;
+    for (int i = 0; i < n_shards; ++i) {
+      std::vector<uint8_t> wq(size_t(rps) * hd / 2), sc(size_t(rps) * hd / 16);
+      for (auto& x : wq) x = uint8_t(g.next() & 0xff);
+      for (auto& x : sc) x = rand_e4m3_scale(g);
+      owned.push_back(new DevBuf<uint8_t>(wq));
+      sw.push_back(owned.back()->p);
+      owned.push_back(new DevBuf<uint8_t>(sc));
+      ss.push_back(owned.back()->p);
+      sgs.push_back(float(g.uni(0.01, 0.05)));
+    }
+    DevBuf<const uint8_t*> dsw(sw), dss(ss);
+    DevBuf<float> dsgs(sgs);
+    DevBuf<int64_t> dmul(std::vector<int64_t>{1, 1000003, 998244353}), doff(std::vector<int64_t>{0, 300, 900, 1400}),
+        dvoc(std::vector<int64_t>{300, 600, 500, 600});
+    DevBuf<int32_t> dorder(std::vector<int32_t>{1, 2, 3, 2});
+    PleTable tb;
+    tb.shard_weight = dsw.p;
+    tb.shard_scale = dss.p;
+    tb.shard_global_scale = dsgs.p;
+    tb.multipliers = dmul.p;
+    tb.offsets = doff.p;
+    tb.vocab_sizes = dvoc.p;
+    tb.head_order = dorder.p;
+    tb.heads = heads;
+    tb.head_dim = hd;
+    tb.max_n = max_n;
+    tb.n_shards = n_shards;
+    tb.rows_per_shard = rps;
+    DevBuf<uint16_t> kp(rand_bf16(g, size_t(w) * emb, -0.1, 0.1)), vp(rand_bf16(g, size_t(D) * emb, -0.1, 0.1));
+    Weight wk, wv;
+    wk.weight = kp.p;
+    wv.weight = vp.p;
+    std::vector<int32_t> ng(size_t(B) * max_n);
+    for (auto& x : ng) x = int32_t(g.below(200000));
+    const std::vector<uint16_t> h = rand_bf16(g, size_t(B) * w, -2, 2);
+    const std::vector<float> nk = rand_f32(g, w, 0.5, 1.5), nq = rand_f32(g, w, 0.5, 1.5),
+                             nc = rand_f32(g, w, 0.5, 1.5), cwv = rand_f32(g, size_t(w) * taps, -0.5, 0.5);
+    DevBuf<int32_t> dng(ng);
+    DevBuf<uint16_t> dh(h), hB(size_t(B) * w), hS(size_t(B) * w);
+    DevBuf<float> dnk(nk), dnq(nq), dnc(nc), dcw(cwv);
+    std::vector<DevBuf<uint16_t>*> tB, tS;
+    std::vector<uint16_t*> tp;
+    for (int r = 0; r < B; ++r) {
+      const auto t0 = rand_bf16(g, size_t(nt) * w, -1, 1);
+      tB.push_back(new DevBuf<uint16_t>(t0));
+      tS.push_back(new DevBuf<uint16_t>(t0));
+      tp.push_back(tB.back()->p);
+    }
+    DevBuf<uint16_t*> dtp(tp);
+    DevBuf<uint8_t> wsB(ple_step_workspace_bytes(B, S, D, emb)), ws1(ple_step_workspace_bytes(1, S, D, emb));
+    LAUNCH_OK(launch_ple_step_batched(dng.p, tb, wk, wv, dh.p, dnk.p, dnq.p, dnc.p, dcw.p, dtp.p, hB.p, wsB.p, eps, B, S,
+                                      D, taps, dil, nullptr));
+    for (int r = 0; r < B; ++r)
+      LAUNCH_OK(launch_ple_step(dng.p + size_t(r) * max_n, tb, wk, wv, dh.p + size_t(r) * w, dnk.p, dnq.p, dnc.p, dcw.p,
+                                tS[r]->p, hS.p + size_t(r) * w, ws1.p, eps, 1, S, D, taps, dil, nullptr));
+    SYNC_OK();
+    check_bits("ple_step_batched h_out == 4 x ple_step(rows=1)", hB.get(), hS.get());
+    std::vector<uint16_t> a1, a2;
+    for (int r = 0; r < B; ++r) {
+      const auto x1 = tB[r]->get(), x2 = tS[r]->get();
+      a1.insert(a1.end(), x1.begin(), x1.end());
+      a2.insert(a2.end(), x2.begin(), x2.end());
+    }
+    check_bits("ple_step_batched per-slot tails == single-slot", a1, a2);
+    for (auto* p : owned) delete p;
+    for (int r = 0; r < B; ++r) delete tB[r], delete tS[r];
+  }
+}
+
 int main() {
   int dev = 0;
   CUDA_OK(cudaGetDevice(&dev));
@@ -1076,6 +1776,11 @@ int main() {
   test_df_sliding_gqa();
   test_df_silu_topk();
   test_df_selector();
+  test_nvfp4_quant();
+  test_nvfp4_uploader();
+  test_hc_fused();
+  test_gdn_prefill();
+  test_batched_slots();
   SYNC_OK();
 
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

@@ -143,6 +143,8 @@ def cli_argv(args, prompt, speculative):
         "--max-tokens",
         str(args.max_tokens),
     ]
+    if args.w4a16_dense:
+        cmd.append("--w4a16-dense")
     if speculative:
         if args.drafter:
             cmd.extend(["--drafter", args.drafter])
@@ -152,6 +154,8 @@ def cli_argv(args, prompt, speculative):
             cmd.extend(["--shortlist", str(args.shortlist)])
         if args.tap_mode:
             cmd.extend(["--tap-mode", args.tap_mode])
+        if args.no_adaptive_w:
+            cmd.append("--no-adaptive-w")
     return cmd
 
 
@@ -259,6 +263,8 @@ def main():
     ap.add_argument("--draft-block", type=int, default=None, help="passed through as --draft-block N")
     ap.add_argument("--shortlist", type=int, default=None, help="passed through as --shortlist N")
     ap.add_argument("--tap-mode", default="", help="passed through as --tap-mode MODE")
+    ap.add_argument("--w4a16-dense", action="store_true", help="enable online NVFP4 for dense/HC/lm_head")
+    ap.add_argument("--no-adaptive-w", action="store_true", help="disable adaptive W=4/8 switching")
     ap.add_argument(
         "--compare-serial",
         action="store_true",

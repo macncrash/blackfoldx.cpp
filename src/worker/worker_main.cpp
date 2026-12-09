@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef BLACKFOLD_HAS_CUDA
+#ifdef BLACKFOLD_HAS_ENGINE
 #include <poll.h>
 #include <sys/socket.h>
 #endif
@@ -27,7 +27,7 @@
 #include "blackfold/transport.hpp"
 #include "blackfold/wire.hpp"
 
-#ifdef BLACKFOLD_HAS_CUDA
+#ifdef BLACKFOLD_HAS_ENGINE
 #include <mutex>
 
 #include "blackfold/qwen4_engine.hpp"
@@ -51,6 +51,8 @@ struct WorkerOptions {
   int max_ctx = 8192;
   int top_k = 0;
   bool thinking = false;
+  bool w4a16_dense = false;
+  bool adaptive_w = true;
 };
 
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
@@ -128,7 +130,7 @@ bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
   return conn.send_frame(eos, nullptr, 0);
 }
 
-#ifdef BLACKFOLD_HAS_CUDA
+#ifdef BLACKFOLD_HAS_ENGINE
 
 std::atomic<bool> g_ewma_seeded{false};
 
@@ -325,6 +327,9 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.draft_block_size = opt.draft_block;
   eopt.draft_shortlist_size = opt.shortlist_size;
   eopt.tap_mode = opt.tap_mode;
+  eopt.quantize_w4a16_dense = opt.w4a16_dense;
+  eopt.quantize_w4a16_draft = opt.w4a16_dense;
+  eopt.adaptive_w = opt.adaptive_w;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
     return false;
@@ -342,7 +347,7 @@ bool load_engine(const WorkerOptions& opt) {
   return true;
 }
 
-#endif  // BLACKFOLD_HAS_CUDA
+#endif  // BLACKFOLD_HAS_ENGINE
 
 void serve_router_conn(bf::TcpTransport conn) {
   bf::pin_to_gb10_pcores(true);
@@ -367,7 +372,7 @@ void serve_router_conn(bf::TcpTransport conn) {
       if (!send_err(conn, req, "unsupported opcode")) break;
       continue;
     }
-#ifdef BLACKFOLD_HAS_CUDA
+#ifdef BLACKFOLD_HAS_ENGINE
     if (gpu().ready) {
       if (!serve_engine(conn, req)) return;
       continue;
@@ -405,10 +410,15 @@ int main(int argc, char** argv) {
       opt.top_k = std::atoi(argv[++i]);
     } else if (a == "--thinking") {
       opt.thinking = true;
+    } else if (a == "--w4a16-dense") {
+      opt.w4a16_dense = true;
+    } else if (a == "--no-adaptive-w") {
+      opt.adaptive_w = false;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
-                   "[--tap-mode hc_mix_next] [--max-ctx 8192] [--top-k 0] [--thinking]\n";
+                   "[--tap-mode hc_mix_next] [--w4a16-dense] [--no-adaptive-w] "
+                   "[--max-ctx 8192] [--top-k 0] [--thinking]\n";
       return 0;
     }
   }
@@ -416,14 +426,14 @@ int main(int argc, char** argv) {
   bf::pin_to_gb10_pcores(true);
 
   bool engine_ready = false;
-#ifdef BLACKFOLD_HAS_CUDA
+#ifdef BLACKFOLD_HAS_ENGINE
   if (!opt.model_dir.empty()) {
     if (!load_engine(opt)) return 1;
     engine_ready = true;
   }
 #else
   if (!opt.model_dir.empty()) {
-    std::cerr << "blackfold-worker: built without CUDA; --model ignored, M0 fixture mode\n";
+    std::cerr << "blackfold-worker: built without CUDA/XPU engine; --model ignored, M0 fixture mode\n";
   }
 #endif
 

@@ -31,10 +31,15 @@
   - Direct CLI (`top_k=8`, 128 tok): **Code `187.5–190.0 tok/s` (accept `6.05`, beating Basalt's `186.3` held-out / `143.4` 4-cat code!)**, **Math `167.8 tok/s` (`5.33`)**, **Struct `115.7 tok/s` (`3.74`)**, **Prose `70.8 tok/s` (`2.19`)**, 4-cat mean **`135.5 tok/s`**
   - Live `blackfold-router ↔ blackfold-worker` HTTP/SSE: **TTFT `68.9–104.6 ms`**, **Code `161.8 ch/s`**, **Math `139.5 ch/s`**, **Prose `75.0 ch/s`**.
 
-### M4 — Chunked WY Prefill, Multi-Worker Sticky Bus & ConnectX-7 RoCEv2 `TP=2`
-- Chunked WY GDN prefill (`chunk=64`, Tensor Cores) + FP8 QSA indexer → **`> 5,000 tok/s` cold prefill**.
-- 2-worker sticky `session_hash % N` router with `DELTA` turn reuse and live `HEARTBEAT` failover.
-- `bf::Collective` over ConnectX-7 RoCEv2 (NCCL/UCX on dedicated QSFP rails) for `TP=2+` without touching `bf_transport`.
+### M4 — W4A16-Dense (Beats Basalt!), Chunked WY Prefill, Multi-Slot DP=2/DP=3 & Intel Arc Pro B65 XPU *(in progress)*
+- **Online ModelOpt NVFP4 (`--w4a16-dense`) + Fused HC Inject + Adaptive `W ∈ {4, 8}`** *(done & verified on `dgx9`)*:
+  - **4-Cat Mean: `159.86 tok/s` vs Basalt `148.68 tok/s` (`1.08×` faster!)**
+  - **Code: `225.58–231.35 tok/s` (`accept=6.33`) vs Basalt `186.3` held-out (`1.21×` faster!) / `143.4` 4-cat (`1.57×` faster!)**
+  - **Math `176.7 tok/s`, Struct `144.1 tok/s`, Prose `93.1 tok/s`**, serial `W=1` **`71.8 tok/s`**, cold load **`3.20–3.36 s`**, **100% token-for-token exact match (`W=8/4 == W=1`)**.
+- **Chunked WY GDN prefill (`chunk=64`) + `max_batch_rows=256`** *(done)*: `2.0×` faster GDN kernel (`1.60 → 0.81 ms/layer` @ 512 rows), `900.5 tok/s` cold prefill on 2,685-tok prompt (next: TF32 Tensor-Core intra-chunk pass for `>4–5K tok/s`).
+- **Multi-slot batched decode kernels** (`launch_gdn_step_batched`, `launch_qsa_decode_batched`, `launch_ple_step_batched`, bit-exact verified on `dgx9`) + **DP=2/DP=3 router `/metrics` + sticky spillover** (`src/router/router_main.cpp`) + **`tools/bench_agents.py` (200–300 agent load generator)** + **`tools/stage_dp.sh`** + **`docs/CLUSTER_BENCH.md`** *(done)*.
+- **Intel Arc Pro B65 (32 GB Battlemage Xe2) XPU backend (`-DBLACKFOLD_ENABLE_XPU=ON`)** *(done, awaiting live B65 host run)*: zero-SDK `dlopen("libze_loader.so.1")` Level Zero runtime, 27 OpenCL C 3.0 kernels (`backends/xpu/kernels/qwen4_bmg.cl`), host-USM PLE placement for 32 GB VRAM, `blackfold-xpu-probe`, and full `bf::Qwen4Engine` XPU implementation.
+- **Next:** wire continuous-batching `SessionPool` into `worker_main.cpp`, run live `blackfold-xpu-probe` + `blackfold-qwen4-cli` on the Intel Arc Pro B65 host, and execute the staged DP=2/DP=3 + 200–300 agent comparison at 07:30.
 
 ---
 

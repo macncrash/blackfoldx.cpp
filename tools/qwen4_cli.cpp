@@ -22,6 +22,10 @@ int main(int argc, char** argv) {
   int shortlist_size = 65536;
   bool thinking = false;
   bool use_w8a16 = true;
+  bool use_w4a16_dense = false;
+  bool use_w4a16_draft = false;
+  bool use_w4a16_draft_explicit = false;
+  bool use_adaptive_w = true;
   bool use_graph = true;
   bool zero_copy_ple = false;
 
@@ -39,6 +43,10 @@ int main(int argc, char** argv) {
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--top-k" && i + 1 < argc) top_k = std::atoi(argv[++i]);
     else if (a == "--thinking") thinking = true;
+    else if (a == "--w4a16-dense") use_w4a16_dense = true;
+    else if (a == "--w4a16-draft") { use_w4a16_draft = true; use_w4a16_draft_explicit = true; }
+    else if (a == "--no-w4a16-draft") { use_w4a16_draft = false; use_w4a16_draft_explicit = true; }
+    else if (a == "--no-adaptive-w") use_adaptive_w = false;
     else if (a == "--no-w8a16") use_w8a16 = false;
     else if (a == "--no-graph") use_graph = false;
     else if (a == "--zero-copy-ple") zero_copy_ple = true;
@@ -47,6 +55,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,
                    "usage: blackfold-qwen4-cli --model DIR [--drafter DIR] [--draft-block 8] "
                    "[--shortlist 65536] [--tap-mode hc_mix_next|hc_mix_same|mean_after] "
+                   "[--w4a16-dense] [--no-w4a16-draft] [--no-adaptive-w] "
                    "[--prompt TEXT] [--max-tokens 64] [--max-ctx 4096] [--top-k 0] "
                    "[--thinking] [--no-w8a16] [--no-graph]\n");
       return 0;
@@ -69,6 +78,9 @@ int main(int argc, char** argv) {
   opts.max_ctx = max_ctx;
   opts.override_top_k = top_k;
   opts.quantize_w8a16 = use_w8a16;
+  opts.quantize_w4a16_dense = use_w4a16_dense;
+  opts.quantize_w4a16_draft = use_w4a16_draft_explicit ? use_w4a16_draft : use_w4a16_dense;
+  opts.adaptive_w = use_adaptive_w;
   opts.use_cuda_graph = use_graph;
   opts.zero_copy_ple = zero_copy_ple;
   opts.drafter_dir = drafter_dir;

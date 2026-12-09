@@ -354,6 +354,235 @@ __global__ void __launch_bounds__(256) quantize_w8a16_kernel(const uint16_t* __r
   if (lane == 0) row_scale[n] = scale;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Online NVFP4 quantization.
+// ---------------------------------------------------------------------------------------------
+constexpr int kQThreads = 256;
+
+// Block-wide max of a non-negative value, folded into *d_amax with one atomicMax per warp (the
+// float bit pattern of a non-negative float orders like an unsigned integer).
+__device__ __forceinline__ void amax_commit(float v, float* d_amax) {
+  v = warp_max(v);
+  if ((threadIdx.x & 31) == 0 && v > 0.0f) atomicMax(reinterpret_cast<unsigned int*>(d_amax), __float_as_uint(v));
+}
+
+// |x| with NaN mapped to 0 (fmaxf(NaN, 0) == 0).
+__device__ __forceinline__ float abs_or_zero(float x) { return fmaxf(fabsf(x), 0.0f); }
+
+__global__ void __launch_bounds__(kQThreads) amax_bf16_kernel(const uint16_t* __restrict__ w, float* d_amax,
+                                                              long long count) {
+  const long long tid = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long nthr = static_cast<long long>(gridDim.x) * blockDim.x;
+  float m = 0.0f;
+  const bool vec = aligned_to(w, 16);
+  const long long nvec = vec ? count / 8 : 0;
+  for (long long c = tid; c < nvec; c += nthr) {
+    float f[8];
+    unpack_bf16x8(ld_stream16(w + c * 8), f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, abs_or_zero(f[i]));
+  }
+  for (long long i = nvec * 8 + tid; i < count; i += nthr) m = fmaxf(m, abs_or_zero(bf2f(__ldg(w + i))));
+  amax_commit(m, d_amax);
+}
+
+// One 16-byte chunk (16 E4M3 values inside one 32-element UE8M0 block) per step.
+__global__ void __launch_bounds__(kQThreads) amax_mxfp8_kernel(const uint8_t* __restrict__ w,
+                                                               const uint8_t* __restrict__ s, float* d_amax,
+                                                               long long count) {
+  const long long tid = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long nthr = static_cast<long long>(gridDim.x) * blockDim.x;
+  const bool vec = aligned_to(w, 16);
+  float m = 0.0f;
+  for (long long c = tid; c < count / 16; c += nthr) {
+    const uint4 v = ld_chunk(w + c * 16, 16, vec);
+    const float sc = ue8m0_to_f(__ldg(s + ((c * 16) >> 5)));
+    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+    float bm = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float2 p = e4m3x2_to_f2(words[i >> 1] >> (16 * (i & 1)));
+      bm = fmaxf(bm, fmaxf(abs_or_zero(p.x), abs_or_zero(p.y)));
+    }
+    m = fmaxf(m, __fmul_rn(bm, sc));
+  }
+  amax_commit(m, d_amax);
+}
+
+// Encodes 16 values (one NVFP4 block) -> 8 packed bytes (low nibble = even element) + E4M3 scale.
+__device__ __forceinline__ void nvfp4_encode16(const float (&v)[16], float gs, uint2& packed, uint8_t& scode) {
+  float bm = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) bm = fmaxf(bm, abs_or_zero(v[i]));
+  const uint32_t code = f_to_e4m3(__fdiv_rn(bm, __fmul_rn(6.0f, gs)));
+  scode = static_cast<uint8_t>(code);
+  const float denom = __fmul_rn(e4m3_to_f(code), gs);
+  uint32_t word[2] = {0u, 0u};
+  if (denom > 0.0f && denom == denom) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t mag = e2m1_mag_code(__fdiv_rn(fabsf(v[i]), denom));
+      const uint32_t nib = mag | ((mag != 0u && v[i] < 0.0f) ? 8u : 0u);
+      word[i >> 3] |= nib << (4 * (i & 7));
+    }
+  }
+  packed = make_uint2(word[0], word[1]);
+}
+
+// One thread per 16-element block of the flattened [n, k] matrix (k % 16 == 0, so a block never
+// straddles rows and block b owns q bytes 8b .. 8b+7 and scale byte b).
+__global__ void __launch_bounds__(kQThreads) quantize_nvfp4_bf16_kernel(const uint16_t* __restrict__ w,
+                                                                        uint8_t* __restrict__ q,
+                                                                        uint8_t* __restrict__ scale, float gs,
+                                                                        long long nblocks) {
+  const long long b = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= nblocks) return;
+  const uint16_t* src = w + b * 16;
+  float v[16];
+  float h0[8], h1[8];
+  const bool vec = aligned_to(w, 16);
+  load_bf16x8(src, vec, h0);
+  load_bf16x8(src + 8, vec, h1);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[i] = h0[i];
+    v[8 + i] = h1[i];
+  }
+  uint2 packed;
+  uint8_t sc;
+  nvfp4_encode16(v, gs, packed, sc);
+  if (aligned_to(q, 8)) {
+    *reinterpret_cast<uint2*>(q + b * 8) = packed;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q[b * 8 + i] = static_cast<uint8_t>(((i < 4 ? packed.x : packed.y) >> (8 * (i & 3))) & 0xffu);
+  }
+  scale[b] = sc;
+}
+
+__global__ void __launch_bounds__(kQThreads) quantize_nvfp4_mxfp8_kernel(const uint8_t* __restrict__ w,
+                                                                         const uint8_t* __restrict__ s,
+                                                                         uint8_t* __restrict__ q,
+                                                                         uint8_t* __restrict__ scale, float gs,
+                                                                         long long nblocks) {
+  const long long b = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= nblocks) return;
+  const uint4 raw = ld_chunk(w + b * 16, 16, aligned_to(w, 16));
+  const float sx = ue8m0_to_f(__ldg(s + (b >> 1)));
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float2 p = e4m3x2_to_f2(words[i >> 1] >> (16 * (i & 1)));
+    v[2 * i] = __fmul_rn(p.x, sx);
+    v[2 * i + 1] = __fmul_rn(p.y, sx);
+  }
+  uint2 packed;
+  uint8_t sc;
+  nvfp4_encode16(v, gs, packed, sc);
+  if (aligned_to(q, 8)) {
+    *reinterpret_cast<uint2*>(q + b * 8) = packed;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q[b * 8 + i] = static_cast<uint8_t>(((i < 4 ? packed.x : packed.y) >> (8 * (i & 3))) & 0xffu);
+  }
+  scale[b] = sc;
+}
+
+inline unsigned stream_grid(long long work, int threads) {
+  const long long need = (work + threads - 1) / threads;
+  const long long cap = static_cast<long long>(sm_count()) * 8;
+  return static_cast<unsigned>(need < 1 ? 1 : (need < cap ? need : cap));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused HC injection GEMV + activation (see launch_hc_fused_inject_act).
+// Grid (rows, sk) with a (1, sk, 1) cluster; CTA rank r owns the 8-element chunks of
+// [r * span, (r + 1) * span) of the width; thread i of a CTA takes chunks i, i + 128, ... and
+// accumulates them in increasing k with fmaf; warps are combined in warp order, ranks in rank
+// order.  sk and span depend on (width, device) only.
+// ---------------------------------------------------------------------------------------------
+constexpr int kHcInjThreads = 128;
+constexpr int kHcInjWarps = kHcInjThreads / kWarp;
+constexpr int kHcMaxStreams = 8;
+
+__global__ void __launch_bounds__(kHcInjThreads)
+    hc_inject_act_kernel(const uint16_t* __restrict__ normed, const uint16_t* __restrict__ wi,
+                         uint16_t* __restrict__ out, int width, int streams, int span) {
+  __shared__ float red[kHcInjWarps * kHcMaxStreams];
+  __shared__ float cl[kHcMaxStreams];
+  const int r = blockIdx.x, rank = blockIdx.y, sk = static_cast<int>(gridDim.y);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int k0 = rank * span, k1 = min(width, k0 + span);
+  const bool wvec = aligned_to(wi, 16) && (width & 7) == 0;
+  // Weights never depend on upstream kernels.
+  for (int s = 0; s < streams; ++s)
+    for (int k = k0 + tid * 64; k < k1; k += kHcInjThreads * 64) prefetch_l2(wi + static_cast<long long>(s) * width + k);
+  pdl_wait();
+  pdl_trigger();
+  const uint16_t* xr = normed + static_cast<long long>(r) * width;
+  const bool xvec = aligned_to(normed, 16) && (width & 7) == 0;
+  float acc[kHcMaxStreams];
+#pragma unroll
+  for (int s = 0; s < kHcMaxStreams; ++s) acc[s] = 0.0f;
+  for (int k = k0 + tid * 8; k < k1; k += kHcInjThreads * 8) {
+    const int nk = min(8, k1 - k);
+    float xf[8];
+    if (nk == 8) {
+      load_x8(xr + k, xvec, xf);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) xf[i] = i < nk ? bf2f(xr[k + i]) : 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < kHcMaxStreams; ++s) {
+      if (s < streams) {
+        const uint16_t* wr = wi + static_cast<long long>(s) * width + k;
+        float wf[8];
+        if (nk == 8) {
+          load_bf16x8(wr, wvec, wf);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) wf[i] = i < nk ? bf2f(__ldg(wr + i)) : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[s] = fmaf(xf[i], wf[i], acc[s]);
+      }
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < kHcMaxStreams; ++s) {
+    const float v = warp_sum(acc[s]);
+    if (lane == 0) red[warp * kHcMaxStreams + s] = v;
+  }
+  __syncthreads();
+  float part = 0.0f;
+  if (tid < streams) {
+    part = red[tid];
+    for (int w = 1; w < kHcInjWarps; ++w) part = __fadd_rn(part, red[w * kHcMaxStreams + tid]);
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (sk > 1) {  // uniform over the grid
+    cg::cluster_group cluster = cg::this_cluster();
+    if (tid < streams) cl[tid] = part;
+    cluster.sync();
+    if (rank == 0 && tid < streams) {
+      float sum = cl[tid];
+      for (int q = 1; q < sk; ++q) sum = __fadd_rn(sum, cluster.map_shared_rank(cl, q)[tid]);
+      part = sum;
+    }
+    cluster.sync();
+  }
+#else
+  (void)cl;
+  (void)sk;
+#endif
+  if (rank != 0 || tid >= streams) return;
+  const float raw = bf2f(f2bf(part));  // the BF16 GEMV output
+  const float divided = rbf(__fdiv_rn(raw, static_cast<float>(streams)));
+  out[static_cast<long long>(r) * streams + tid] = f2bf(__fmul_rn(2.0f, rbf(hc_sigmoid(divided))));
+}
+
 std::atomic<int> g_pdl_state{-1};  // -1 unknown, 0 off, 1 on
 
 }  // namespace
@@ -417,6 +646,54 @@ int launch_quantize_w8a16(const uint16_t* w, int8_t* q, float* row_scale, int n,
   if (!w || !q || !row_scale || n <= 0 || k <= 0) return static_cast<int>(cudaErrorInvalidValue);
   quantize_w8a16_kernel<<<static_cast<unsigned>((n + 7) / 8), 256, 0, stream>>>(w, q, row_scale, n, k);
   return static_cast<int>(cudaGetLastError());
+}
+
+int launch_amax_bf16(const uint16_t* w, float* d_amax, long long count, Stream stream) {
+  if (!w || !d_amax || count <= 0) return static_cast<int>(cudaErrorInvalidValue);
+  amax_bf16_kernel<<<stream_grid((count + 7) / 8, kQThreads), kQThreads, 0, stream>>>(w, d_amax, count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_amax_mxfp8(const uint8_t* w, const uint8_t* scale, float* d_amax, int n, int k, Stream stream) {
+  if (!w || !scale || !d_amax || n <= 0 || k <= 0 || (k % 32) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const long long count = static_cast<long long>(n) * k;
+  amax_mxfp8_kernel<<<stream_grid(count / 16, kQThreads), kQThreads, 0, stream>>>(w, scale, d_amax, count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_quantize_nvfp4_bf16(const uint16_t* w, uint8_t* q, uint8_t* scale, float global_scale, int n, int k,
+                               Stream stream) {
+  if (!w || !q || !scale || n <= 0 || k <= 0 || (k % 16) != 0 || !(global_scale > 0.0f))
+    return static_cast<int>(cudaErrorInvalidValue);
+  const long long nb = static_cast<long long>(n) * (k / 16);
+  quantize_nvfp4_bf16_kernel<<<static_cast<unsigned>((nb + kQThreads - 1) / kQThreads), kQThreads, 0, stream>>>(
+      w, q, scale, global_scale, nb);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_quantize_nvfp4_mxfp8(const uint8_t* w_fp8, const uint8_t* s_ue8m0, uint8_t* q, uint8_t* scale,
+                                float global_scale, int n, int k, Stream stream) {
+  if (!w_fp8 || !s_ue8m0 || !q || !scale || n <= 0 || k <= 0 || (k % 32) != 0 || !(global_scale > 0.0f))
+    return static_cast<int>(cudaErrorInvalidValue);
+  const long long nb = static_cast<long long>(n) * (k / 16);
+  quantize_nvfp4_mxfp8_kernel<<<static_cast<unsigned>((nb + kQThreads - 1) / kQThreads), kQThreads, 0, stream>>>(
+      w_fp8, s_ue8m0, q, scale, global_scale, nb);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_hc_fused_inject_act(const uint16_t* normed, const uint16_t* inject_w_bf16, uint16_t* inj_out, int rows,
+                               int width, int streams, Stream stream) {
+  if (!normed || !inject_w_bf16 || !inj_out || rows <= 0 || width <= 0 || streams <= 0 || streams > kHcMaxStreams)
+    return static_cast<int>(cudaErrorInvalidValue);
+  // Split: ~1024 elements (one 8-wide chunk per thread) per CTA, capped by the cluster limit.
+  int sk = 1;
+  const int cap = tc_max_cluster();
+  while (sk * 2 <= cap && static_cast<long long>(width) > static_cast<long long>(sk) * kHcInjThreads * 8) sk *= 2;
+  const int span = (((width + sk - 1) / sk) + 7) & ~7;
+  return static_cast<int>(launch_cluster_maybe_pdl(hc_inject_act_kernel, dim3(static_cast<unsigned>(rows),
+                                                                               static_cast<unsigned>(sk)),
+                                                   dim3(kHcInjThreads), static_cast<unsigned>(sk), stream, normed,
+                                                   inject_w_bf16, inj_out, width, streams, span));
 }
 
 }  // namespace bf::qwen4

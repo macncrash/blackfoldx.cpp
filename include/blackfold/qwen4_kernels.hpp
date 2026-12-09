@@ -368,4 +368,92 @@ int launch_spec_accept_greedy(const int32_t* d_draft_tokens, const int32_t* d_ta
 // *d_pos += *d_delta (one thread).
 int launch_advance_pos_dev(int32_t* d_pos, const int32_t* d_delta, Stream stream);
 
+// =============================================================================================
+// M4: online NVFP4 quantization, fused HC injection, chunked GDN prefill, multi-slot decode.
+// =============================================================================================
+
+// ---------------------------------------------------------------------------------------------
+// Online ModelOpt NVFP4 quantization (BF16 -> NVFP4, MXFP8 -> NVFP4), deterministic.
+//   global_scale       = amax / (448 * 6)                      (1 when amax == 0; FP32, host side)
+//   scale[n, b]        = e4m3_rne_satfinite(blk_amax / (6 * global_scale))   (16-element blocks)
+//   q nibble           = nearest E2M1 of w / (e4m3(scale[n, b]) * global_scale), ties to even,
+//                        saturating at 6, sign bit set for negative non-zero codes
+//   q [n, k/2] U8 (low nibble = even k), scale [n, k/16] E4M3: exactly the layout that
+//   launch_gemv_nvfp4 / WeightFormat::NVFP4 decodes (w = fp4 * e4m3(scale) * global_scale).
+// The MXFP8 source value is e4m3(w) * 2^(s - 127) (UE8M0 0xFF -> 0, as in the GEMV decoder).
+// ---------------------------------------------------------------------------------------------
+// *d_amax = max(*d_amax, max |w|) over `count` BF16 values (NaN ignored).  The caller zeroes
+// *d_amax first; one pass with atomicMax on the (non-negative) float bits.
+int launch_amax_bf16(const uint16_t* w, float* d_amax, long long count, Stream stream);
+// *d_amax = max(*d_amax, max |e4m3(w) * ue8m0(scale)|) over an MXFP8 [n, k] matrix (k % 32 == 0).
+int launch_amax_mxfp8(const uint8_t* w, const uint8_t* scale, float* d_amax, int n, int k, Stream stream);
+// BF16 [n, k] -> NVFP4 (k % 16 == 0).
+int launch_quantize_nvfp4_bf16(const uint16_t* w, uint8_t* q, uint8_t* scale, float global_scale, int n, int k,
+                               Stream stream);
+// MXFP8 E4M3 [n, k] + UE8M0 [n, k/32] -> NVFP4 (k % 32 == 0).
+int launch_quantize_nvfp4_mxfp8(const uint8_t* w_fp8, const uint8_t* s_ue8m0, uint8_t* q, uint8_t* scale,
+                                float global_scale, int n, int k, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Fused HC injection: inj_out[r, s] = hc_act(bf16(inject_w[s, :] · normed[r, :]), injection = 1)
+//   = bf16(2 * bf16(sigmoid(bf16(bf16(dot) / streams)))), for s < streams (<= 8).
+//   normed [rows, width] BF16, inject_w [streams, width] BF16 (row-major), inj_out [rows, streams].
+// One thread-block cluster per row splits `width` (cluster size and split depend only on width
+// and the device, never on rows); partial sums are reduced in rank order through distributed
+// shared memory, so the result for a row is bit-identical for any `rows`.  PDL aware.
+// ---------------------------------------------------------------------------------------------
+int launch_hc_fused_inject_act(const uint16_t* normed, const uint16_t* inject_w_bf16, uint16_t* inj_out, int rows,
+                               int width, int streams, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Chunked (WY) Gated DeltaNet prefill, chunk = 64 tokens.  Same inputs / outputs / flags as
+// launch_gdn_step (no state_hist): conv_tail and state advance in place by `rows` and
+// out [rows, NV*128] receives the gated, normed outputs.  q / k / v / beta / decay are computed
+// exactly as in launch_gdn_step; the recurrence uses the WY form
+//   A[t, s] = beta_t exp(G_t - G_s) k_t·k_s (s < t),  T = (I + A)^-1,
+//   W = T (beta exp(G) K),  U = T (beta V),  V_new = U - W S^T,
+//   O = exp(G) Q S^T + (tril(Q K^T) * exp(G_t - G_s)) V_new,
+//   S <- exp(G_last) S + V_new^T (exp(G_last - G) K)
+// (FP32 throughout; agrees with launch_gdn_step to FP32 rounding, not bit for bit; conv_tail is
+// bit-identical).  Workspace: gdn_prefill_workspace_bytes(rows, NK, NV) bytes of device memory.
+// ---------------------------------------------------------------------------------------------
+size_t gdn_prefill_workspace_bytes(int rows, int num_k_heads, int num_v_heads);
+int launch_gdn_prefill(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                       uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
+                       const void* norm_w, float eps, float* state, uint16_t* out, void* workspace, int rows,
+                       int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream);
+
+// ---------------------------------------------------------------------------------------------
+// Multi-slot batched decode (one token for each of `batch` independent sessions).  Activation
+// buffers are row-major [batch, ...] (row r = slot r); per-slot recurrent state is addressed
+// through DEVICE-resident pointer tables (conv_tails[r], states[r], k_caches[r], ...).  Every slot
+// is bit-identical to the corresponding single-slot launch (launch_gdn_step(rows = 1),
+// launch_qsa_decode_devpos, launch_ple_step(rows = 1)).
+// ---------------------------------------------------------------------------------------------
+// conv_tails[r]: [3, C] BF16, states[r]: [NV, 128, 128] FP32 (both advanced by one token).
+int launch_gdn_step_batched(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                            uint16_t* const* conv_tails, const void* conv_w, const float* a_log,
+                            const float* dt_bias, const void* norm_w, float eps, float* const* states, uint16_t* out,
+                            int batch, int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream);
+
+// Slot r attends to its own caches k_caches[r] / v_caches[r] ([kv_heads, max_ctx, D]) and
+// idx_k_caches[r] ([max_ctx, index_head_dim]) at position d_positions[r] (device array [batch]).
+// Workspace: qsa_workspace_bytes(batch, max_ctx, cfg).  A position outside [0, max_ctx) writes
+// nothing to that slot's caches and zeros to its output row.
+int launch_qsa_decode_batched(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                              const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                              const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w,
+                              uint16_t* const* k_caches, uint16_t* const* v_caches, uint16_t* const* idx_k_caches,
+                              uint16_t* out, void* workspace, const int32_t* d_positions, int batch, int max_ctx,
+                              const QsaConfig& cfg, Stream stream);
+
+// Slot r reads and advances its own PLE tail tails[r] ([(taps-1)*dilation, S*D] BF16) by one
+// token.  ngram_tokens [batch, max_n], h / h_out [batch, S, D].  Workspace:
+// ple_step_workspace_bytes(batch, streams, hidden, table.heads * table.head_dim).
+int launch_ple_step_batched(const int32_t* ngram_tokens, const PleTable& table, const Weight& key_proj,
+                            const Weight& value_proj, const uint16_t* h, const float* norm_key,
+                            const float* norm_query, const float* norm_conv, const float* conv_w,
+                            uint16_t* const* tails, uint16_t* h_out, void* workspace, float eps, int batch,
+                            int streams, int hidden, int taps, int dilation, Stream stream);
+
 }  // namespace bf::qwen4

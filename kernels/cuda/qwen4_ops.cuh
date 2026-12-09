@@ -165,6 +165,29 @@ __device__ __forceinline__ float fp4_to_f2x(uint32_t code) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Quantized element encoders (exact inverses of the decoders above; used by the online NVFP4
+// quantizers).
+// ---------------------------------------------------------------------------------------------
+// FP32 -> OCP E4M3 (fn) code, round-to-nearest-even, saturating to +-448 (NaN -> 0x7f).
+__device__ __forceinline__ uint32_t f_to_e4m3(float x) {
+  return static_cast<uint32_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+}
+
+// |y| -> E2M1 magnitude code (0..7) for the values {0, 0.5, 1, 1.5, 2, 3, 4, 6}: nearest value,
+// ties to the even code (ModelOpt cast_fp4 thresholds), saturating at 6; NaN -> 0.
+__device__ __forceinline__ uint32_t e2m1_mag_code(float y) {
+  uint32_t c = 0u;
+  c += y > 0.25f ? 1u : 0u;
+  c += y >= 0.75f ? 1u : 0u;
+  c += y > 1.25f ? 1u : 0u;
+  c += y >= 1.75f ? 1u : 0u;
+  c += y > 2.5f ? 1u : 0u;
+  c += y >= 3.5f ? 1u : 0u;
+  c += y > 5.0f ? 1u : 0u;
+  return c;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Programmatic dependent launch (griddepcontrol).  Both are no-ops when the kernel was not
 // launched with cudaLaunchAttributeProgrammaticStreamSerialization.  pdl_wait() blocks until the
 // preceding grid has completed and its writes are visible: call it before reading activations
@@ -186,6 +209,28 @@ __device__ __forceinline__ void prefetch_l2(const void* p) {
   asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
 #else
   (void)p;
+#endif
+}
+
+// Asynchronous 16-byte global -> shared copies (cp.async.cg, L2 only), committed as one group.
+__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(gmem_src) : "memory");
+#else
+  *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+#endif
+}
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+// Waits until at most N committed groups of this thread are still in flight.
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 #endif
 }
 

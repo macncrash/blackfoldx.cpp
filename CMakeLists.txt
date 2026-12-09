@@ -7,7 +7,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BLACKFOLD_ENABLE_CUDA "Build NVIDIA Blackwell (SM120a / SM121a) CUDA kernels" OFF)
+option(BLACKFOLD_ENABLE_XPU "Build Intel Arc Pro B65 (Battlemage Xe2 / Level Zero) XPU backend" OFF)
 option(BLACKFOLD_BUILD_TESTS "Build unit tests and loopback latency benchmark" ON)
+
+if(BLACKFOLD_ENABLE_CUDA AND BLACKFOLD_ENABLE_XPU)
+    message(FATAL_ERROR "Enable only one engine backend at a time: BLACKFOLD_ENABLE_CUDA or BLACKFOLD_ENABLE_XPU")
+endif()
 
 add_library(blackfold_core STATIC
     src/transport/tcp_transport.cpp
@@ -35,7 +40,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
     target_link_libraries(blackfold_core PUBLIC blackfold_cuda)
-    target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_HAS_CUDA=1)
+    target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_HAS_CUDA=1 BLACKFOLD_HAS_ENGINE=1)
 
     add_library(blackfold_engine STATIC
         src/engine/parallel_upload.cu
@@ -46,12 +51,36 @@ if(BLACKFOLD_ENABLE_CUDA)
     add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
     target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
+elseif(BLACKFOLD_ENABLE_XPU)
+    add_library(blackfold_xpu STATIC
+        backends/xpu/ze_runtime.cpp
+        backends/xpu/qwen4_xpu_engine.cpp
+    )
+    target_include_directories(blackfold_xpu PUBLIC include)
+    target_compile_options(blackfold_xpu PRIVATE -Wall -Wextra)
+    target_compile_definitions(blackfold_xpu PUBLIC
+        BLACKFOLD_HAS_XPU=1
+        BLACKFOLD_HAS_ENGINE=1
+        BLACKFOLD_XPU_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/backends/xpu/kernels"
+    )
+    target_link_libraries(blackfold_xpu PUBLIC blackfold_core ${CMAKE_DL_LIBS})
+
+    add_library(blackfold_engine INTERFACE)
+    target_link_libraries(blackfold_engine INTERFACE blackfold_xpu)
+
+    add_executable(blackfold-xpu-probe backends/xpu/xpu_probe.cpp)
+    target_link_libraries(blackfold-xpu-probe PRIVATE blackfold_xpu)
+    target_compile_options(blackfold-xpu-probe PRIVATE -Wall -Wextra)
+
+    add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
+    target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(blackfold-worker
     src/worker/worker_main.cpp
 )
-if(BLACKFOLD_ENABLE_CUDA)
+if(BLACKFOLD_ENABLE_CUDA OR BLACKFOLD_ENABLE_XPU)
     target_link_libraries(blackfold-worker PRIVATE blackfold_engine)
 else()
     target_link_libraries(blackfold-worker PRIVATE blackfold_core)

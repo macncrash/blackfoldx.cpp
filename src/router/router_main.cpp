@@ -1,20 +1,29 @@
 // Blackfold router: OpenAI HTTP/SSE front door onto bf_transport workers.
-// Sticky owner is session_hash % N (X-Session-Id, else the formatted prompt).
+// Sticky owner is session_hash % healthy (X-Session-Id, else the formatted prompt).
+// --spillover-slots N (default 0 = strict sticky) may move an overloaded owner
+// to the least-loaded healthy worker. --routing least-loaded ignores affinity.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -24,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "blackfold/pcore_pin.hpp"
@@ -32,27 +42,154 @@
 
 namespace {
 
-struct WorkerEndpoint {
-  std::string host;
-  uint16_t port = 9110;
-  std::mutex mu;
-  bf::TcpTransport conn{-1};
-
-  WorkerEndpoint(std::string h, uint16_t p) : host(std::move(h)), port(p) {}
-
-  bool ensure_connected() {
-    if (conn.is_open()) return true;
-    conn = bf::TcpTransport::connect(host, port);
-    return conn.is_open();
-  }
-};
+enum class Routing { Sticky, LeastLoaded };
 
 struct RouterOptions {
   std::string model_name = "Qwen4-35B-A3B";
+  Routing routing = Routing::Sticky;
+  uint32_t spillover_slots = 0;  // 0 = strict sticky, no overload spill
 };
 
 RouterOptions g_opt;
+
+// One bf_transport socket is one in-flight request: the worker reads a REQ and
+// streams TOKEN/EOS before accepting the next frame on that connection.
+// A small idle pool lets hundreds of HTTP/SSE clients stay in flight without
+// serializing on a single worker socket or stalling accept().
+struct WorkerEndpoint {
+  std::string host;
+  uint16_t port = 9110;
+  std::string addr;
+
+  std::atomic<bool> healthy{true};
+  std::atomic<uint64_t> active_slots{0};
+  std::atomic<uint64_t> routed_requests{0};
+
+  std::mutex stat_mu;
+  double ewma_tps = 0;
+
+  std::mutex pool_mu;
+  std::vector<bf::TcpTransport> idle;
+  static constexpr size_t kMaxIdle = 32;
+
+  std::mutex probe_mu;
+  bf::TcpTransport probe{-1};
+
+  WorkerEndpoint(std::string h, uint16_t p) : host(std::move(h)), port(p) {
+    addr = host + ":" + std::to_string(port);
+  }
+
+  bf::TcpTransport checkout() {
+    {
+      std::lock_guard<std::mutex> lock(pool_mu);
+      while (!idle.empty()) {
+        bf::TcpTransport c = std::move(idle.back());
+        idle.pop_back();
+        if (c.is_open()) return c;
+      }
+    }
+    return bf::TcpTransport::connect(host, port);
+  }
+
+  void checkin(bf::TcpTransport c) {
+    if (!c.is_open()) return;
+    std::lock_guard<std::mutex> lock(pool_mu);
+    if (idle.size() >= kMaxIdle) return;
+    idle.push_back(std::move(c));
+  }
+};
+
 std::atomic<uint64_t> g_req_id{1};
+std::atomic<uint64_t> g_total{0};
+std::atomic<uint64_t> g_active{0};
+std::atomic<uint64_t> g_completed{0};
+std::atomic<uint64_t> g_failed{0};
+std::mutex g_route_mu;
+
+struct TtftRing {
+  mutable std::mutex mu;
+  std::array<double, 512> samples{};
+  size_t count = 0;
+  size_t next = 0;
+
+  void push(double ms) {
+    if (!(ms >= 0.0) || ms > 1.0e9) return;
+    std::lock_guard<std::mutex> lock(mu);
+    samples[next] = ms;
+    next = (next + 1) % samples.size();
+    if (count < samples.size()) ++count;
+  }
+
+  void percentiles(double& p50, double& p99) const {
+    std::lock_guard<std::mutex> lock(mu);
+    if (count == 0) {
+      p50 = 0;
+      p99 = 0;
+      return;
+    }
+    std::vector<double> v(count);
+    for (size_t i = 0; i < count; ++i) v[i] = samples[i];
+    std::sort(v.begin(), v.end());
+    auto at = [&](double q) {
+      size_t idx = static_cast<size_t>(std::ceil(q * static_cast<double>(v.size())));
+      if (idx == 0) idx = 1;
+      --idx;
+      if (idx >= v.size()) idx = v.size() - 1;
+      return v[idx];
+    };
+    p50 = at(0.50);
+    p99 = at(0.99);
+  }
+};
+
+TtftRing g_ttft;
+
+void note_ewma(WorkerEndpoint& w, double tps) {
+  if (!(tps >= 0.0) || tps > 1.0e9) return;
+  std::lock_guard<std::mutex> lock(w.stat_mu);
+  if (w.ewma_tps == 0.0) {
+    w.ewma_tps = tps;
+  } else {
+    w.ewma_tps = tps * 0.2 + w.ewma_tps * 0.8;
+  }
+}
+
+// Decrements the admission taken in admit_worker(). Destructor counts a failure
+// if the request never reached finish().
+struct Admission {
+  WorkerEndpoint* w = nullptr;
+  bool settled = false;
+
+  explicit Admission(WorkerEndpoint* worker) : w(worker) {}
+  Admission(const Admission&) = delete;
+  Admission& operator=(const Admission&) = delete;
+
+  void finish(bool ok) {
+    if (settled || w == nullptr) return;
+    settled = true;
+    w->active_slots.fetch_sub(1, std::memory_order_relaxed);
+    g_active.fetch_sub(1, std::memory_order_relaxed);
+    if (ok) {
+      g_completed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  ~Admission() {
+    if (!settled) finish(false);
+  }
+};
+
+struct Recycle {
+  WorkerEndpoint* w = nullptr;
+  bf::TcpTransport* conn = nullptr;
+  bool reuse = false;
+
+  ~Recycle() {
+    if (reuse && w != nullptr && conn != nullptr) w->checkin(std::move(*conn));
+  }
+};
 
 struct ChatMessage {
   std::string role;
@@ -635,6 +772,175 @@ std::string header_get(const HttpRequest& req, const std::string& key) {
   return it->second;
 }
 
+std::string fmt_double(double v) {
+  if (!(v >= 0.0) || v > 1.0e15) v = 0.0;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.3f", v);
+  return buf;
+}
+
+std::string metrics_json(std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
+  double p50 = 0;
+  double p99 = 0;
+  g_ttft.percentiles(p50, p99);
+  std::ostringstream o;
+  o << "{\"total_requests\":" << g_total.load(std::memory_order_relaxed)
+    << ",\"active_requests\":" << g_active.load(std::memory_order_relaxed)
+    << ",\"completed_requests\":" << g_completed.load(std::memory_order_relaxed)
+    << ",\"failed_requests\":" << g_failed.load(std::memory_order_relaxed)
+    << ",\"workers\":[";
+  for (size_t i = 0; i < workers.size(); ++i) {
+    if (i != 0) o << ',';
+    WorkerEndpoint& w = *workers[i];
+    double ewma = 0;
+    {
+      std::lock_guard<std::mutex> lock(w.stat_mu);
+      ewma = w.ewma_tps;
+    }
+    o << "{\"addr\":\"" << json_escape(w.addr) << "\""
+      << ",\"healthy\":" << (w.healthy.load(std::memory_order_relaxed) ? "true" : "false")
+      << ",\"active_slots\":" << w.active_slots.load(std::memory_order_relaxed)
+      << ",\"ewma_tps\":" << fmt_double(ewma)
+      << ",\"routed_requests\":" << w.routed_requests.load(std::memory_order_relaxed) << "}";
+  }
+  o << "],\"ttft_p50_ms\":" << fmt_double(p50) << ",\"ttft_p99_ms\":" << fmt_double(p99) << "}";
+  return o.str();
+}
+
+// Picks a worker and reserves one active slot. session_hash % healthy_workers
+// when every worker is healthy is the same index as session_hash % N.
+WorkerEndpoint* admit_worker(std::vector<std::unique_ptr<WorkerEndpoint>>& workers, uint32_t shash) {
+  std::lock_guard<std::mutex> lock(g_route_mu);
+  if (workers.empty()) return nullptr;
+
+  std::vector<size_t> ids;
+  ids.reserve(workers.size());
+  for (size_t i = 0; i < workers.size(); ++i) {
+    if (workers[i]->healthy.load(std::memory_order_relaxed)) ids.push_back(i);
+  }
+  if (ids.empty()) {
+    for (size_t i = 0; i < workers.size(); ++i) ids.push_back(i);
+  }
+
+  auto less_loaded = [&](size_t a, size_t b) {
+    const uint64_t as = workers[a]->active_slots.load(std::memory_order_relaxed);
+    const uint64_t bs = workers[b]->active_slots.load(std::memory_order_relaxed);
+    if (as != bs) return as < bs;
+    const uint64_t ar = workers[a]->routed_requests.load(std::memory_order_relaxed);
+    const uint64_t br = workers[b]->routed_requests.load(std::memory_order_relaxed);
+    if (ar != br) return ar < br;
+    return a < b;
+  };
+
+  size_t chosen = ids[0];
+  if (g_opt.routing == Routing::LeastLoaded) {
+    for (size_t i : ids) {
+      if (less_loaded(i, chosen)) chosen = i;
+    }
+  } else {
+    const size_t sticky = ids[bf::pick_worker(shash, ids.size())];
+    chosen = sticky;
+    const uint64_t sticky_slots = workers[sticky]->active_slots.load(std::memory_order_relaxed);
+    if (g_opt.spillover_slots > 0 && sticky_slots >= g_opt.spillover_slots) {
+      size_t least = ids[0];
+      for (size_t i : ids) {
+        if (less_loaded(i, least)) least = i;
+      }
+      const uint64_t least_slots = workers[least]->active_slots.load(std::memory_order_relaxed);
+      if (least_slots < sticky_slots) chosen = least;
+    }
+  }
+
+  WorkerEndpoint* w = workers[chosen].get();
+  w->active_slots.fetch_add(1, std::memory_order_relaxed);
+  w->routed_requests.fetch_add(1, std::memory_order_relaxed);
+  g_total.fetch_add(1, std::memory_order_relaxed);
+  g_active.fetch_add(1, std::memory_order_relaxed);
+  return w;
+}
+
+void probe_heartbeat(WorkerEndpoint& w) {
+  std::lock_guard<std::mutex> lock(w.probe_mu);
+  if (!w.probe.is_open()) {
+    w.probe = bf::TcpTransport::connect(w.host, w.port);
+    if (!w.probe.is_open()) return;
+  }
+  bf::FrameHeader hdr{};
+  hdr.opcode = bf::Opcode::Heartbeat;
+  hdr.flags = bf::wire_flags::kHeartbeat;
+  if (!w.probe.send_frame(hdr, nullptr, 0)) {
+    w.probe.close();
+    return;
+  }
+  bf::Frame frame;
+  if (!w.probe.recv_frame(frame)) {
+    w.probe.close();
+    return;
+  }
+  if (frame.header.opcode != bf::Opcode::Heartbeat || frame.payload.size() < 8) return;
+  const uint32_t tps_x10 = bf::read_u32_le(frame.payload.data() + 4);
+  note_ewma(w, static_cast<double>(tps_x10) / 10.0);
+}
+
+void heartbeat_loop(std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
+  while (true) {
+    for (auto& w : workers) probe_heartbeat(*w);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
+}
+
+bool append_worker(std::vector<std::unique_ptr<WorkerEndpoint>>& workers, const std::string& spec) {
+  std::string host;
+  uint16_t port = 9110;
+  const auto colon = spec.rfind(':');
+  if (colon == std::string::npos) {
+    host = spec;
+  } else {
+    host = spec.substr(0, colon);
+    port = static_cast<uint16_t>(std::atoi(spec.c_str() + colon + 1));
+  }
+  if (host.empty() || port == 0) return false;
+  workers.push_back(std::make_unique<WorkerEndpoint>(std::move(host), port));
+  return true;
+}
+
+bool load_workers_file(const std::string& path, std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
+  std::ifstream in(path);
+  if (!in) {
+    std::cerr << "blackfold-router: cannot read workers file " << path << "\n";
+    return false;
+  }
+  std::string line;
+  int lineno = 0;
+  while (std::getline(in, line)) {
+    ++lineno;
+    const auto hash = line.find('#');
+    if (hash != std::string::npos) line.erase(hash);
+    size_t b = 0;
+    while (b < line.size() && std::isspace(static_cast<unsigned char>(line[b]))) ++b;
+    size_t e = line.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(line[e - 1]))) --e;
+    if (e <= b) continue;
+    if (!append_worker(workers, line.substr(b, e - b))) {
+      std::cerr << "blackfold-router: bad worker spec " << path << ":" << lineno << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+void raise_nofile() {
+  rlimit rl{};
+  if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+  rlim_t want = 65536;
+  if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+  if (rl.rlim_cur >= want) return;
+  rl.rlim_cur = want;
+  if (::setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+    std::perror("blackfold-router setrlimit(NOFILE)");
+  }
+}
+
 void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
   bf::pin_to_gb10_pcores(false);
   int one = 1;
@@ -642,6 +948,12 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
 #ifdef SO_NOSIGPIPE
   ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+  // Bound a stalled peer so 300 live clients cannot pin a thread or an fd forever.
+  timeval tv{};
+  tv.tv_sec = 600;
+  tv.tv_usec = 0;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
   HttpRequest req;
   if (!read_http(fd, req)) {
@@ -666,6 +978,12 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     return;
   }
 
+  if (req.path == "/metrics") {
+    send_http(fd, 200, "application/json", metrics_json(workers));
+    ::close(fd);
+    return;
+  }
+
   if (req.path != "/v1/chat/completions") {
     send_http(fd, 404, "application/json", "{\"error\":\"not found\"}");
     ::close(fd);
@@ -681,6 +999,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     return;
   }
   if (workers.empty()) {
+    g_total.fetch_add(1, std::memory_order_relaxed);
+    g_failed.fetch_add(1, std::memory_order_relaxed);
     send_http(fd, 503, "application/json", "{\"error\":\"no workers\"}");
     ::close(fd);
     return;
@@ -696,8 +1016,15 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
                                       ? session_hdr
                                       : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
   const uint32_t shash = bf::session_hash_fnv1a(session_key);
-  const size_t widx = bf::pick_worker(shash, workers.size());
-  auto& worker = *workers[widx];
+  WorkerEndpoint* worker = admit_worker(workers, shash);
+  if (worker == nullptr) {
+    g_total.fetch_add(1, std::memory_order_relaxed);
+    g_failed.fetch_add(1, std::memory_order_relaxed);
+    send_http(fd, 503, "application/json", "{\"error\":\"no workers\"}");
+    ::close(fd);
+    return;
+  }
+  Admission acct(worker);
 
   const uint64_t rid = g_req_id.fetch_add(1, std::memory_order_relaxed);
   const auto created = std::chrono::duration_cast<std::chrono::seconds>(
@@ -714,13 +1041,26 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   hdr.seq = max_tokens;
   hdr.deadline_ms = 200;
 
-  std::lock_guard<std::mutex> lock(worker.mu);
-  if (!worker.ensure_connected() ||
-      !worker.conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
+  const auto t0 = std::chrono::steady_clock::now();
+  bf::TcpTransport conn = worker->checkout();
+  Recycle recycle;
+  recycle.w = worker;
+  recycle.conn = &conn;
+
+  auto record_ttft = [&](bool have_first, std::chrono::steady_clock::time_point t_first) {
+    if (!have_first) return;
+    const double ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
+    g_ttft.push(ms);
+  };
+
+  if (!conn.is_open() ||
+      !conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
+    worker->healthy.store(false, std::memory_order_relaxed);
     send_http(fd, 503, "application/json", "{\"error\":\"worker unavailable\"}");
     ::close(fd);
     return;
   }
+  worker->healthy.store(true, std::memory_order_relaxed);
 
   const std::string id = "bf-" + std::to_string(rid);
   const std::string created_s = std::to_string(created);
@@ -742,10 +1082,18 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     }
     unsigned long long chunks = 0;
     bool client_ok = true;
+    bool synced = false;
+    bool saw_err = false;
+    bool have_first = false;
+    auto t_first = t0;
     bf::Frame frame;
-    while (worker.conn.recv_frame(frame)) {
+    while (conn.recv_frame(frame)) {
       if (frame.header.opcode == bf::Opcode::Tick) continue;
       if (frame.header.opcode == bf::Opcode::Token) {
+        if (!have_first) {
+          t_first = std::chrono::steady_clock::now();
+          have_first = true;
+        }
         const std::string delta(reinterpret_cast<const char*>(frame.payload.data()),
                                 frame.payload.size());
         const std::string chunk =
@@ -759,13 +1107,16 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
           cancel.opcode = bf::Opcode::Cancel;
           cancel.flags = bf::wire_flags::kCancel;
           cancel.req_id = rid;
-          worker.conn.send_frame(cancel, nullptr, 0);
+          conn.send_frame(cancel, nullptr, 0);
           break;
         }
         ++chunks;
       } else if (frame.header.opcode == bf::Opcode::Eos) {
+        synced = true;
         break;
       } else if (frame.header.opcode == bf::Opcode::Err) {
+        saw_err = true;
+        synced = true;
         const std::string msg(reinterpret_cast<const char*>(frame.payload.data()),
                               frame.payload.size());
         const std::string chunk =
@@ -787,6 +1138,9 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       const std::string done = "data: [DONE]\n\n";
       write_all(fd, done.data(), done.size());
     }
+    record_ttft(have_first, t_first);
+    recycle.reuse = synced && conn.is_open() && client_ok;
+    acct.finish(!(saw_err && chunks == 0) && (chunks > 0 || synced));
     ::close(fd);
     return;
   }
@@ -794,23 +1148,34 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   std::string full;
   std::string err_msg;
   bool failed = false;
+  bool synced = false;
+  bool have_first = false;
+  auto t_first = t0;
   unsigned long long chunks = 0;
   bf::Frame frame;
-  while (worker.conn.recv_frame(frame)) {
+  while (conn.recv_frame(frame)) {
     if (frame.header.opcode == bf::Opcode::Tick) continue;
     if (frame.header.opcode == bf::Opcode::Token) {
+      if (!have_first) {
+        t_first = std::chrono::steady_clock::now();
+        have_first = true;
+      }
       full.append(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
       ++chunks;
     } else if (frame.header.opcode == bf::Opcode::Eos) {
+      synced = true;
       break;
     } else if (frame.header.opcode == bf::Opcode::Err) {
       failed = true;
+      synced = true;
       err_msg.assign(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
       break;
     } else {
       break;
     }
   }
+  record_ttft(have_first, t_first);
+  recycle.reuse = synced && conn.is_open();
   if (failed && full.empty()) {
     send_http(fd, 502, "application/json",
               "{\"error\":\"" + json_escape(err_msg.empty() ? "worker error" : err_msg) + "\"}");
@@ -825,6 +1190,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
                            json_escape(full) + "\"},\"finish_reason\":\"stop\"}]" +
                            usage_json(chunks) + "}";
   send_http(fd, 200, "application/json", resp);
+  acct.finish(true);
   ::close(fd);
 }
 
@@ -833,6 +1199,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
   bf::pin_to_gb10_pcores(false);
+  raise_nofile();
 
   std::string bind_host = "127.0.0.1";
   uint16_t port = 8200;
@@ -847,17 +1214,42 @@ int main(int argc, char** argv) {
     } else if (a == "--model-name" && i + 1 < argc) {
       g_opt.model_name = argv[++i];
     } else if (a == "--worker" && i + 1 < argc) {
-      const std::string spec = argv[++i];
-      const auto colon = spec.rfind(':');
-      if (colon == std::string::npos) {
-        workers.push_back(std::make_unique<WorkerEndpoint>(spec, 9110));
-      } else {
-        workers.push_back(std::make_unique<WorkerEndpoint>(
-            spec.substr(0, colon), static_cast<uint16_t>(std::atoi(spec.c_str() + colon + 1))));
+      if (!append_worker(workers, argv[++i])) {
+        std::cerr << "blackfold-router: bad --worker spec\n";
+        return 2;
       }
+    } else if (a == "--workers-file" && i + 1 < argc) {
+      if (!load_workers_file(argv[++i], workers)) return 2;
+    } else if (a == "--routing" && i + 1 < argc) {
+      const std::string mode = argv[++i];
+      if (mode == "sticky") {
+        g_opt.routing = Routing::Sticky;
+      } else if (mode == "least-loaded") {
+        g_opt.routing = Routing::LeastLoaded;
+      } else {
+        std::cerr << "blackfold-router: --routing must be sticky|least-loaded\n";
+        return 2;
+      }
+    } else if (a == "--spillover-slots" && i + 1 < argc) {
+      const char* p = argv[++i];
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p || *end != '\0' || v < 0 || v > 1000000L) {
+        std::cerr << "blackfold-router: bad --spillover-slots\n";
+        return 2;
+      }
+      g_opt.spillover_slots = static_cast<uint32_t>(v);
     } else if (a == "-h" || a == "--help") {
-      std::cerr << "usage: blackfold-router [--bind 127.0.0.1] [--port 8200] "
-                   "[--model-name NAME] [--worker host:port ...]\n";
+      std::cerr << "usage: blackfold-router [--bind 127.0.0.1] [--port 8200]\n"
+                   "         [--model-name NAME]\n"
+                   "         [--worker host:port ...] [--workers-file PATH]\n"
+                   "         [--routing sticky|least-loaded] [--spillover-slots N]\n"
+                   "\n"
+                   "  sticky (default): session_hash % healthy workers.\n"
+                   "  --spillover-slots 0 (default) is strict sticky.\n"
+                   "  N>0 spills to the least-loaded healthy worker when the sticky\n"
+                   "  worker's active_slots >= N and another worker has fewer slots.\n"
+                   "  least-loaded: minimum (active_slots, routed_requests).\n";
       return 0;
     }
   }
@@ -881,7 +1273,8 @@ int main(int argc, char** argv) {
     std::perror("blackfold-router bind");
     return 1;
   }
-  if (::listen(sfd, 64) < 0) {
+  // 1024 so a 300-client burst is queued instead of reset while threads start.
+  if (::listen(sfd, 1024) < 0) {
     std::perror("blackfold-router listen");
     return 1;
   }
@@ -893,12 +1286,27 @@ int main(int argc, char** argv) {
   }
 
   std::cerr << "blackfold-router M0 listening on " << bind_host << ":" << port << " ("
-            << workers.size() << " worker(s))\n";
+            << workers.size() << " worker(s), routing="
+            << (g_opt.routing == Routing::Sticky ? "sticky" : "least-loaded")
+            << ", spillover_slots=" << g_opt.spillover_slots << ")\n";
+  try {
+    std::thread(heartbeat_loop, std::ref(workers)).detach();
+  } catch (const std::exception&) {
+    std::cerr << "blackfold-router: heartbeat thread failed to start\n";
+  }
   while (true) {
     sockaddr_in peer{};
     socklen_t len = sizeof(peer);
     const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&peer), &len);
-    if (cfd < 0) continue;
-    std::thread(handle_client, cfd, std::ref(workers)).detach();
+    if (cfd < 0) {
+      if (errno == EINTR) continue;
+      continue;
+    }
+    // Hand the client off immediately so accept keeps up with 300+ SSE peers.
+    try {
+      std::thread(handle_client, cfd, std::ref(workers)).detach();
+    } catch (const std::exception&) {
+      ::close(cfd);
+    }
   }
 }

@@ -188,6 +188,7 @@ enum class TapMode : int {
 struct StagedUploadPlan {
   std::vector<UploadJob> raw_jobs;
   std::vector<QuantJob> quant_jobs;
+  std::vector<Nvfp4QuantJob> nvfp4_jobs;
   // Keep host-synthesized buffers alive until upload_batch completes
   std::vector<std::vector<uint8_t>> host_keep;
 
@@ -222,6 +223,8 @@ struct Qwen4Engine::Impl {
   cudaGraphExec_t decode_graph_exec = nullptr;
   cudaGraph_t spec_graph = nullptr;
   cudaGraphExec_t spec_graph_exec = nullptr;
+  cudaGraph_t spec_graph_w4 = nullptr;
+  cudaGraphExec_t spec_graph_exec_w4 = nullptr;
 
   const uint16_t* embed_w = nullptr;
   qwen4::Weight lm_head;
@@ -264,6 +267,7 @@ struct Qwen4Engine::Impl {
   DevAlloc d_qsa_ws;
   DevAlloc d_ple_ws;
   DevAlloc d_moe_ws;
+  DevAlloc d_gdn_prefill_ws;
 
   // M3 DFlash2 drafter weights, state, and workspaces
   bool dflash2_ready = false;
@@ -328,6 +332,8 @@ struct Qwen4Engine::Impl {
   qwen4::QsaConfig qsa_cfg;
 
   ~Impl() {
+    if (spec_graph_exec_w4) cudaGraphExecDestroy(spec_graph_exec_w4);
+    if (spec_graph_w4) cudaGraphDestroy(spec_graph_w4);
     if (spec_graph_exec) cudaGraphExecDestroy(spec_graph_exec);
     if (spec_graph) cudaGraphDestroy(spec_graph);
     if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
@@ -402,13 +408,36 @@ struct Qwen4Engine::Impl {
   }
 
   bool stage_linear_tv(const TensorView* w, const SafetensorsStore& st, const std::string& prefix,
-                       qwen4::Weight& out, bool allow_w8a16, StagedUploadPlan& plan,
-                       std::string& err) {
+                       qwen4::Weight& out, bool allow_w8a16, bool allow_nvfp4,
+                       StagedUploadPlan& plan, std::string& err) {
     if (!w) {
       err = "missing weight: " + prefix + ".weight";
       return false;
     }
     if (w->dtype == DType::BF16) {
+      if (allow_nvfp4 && w->shape.size() == 2 && w->shape[0] >= 64 && w->shape[1] >= 256 &&
+          (w->shape[1] % 16) == 0) {
+        const int n = static_cast<int>(w->shape[0]);
+        const int k = static_cast<int>(w->shape[1]);
+        DevAlloc aq, asc;
+        if (!aq.alloc(static_cast<size_t>(n) * (k / 2), err) ||
+            !asc.alloc(static_cast<size_t>(n) * (k / 16), err)) {
+          return false;
+        }
+        out.format = qwen4::WeightFormat::NVFP4;
+        out.weight = aq.ptr;
+        out.scale = static_cast<const uint8_t*>(asc.ptr);
+        out.global_scale = 1.0f;
+        out.row_scale = nullptr;
+        plan.nvfp4_jobs.push_back(Nvfp4QuantJob{/*is_mxfp8=*/false, w->data, nullptr,
+                                                static_cast<uint8_t*>(aq.ptr),
+                                                static_cast<uint8_t*>(asc.ptr), &out.global_scale,
+                                                n, k});
+        stats.device_weight_bytes += aq.bytes + asc.bytes;
+        pool.push_back(std::move(aq));
+        pool.push_back(std::move(asc));
+        return true;
+      }
       if (allow_w8a16 && opts.quantize_w8a16 && w->shape.size() == 2 && w->shape[0] >= 64 &&
           w->shape[1] >= 256) {
         const int n = static_cast<int>(w->shape[0]);
@@ -444,6 +473,29 @@ struct Qwen4Engine::Impl {
         err = "missing MXFP8 U8 weight_scale for " + prefix;
         return false;
       }
+      if (allow_nvfp4 && w->shape.size() == 2 && w->shape[0] >= 64 && w->shape[1] >= 256 &&
+          (w->shape[1] % 32) == 0) {
+        const int n = static_cast<int>(w->shape[0]);
+        const int k = static_cast<int>(w->shape[1]);
+        DevAlloc aq, asc;
+        if (!aq.alloc(static_cast<size_t>(n) * (k / 2), err) ||
+            !asc.alloc(static_cast<size_t>(n) * (k / 16), err)) {
+          return false;
+        }
+        out.format = qwen4::WeightFormat::NVFP4;
+        out.weight = aq.ptr;
+        out.scale = static_cast<const uint8_t*>(asc.ptr);
+        out.global_scale = 1.0f;
+        out.row_scale = nullptr;
+        plan.nvfp4_jobs.push_back(Nvfp4QuantJob{/*is_mxfp8=*/true, w->data, s->data,
+                                                static_cast<uint8_t*>(aq.ptr),
+                                                static_cast<uint8_t*>(asc.ptr), &out.global_scale,
+                                                n, k});
+        stats.device_weight_bytes += aq.bytes + asc.bytes;
+        pool.push_back(std::move(aq));
+        pool.push_back(std::move(asc));
+        return true;
+      }
       out.format = qwen4::WeightFormat::MXFP8;
       out.weight = stage_raw<uint8_t>(w->data, w->nbytes, /*copy_host=*/false, plan, err);
       if (!out.weight) return false;
@@ -473,9 +525,10 @@ struct Qwen4Engine::Impl {
   }
 
   bool stage_linear(const std::string& prefix, qwen4::Weight& out, bool allow_w8a16,
-                    StagedUploadPlan& plan, std::string& err) {
-    return stage_linear_tv(store.find(prefix + ".weight"), store, prefix, out, allow_w8a16, plan,
-                           err);
+                    StagedUploadPlan& plan, std::string& err, bool allow_nvfp4_override = true) {
+    const bool use_nvfp4 = allow_w8a16 && allow_nvfp4_override && opts.quantize_w4a16_dense;
+    return stage_linear_tv(store.find(prefix + ".weight"), store, prefix, out, allow_w8a16,
+                           use_nvfp4, plan, err);
   }
 
   bool stage_hc(const std::string& prefix, bool has_inject, HcWeights& hc, StagedUploadPlan& plan,
@@ -773,7 +826,8 @@ struct Qwen4Engine::Impl {
         err = "missing DFlash2 linear: " + suffix + ".weight";
         return false;
       }
-      return stage_linear_tv(tv, df_files.store, suffix, out, allow_w8a16, plan, err);
+      return stage_linear_tv(tv, df_files.store, suffix, out, allow_w8a16,
+                             allow_w8a16 && opts.quantize_w4a16_draft, plan, err);
     };
 
     if (!df_lin("fc", df_fc, true)) return false;
@@ -840,7 +894,24 @@ struct Qwen4Engine::Impl {
                     src_base + static_cast<size_t>(sl_ids[r]) * row_bytes, row_bytes);
       }
       const void* kept_bf16 = plan.keep_copy(sl_bf16.data(), total_bf16);
-      if (opts.quantize_w8a16) {
+      if (opts.quantize_w4a16_draft && (D % 16) == 0) {
+        DevAlloc aq, asc;
+        if (!aq.alloc(static_cast<size_t>(SL) * (D / 2), err) ||
+            !asc.alloc(static_cast<size_t>(SL) * (D / 16), err))
+          return false;
+        df_lm_head.format = qwen4::WeightFormat::NVFP4;
+        df_lm_head.weight = aq.ptr;
+        df_lm_head.scale = static_cast<const uint8_t*>(asc.ptr);
+        df_lm_head.global_scale = 1.0f;
+        df_lm_head.row_scale = nullptr;
+        plan.nvfp4_jobs.push_back(Nvfp4QuantJob{/*is_mxfp8=*/false, kept_bf16, nullptr,
+                                                static_cast<uint8_t*>(aq.ptr),
+                                                static_cast<uint8_t*>(asc.ptr),
+                                                &df_lm_head.global_scale, SL, D});
+        stats.device_weight_bytes += aq.bytes + asc.bytes;
+        pool.push_back(std::move(aq));
+        pool.push_back(std::move(asc));
+      } else if (opts.quantize_w8a16) {
         DevAlloc aq, asc;
         if (!aq.alloc(static_cast<size_t>(SL) * D, err) ||
             !asc.alloc(static_cast<size_t>(SL) * sizeof(float), err))
@@ -1003,7 +1074,8 @@ struct Qwen4Engine::Impl {
         stats.device_kv_bytes += pt_bytes;
       }
 
-      if (!stage_linear(lpre + ".mlp.gate", lw.router, /*allow_w8a16=*/true, plan, err))
+      if (!stage_linear(lpre + ".mlp.gate", lw.router, /*allow_w8a16=*/true, plan, err,
+                        /*allow_nvfp4_override=*/false))
         return false;
       if (!stage_linear(lpre + ".mlp.shared_expert.gate_proj", lw.shared_gate, true, plan, err))
         return false;
@@ -1020,14 +1092,16 @@ struct Qwen4Engine::Impl {
       if (!stage_dflash2(plan, err)) return false;
     }
 
-    // 2. Execute ALL raw H2D uploads (incl. 11.5 GB PLE shards!) + W8A16 quantizations in parallel!
+    // 2. Execute ALL raw H2D uploads (incl. 11.5 GB PLE shards!) + W8A16 + NVFP4 quantizations in parallel!
     {
       ParallelUploader uploader;
       if (!uploader.init(opts.upload_threads, 16ull * 1024ull * 1024ull, err)) return false;
       if (!uploader.upload_batch(plan.raw_jobs, err)) return false;
       if (!uploader.upload_and_quantize_w8a16_batch(plan.quant_jobs, err)) return false;
+      if (!uploader.upload_and_quantize_nvfp4_batch(plan.nvfp4_jobs, err)) return false;
       plan.raw_jobs.clear();
       plan.quant_jobs.clear();
+      plan.nvfp4_jobs.clear();
       plan.host_keep.clear();
 
       // 3. Parallel multi-threaded upload of all 40 layers of NVFP4 experts
@@ -1076,7 +1150,8 @@ struct Qwen4Engine::Impl {
         !d_argmax_id.alloc(static_cast<size_t>(B) * sizeof(int32_t), err) ||
         !d_qsa_ws.alloc(qwen4::qsa_workspace_bytes(R, opts.max_ctx, qsa_cfg), err) ||
         !d_ple_ws.alloc(qwen4::ple_step_workspace_bytes(R, S, D, 2048), err) ||
-        !d_moe_ws.alloc(qwen4::moe_workspace_bytes(R, D, MI, SI, top_k), err)) {
+        !d_moe_ws.alloc(qwen4::moe_workspace_bytes(R, D, MI, SI, top_k), err) ||
+        !d_gdn_prefill_ws.alloc(qwen4::gdn_prefill_workspace_bytes(R, NK, NV), err)) {
       return false;
     }
 
@@ -1156,7 +1231,7 @@ struct Qwen4Engine::Impl {
       reset();
 
       if (dflash2_ready) {
-        if (!capture_spec_graph(err)) {
+        if (!capture_spec_graph(draft_block, spec_graph, spec_graph_exec, err)) {
           std::fprintf(stderr, "blackfold: DFlash2 spec CUDA Graph capture fallback (%s)\n",
                        err.c_str());
           err.clear();
@@ -1165,6 +1240,13 @@ struct Qwen4Engine::Impl {
           stats.spec_graph_active = true;
         }
         reset();
+        if (stats.spec_graph_active && opts.adaptive_w && draft_block > 4) {
+          if (!capture_spec_graph(4, spec_graph_w4, spec_graph_exec_w4, err)) {
+            std::fprintf(stderr, "blackfold: DFlash2 W=4 graph fallback (%s)\n", err.c_str());
+            err.clear();
+          }
+          reset();
+        }
       }
       stats.graph_capture_ms = elapsed_ms(tg0);
     }
@@ -1237,16 +1319,25 @@ struct Qwen4Engine::Impl {
                "hc_mix_gated"))
       return false;
     if (hc.has_inject) {
-      if (!check(qwen4::launch_gemv(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
-                                    static_cast<uint16_t*>(d_hc_inj_raw.ptr), nullptr, rows, S, W,
-                                    stream),
-                 "hc_inject"))
-        return false;
-      if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
-                                      static_cast<uint16_t*>(d_hc_inj.ptr),
-                                      static_cast<long long>(rows) * S, S, 1, stream),
-                 "hc_act_inj"))
-        return false;
+      if (hc.inject.format == qwen4::WeightFormat::BF16) {
+        if (!check(qwen4::launch_hc_fused_inject_act(
+                       static_cast<const uint16_t*>(d_normed.ptr),
+                       static_cast<const uint16_t*>(hc.inject.weight),
+                       static_cast<uint16_t*>(d_hc_inj.ptr), rows, W, S, stream),
+                   "hc_fused_inject_act"))
+          return false;
+      } else {
+        if (!check(qwen4::launch_gemv(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
+                                      static_cast<uint16_t*>(d_hc_inj_raw.ptr), nullptr, rows, S, W,
+                                      stream),
+                   "hc_inject"))
+          return false;
+        if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
+                                        static_cast<uint16_t*>(d_hc_inj.ptr),
+                                        static_cast<long long>(rows) * S, S, 1, stream),
+                   "hc_act_inj"))
+          return false;
+      }
     }
     return true;
   }
@@ -1445,17 +1536,31 @@ struct Qwen4Engine::Impl {
                                       stream),
                    "gdn_b"))
           return false;
-        if (!check(qwen4::launch_gdn_step(
-                       static_cast<const uint16_t*>(d_qkv.ptr),
-                       static_cast<const uint16_t*>(d_z.ptr),
-                       static_cast<const uint16_t*>(d_b.ptr),
-                       static_cast<const uint16_t*>(d_a.ptr),
-                       static_cast<uint16_t*>(gs.conv_tail.ptr), g.conv_w, g.a_log, g.dt_bias,
-                       g.norm_w, eps, static_cast<float*>(gs.state.ptr), nullptr,
-                       static_cast<uint16_t*>(d_z.ptr), rows, NK, NV, /*gate_sigmoid=*/1, g.flags,
-                       stream),
-                   "gdn_step"))
-          return false;
+        if (!devpos_decode && rows >= 32) {
+          if (!check(qwen4::launch_gdn_prefill(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_z.ptr),
+                         static_cast<const uint16_t*>(d_b.ptr),
+                         static_cast<const uint16_t*>(d_a.ptr),
+                         static_cast<uint16_t*>(gs.conv_tail.ptr), g.conv_w, g.a_log, g.dt_bias,
+                         g.norm_w, eps, static_cast<float*>(gs.state.ptr),
+                         static_cast<uint16_t*>(d_z.ptr), d_gdn_prefill_ws.ptr, rows, NK, NV,
+                         /*gate_sigmoid=*/1, g.flags, stream),
+                     "gdn_prefill"))
+            return false;
+        } else {
+          if (!check(qwen4::launch_gdn_step(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_z.ptr),
+                         static_cast<const uint16_t*>(d_b.ptr),
+                         static_cast<const uint16_t*>(d_a.ptr),
+                         static_cast<uint16_t*>(gs.conv_tail.ptr), g.conv_w, g.a_log, g.dt_bias,
+                         g.norm_w, eps, static_cast<float*>(gs.state.ptr), nullptr,
+                         static_cast<uint16_t*>(d_z.ptr), rows, NK, NV, /*gate_sigmoid=*/1, g.flags,
+                         stream),
+                     "gdn_step"))
+            return false;
+        }
         if (!check(qwen4::launch_gemv(g.out_proj, static_cast<const uint16_t*>(d_z.ptr),
                                       static_cast<uint16_t*>(d_branch.ptr), nullptr, rows, D,
                                       NV * 128, stream),
@@ -1541,8 +1646,8 @@ struct Qwen4Engine::Impl {
   //   2. Target 40-layer read-only verify (W=B, unique-expert grouped MoE) -> d_argmax_id[0..B-1]
   //   3. Greedy exact accept -> d_spec_out[0]=accepted (1..B), d_spec_out[1..accepted]=tokens
   //   4. Zero-snapshot GDN + PLE commit (accepted rows) + DFlash2 context KV append + d_pos += accepted
-  bool enqueue_spec_round(std::string& err, cudaEvent_t* ev = nullptr, bool detail_prof = false) {
-    const int B = draft_block;
+  bool enqueue_spec_round(int B, std::string& err, cudaEvent_t* ev = nullptr,
+                          bool detail_prof = false) {
     const int slots = B - 1;
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
@@ -2070,14 +2175,15 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  bool capture_spec_graph(std::string& err) {
+  bool capture_spec_graph(int B, cudaGraph_t& out_graph, cudaGraphExec_t& out_exec,
+                          std::string& err) {
     cudaStreamSynchronize(stream);
     // Warm up eagerly once with pos=1 so all modules/lazy loads are resolved
     *h_tok_in = 0;
     int32_t p1 = 1;
     cudaMemcpyAsync(d_pos.ptr, &p1, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_anchor.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    if (!enqueue_spec_round(err)) return false;
+    if (!enqueue_spec_round(B, err)) return false;
     cudaStreamSynchronize(stream);
     reset();
 
@@ -2086,18 +2192,18 @@ struct Qwen4Engine::Impl {
       err = std::string("cudaStreamBeginCapture(spec) failed: ") + cudaGetErrorString(ce);
       return false;
     }
-    bool ok = enqueue_spec_round(err);
-    ce = cudaStreamEndCapture(stream, &spec_graph);
-    if (!ok || ce != cudaSuccess || !spec_graph) {
+    bool ok = enqueue_spec_round(B, err);
+    ce = cudaStreamEndCapture(stream, &out_graph);
+    if (!ok || ce != cudaSuccess || !out_graph) {
       if (err.empty())
         err = std::string("cudaStreamEndCapture(spec) failed: ") + cudaGetErrorString(ce);
       return false;
     }
-    ce = cudaGraphInstantiate(&spec_graph_exec, spec_graph, 0);
+    ce = cudaGraphInstantiate(&out_exec, out_graph, 0);
     if (ce != cudaSuccess) {
       err = std::string("cudaGraphInstantiate(spec) failed: ") + cudaGetErrorString(ce);
-      cudaGraphDestroy(spec_graph);
-      spec_graph = nullptr;
+      cudaGraphDestroy(out_graph);
+      out_graph = nullptr;
       return false;
     }
     return true;
@@ -2185,7 +2291,7 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  bool run_spec_round_once(int& accepted_out, int32_t* out_tokens, std::string& err) {
+  bool run_spec_round_once(int cur_w, int& accepted_out, int32_t* out_tokens, std::string& err) {
     static const bool kProf = (std::getenv("BLACKFOLD_PROFILE_ROUND") != nullptr &&
                                std::getenv("BLACKFOLD_PROFILE_ROUND")[0] == '1');
     if (kProf && stats.spec_rounds == 1) {
@@ -2193,9 +2299,9 @@ struct Qwen4Engine::Impl {
       cudaEvent_t ev[6];
       for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]);
       cudaEventRecord(ev[0], stream);
-      if (!enqueue_spec_round(err, ev, /*detail_prof=*/true)) return false;
+      if (!enqueue_spec_round(cur_w, err, ev, /*detail_prof=*/true)) return false;
       cudaMemcpyAsync(h_spec_out, d_spec_out.ptr,
-                      static_cast<size_t>(1 + draft_block) * sizeof(int32_t),
+                      static_cast<size_t>(1 + cur_w) * sizeof(int32_t),
                       cudaMemcpyDeviceToHost, stream);
       cudaStreamSynchronize(stream);
       float ms[5];
@@ -2203,9 +2309,9 @@ struct Qwen4Engine::Impl {
       for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
       std::fprintf(stderr,
                    "ROUND_PROFILE_MS: draft=%.2f verify_layers=%.2f verify_head=%.2f "
-                   "commit_gdn_ple=%.2f ctx_append=%.2f total=%.2f (acc=%d)\n",
+                   "commit_gdn_ple=%.2f ctx_append=%.2f total=%.2f (W=%d acc=%d)\n",
                    ms[0], ms[1], ms[2], ms[3], ms[4], ms[0] + ms[1] + ms[2] + ms[3] + ms[4],
-                   h_spec_out[0]);
+                   cur_w, h_spec_out[0]);
       int acc = h_spec_out[0];
       accepted_out = acc;
       for (int i = 0; i < acc; ++i) out_tokens[i] = h_spec_out[1 + i];
@@ -2216,16 +2322,18 @@ struct Qwen4Engine::Impl {
           static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds);
       return true;
     }
-    if (spec_graph_exec) {
-      cudaError_t ce = cudaGraphLaunch(spec_graph_exec, stream);
+    cudaGraphExec_t exec = (cur_w == 4 && spec_graph_exec_w4) ? spec_graph_exec_w4
+                           : (cur_w == draft_block ? spec_graph_exec : nullptr);
+    if (exec) {
+      cudaError_t ce = cudaGraphLaunch(exec, stream);
       if (ce != cudaSuccess) {
         err = std::string("cudaGraphLaunch(spec) failed: ") + cudaGetErrorString(ce);
         return false;
       }
     } else {
-      if (!enqueue_spec_round(err, nullptr)) return false;
+      if (!enqueue_spec_round(cur_w, err, nullptr)) return false;
     }
-    cudaMemcpyAsync(h_spec_out, d_spec_out.ptr, static_cast<size_t>(1 + draft_block) * sizeof(int32_t),
+    cudaMemcpyAsync(h_spec_out, d_spec_out.ptr, static_cast<size_t>(1 + cur_w) * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
@@ -2233,7 +2341,7 @@ struct Qwen4Engine::Impl {
       return false;
     }
     int acc = h_spec_out[0];
-    if (acc < 1 || acc > draft_block) {
+    if (acc < 1 || acc > cur_w) {
       err = "invalid speculative accepted count: " + std::to_string(acc);
       return false;
     }
@@ -2306,9 +2414,22 @@ bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, in
                     impl_->stream);
 
     int32_t round_toks[16];
-    while (keep_going && impl_->pos + impl_->draft_block <= impl_->opts.max_ctx) {
+    int cur_w = impl_->draft_block;
+    double ewma_acc = static_cast<double>(cur_w) * 0.5;
+    const bool can_adapt = impl_->opts.adaptive_w && impl_->draft_block > 4 &&
+                           impl_->spec_graph_exec_w4 != nullptr;
+    while (keep_going && impl_->pos + cur_w <= impl_->opts.max_ctx) {
       int acc = 0;
-      if (!impl_->run_spec_round_once(acc, round_toks, err)) return false;
+      if (!impl_->run_spec_round_once(cur_w, acc, round_toks, err)) return false;
+      if (can_adapt) {
+        ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
+        if (cur_w == impl_->draft_block && ewma_acc < 2.6) {
+          cur_w = 4;
+        } else if (cur_w == 4 && acc == 4) {
+          cur_w = impl_->draft_block;
+          ewma_acc = 4.0;
+        }
+      }
       for (int i = 0; i < acc; ++i) {
         uint32_t t = static_cast<uint32_t>(round_toks[i]);
         tok = t;

@@ -10,17 +10,20 @@ namespace bf {
 
 struct Qwen4EngineOptions {
   int max_ctx = 8192;            // KV cache capacity (tokens)
-  int max_batch_rows = 64;       // Max rows per prefill chunk
+  int max_batch_rows = 256;      // Max rows per prefill chunk (amortizes MoE + WY GDN prefill)
   bool pin_pcores = true;        // Pin host thread to GB10 X925 P-cores (5-9,15-19)
   int override_top_k = 0;        // 0 = use config.json num_experts_per_tok (4 or 8)
   bool quantize_w8a16 = true;    // Online BF16 -> W8A16 INT8 for lm_head, HC, shared, routers
-  bool use_cuda_graph = true;    // Capture static CUDA Graphs (W=1 decode + speculative round)
+  bool quantize_w4a16_dense = false;  // Online BF16/MXFP8 -> ModelOpt NVFP4 for dense, HC, shared, lm_head
+  bool quantize_w4a16_draft = false;  // Online BF16 -> NVFP4 for DFlash2 + shortlist (auto-on with w4a16_dense)
+  bool use_cuda_graph = true;    // Capture static CUDA Graphs (W=1 decode + speculative rounds)
   bool zero_copy_ple = false;    // Legacy opt-in; parallel pinned staging is faster on GB10
   int upload_threads = 8;        // P-core parallel upload & quantization threads
 
-  // M3 DFlash2 speculative decoding options
+  // M3/M4 DFlash2 speculative decoding options
   std::string drafter_dir;       // Path to RadixArk/Qwen4-35B-A3B-Dflash2 (empty = serial W=1)
   int draft_block_size = 0;      // 0 = use drafter config block_size (8)
+  bool adaptive_w = true;        // Dynamically switch between W=8 and W=4 graphs based on acceptance
   int draft_shortlist_size = 65536;  // 0 = full 248K vocab on draft head; 65536 = lossless 64K shortlist
   std::string draft_shortlist_file;  // Optional custom shortlist file
   std::string tap_mode = "hc_mix_next";  // "hc_mix_next" | "hc_mix_same" | "mean_after"

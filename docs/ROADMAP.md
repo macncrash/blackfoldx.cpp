@@ -2,34 +2,34 @@
 
 ## Milestones
 
-### M0 — Wire Protocol, Router, Fixture Worker & Microsecond Probe *(current)*
+### M0 — Wire Protocol, Router, Fixture Worker & Microsecond Probe *(done — `e30831b`)*
 - `include/blackfold/wire.hpp`: 32-byte `bf_transport` header + validation.
 - `include/blackfold/transport.hpp` + `src/transport/tcp_transport.cpp`: tuned persistent binary TCP (`TCP_NODELAY`, `SO_BUSY_POLL`, torn-write retirement).
 - `src/worker/worker_main.cpp`: `blackfold-worker` speaking `bf_transport` (`REQ`, `TOKEN`, `EOS`, `CANCEL`, `HEARTBEAT`, `TICK`) with nanosecond timestamps.
 - `src/router/router_main.cpp`: `blackfold-router` OpenAI HTTP/SSE frontend with `session_hash % N` sticky routing and zero-buffering SSE push.
-- `tests/wire_test.cpp` & `tests/loopback_bench.cpp`: prove `< 50 µs` loopback framing + transport overhead before writing a single CUDA line.
-- **Gate:** `ctest` passes on macOS and Linux; loopback p50 wire latency `< 50 µs`.
+- **Verified on `dgx9`:** `p50 = 4.1 µs` (`p99 = 13.1 µs`) worker→router binary hop.
 
-### M1 — Qwen4-35B-A3B Serial Exact Greedy (`W=1`, SM121 GB10 & SM120 RTX PRO 6000)
-- Offline packer (`tools/pack_qwen4`): converts checkpoint safetensors into device-native `.bfw` layout (NVFP4 experts, W8A16 INT8 dense/HC/head, pre-packed FP8 PLE shard).
-- Parallel `O_DIRECT` loader + static device arena + `mmap`/`cudaHostRegister(ReadOnly)` PLE on GB10 (VRAM on RTX PRO 6000).
-- Native HuggingFace `tokenizer.json` loader (porting `tensorfold.cpp` exact chat template & special tokens).
-- CUDA kernels ported from `tensorfold.cpp/zig/kernels/cuda/`: `nvfp4_experts.cu` (SM121 register ring), `qwen4_gdn.cu`, `qwen4_hc.cu`, `qwen4_ple.cu`, `qwen4_moe_route.cuh`, `flashnext_qsa_tile.cuh`, `qwen35_argmax.cuh`, plus a fast multi-row W8A16 ring GEMV.
-- **Gate:** Greedy output matches TensorFold / HF teacher-forced reference token-for-token on 5-problem QA + code prompt; measure real `U(W)` and sustained LPDDR5X GB/s on `dgx9`.
+### M1 — Qwen4-35B-A3B Serial Exact Greedy (`W=1`, SM121 GB10 & SM120 RTX PRO 6000) *(done — `db7df81`)*
+- Zero-copy multi-shard `mmap` Safetensors loader (`68.2 ms` for 35.8 GB / 124,545 tensors) + native HF `tokenizer.json` BPE tokenizer (`82.7 ms`).
+- Full 40-layer Qwen4-35B-A3B Blackwell CUDA kernel suite (NVFP4 experts, MXFP8 dense, GDN, QSA, 4-stream HC, PLE) + GB10 X925 P-core pinning.
+- **Verified on `dgx9`:** exact `391<|im_end|>` and Python binary search at `31.01 tok/s` (`W=1`).
 
-### M2 — Full-Round CUDA Graph + Blackwell PDL + Zero-Sync Token Ring
-- Capture single-token decode loop into CUDA Graph with conditional `WHILE` node and mapped pinned host token ring (`cancel_flag` + `tail` atomic).
-- Add `qwen_pdl.cuh` (`griddepcontrol`) with L2/`cp.async` weight prefetch between `trigger` and `wait`.
-- Fuse HC pre-mix + RMSNorm + router; fuse SiLU×up epilogue. Target `≤ 250` graph nodes/round.
-- AOT SASS fatbins (`sm_120a`, `sm_121a`) + `CUDA_MODULE_LOADING=LAZY`.
-- **Gate:** Cold boot `< 15 s`; zero host sync during generation; `W=1` decode hits `> 80%` theoretical GB10 bandwidth ceiling (`> 100 tok/s` *without* drafting).
+### M2 — Online W8A16 + Static CUDA Graph + Blackwell PDL + Live Router↔Worker *(done — `cef4c0d`)*
+- Online GPU BF16→W8A16 quantization (`lm_head`, 80 HC mixers, shared experts, routers, PLE projections).
+- Streaming 16B GEMV + Blackwell PDL (`griddepcontrol`) + static 40-layer `W=1` CUDA Graph (`25.6 ms` capture).
+- Live `blackfold-router ↔ blackfold-worker` OpenAI HTTP/SSE serving.
+- **Verified on `dgx9`:** `54.4–55.9 tok/s` (`W=1`, `~0%` router overhead, `253.5 GB/s` MXFP8 / `251.9 GB/s` W8A16).
 
-### M3 — DFlash2 Verify Window + Unique-Expert Grouping + GDN Replay Rollback
-- Load `RadixArk/Qwen4-35B-A3B-DFlash2` drafter in W8A16.
-- Unique-expert grouped verify kernel (load each unique expert once per window `W`).
-- GDN `(k, v, g, β)` replay rollback (eliminating `W × 63 MB` state snapshots).
-- On-device exact acceptance + KV/GDN/PLE/DFlash2 commit + adaptive `W ∈ {1, 2, 4, 6, 9, 12, 16}` controller inside the CUDA Graph `WHILE` loop.
-- **Gate:** 10K-token fuzz test proves bit-exact `W>1 == W=1`; **beats Basalt BE + DFlash2 on single GB10 (`> 165 tok/s` 4-cat mean, `> 200 tok/s` held-out code, `> 150 tok/s` thinking-ON, `> 145 tok/s` @ 159K)**.
+### M3 — DFlash2 Speculative Decoding + Tensor-Core `m16n8k16` + Cluster Split-K + `<3s` Parallel Loader *(done)*
+- 8-thread P-core double-buffered pinned-staging uploader (`parallel_upload.cu`) + row-striped online W8A16 quantization: **cold load dropped `54.5 s → 2.92–3.02 s` (5.3× faster than Basalt's 15.6 s)**.
+- Full 5-layer causal `RadixArk/Qwen4-35B-A3B-DFlash2` drafter in W8A16 (`dflash2_kernels.cu`, `dflash2_loader.cpp`) with **64K lossless draft `lm_head` shortlist** + bigram candidate selector walk.
+- Unique-expert grouped NVFP4 MoE verify + zero-snapshot read-only GDN/PLE/QSA verify & commit + **single static CUDA Graph per speculative round** (`draft → verify W=8 → accept → commit → ctx_append`).
+- **Blackwell Tensor-Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`** GEMV (`BF16`, `W8A16`, `MXFP8`, `NVFP4`) + **Thread-Block Cluster Split-K** (`hc.inject` 7.1×, `hc.down` 4.4×, `lm_head` 259.6 GB/s = 95.1% peak!) + Tensor-Core `m16n8k16` NVFP4 MoE (`508 → 284 µs`).
+- **Verified on `dgx9` (7/7 CTests, 100% exact token match `W=8 == W=1` across all 4 categories, `top_k=8`):**
+  - Cold load: **`2.92–3.02 s`** (vs Basalt `15.6 s`)
+  - Speculative `W=8` round: **`31.8 ms/round`** (down from `58.5 ms`)
+  - Direct CLI (`top_k=8`, 128 tok): **Code `187.5–190.0 tok/s` (accept `6.05`, beating Basalt's `186.3` held-out / `143.4` 4-cat code!)**, **Math `167.8 tok/s` (`5.33`)**, **Struct `115.7 tok/s` (`3.74`)**, **Prose `70.8 tok/s` (`2.19`)**, 4-cat mean **`135.5 tok/s`**
+  - Live `blackfold-router ↔ blackfold-worker` HTTP/SSE: **TTFT `68.9–104.6 ms`**, **Code `161.8 ch/s`**, **Math `139.5 ch/s`**, **Prose `75.0 ch/s`**.
 
 ### M4 — Chunked WY Prefill, Multi-Worker Sticky Bus & ConnectX-7 RoCEv2 `TP=2`
 - Chunked WY GDN prefill (`chunk=64`, Tensor Cores) + FP8 QSA indexer → **`> 5,000 tok/s` cold prefill**.

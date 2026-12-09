@@ -44,6 +44,10 @@ struct WorkerOptions {
   std::string bind_host = "127.0.0.1";
   uint16_t port = 9110;
   std::string model_dir;
+  std::string drafter_dir;
+  int draft_block = 0;
+  int shortlist_size = 65536;
+  std::string tap_mode = "hc_mix_next";
   int max_ctx = 8192;
   int top_k = 0;
   bool thinking = false;
@@ -317,6 +321,10 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.max_ctx = opt.max_ctx > 0 ? opt.max_ctx : 8192;
   eopt.override_top_k = opt.top_k;
   eopt.pin_pcores = true;
+  eopt.drafter_dir = opt.drafter_dir;
+  eopt.draft_block_size = opt.draft_block;
+  eopt.draft_shortlist_size = opt.shortlist_size;
+  eopt.tap_mode = opt.tap_mode;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
     return false;
@@ -328,6 +336,8 @@ bool load_engine(const WorkerOptions& opt) {
       static_cast<double>(st.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
   std::cerr << "blackfold-worker ready | load " << (st.load_ms / 1000.0) << " s | weights " << gib
             << " GiB | top_k=" << gpu().engine.top_k() << " | max_ctx=" << eopt.max_ctx
+            << " | dflash2=" << (st.dflash2_active ? 1 : 0)
+            << " | spec_graph=" << (st.spec_graph_active ? 1 : 0)
             << " | thinking=" << (opt.thinking ? 1 : 0) << "\n";
   return true;
 }
@@ -381,6 +391,14 @@ int main(int argc, char** argv) {
       opt.port = static_cast<uint16_t>(std::atoi(argv[++i]));
     } else if (a == "--model" && i + 1 < argc) {
       opt.model_dir = argv[++i];
+    } else if (a == "--drafter" && i + 1 < argc) {
+      opt.drafter_dir = argv[++i];
+    } else if (a == "--draft-block" && i + 1 < argc) {
+      opt.draft_block = std::atoi(argv[++i]);
+    } else if (a == "--shortlist" && i + 1 < argc) {
+      opt.shortlist_size = std::atoi(argv[++i]);
+    } else if (a == "--tap-mode" && i + 1 < argc) {
+      opt.tap_mode = argv[++i];
     } else if (a == "--max-ctx" && i + 1 < argc) {
       opt.max_ctx = std::atoi(argv[++i]);
     } else if (a == "--top-k" && i + 1 < argc) {
@@ -389,7 +407,8 @@ int main(int argc, char** argv) {
       opt.thinking = true;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
-                   "[--model DIR] [--max-ctx 8192] [--top-k 0] [--thinking]\n";
+                   "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
+                   "[--tap-mode hc_mix_next] [--max-ctx 8192] [--top-k 0] [--thinking]\n";
       return 0;
     }
   }
@@ -413,7 +432,7 @@ int main(int argc, char** argv) {
     std::cerr << "blackfold-worker: failed to bind " << opt.bind_host << ":" << opt.port << "\n";
     return 1;
   }
-  std::cerr << "blackfold-worker " << (engine_ready ? "M2" : "M0") << " listening on "
+  std::cerr << "blackfold-worker " << (engine_ready ? "M3" : "M0") << " listening on "
             << opt.bind_host << ":" << listener.bound_port() << " (bf_transport v"
             << static_cast<int>(bf::kWireVersion) << ")\n";
 

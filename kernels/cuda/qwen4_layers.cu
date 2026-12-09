@@ -1,9 +1,13 @@
 // Qwen4-35B-A3B layer kernels for Blackwell (sm_120a / sm_121a), CUDA 13.0.
 //
 // Embedding, hyper-connections, Gated DeltaNet, indexed sparse attention (QSA), per-layer n-gram
-// embedding (PLE), MoE routing + NVFP4 experts, and greedy argmax.  HC / GDN / PLE / MoE-route /
+// embedding (PLE), MoE routing + NVFP4 experts (unique-expert grouped for rows > 1), greedy argmax,
+// and the speculative verify / commit helpers (read-only GDN / PLE verify, device-count commits,
+// device-position QSA verify, tap capture, greedy acceptance).  HC / GDN / PLE / MoE-route /
 // MoE-mix arithmetic is ported op-for-op from TensorFold's verified Qwen4 kernels; every row of a
 // multi-row launch runs exactly the arithmetic of a one-row launch.
+#include <algorithm>
+
 #include "blackfold/qwen4_kernels.hpp"
 #include "qwen4_ops.cuh"
 
@@ -176,19 +180,28 @@ __device__ __forceinline__ void gdn_update(float (&s)[4][4], const float (&kk)[4
   }
 }
 
+// kCommit == false: step / verify (state_in -> outputs; state_out may be null for a read-only
+// verify).  kCommit == true: state-only replay of the first clamp(*drows, 0, rows) rows (no q, no
+// output); every value that feeds the state is computed exactly as in the step path.
+template <bool kCommit>
 __global__ void __launch_bounds__(1024)
-    gdn_step_kernel(const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ zp, const uint16_t* __restrict__ bp,
-                    const uint16_t* __restrict__ ap, const uint16_t* __restrict__ cs, const void* __restrict__ cw,
-                    const float* __restrict__ a_log, const float* __restrict__ dt_bias, const void* __restrict__ norm_w,
-                    float eps, int rows, uint16_t* __restrict__ out, float* state, float* __restrict__ state_hist,
-                    int NK, int NV, int gate_sigmoid, int flags) {
+    gdn_kernel(const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ zp, const uint16_t* __restrict__ bp,
+               const uint16_t* __restrict__ ap, const uint16_t* __restrict__ cs, const void* __restrict__ cw,
+               const float* __restrict__ a_log, const float* __restrict__ dt_bias, const void* __restrict__ norm_w,
+               float eps, int rows, const int32_t* __restrict__ drows, uint16_t* __restrict__ out,
+               const float* state_in, float* state_out, float* __restrict__ state_hist, int NK, int NV,
+               int gate_sigmoid, int flags) {
+  if constexpr (kCommit) {
+    const int acc = *drows;
+    rows = acc < 0 ? 0 : (acc > rows ? rows : acc);
+  }
   const int C = 2 * NK * DK + NV * DV;
   const int hv = blockIdx.x, hk = hv / (NV / NK);
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   __shared__ float qs[DK], ks[DK], vs[DV], ys[DV];
   __shared__ float gates[2], rinv;
   int c = -1;
-  if (t < DK) c = hk * DK + t;
+  if (t < DK) c = kCommit ? -1 : hk * DK + t;  // commit: q is not needed for the state
   else if (t < 2 * DK) c = NK * DK + hk * DK + (t - DK);
   else if (t < 2 * DK + DV) c = 2 * NK * DK + hv * DV + (t - 2 * DK);
   const size_t sbase = static_cast<size_t>(hv) * DV * DK;
@@ -197,7 +210,7 @@ __global__ void __launch_bounds__(1024)
 #pragma unroll
   for (int j = 0; j < 4; ++j)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) s[j][i] = state[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i];
+    for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i];
 
   for (int r = 0; r < rows; ++r) {
     if (c >= 0) {
@@ -218,7 +231,7 @@ __global__ void __launch_bounds__(1024)
       else vs[t - 2 * DK] = act;
     }
     __syncthreads();
-    if (warp < 2) {
+    if (warp < 2 && !(kCommit && warp == 0)) {
       float* xv = warp == 0 ? qs : ks;
       float v4[4], ss = 0.0f;
 #pragma unroll
@@ -240,62 +253,71 @@ __global__ void __launch_bounds__(1024)
     }
     __syncthreads();
     const float g = gates[0], beta = gates[1];
-    float kk[4], qq[4];
+    float kk[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      kk[i] = ks[lane * 4 + i];
-      qq[i] = qs[lane * 4 + i];
-    }
+    for (int i = 0; i < 4; ++i) kk[i] = ks[lane * 4 + i];
     gdn_update(s, kk, vs, warp, g, beta);
+    if constexpr (!kCommit) {  // output (the commit replay only needs the state)
+      float qq[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      float o = 0.0f;
+      for (int i = 0; i < 4; ++i) qq[i] = qs[lane * 4 + i];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) o = __fadd_rn(o, __fmul_rn(s[j][i], qq[i]));
-      o = warp_sum(o);
-      if (lane == 0) ys[warp * 4 + j] = rbf(o);
-    }
-    __syncthreads();
-    if (warp == 0) {
-      float ss = 0.0f;
+      for (int j = 0; j < 4; ++j) {
+        float o = 0.0f;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float yv = ys[lane * 4 + i];
-        ss = __fadd_rn(ss, __fmul_rn(yv, yv));
+        for (int i = 0; i < 4; ++i) o = __fadd_rn(o, __fmul_rn(s[j][i], qq[i]));
+        o = warp_sum(o);
+        if (lane == 0) ys[warp * 4 + j] = rbf(o);
       }
-      ss = warp_sum(ss);
-      if (lane == 0) rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, static_cast<float>(DV)), eps)));
-    }
-    __syncthreads();
-    if (t < DV) {
-      const float nw = (flags & 2) ? static_cast<const float*>(norm_w)[t] : bf2f(static_cast<const uint16_t*>(norm_w)[t]);
-      const float weighted = __fmul_rn(rbf(__fmul_rn(ys[t], rinv)), nw);
-      const float yn = (flags & 4) ? weighted : rbf(weighted);
-      const float zv = bf2f(zp[static_cast<size_t>(r) * NV * DV + hv * DV + t]);
-      const float o = rbf(__fmul_rn(yn, gate_sigmoid ? gdn_sigmoid(zv) : gdn_silu(zv)));
-      out[static_cast<size_t>(r) * NV * DV + hv * DV + t] = f2bf(o);
-    }
-    if (state_hist != nullptr) {
+      __syncthreads();
+      if (warp == 0) {
+        float ss = 0.0f;
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i) {
+          const float yv = ys[lane * 4 + i];
+          ss = __fadd_rn(ss, __fmul_rn(yv, yv));
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, static_cast<float>(DV)), eps)));
+      }
+      __syncthreads();
+      if (t < DV) {
+        const float nw =
+            (flags & 2) ? static_cast<const float*>(norm_w)[t] : bf2f(static_cast<const uint16_t*>(norm_w)[t]);
+        const float weighted = __fmul_rn(rbf(__fmul_rn(ys[t], rinv)), nw);
+        const float yn = (flags & 4) ? weighted : rbf(weighted);
+        const float zv = bf2f(zp[static_cast<size_t>(r) * NV * DV + hv * DV + t]);
+        const float o = rbf(__fmul_rn(yn, gate_sigmoid ? gdn_sigmoid(zv) : gdn_silu(zv)));
+        out[static_cast<size_t>(r) * NV * DV + hv * DV + t] = f2bf(o);
+      }
+      if (state_hist != nullptr) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-          state_hist[static_cast<size_t>(r) * hist_stride + sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 +
-                     i] = s[j][i];
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            state_hist[static_cast<size_t>(r) * hist_stride + sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 +
+                       i] = s[j][i];
+      }
     }
-    __syncthreads();
+    __syncthreads();  // ks / vs / gates / ys are rewritten by the next row
   }
+  if (state_out == nullptr) return;  // read-only verify
 #pragma unroll
   for (int j = 0; j < 4; ++j)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) state[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
+    for (int i = 0; i < 4; ++i) state_out[sbase + static_cast<size_t>(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
 }
 
 // Advances the conv tail by `rows` inputs; each thread owns one channel.
+// drows (optional): the row count is clamp(*drows, 0, rows) (verify commit).
 __global__ void __launch_bounds__(256) gdn_conv_tail_kernel(const uint16_t* __restrict__ qkv, uint16_t* tail, int rows,
-                                                            int C) {
+                                                            int C, const int32_t* __restrict__ drows) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
+  if (drows) {
+    const int acc = *drows;
+    rows = acc < 0 ? 0 : (acc > rows ? rows : acc);
+  }
   uint16_t old[TAPS - 1], nv[TAPS - 1];
 #pragma unroll
   for (int i = 0; i < TAPS - 1; ++i) old[i] = tail[static_cast<size_t>(i) * C + c];
@@ -772,9 +794,22 @@ __global__ void __launch_bounds__(256) ple_conv_kernel(const uint16_t* __restric
 }
 
 // tail[i] = (tail ++ nrow)[rows + i]; ascending i never overwrites a still-needed entry.
+// Commit form (drows set): rows = clamp(*drows, 0, rows), and when hist is set, thread 0 also
+// pushes tokens[0 .. rows-1] into the 2-token PLE history (ple_decode_prep_kernel's update).
 __global__ void __launch_bounds__(256) ple_tail_kernel(const uint16_t* __restrict__ NROW, uint16_t* TAIL, int rows,
-                                                       int w, int nt) {
+                                                       int w, int nt, const int32_t* __restrict__ drows,
+                                                       const int32_t* __restrict__ tokens, int32_t* __restrict__ hist) {
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (drows) {
+    const int acc = *drows;
+    rows = acc < 0 ? 0 : (acc > rows ? rows : acc);
+  }
+  if (hist && e == 0) {
+    for (int i = 0; i < rows; ++i) {
+      hist[0] = hist[1];
+      hist[1] = tokens[i];
+    }
+  }
   if (e >= w) return;
   for (int i = 0; i < nt; ++i) {
     const int src = rows + i;
@@ -914,6 +949,429 @@ __global__ void __launch_bounds__(kMoeThreads) moe_down_kernel(const uint16_t* _
     eout[static_cast<long long>(slot) * hidden + n] = ok ? f2bf(__fmul_rn(sum, tb.down_gs[e])) : uint16_t(0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Unique-expert grouped MoE (rows > 1).
+//
+// moe_group_kernel turns picks [P = rows * top_k] into a worklist grouped by expert (ascending
+// expert id, out-of-range ids collected in one trailing group with expert -1; pairs inside a
+// group in ascending slot order):
+//   uniq[u]                 expert of group u         (u < *num_unique)
+//   offsets[u] .. [u + 1]   the group's range in pair_slot
+//   pair_slot[i]            slot = row * top_k + j
+// The expert kernels are launched on a fixed grid (y = min(P, E + 1)); CTAs past *num_unique
+// return at once, so nothing depends on host-visible counts (CUDA Graph capturable).  Each CTA
+// streams its expert's weights once for up to kMoeGroupRows rows at a time.  row_dot is batch
+// invariant (same lane -> chunk map, same G, same FP32 order), so every slot gets exactly the
+// bits of the one-row kernels above.
+// ---------------------------------------------------------------------------------------------
+constexpr int kMoeGroupRows = 4;
+constexpr int kMoeGroupThreads = 256;
+constexpr int kMoeMaxExperts = 4096;  // shared-memory histogram bound
+
+__global__ void __launch_bounds__(kMoeGroupThreads) moe_group_kernel(const int32_t* __restrict__ picks, int P, int E,
+                                                                     int32_t* __restrict__ uniq,
+                                                                     int32_t* __restrict__ offsets,
+                                                                     int32_t* __restrict__ pair_slot,
+                                                                     int32_t* __restrict__ num_unique) {
+  extern __shared__ int smem_group[];
+  int* s_cnt = smem_group;          // [E + 1] pairs per bucket (bucket E: invalid expert)
+  int* s_run = smem_group + E + 1;  // [E + 1] next free position of each bucket
+  __shared__ int wsum[32];
+  __shared__ int s_keys[kMoeGroupThreads];
+  const int tid = threadIdx.x, nb = E + 1;
+  auto key_of = [&](int i) {
+    const int e = picks[i];
+    return (e >= 0 && e < E) ? e : E;
+  };
+  for (int b = tid; b < nb; b += blockDim.x) s_cnt[b] = 0;
+  __syncthreads();
+  for (int i = tid; i < P; i += blockDim.x) atomicAdd(&s_cnt[key_of(i)], 1);
+  __syncthreads();
+  // Bucket offsets and dense group ranks (two block scans per 256 buckets).
+  int carry_off = 0, carry_u = 0;
+  for (int base = 0; base < nb; base += blockDim.x) {
+    const int b = base + tid;
+    const int c = b < nb ? s_cnt[b] : 0;
+    int tot_off = 0, tot_u = 0;
+    const int off = carry_off + block_excl_scan(c, wsum, tot_off);
+    const int u = carry_u + block_excl_scan(c > 0 ? 1 : 0, wsum, tot_u);
+    if (b < nb) {
+      s_run[b] = off;
+      if (c > 0) {
+        uniq[u] = b == E ? -1 : b;
+        offsets[u] = off;
+      }
+    }
+    carry_off += tot_off;
+    carry_u += tot_u;
+  }
+  if (tid == 0) {
+    *num_unique = carry_u;
+    offsets[carry_u] = P;
+  }
+  __syncthreads();
+  // Stable placement, one tile of blockDim pairs at a time: rank among earlier same-key pairs.
+  for (int base = 0; base < P; base += blockDim.x) {
+    const int i = base + tid;
+    const int k = i < P ? key_of(i) : -1;
+    s_keys[tid] = k;
+    __syncthreads();
+    int rank = 0;
+    bool last = k >= 0;
+    if (k >= 0) {
+      const int n = min(static_cast<int>(blockDim.x), P - base);
+      for (int j = 0; j < n; ++j) {
+        const int kj = s_keys[j];
+        if (kj == k) {
+          if (j < tid) ++rank;
+          else if (j > tid) last = false;
+        }
+      }
+      pair_slot[s_run[k] + rank] = i;
+    }
+    __syncthreads();
+    if (last) s_run[k] += rank + 1;  // exactly one thread per key in the tile
+    __syncthreads();
+  }
+}
+
+// Copies the activation rows rowsel[0 .. m-1] (each k BF16, row stride k) into shared memory with
+// row stride ldk = (k + 7) & ~7.  Ends with __syncthreads.
+__device__ __forceinline__ void stage_rows_sel(uint16_t* sx, const uint16_t* x, const int (&rowsel)[kMoeGroupRows],
+                                               int m, int k) {
+  const int ldk = (k + 7) & ~7;
+  if (aligned_to(x, 16) && (k & 7) == 0) {
+    const int per = k >> 3;
+    for (int i = threadIdx.x; i < m * per; i += blockDim.x) {
+      const int r = i / per, c = i - r * per;
+      *reinterpret_cast<uint4*>(sx + static_cast<long long>(r) * ldk + c * 8) =
+          *reinterpret_cast<const uint4*>(x + static_cast<long long>(rowsel[r]) * k + c * 8);
+    }
+  } else {
+    for (int i = threadIdx.x; i < m * k; i += blockDim.x) {
+      const int r = i / k, c = i - r * k;
+      sx[static_cast<long long>(r) * ldk + c] = x[static_cast<long long>(rowsel[r]) * k + c];
+    }
+  }
+  __syncthreads();
+}
+
+// Loads the next group chunk: slots / activation rows, row pointers (global or staged), and the
+// staging itself.  All threads of the CTA must call it.
+struct MoeChunk {
+  int m;
+  int slot[kMoeGroupRows];
+  const uint16_t* xr[kMoeGroupRows];
+  bool xvec;
+};
+
+__device__ __forceinline__ void moe_load_chunk(MoeChunk& ch, const int32_t* __restrict__ pair_slot, int at, int end,
+                                               const uint16_t* x, int k, int row_div, bool staged, uint16_t* sx) {
+  ch.m = min(kMoeGroupRows, end - at);
+  int rowsel[kMoeGroupRows];
+#pragma unroll
+  for (int j = 0; j < kMoeGroupRows; ++j) {
+    ch.slot[j] = pair_slot[at + (j < ch.m ? j : ch.m - 1)];
+    rowsel[j] = ch.slot[j] / row_div;
+  }
+  if (staged) {
+    __syncthreads();  // the previous chunk's rows may still be read
+    stage_rows_sel(sx, x, rowsel, ch.m, k);
+    const int ldk = (k + 7) & ~7;
+#pragma unroll
+    for (int j = 0; j < kMoeGroupRows; ++j) ch.xr[j] = sx + static_cast<long long>(j < ch.m ? j : ch.m - 1) * ldk;
+    ch.xvec = true;
+  } else {
+#pragma unroll
+    for (int j = 0; j < kMoeGroupRows; ++j) ch.xr[j] = x + static_cast<long long>(rowsel[j]) * k;
+    ch.xvec = aligned_to(x, 16) && (k & 7) == 0;
+  }
+}
+
+template <int MR>
+__device__ __forceinline__ void moe_gate_up_rows(const MoeChunk& ch, const uint8_t* const (&w)[2],
+                                                 const uint8_t* const (&sc)[2], int hidden, int lane, float ggs,
+                                                 float ugs, uint16_t* hbuf, int inter, int n) {
+  const uint16_t* xr[MR];
+#pragma unroll
+  for (int j = 0; j < MR; ++j) xr[j] = ch.xr[j];
+  float acc[2][MR];
+#pragma unroll
+  for (int j = 0; j < MR; ++j) acc[0][j] = acc[1][j] = 0.0f;
+  constexpr int kUnroll = (MR >= 4 ? 1 : 2);
+  row_dot<kNVFP4, MR, 2, kWarp, kUnroll>(xr, ch.xvec, w, sc, hidden, lane, acc);
+#pragma unroll
+  for (int j = 0; j < MR; ++j) {
+    const float gv = __fmul_rn(group_sum<kWarp>(acc[0][j]), ggs);
+    const float uv = __fmul_rn(group_sum<kWarp>(acc[1][j]), ugs);
+    if (lane == 0 && j < ch.m) hbuf[static_cast<long long>(ch.slot[j]) * inter + n] = f2bf(__fmul_rn(hc_silu(gv), uv));
+  }
+}
+
+__global__ void __launch_bounds__(kMoeThreads) moe_gate_up_grouped_kernel(
+    const uint16_t* __restrict__ x, const int32_t* __restrict__ uniq, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ pair_slot, const int32_t* __restrict__ num_unique, ExpertTable tb,
+    uint16_t* __restrict__ hbuf, int top_k, int hidden, int inter, int use_smem) {
+  extern __shared__ uint4 smem_x4[];
+  pdl_wait();
+  pdl_trigger();
+  const int u = blockIdx.y;
+  if (u >= *num_unique) return;  // uniform over the CTA
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int e = uniq[u];
+  const bool ok = e >= 0 && e < tb.num_experts;
+  const int beg = offsets[u], end = offsets[u + 1];
+  const int n = blockIdx.x * kMoeGateUpCols + warp;
+  const bool active = n < inter;  // warp-uniform
+  const long long wrow = hidden / 2, srow = hidden / 16;
+  const uint8_t* const w[2] = {ok && active ? tb.gate_w[e] + n * wrow : nullptr,
+                               ok && active ? tb.up_w[e] + n * wrow : nullptr};
+  const uint8_t* const sc[2] = {ok && active ? tb.gate_s[e] + n * srow : nullptr,
+                                ok && active ? tb.up_s[e] + n * srow : nullptr};
+  const float ggs = ok ? tb.gate_gs[e] : 0.0f, ugs = ok ? tb.up_gs[e] : 0.0f;
+  for (int at = beg; at < end; at += kMoeGroupRows) {
+    MoeChunk ch;
+    moe_load_chunk(ch, pair_slot, at, end, x, hidden, top_k, use_smem && ok, reinterpret_cast<uint16_t*>(smem_x4));
+    if (!active) continue;
+    if (!ok) {
+      if (lane == 0)
+        for (int j = 0; j < ch.m; ++j) hbuf[static_cast<long long>(ch.slot[j]) * inter + n] = 0;
+      continue;
+    }
+    if (ch.m == 1) moe_gate_up_rows<1>(ch, w, sc, hidden, lane, ggs, ugs, hbuf, inter, n);
+    else if (ch.m == 2) moe_gate_up_rows<2>(ch, w, sc, hidden, lane, ggs, ugs, hbuf, inter, n);
+    else moe_gate_up_rows<4>(ch, w, sc, hidden, lane, ggs, ugs, hbuf, inter, n);
+  }
+}
+
+template <int MR>
+__device__ __forceinline__ void moe_down_rows(const MoeChunk& ch, const uint8_t* const (&w)[1],
+                                              const uint8_t* const (&sc)[1], bool live, int inter, int sub, float dgs,
+                                              uint16_t* eout, int hidden, int n) {
+  const uint16_t* xr[MR];
+#pragma unroll
+  for (int j = 0; j < MR; ++j) xr[j] = ch.xr[j];
+  float acc[1][MR];
+#pragma unroll
+  for (int j = 0; j < MR; ++j) acc[0][j] = 0.0f;
+  constexpr int kUnroll = (MR >= 4 ? 1 : 2);
+  if (live) row_dot<kNVFP4, MR, 1, kMoeDownGroup, kUnroll>(xr, ch.xvec, w, sc, inter, sub, acc);
+#pragma unroll
+  for (int j = 0; j < MR; ++j) {
+    const float sum = group_sum<kMoeDownGroup>(acc[0][j]);  // every lane takes part in the shuffles
+    if (sub == 0 && n < hidden && j < ch.m)
+      eout[static_cast<long long>(ch.slot[j]) * hidden + n] = live ? f2bf(__fmul_rn(sum, dgs)) : uint16_t(0);
+  }
+}
+
+__global__ void __launch_bounds__(kMoeThreads) moe_down_grouped_kernel(
+    const uint16_t* __restrict__ hbuf, const int32_t* __restrict__ uniq, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ pair_slot, const int32_t* __restrict__ num_unique, ExpertTable tb,
+    uint16_t* __restrict__ eout, int hidden, int inter, int use_smem) {
+  extern __shared__ uint4 smem_x4[];
+  pdl_wait();
+  pdl_trigger();
+  const int u = blockIdx.y;
+  if (u >= *num_unique) return;
+  const int e = uniq[u];
+  const bool ok = e >= 0 && e < tb.num_experts;
+  const int beg = offsets[u], end = offsets[u + 1];
+  const int n = blockIdx.x * kMoeDownCols + static_cast<int>(threadIdx.x) / kMoeDownGroup;
+  const int sub = threadIdx.x & (kMoeDownGroup - 1);
+  const bool live = ok && n < hidden;
+  const uint8_t* const w[1] = {live ? tb.down_w[e] + static_cast<long long>(n) * (inter / 2) : nullptr};
+  const uint8_t* const sc[1] = {live ? tb.down_s[e] + static_cast<long long>(n) * (inter / 16) : nullptr};
+  const float dgs = ok ? tb.down_gs[e] : 0.0f;
+  for (int at = beg; at < end; at += kMoeGroupRows) {
+    MoeChunk ch;
+    // hbuf rows are indexed by slot directly (row_div = 1).
+    moe_load_chunk(ch, pair_slot, at, end, hbuf, inter, 1, use_smem && ok, reinterpret_cast<uint16_t*>(smem_x4));
+    if (ch.m == 1) moe_down_rows<1>(ch, w, sc, live, inter, sub, dgs, eout, hidden, n);
+    else if (ch.m == 2) moe_down_rows<2>(ch, w, sc, live, inter, sub, dgs, eout, hidden, n);
+    else moe_down_rows<4>(ch, w, sc, live, inter, sub, dgs, eout, hidden, n);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tensor-core NVFP4 experts (m16n8k16, see qwen4_ops.cuh), used for rows == 1 and rows > 1 alike.
+//
+// A CTA (kMoeGuWarps / kMoeDnWarps warps) owns one 16-column output tile of one expert and up to
+// kMoeTcRows (row, expert) pairs at a time (the mma N dimension).  The warps split K = hidden (gate/up) or
+// K = inter (down) round-robin by 128-element segment and are summed in warp order, so a pair's
+// output depends only on its own activation row and the expert, never on which pairs share the
+// chunk or on the grid shape:
+//   rows == 1 : grid.y = slot, one pair per CTA (pair index == slot, expert = picks[slot]);
+//   rows  > 1 : grid.y = unique-expert group (moe_group_kernel worklist), up to 8 pairs per pass.
+// Both run the same tc_tile_dot / tc_reduce_warps / epilogue, so rows = W is bit-identical to W
+// one-row launches.  Gate and up share each activation fragment (NMAT = 2).
+// ---------------------------------------------------------------------------------------------
+// Measured on GB10 (DRAM-streamed experts, top-8, 2048 x 512): 8 gate/up warps and 4 down warps,
+// one segment in flight each, one 16-column tile per CTA.
+constexpr int kMoeGuWarps = 8;  // gate/up: warps per CTA splitting K = hidden
+constexpr int kMoeDnWarps = 4;  // down: warps per CTA splitting K = inter
+constexpr int kMoeTcRows = 8;
+constexpr int kMoeGuUnroll = 1;  // gate/up segments in flight per warp
+constexpr int kMoeDnTiles = 1;   // 16-column tiles per down CTA (NMAT of the down tile)
+constexpr int kMoeDnUnroll = 1;  // down segments in flight per warp
+
+// Expert, pair range and the pair -> slot map of this CTA.  grouped == (pair_slot != nullptr).
+struct MoeTcWork {
+  int e, beg, end;
+  bool grouped, live;
+};
+
+__device__ __forceinline__ MoeTcWork moe_tc_work(const int32_t* __restrict__ picks, const int32_t* __restrict__ uniq,
+                                                 const int32_t* __restrict__ offsets,
+                                                 const int32_t* __restrict__ pair_slot,
+                                                 const int32_t* __restrict__ num_unique) {
+  MoeTcWork wk;
+  wk.grouped = pair_slot != nullptr;
+  if (wk.grouped) {
+    const int u = blockIdx.y;
+    wk.live = u < *num_unique;
+    wk.e = wk.live ? uniq[u] : -1;
+    wk.beg = wk.live ? offsets[u] : 0;
+    wk.end = wk.live ? offsets[u + 1] : 0;
+  } else {
+    wk.live = true;
+    wk.beg = blockIdx.y;
+    wk.end = wk.beg + 1;
+    wk.e = picks[wk.beg];
+  }
+  return wk;
+}
+
+__global__ void __launch_bounds__(kMoeGuWarps * kWarp) moe_gate_up_tc_kernel(
+    const uint16_t* __restrict__ x, const int32_t* __restrict__ picks, const int32_t* __restrict__ uniq,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ pair_slot, const int32_t* __restrict__ num_unique,
+    ExpertTable tb, uint16_t* __restrict__ hbuf, int top_k, int hidden, int inter) {
+  __shared__ float red[kMoeGuWarps * 8 * kWarp];
+  pdl_wait();
+  pdl_trigger();
+  const MoeTcWork wk = moe_tc_work(picks, uniq, offsets, pair_slot, num_unique);
+  if (!wk.live) return;  // uniform over the CTA
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int n0 = blockIdx.x * 16;
+  const bool ok = wk.e >= 0 && wk.e < tb.num_experts;
+  const long long wrow = hidden / 2, srow = hidden / 16;
+  TcRows<2> rw;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int n = n0 + g + 8 * h;
+    const bool in = ok && n < inter;
+    rw.w[0][h] = in ? tb.gate_w[wk.e] + n * wrow : nullptr;
+    rw.w[1][h] = in ? tb.up_w[wk.e] + n * wrow : nullptr;
+    rw.s[0][h] = in ? tb.gate_s[wk.e] + n * srow : nullptr;
+    rw.s[1][h] = in ? tb.up_s[wk.e] + n * srow : nullptr;
+  }
+  const float ggs = ok ? tb.gate_gs[wk.e] : 0.0f, ugs = ok ? tb.up_gs[wk.e] : 0.0f;
+  const bool xvec = aligned_to(x, 16);
+  for (int at = wk.beg; at < wk.end; at += kMoeTcRows) {
+    const int m = min(kMoeTcRows, wk.end - at);
+    if (!ok) {
+      for (int i = threadIdx.x; i < m * 16; i += blockDim.x) {
+        const int j = i >> 4, n = n0 + (i & 15);
+        const int slot = wk.grouped ? pair_slot[at + j] : at + j;
+        if (n < inter) hbuf[static_cast<long long>(slot) * inter + n] = 0;
+      }
+      continue;
+    }
+    const uint16_t* xrow = nullptr;
+    if (g < m) {
+      const int slot = wk.grouped ? pair_slot[at + g] : at + g;
+      xrow = x + static_cast<long long>(slot / top_k) * hidden;
+    }
+    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    tc_tile_dot<kNVFP4, 2, kMoeGuUnroll>(rw, xrow, xvec, hidden, warp, kMoeGuWarps, t, acc);
+    float v[8] = {acc[0][0], acc[0][1], acc[0][2], acc[0][3], acc[1][0], acc[1][1], acc[1][2], acc[1][3]};
+    tc_reduce_warps<8>(v, red, warp, lane, kMoeGuWarps);
+    if (warp == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int n = n0 + g + 8 * (i >> 1), j = 2 * t + (i & 1);
+        if (n < inter && j < m) {
+          const int slot = wk.grouped ? pair_slot[at + j] : at + j;
+          const float gv = __fmul_rn(v[i], ggs);
+          const float uv = __fmul_rn(v[4 + i], ugs);
+          hbuf[static_cast<long long>(slot) * inter + n] = f2bf(__fmul_rn(hc_silu(gv), uv));
+        }
+      }
+    }
+  }
+}
+
+// Down: each CTA owns kMoeDnTiles adjacent 16-column tiles (NMAT = kMoeDnTiles row blocks of the
+// same expert sharing every activation fragment).
+__global__ void __launch_bounds__(kMoeDnWarps * kWarp) moe_down_tc_kernel(
+    const uint16_t* __restrict__ hbuf, const int32_t* __restrict__ picks, const int32_t* __restrict__ uniq,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ pair_slot, const int32_t* __restrict__ num_unique,
+    ExpertTable tb, uint16_t* __restrict__ eout, int hidden, int inter) {
+  constexpr int NT = kMoeDnTiles;
+  __shared__ float red[kMoeDnWarps * 4 * NT * kWarp];
+  pdl_wait();
+  pdl_trigger();
+  const MoeTcWork wk = moe_tc_work(picks, uniq, offsets, pair_slot, num_unique);
+  if (!wk.live) return;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int n0 = blockIdx.x * 16 * NT;
+  const bool ok = wk.e >= 0 && wk.e < tb.num_experts;
+  const long long wrow = inter / 2, srow = inter / 16;
+  TcRows<NT> rw;
+#pragma unroll
+  for (int q = 0; q < NT; ++q) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int n = n0 + 16 * q + g + 8 * h;
+      const bool in = ok && n < hidden;
+      rw.w[q][h] = in ? tb.down_w[wk.e] + n * wrow : nullptr;
+      rw.s[q][h] = in ? tb.down_s[wk.e] + n * srow : nullptr;
+    }
+  }
+  const float dgs = ok ? tb.down_gs[wk.e] : 0.0f;
+  const bool xvec = aligned_to(hbuf, 16);
+  for (int at = wk.beg; at < wk.end; at += kMoeTcRows) {
+    const int m = min(kMoeTcRows, wk.end - at);
+    if (!ok) {
+      for (int i = threadIdx.x; i < m * 16 * NT; i += blockDim.x) {
+        const int j = i / (16 * NT), n = n0 + i % (16 * NT);
+        const int slot = wk.grouped ? pair_slot[at + j] : at + j;
+        if (n < hidden) eout[static_cast<long long>(slot) * hidden + n] = 0;
+      }
+      continue;
+    }
+    const uint16_t* xrow = nullptr;
+    if (g < m) {
+      const int slot = wk.grouped ? pair_slot[at + g] : at + g;
+      xrow = hbuf + static_cast<long long>(slot) * inter;  // hbuf rows are indexed by slot
+    }
+    float acc[NT][4];
+#pragma unroll
+    for (int q = 0; q < NT; ++q) acc[q][0] = acc[q][1] = acc[q][2] = acc[q][3] = 0.0f;
+    tc_tile_dot<kNVFP4, NT, kMoeDnUnroll>(rw, xrow, xvec, inter, warp, kMoeDnWarps, t, acc);
+    float v[4 * NT];
+#pragma unroll
+    for (int q = 0; q < NT; ++q)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[4 * q + i] = acc[q][i];
+    tc_reduce_warps<4 * NT>(v, red, warp, lane, kMoeDnWarps);
+    if (warp == 0) {
+#pragma unroll
+      for (int q = 0; q < NT; ++q) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int n = n0 + 16 * q + g + 8 * (i >> 1), j = 2 * t + (i & 1);
+          if (n < hidden && j < m) {
+            const int slot = wk.grouped ? pair_slot[at + j] : at + j;
+            eout[static_cast<long long>(slot) * hidden + n] = f2bf(__fmul_rn(v[4 * q + i], dgs));
+          }
+        }
+      }
+    }
+  }
+}
+
 // qwen4_dense_act: bf16(bf16(silu(gate)) * up).
 __global__ void __launch_bounds__(256) dense_act_kernel(const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
                                                         uint16_t* __restrict__ out, long long count) {
@@ -954,6 +1412,10 @@ struct MoeWs {
   uint16_t* sa;     // [rows, shared_inter]
   uint16_t* so;     // [rows, hidden]
   uint16_t* sgate;  // [rows]
+  int32_t* g_uniq;     // [rows*top_k]      grouped path (rows > 1) worklist
+  int32_t* g_offsets;  // [rows*top_k + 1]
+  int32_t* g_slots;    // [rows*top_k]
+  int32_t* g_count;    // [1]
 };
 
 MoeWs moe_carve(void* base, size_t* bytes, int rows, int hidden, int inter, int shared_inter, int top_k) {
@@ -967,6 +1429,10 @@ MoeWs moe_carve(void* base, size_t* bytes, int rows, int hidden, int inter, int 
   w.sa = cv.take<uint16_t>(static_cast<size_t>(rows) * shared_inter);
   w.so = cv.take<uint16_t>(static_cast<size_t>(rows) * hidden);
   w.sgate = cv.take<uint16_t>(static_cast<size_t>(rows));
+  w.g_uniq = cv.take<int32_t>(slots);
+  w.g_offsets = cv.take<int32_t>(slots + 1);
+  w.g_slots = cv.take<int32_t>(slots);
+  w.g_count = cv.take<int32_t>(1);
   if (bytes) *bytes = cv.off;
   return w;
 }
@@ -1068,10 +1534,37 @@ int launch_gdn_step(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, c
     return kInvalid;
   if (rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) return kInvalid;
   const int C = 2 * num_k_heads * DK + num_v_heads * DV;
-  gdn_step_kernel<<<num_v_heads, 1024, 0, stream>>>(qkv, z, b, a, conv_tail, conv_w, a_log, dt_bias, norm_w, eps, rows,
-                                                    out, state, state_hist, num_k_heads, num_v_heads, gate_sigmoid,
-                                                    flags);
-  gdn_conv_tail_kernel<<<blocks_for(C, 256), 256, 0, stream>>>(qkv, conv_tail, rows, C);
+  gdn_kernel<false><<<num_v_heads, 1024, 0, stream>>>(qkv, z, b, a, conv_tail, conv_w, a_log, dt_bias, norm_w, eps,
+                                                      rows, nullptr, out, state, state, state_hist, num_k_heads,
+                                                      num_v_heads, gate_sigmoid, flags);
+  gdn_conv_tail_kernel<<<blocks_for(C, 256), 256, 0, stream>>>(qkv, conv_tail, rows, C, nullptr);
+  return last_error();
+}
+
+int launch_gdn_verify(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                      const uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
+                      const void* norm_w, float eps, const float* state_in, uint16_t* out, int rows,
+                      int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream) {
+  if (!qkv || !z || !b || !a || !conv_tail || !conv_w || !a_log || !dt_bias || !norm_w || !state_in || !out)
+    return kInvalid;
+  if (rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) return kInvalid;
+  gdn_kernel<false><<<num_v_heads, 1024, 0, stream>>>(qkv, z, b, a, conv_tail, conv_w, a_log, dt_bias, norm_w, eps,
+                                                      rows, nullptr, out, state_in, nullptr, nullptr, num_k_heads,
+                                                      num_v_heads, gate_sigmoid, flags);
+  return last_error();
+}
+
+int launch_gdn_commit(const uint16_t* qkv, const uint16_t* b, const uint16_t* a, uint16_t* conv_tail,
+                      const void* conv_w, const float* a_log, const float* dt_bias, float* state,
+                      const int32_t* d_accepted, int max_rows, int num_k_heads, int num_v_heads, int flags,
+                      Stream stream) {
+  if (!qkv || !b || !a || !conv_tail || !conv_w || !a_log || !dt_bias || !state || !d_accepted) return kInvalid;
+  if (max_rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) return kInvalid;
+  const int C = 2 * num_k_heads * DK + num_v_heads * DV;
+  gdn_kernel<true><<<num_v_heads, 1024, 0, stream>>>(qkv, nullptr, b, a, conv_tail, conv_w, a_log, dt_bias, nullptr,
+                                                     0.0f, max_rows, d_accepted, nullptr, state, state, nullptr,
+                                                     num_k_heads, num_v_heads, 1, flags);
+  gdn_conv_tail_kernel<<<blocks_for(C, 256), 256, 0, stream>>>(qkv, conv_tail, max_rows, C, d_accepted);
   return last_error();
 }
 
@@ -1168,6 +1661,56 @@ __global__ void ple_decode_prep_kernel(const int32_t* __restrict__ token, int32_
 __global__ void advance_pos_kernel(int32_t* pos, int32_t delta) { *pos += delta; }
 
 __global__ void copy_token_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst) { *dst = *src; }
+
+__global__ void advance_pos_dev_kernel(int32_t* pos, const int32_t* delta) { *pos += *delta; }
+
+// Thread r: the n-grams ple_decode_prep_kernel would produce for tokens[r] after tokens[0 .. r-1]
+// were pushed into the history; the history itself is only read.
+__global__ void __launch_bounds__(128) ple_verify_prep_kernel(const int32_t* __restrict__ tokens,
+                                                              const int32_t* __restrict__ hist,
+                                                              int32_t* __restrict__ ngram, int rows, int32_t eos) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  ngram[r * 3] = tokens[r];
+  bool cut = false;
+  for (int j = 1; j < 3; ++j) {
+    const int at = r - j;  // index into tokens; -1 / -2 fall back to hist[1] / hist[0]
+    const int32_t old = at >= 0 ? tokens[at] : hist[2 + at];
+    ngram[r * 3 + j] = cut ? eos : old;
+    cut = cut || old == eos;
+  }
+}
+
+// Greedy acceptance: the longest prefix where the target's argmax agrees with the next draft.
+__global__ void spec_accept_greedy_kernel(const int32_t* __restrict__ draft, const int32_t* __restrict__ target,
+                                          int32_t* __restrict__ count, int32_t* __restrict__ accepted,
+                                          int32_t* __restrict__ next_anchor, int block) {
+  int k = 0;
+  while (k < block - 1 && target[k] == draft[k + 1]) ++k;
+  for (int i = 0; i <= k; ++i) accepted[i] = target[i];
+  *count = k + 1;
+  *next_anchor = target[k];
+}
+
+__global__ void __launch_bounds__(256) tap_copy_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ taps,
+                                                       int hidden, int num_taps, int tap_idx) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= hidden) return;
+  taps[(static_cast<long long>(r) * num_taps + tap_idx) * hidden + d] = src[static_cast<long long>(r) * hidden + d];
+}
+
+__global__ void __launch_bounds__(256) tap_mean_kernel(const uint16_t* __restrict__ h, uint16_t* __restrict__ taps,
+                                                       int hidden, int streams, int num_taps, int tap_idx) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= hidden) return;
+  float sum = 0.0f;
+  for (int s = 0; s < streams; ++s)
+    sum = __fadd_rn(sum, bf2f(h[(static_cast<long long>(r) * streams + s) * hidden + d]));
+  taps[(static_cast<long long>(r) * num_taps + tap_idx) * hidden + d] =
+      f2bf(__fdiv_rn(sum, static_cast<float>(streams)));
+}
 }  // namespace
 
 int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
@@ -1187,6 +1730,58 @@ int launch_qsa_decode_devpos(const uint16_t* q_gate, const uint16_t* k_new, cons
   if (!d_pos) return kInvalid;
   return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
                     idx_k_cache, out, nullptr, nullptr, workspace, 1, 0, d_pos, max_ctx, c, stream);
+}
+
+int launch_qsa_verify_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                             const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                             const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
+                             uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
+                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& c, Stream stream) {
+  if (!d_pos || rows <= 0) return kInvalid;
+  return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
+                    idx_k_cache, out, nullptr, nullptr, workspace, rows, 0, d_pos, max_ctx, c, stream);
+}
+
+int launch_ple_verify_prep(const int32_t* d_tokens, const int32_t* d_ple_hist2, int32_t* d_ngram_out, int rows,
+                           int32_t eos_id, Stream stream) {
+  if (!d_tokens || !d_ple_hist2 || !d_ngram_out || rows <= 0) return kInvalid;
+  ple_verify_prep_kernel<<<blocks_for(rows, 128), 128, 0, stream>>>(d_tokens, d_ple_hist2, d_ngram_out, rows, eos_id);
+  return last_error();
+}
+
+int launch_spec_accept_greedy(const int32_t* d_draft_tokens, const int32_t* d_target_argmax,
+                              int32_t* d_accepted_count, int32_t* d_accepted_tokens, int32_t* d_next_anchor,
+                              int block_size, Stream stream) {
+  if (!d_draft_tokens || !d_target_argmax || !d_accepted_count || !d_accepted_tokens || !d_next_anchor ||
+      block_size <= 0)
+    return kInvalid;
+  spec_accept_greedy_kernel<<<1, 1, 0, stream>>>(d_draft_tokens, d_target_argmax, d_accepted_count,
+                                                 d_accepted_tokens, d_next_anchor, block_size);
+  return last_error();
+}
+
+int launch_advance_pos_dev(int32_t* d_pos, const int32_t* d_delta, Stream stream) {
+  if (!d_pos || !d_delta) return kInvalid;
+  advance_pos_dev_kernel<<<1, 1, 0, stream>>>(d_pos, d_delta);
+  return last_error();
+}
+
+int launch_tap_copy_slot(const uint16_t* src, uint16_t* taps_out, int rows, int hidden, int num_taps, int tap_idx,
+                         Stream stream) {
+  if (!src || !taps_out || rows <= 0 || hidden <= 0 || num_taps <= 0 || tap_idx < 0 || tap_idx >= num_taps)
+    return kInvalid;
+  tap_copy_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(src, taps_out, hidden, num_taps, tap_idx);
+  return last_error();
+}
+
+int launch_tap_mean_streams_slot(const uint16_t* h_streams, uint16_t* taps_out, int rows, int hidden, int streams,
+                                 int num_taps, int tap_idx, Stream stream) {
+  if (!h_streams || !taps_out || rows <= 0 || hidden <= 0 || streams <= 0 || num_taps <= 0 || tap_idx < 0 ||
+      tap_idx >= num_taps)
+    return kInvalid;
+  tap_mean_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(h_streams, taps_out, hidden, streams,
+                                                                           num_taps, tap_idx);
+  return last_error();
 }
 
 int launch_ple_decode_prep(const int32_t* d_token, int32_t* d_ple_hist2, int32_t* d_ngram_out, int32_t eos_id,
@@ -1255,7 +1850,43 @@ int launch_ple_mix(const uint16_t* keys, const uint16_t* vals, const uint16_t* h
   ple_conv_kernel<<<dim3(blocks_for(w, 256), rows), 256, 0, stream>>>(ws.gated, ws.pss, norm_conv, tail, conv_w, h,
                                                                       h_out, ws.nrow, eps, hidden, streams, taps,
                                                                       dilation);
-  if (nt > 0) ple_tail_kernel<<<blocks_for(w, 256), 256, 0, stream>>>(ws.nrow, tail, rows, w, nt);
+  if (nt > 0)
+    ple_tail_kernel<<<blocks_for(w, 256), 256, 0, stream>>>(ws.nrow, tail, rows, w, nt, nullptr, nullptr, nullptr);
+  return last_error();
+}
+
+int launch_ple_mix_readonly(const uint16_t* keys, const uint16_t* vals, const uint16_t* h, const float* norm_key,
+                            const float* norm_query, const float* norm_conv, const float* conv_w,
+                            const uint16_t* tail_in, uint16_t* norm_gated_out, uint16_t* h_out, void* workspace,
+                            float eps, int rows, int streams, int hidden, int taps, int dilation, Stream stream) {
+  if (!keys || !vals || !h || !norm_key || !norm_query || !norm_conv || !conv_w || !norm_gated_out || !h_out ||
+      !workspace)
+    return kInvalid;
+  if (rows <= 0 || streams <= 0 || hidden <= 0 || taps <= 0 || dilation <= 0) return kInvalid;
+  const int nt = (taps - 1) * dilation;
+  if (nt > 0 && !tail_in) return kInvalid;
+  Carver cv{static_cast<char*>(workspace)};
+  PleMixWs ws = ple_mix_carve(cv, rows, streams, hidden);
+  const int w = streams * hidden;
+  ple_gate_kernel<<<rows, 512, 0, stream>>>(keys, vals, h, norm_key, norm_query, ws.gated, ws.pss, eps, hidden, streams);
+  ple_conv_kernel<<<dim3(blocks_for(w, 256), rows), 256, 0, stream>>>(ws.gated, ws.pss, norm_conv, tail_in, conv_w, h,
+                                                                      h_out, norm_gated_out, eps, hidden, streams, taps,
+                                                                      dilation);
+  return last_error();
+}
+
+int launch_ple_commit(const int32_t* d_tokens, const uint16_t* norm_gated, const int32_t* d_accepted,
+                      int32_t* d_ple_hist2, uint16_t* tail, int max_rows, int streams, int hidden, int taps,
+                      int dilation, Stream stream) {
+  if (!d_tokens || !norm_gated || !d_accepted || !d_ple_hist2) return kInvalid;
+  if (max_rows <= 0 || streams <= 0 || hidden <= 0 || taps <= 0 || dilation <= 0) return kInvalid;
+  const int nt = (taps - 1) * dilation;
+  if (nt > 0 && !tail) return kInvalid;
+  const int w = streams * hidden;
+  // nt == 0: only the history advances (one thread is enough).
+  const unsigned grid = nt > 0 ? blocks_for(w, 256) : 1u;
+  ple_tail_kernel<<<grid, 256, 0, stream>>>(norm_gated, tail, max_rows, nt > 0 ? w : 0, nt, d_accepted, d_tokens,
+                                            d_ple_hist2);
   return last_error();
 }
 
@@ -1317,20 +1948,83 @@ int launch_moe_nvfp4_forward(const uint16_t* x, const int32_t* picks, const uint
   const bool has_shared = shared_gate.weight != nullptr;
   if (has_shared && (!shared_up.weight || !shared_down.weight || !shared_expert_gate.weight || shared_inter <= 0))
     return kInvalid;
+  if (rows > 1 && (experts.num_experts <= 0 || experts.num_experts > kMoeMaxExperts)) return kInvalid;
   MoeWs ws = moe_carve(workspace, nullptr, rows, hidden, inter, has_shared ? shared_inter : 0, top_k);
   const unsigned slots = static_cast<unsigned>(rows * top_k);
-  const size_t gu_smem = static_cast<size_t>((hidden + 7) & ~7) * 2, dn_smem = static_cast<size_t>((inter + 7) & ~7) * 2;
-  const int gu_use = gu_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
-  const int dn_use = dn_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
-  int err = static_cast<int>(launch_maybe_pdl(moe_gate_up_kernel, dim3(blocks_for(inter, kMoeGateUpCols), slots),
-                                              dim3(kMoeThreads), gu_use ? gu_smem : 0u, stream, x, picks, experts,
-                                              ws.h, top_k, hidden, inter, gu_use));
-  if (err) return err;
-  err = static_cast<int>(launch_maybe_pdl(moe_down_kernel, dim3(blocks_for(hidden, kMoeDownCols), slots),
-                                          dim3(kMoeThreads), dn_use ? dn_smem : 0u, stream,
-                                          static_cast<const uint16_t*>(ws.h), picks, experts, ws.eo, hidden, inter,
-                                          dn_use));
-  if (err) return err;
+  int err;
+  // Tensor-core experts whenever every NVFP4 row is 16-byte aligned (hidden, inter % 32 == 0); the
+  // choice depends on the shapes only, so rows == 1 and rows > 1 always take the same path.
+  const bool tc = tc_enabled() && (hidden % 32) == 0 && (inter % 32) == 0;
+  if (tc && rows == 1) {
+    const unsigned gu_tiles = blocks_for(inter, 16), dn_tiles = blocks_for(hidden, 16 * kMoeDnTiles);
+    const int32_t* none = nullptr;
+    err = static_cast<int>(launch_maybe_pdl(moe_gate_up_tc_kernel, dim3(gu_tiles, slots), dim3(kMoeGuWarps * kWarp), 0u,
+                                            stream, x, picks, none, none, none, none, experts, ws.h, top_k, hidden,
+                                            inter));
+    if (err) return err;
+    err = static_cast<int>(launch_maybe_pdl(moe_down_tc_kernel, dim3(dn_tiles, slots), dim3(kMoeDnWarps * kWarp), 0u, stream,
+                                            static_cast<const uint16_t*>(ws.h), picks, none, none, none, none, experts,
+                                            ws.eo, hidden, inter));
+    if (err) return err;
+  } else if (tc) {
+    const int E = experts.num_experts;
+    const size_t grp_smem = static_cast<size_t>(2) * (E + 1) * sizeof(int);
+    moe_group_kernel<<<1, kMoeGroupThreads, grp_smem, stream>>>(picks, static_cast<int>(slots), E, ws.g_uniq,
+                                                                ws.g_offsets, ws.g_slots, ws.g_count);
+    if ((err = last_error())) return err;
+    const unsigned groups = std::min(slots, static_cast<unsigned>(E + 1));
+    const unsigned gu_tiles = blocks_for(inter, 16), dn_tiles = blocks_for(hidden, 16 * kMoeDnTiles);
+    const int32_t* no_picks = nullptr;
+    err = static_cast<int>(launch_maybe_pdl(
+        moe_gate_up_tc_kernel, dim3(gu_tiles, groups), dim3(kMoeGuWarps * kWarp), 0u, stream, x, no_picks,
+        static_cast<const int32_t*>(ws.g_uniq), static_cast<const int32_t*>(ws.g_offsets),
+        static_cast<const int32_t*>(ws.g_slots), static_cast<const int32_t*>(ws.g_count), experts, ws.h, top_k,
+        hidden, inter));
+    if (err) return err;
+    err = static_cast<int>(launch_maybe_pdl(
+        moe_down_tc_kernel, dim3(dn_tiles, groups), dim3(kMoeDnWarps * kWarp), 0u, stream,
+        static_cast<const uint16_t*>(ws.h), no_picks, static_cast<const int32_t*>(ws.g_uniq),
+        static_cast<const int32_t*>(ws.g_offsets), static_cast<const int32_t*>(ws.g_slots),
+        static_cast<const int32_t*>(ws.g_count), experts, ws.eo, hidden, inter));
+    if (err) return err;
+  } else if (rows == 1) {
+    const size_t gu_smem = static_cast<size_t>((hidden + 7) & ~7) * 2, dn_smem = static_cast<size_t>((inter + 7) & ~7) * 2;
+    const int gu_use = gu_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+    const int dn_use = dn_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+    err = static_cast<int>(launch_maybe_pdl(moe_gate_up_kernel, dim3(blocks_for(inter, kMoeGateUpCols), slots),
+                                            dim3(kMoeThreads), gu_use ? gu_smem : 0u, stream, x, picks, experts, ws.h,
+                                            top_k, hidden, inter, gu_use));
+    if (err) return err;
+    err = static_cast<int>(launch_maybe_pdl(moe_down_kernel, dim3(blocks_for(hidden, kMoeDownCols), slots),
+                                            dim3(kMoeThreads), dn_use ? dn_smem : 0u, stream,
+                                            static_cast<const uint16_t*>(ws.h), picks, experts, ws.eo, hidden, inter,
+                                            dn_use));
+    if (err) return err;
+  } else {
+    // Unique-expert grouping on the device; the expert grids are sized from P and E only.
+    const int E = experts.num_experts;
+    const size_t grp_smem = static_cast<size_t>(2) * (E + 1) * sizeof(int);
+    moe_group_kernel<<<1, kMoeGroupThreads, grp_smem, stream>>>(picks, static_cast<int>(slots), E, ws.g_uniq,
+                                                                ws.g_offsets, ws.g_slots, ws.g_count);
+    if ((err = last_error())) return err;
+    const unsigned groups = std::min(slots, static_cast<unsigned>(E + 1));
+    const size_t gu_smem = static_cast<size_t>(kMoeGroupRows) * ((hidden + 7) & ~7) * 2;
+    const size_t dn_smem = static_cast<size_t>(kMoeGroupRows) * ((inter + 7) & ~7) * 2;
+    const int gu_use = gu_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+    const int dn_use = dn_smem <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+    err = static_cast<int>(launch_maybe_pdl(
+        moe_gate_up_grouped_kernel, dim3(blocks_for(inter, kMoeGateUpCols), groups), dim3(kMoeThreads),
+        gu_use ? gu_smem : 0u, stream, x, static_cast<const int32_t*>(ws.g_uniq),
+        static_cast<const int32_t*>(ws.g_offsets), static_cast<const int32_t*>(ws.g_slots),
+        static_cast<const int32_t*>(ws.g_count), experts, ws.h, top_k, hidden, inter, gu_use));
+    if (err) return err;
+    err = static_cast<int>(launch_maybe_pdl(
+        moe_down_grouped_kernel, dim3(blocks_for(hidden, kMoeDownCols), groups), dim3(kMoeThreads),
+        dn_use ? dn_smem : 0u, stream, static_cast<const uint16_t*>(ws.h), static_cast<const int32_t*>(ws.g_uniq),
+        static_cast<const int32_t*>(ws.g_offsets), static_cast<const int32_t*>(ws.g_slots),
+        static_cast<const int32_t*>(ws.g_count), experts, ws.eo, hidden, inter, dn_use));
+    if (err) return err;
+  }
   err = last_error();
   if (err) return err;
   if (has_shared) {

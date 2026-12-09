@@ -1,4 +1,4 @@
-// M1 standalone Qwen4-35B-A3B greedy decode & timing CLI on Blackwell GPUs.
+// Standalone Qwen4-35B-A3B greedy & DFlash2 speculative decode CLI on Blackwell GPUs.
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -10,19 +10,29 @@
 
 int main(int argc, char** argv) {
   std::string model_dir;
+  std::string drafter_dir;
+  std::string shortlist_file;
+  std::string tap_mode = "hc_mix_next";
   std::string prompt = "Write a concise Python function implementing iterative binary search.";
   std::string system_prompt = "You are a helpful assistant.";
   int max_tokens = 64;
   int max_ctx = 4096;
   int top_k = 0;
+  int draft_block = 0;
+  int shortlist_size = 65536;
   bool thinking = false;
   bool use_w8a16 = true;
   bool use_graph = true;
-  bool zero_copy_ple = true;
+  bool zero_copy_ple = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+    else if (a == "--drafter" && i + 1 < argc) drafter_dir = argv[++i];
+    else if (a == "--draft-block" && i + 1 < argc) draft_block = std::atoi(argv[++i]);
+    else if (a == "--shortlist" && i + 1 < argc) shortlist_size = std::atoi(argv[++i]);
+    else if (a == "--shortlist-file" && i + 1 < argc) shortlist_file = argv[++i];
+    else if (a == "--tap-mode" && i + 1 < argc) tap_mode = argv[++i];
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
     else if (a == "--system" && i + 1 < argc) system_prompt = argv[++i];
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
@@ -31,11 +41,14 @@ int main(int argc, char** argv) {
     else if (a == "--thinking") thinking = true;
     else if (a == "--no-w8a16") use_w8a16 = false;
     else if (a == "--no-graph") use_graph = false;
+    else if (a == "--zero-copy-ple") zero_copy_ple = true;
     else if (a == "--no-zero-copy-ple") zero_copy_ple = false;
     else if (a == "-h" || a == "--help") {
       std::fprintf(stderr,
-                   "usage: blackfold-qwen4-cli --model DIR [--prompt TEXT] [--max-tokens 64] "
-                   "[--max-ctx 4096] [--top-k 0] [--thinking] [--no-w8a16] [--no-graph] [--no-zero-copy-ple]\n");
+                   "usage: blackfold-qwen4-cli --model DIR [--drafter DIR] [--draft-block 8] "
+                   "[--shortlist 65536] [--tap-mode hc_mix_next|hc_mix_same|mean_after] "
+                   "[--prompt TEXT] [--max-tokens 64] [--max-ctx 4096] [--top-k 0] "
+                   "[--thinking] [--no-w8a16] [--no-graph]\n");
       return 0;
     }
   }
@@ -58,6 +71,11 @@ int main(int argc, char** argv) {
   opts.quantize_w8a16 = use_w8a16;
   opts.use_cuda_graph = use_graph;
   opts.zero_copy_ple = zero_copy_ple;
+  opts.drafter_dir = drafter_dir;
+  opts.draft_block_size = draft_block;
+  opts.draft_shortlist_size = shortlist_size;
+  opts.draft_shortlist_file = shortlist_file;
+  opts.tap_mode = tap_mode;
   if (!engine.load(model_dir, opts, err)) {
     std::fprintf(stderr, "engine load failed: %s\n", err.c_str());
     return 1;
@@ -65,10 +83,13 @@ int main(int argc, char** argv) {
 
   const auto& st0 = engine.stats();
   std::fprintf(stderr,
-               "loaded Qwen4-35B-A3B (top_k=%d, w8a16=%d, graph=%d [%.1fms], ple_zc=%d) in %.2f s "
+               "loaded Qwen4-35B-A3B (top_k=%d, w8a16=%d, graph=%d, dflash2=%d, spec_graph=%d, "
+               "shortlist=%d, tap=%s [graph=%.1fms]) in %.2f s (load_ms=%.1f) "
                "| weights=%.2f GiB | state+kv=%.2f GiB\n",
                engine.top_k(), use_w8a16 ? 1 : 0, st0.cuda_graph_active ? 1 : 0,
-               st0.graph_capture_ms, st0.ple_zero_copy_active ? 1 : 0, st0.load_ms / 1000.0,
+               st0.dflash2_active ? 1 : 0, st0.spec_graph_active ? 1 : 0,
+               st0.draft_shortlist_active ? shortlist_size : 0, tap_mode.c_str(),
+               st0.graph_capture_ms, st0.load_ms / 1000.0, st0.load_ms,
                static_cast<double>(st0.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(st0.device_kv_bytes) / (1024.0 * 1024.0 * 1024.0));
 
@@ -101,8 +122,12 @@ int main(int argc, char** argv) {
                "prefill: %d tok in %.1f ms (%.1f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s)\n",
                st.prompt_tokens, st.prefill_ms, prefill_tps, st.generated_tokens, st.decode_ms,
                decode_tps);
-  std::fprintf(stderr, "first_16_ids=");
-  for (size_t i = 0; i < std::min<size_t>(16, out_ids.size()); ++i) {
+  if (st.dflash2_active && st.spec_rounds > 0) {
+    std::fprintf(stderr, "speculative: rounds=%d accepted=%d avg_accept=%.3f\n",
+                 st.spec_rounds, st.spec_accepted_tokens, st.spec_avg_accept);
+  }
+  std::fprintf(stderr, "out_ids=");
+  for (size_t i = 0; i < out_ids.size(); ++i) {
     std::fprintf(stderr, "%s%u", i ? "," : "", out_ids[i]);
   }
   std::fprintf(stderr, "\n");

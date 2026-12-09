@@ -289,4 +289,83 @@ int launch_moe_nvfp4_forward(const uint16_t* x, const int32_t* picks, const uint
 // ---------------------------------------------------------------------------------------------
 int launch_argmax_bf16(const uint16_t* logits, int32_t* ids, int rows, int vocab, Stream stream);
 
+// =============================================================================================
+// Speculative verify window (M3): zero-snapshot verify + commit.
+//
+// A verify round runs the target over W = rows tokens (anchor + drafts) without mutating any
+// recurrent state; once the device-side acceptance count is known, the *_commit launchers advance
+// that state by exactly `accepted` rows.  Everything reads counts / positions from device memory,
+// so a whole round can be captured once into a CUDA Graph.  Verify outputs are bit-identical to
+// W one-row decode steps and the committed state is bit-identical to `accepted` one-row steps.
+//
+// launch_moe_nvfp4_forward with rows > 1 groups the (row, slot) pairs by expert on the device and
+// streams each routed expert's NVFP4 weights once for all rows that picked it; it remains
+// bit-identical to `rows` one-row launches (moe_workspace_bytes includes the grouping scratch).
+// =============================================================================================
+
+// Read-only GDN verify: launch_gdn_step's arithmetic for `rows` rows, but conv_tail and state_in
+// are never written (the state advances in registers only).  out [rows, NV*128] BF16.
+int launch_gdn_verify(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
+                      const uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
+                      const void* norm_w, float eps, const float* state_in, uint16_t* out, int rows,
+                      int num_k_heads, int num_v_heads, int gate_sigmoid, int flags, Stream stream);
+
+// GDN commit: accepted = clamp(*d_accepted, 0, max_rows) is read on the device; state and
+// conv_tail advance in place by the first `accepted` rows of the verify inputs (qkv, b, a).
+// Bit-identical to `accepted` sequential launch_gdn_step(rows = 1) calls (flags bit0 / bit3 as
+// for launch_gdn_step; the output-side flags are irrelevant).
+int launch_gdn_commit(const uint16_t* qkv, const uint16_t* b, const uint16_t* a, uint16_t* conv_tail,
+                      const void* conv_w, const float* a_log, const float* dt_bias, float* state,
+                      const int32_t* d_accepted, int max_rows, int num_k_heads, int num_v_heads, int flags,
+                      Stream stream);
+
+// Multi-row QSA verify at a device position: identical (bit for bit) to
+// launch_qsa_step(rows, pos0 = *d_pos).  Writes k/v/idx caches at *d_pos .. *d_pos + rows - 1
+// (rejected slots are overwritten by the next round).  Workspace: qsa_workspace_bytes(rows, ...).
+int launch_qsa_verify_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                             const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                             const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
+                             uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
+                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& cfg, Stream stream);
+
+// PLE n-grams for a verify window without touching the history: d_ngram_out[r, 0..2] is what
+// launch_ple_decode_prep would produce for d_tokens[r] after d_tokens[0 .. r-1] (same EOS cut).
+int launch_ple_verify_prep(const int32_t* d_tokens, const int32_t* d_ple_hist2, int32_t* d_ngram_out, int rows,
+                           int32_t eos_id, Stream stream);
+
+// launch_ple_mix with a read-only tail; the per-row normalised gated rows [rows, S*D] BF16 that
+// launch_ple_mix would have shifted into the tail go to norm_gated_out.  Workspace:
+// ple_mix_workspace_bytes(rows, streams, hidden).
+int launch_ple_mix_readonly(const uint16_t* keys, const uint16_t* vals, const uint16_t* h, const float* norm_key,
+                            const float* norm_query, const float* norm_conv, const float* conv_w,
+                            const uint16_t* tail_in, uint16_t* norm_gated_out, uint16_t* h_out, void* workspace,
+                            float eps, int rows, int streams, int hidden, int taps, int dilation, Stream stream);
+
+// PLE commit: accepted = clamp(*d_accepted, 0, max_rows); appends d_tokens[0 .. accepted-1] to the
+// 2-token history and shifts tail [(taps-1)*dilation, S*D] by norm_gated[0 .. accepted-1].
+// Bit-identical to `accepted` launch_ple_decode_prep + launch_ple_mix(rows = 1) steps.
+int launch_ple_commit(const int32_t* d_tokens, const uint16_t* norm_gated, const int32_t* d_accepted,
+                      int32_t* d_ple_hist2, uint16_t* tail, int max_rows, int streams, int hidden, int taps,
+                      int dilation, Stream stream);
+
+// Target hidden-state taps for the drafter.  taps_out [rows, num_taps * hidden] BF16.
+//   copy: taps_out[r, tap_idx*hidden + d] = src[r, d]
+//   mean: taps_out[r, tap_idx*hidden + d] = bf16((sum_s h_streams[r, s, d]) / streams)  (FP32, s order)
+int launch_tap_copy_slot(const uint16_t* src, uint16_t* taps_out, int rows, int hidden, int num_taps, int tap_idx,
+                         Stream stream);
+int launch_tap_mean_streams_slot(const uint16_t* h_streams, uint16_t* taps_out, int rows, int hidden, int streams,
+                                 int num_taps, int tap_idx, Stream stream);
+
+// Greedy speculative acceptance (one thread).  draft[0] is the anchor, draft[1..B-1] the drafts;
+// target_argmax[r] is the target's greedy token after draft[r].  k = the longest prefix with
+// target_argmax[i] == draft[i + 1] for all i < k (k <= B - 1); then
+//   *d_accepted_count = k + 1, d_accepted_tokens[0..k] = target_argmax[0..k],
+//   *d_next_anchor = target_argmax[k] (the bonus / correction token).
+int launch_spec_accept_greedy(const int32_t* d_draft_tokens, const int32_t* d_target_argmax,
+                              int32_t* d_accepted_count, int32_t* d_accepted_tokens, int32_t* d_next_anchor,
+                              int block_size, Stream stream);
+
+// *d_pos += *d_delta (one thread).
+int launch_advance_pos_dev(int32_t* d_pos, const int32_t* d_delta, Stream stream);
+
 }  // namespace bf::qwen4

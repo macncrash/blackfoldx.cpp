@@ -14,8 +14,16 @@ struct Qwen4EngineOptions {
   bool pin_pcores = true;        // Pin host thread to GB10 X925 P-cores (5-9,15-19)
   int override_top_k = 0;        // 0 = use config.json num_experts_per_tok (4 or 8)
   bool quantize_w8a16 = true;    // Online BF16 -> W8A16 INT8 for lm_head, HC, shared, routers
-  bool use_cuda_graph = true;    // Capture entire 40-layer W=1 decode step into one CUDA Graph
-  bool zero_copy_ple = true;     // Register mmap'd PLE shards read-only on GB10 unified memory
+  bool use_cuda_graph = true;    // Capture static CUDA Graphs (W=1 decode + speculative round)
+  bool zero_copy_ple = false;    // Legacy opt-in; parallel pinned staging is faster on GB10
+  int upload_threads = 8;        // P-core parallel upload & quantization threads
+
+  // M3 DFlash2 speculative decoding options
+  std::string drafter_dir;       // Path to RadixArk/Qwen4-35B-A3B-Dflash2 (empty = serial W=1)
+  int draft_block_size = 0;      // 0 = use drafter config block_size (8)
+  int draft_shortlist_size = 65536;  // 0 = full 248K vocab on draft head; 65536 = lossless 64K shortlist
+  std::string draft_shortlist_file;  // Optional custom shortlist file
+  std::string tap_mode = "hc_mix_next";  // "hc_mix_next" | "hc_mix_same" | "mean_after"
 };
 
 struct Qwen4Stats {
@@ -25,10 +33,16 @@ struct Qwen4Stats {
   double decode_ms = 0.0;
   int prompt_tokens = 0;
   int generated_tokens = 0;
+  int spec_rounds = 0;
+  int spec_accepted_tokens = 0;
+  double spec_avg_accept = 0.0;
   size_t device_weight_bytes = 0;
   size_t device_kv_bytes = 0;
   bool ple_zero_copy_active = false;
   bool cuda_graph_active = false;
+  bool dflash2_active = false;
+  bool spec_graph_active = false;
+  bool draft_shortlist_active = false;
 };
 
 class Qwen4Engine {

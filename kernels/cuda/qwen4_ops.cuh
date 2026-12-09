@@ -13,6 +13,7 @@
 #include <cuda_fp8.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "blackfold/qwen4_kernels.hpp"
 
@@ -289,39 +290,44 @@ __device__ __forceinline__ void consume_chunk(const uint4 wv, uint32_t sbits, in
     }
   } else if constexpr (FMT == kW8A16) {
     const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
-    float wf[16];
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
-      wf[i] = static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(words[i >> 2] >> (8 * (i & 3)))));
+    for (int half = 0; half < 2; ++half) {
+      float wf[8];
 #pragma unroll
-    for (int m = 0; m < MR; ++m) {
-      float xf[8], xg[8];
-      load_x8(xr[m] + c * 16, xvec, xf);
-      load_x8(xr[m] + c * 16 + 8, xvec, xg);
+      for (int i = 0; i < 8; ++i) {
+        const int idx = half * 8 + i;
+        wf[i] = static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(words[idx >> 2] >> (8 * (idx & 3)))));
+      }
+      const int k0 = c * 16 + half * 8;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) acc[m] = fmaf(xf[i], wf[i], acc[m]);
+      for (int m = 0; m < MR; ++m) {
+        float xf[8];
+        load_x8(xr[m] + k0, xvec, xf);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) acc[m] = fmaf(xg[i], wf[8 + i], acc[m]);
+        for (int i = 0; i < 8; ++i) acc[m] = fmaf(xf[i], wf[i], acc[m]);
+      }
     }
   } else if constexpr (FMT == kMXFP8) {
     const float sc = ue8m0_to_f(sbits & 0xffu);
     const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
-    float wf[16];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const float2 p = e4m3x2_to_f2(words[i >> 1] >> (16 * (i & 1)));
-      wf[2 * i] = __fmul_rn(p.x, sc);  // exact: power-of-two scale
-      wf[2 * i + 1] = __fmul_rn(p.y, sc);
-    }
+    for (int half = 0; half < 2; ++half) {
+      float wf[8];
 #pragma unroll
-    for (int m = 0; m < MR; ++m) {
-      float xf[8], xg[8];
-      load_x8(xr[m] + c * 16, xvec, xf);
-      load_x8(xr[m] + c * 16 + 8, xvec, xg);
+      for (int i = 0; i < 4; ++i) {
+        const int idx = half * 4 + i;
+        const float2 p = e4m3x2_to_f2(words[idx >> 1] >> (16 * (idx & 1)));
+        wf[2 * i] = __fmul_rn(p.x, sc);  // exact: power-of-two scale
+        wf[2 * i + 1] = __fmul_rn(p.y, sc);
+      }
+      const int k0 = c * 16 + half * 8;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) acc[m] = fmaf(xf[i], wf[i], acc[m]);
+      for (int m = 0; m < MR; ++m) {
+        float xf[8];
+        load_x8(xr[m] + k0, xvec, xf);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) acc[m] = fmaf(xg[i], wf[8 + i], acc[m]);
+        for (int i = 0; i < 8; ++i) acc[m] = fmaf(xf[i], wf[i], acc[m]);
+      }
     }
   } else {
     // Block scales with the fp4 1/2 folded in (exact).
@@ -331,26 +337,31 @@ __device__ __forceinline__ void consume_chunk(const uint4 wv, uint32_t sbits, in
 #pragma unroll
     for (int blk = 0; blk < 2; ++blk) {
       if (blk == 1 && !full) break;
-      float wf[16];
+      float p[MR];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const uint32_t byte = (words[2 * blk + (i >> 2)] >> (8 * (i & 3))) & 0xffu;
-        wf[2 * i] = fp4_to_f2x(byte & 15u);
-        wf[2 * i + 1] = fp4_to_f2x(byte >> 4);
+      for (int m = 0; m < MR; ++m) p[m] = 0.0f;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const uint32_t w32 = words[2 * blk + half];
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint32_t byte = (w32 >> (8 * i)) & 0xffu;
+          wf[2 * i] = fp4_to_f2x(byte & 15u);
+          wf[2 * i + 1] = fp4_to_f2x(byte >> 4);
+        }
+        const int k0 = c * 32 + blk * 16 + half * 8;
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+          float xf[8];
+          load_x8(xr[m] + k0, xvec, xf);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) p[m] = fmaf(xf[i], wf[i], p[m]);
+        }
       }
-      const int k0 = c * 32 + blk * 16;
+      const float sc = (blk == 0 ? sa : sb);
 #pragma unroll
-      for (int m = 0; m < MR; ++m) {
-        float xf[8], xg[8];
-        load_x8(xr[m] + k0, xvec, xf);
-        load_x8(xr[m] + k0 + 8, xvec, xg);
-        float p = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) p = fmaf(xf[i], wf[i], p);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) p = fmaf(xg[i], wf[8 + i], p);
-        acc[m] = fmaf(p, blk == 0 ? sa : sb, acc[m]);
-      }
+      for (int m = 0; m < MR; ++m) acc[m] = fmaf(p[m], sc, acc[m]);
     }
   }
 }
@@ -452,6 +463,262 @@ __host__ __device__ __forceinline__ long long scale_row_bytes(int fmt, int K) {
   return fmt == kMXFP8 ? K / 32 : (fmt == kNVFP4 ? K / 16 : 0);
 }
 
+// =============================================================================================
+// Tensor-core skinny tile: mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32.
+//
+// One warp computes a 16 (output columns n0 .. n0+15) x 8 (activation rows) FP32 tile:
+//   mma A [16 x 16]  = weights      (A row  = output column, A col = k)
+//   mma B [16 x 8]   = activations  (B row  = k,             B col = activation row)
+//   mma D [16 x 8]   = outputs      (D[i][j] = output column n0 + i, activation row j)
+// PTX ISA fragment layout (lane = 4 * g + t, g = lane >> 2, t = lane & 3; low 16 bits = lower k):
+//   a0: A[g    ][2t, 2t+1]   a1: A[g + 8][2t, 2t+1]   a2: A[g][2t+8, 2t+9]   a3: A[g + 8][2t+8, 2t+9]
+//   b0: B[2t, 2t+1][g]       b1: B[2t+8, 2t+9][g]
+//   d0: D[g][2t]  d1: D[g][2t+1]  d2: D[g + 8][2t]  d3: D[g + 8][2t+1]
+// so lane (g, t) streams weight rows n0+g and n0+g+8, reads activation row g, and owns the outputs
+// (n0+g, rows 2t, 2t+1) and (n0+g+8, rows 2t, 2t+1).  No cross-lane traffic is needed.
+//
+// K permutation (exact: a dot product does not depend on the order of its terms as long as A and
+// B use the same order).  The K axis is cut into 64-byte weight-row segments; lane t of a group
+// owns the contiguous 16-byte chunk t of each segment (4 lanes x 16 B = one fully coalesced 64 B
+// run per weight row) and the matching lane_k activations.  m16n8k16 step s of a segment maps the
+// logical k positions {2t, 2t+1 | 2t+8, 2t+9} to the lane's own physical elements
+// {4s, 4s+1 | 4s+2, 4s+3}, identically for A and B, so every fragment register is one 32-bit word
+// the lane already holds:
+//   format   lane_k  steps/segment   A pair (row g / g+8)                      B pair
+//   BF16        8        2           words 2s, 2s+1 of the 16 B chunk          x words 2s, 2s+1
+//   INT8/E4M3  16        4           bytes 4s..4s+1, 4s+2..4s+3 -> bf16x2       x words 2s, 2s+1
+//   E2M1       32        8           nibbles 4s..4s+1, 4s+2..4s+3 -> bf16x2     x words 2s, 2s+1
+// Every weight code converts to BF16 exactly: INT8 (|q| <= 128, 8 significant bits), E4M3 (4
+// significant bits, 2^-9 .. 448), E2M1 * E4M3 block scale (<= 6 significant bits, 2^-10 .. 2688).
+//
+// Scales:
+//   W8A16 : row scale after the reduction (exact chain of MMAs into acc).
+//   NVFP4 : the E4M3 block scale is folded into the BF16 A values (exact, see above); global scale
+//           after the reduction.
+//   MXFP8 : a segment holds two 32-element UE8M0 blocks (lanes t < 2 and t >= 2).  Each block is
+//           summed from zero by MMAs whose A fragment is zero outside the block, then
+//           acc = fma(p_block0, 2^e0, acc); acc = fma(p_block1, 2^e1, acc) per output column, so
+//           any UE8M0 exponent is honoured exactly up to FP32 range.
+//
+// Batch invariance: D column j depends only on B column j (activation row j), on A and on the
+// split of K, and the split is a function of (format, N, K, SM count) only.  Lanes whose activation
+// row does not exist feed zeros.  One-row and eight-row launches therefore produce identical bits.
+// =============================================================================================
+__device__ __forceinline__ void mma_bf16_16816(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                               uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d, (void)a0, (void)a1, (void)a2, (void)a3, (void)b0, (void)b1;
+#endif
+}
+
+// Two floats that are exactly representable in BF16 -> packed bf16x2 (lo in bits 0..15).
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+  const __nv_bfloat162_raw r = __nv_bfloat162_raw(__floats2bfloat162_rn(lo, hi));
+  return uint32_t(r.x) | (uint32_t(r.y) << 16);
+}
+
+// Signed INT8 code (low byte) -> float, exact: 2^23 + (q + 128) - (2^23 + 128).
+__device__ __forceinline__ float i8_to_f(uint32_t byte) {
+  return __fsub_rn(__uint_as_float(0x4B000000u | ((byte ^ 0x80u) & 0xffu)), 8388736.0f);
+}
+
+// Two INT8 codes (bits 0..15, first in the low byte) -> bf16x2.
+__device__ __forceinline__ uint32_t i8x2_to_bf16x2(uint32_t two) { return pack_bf16x2(i8_to_f(two), i8_to_f(two >> 8)); }
+
+// Two E4M3 codes (bits 0..15, first in the low byte) -> bf16x2 (NaN stays NaN).
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t two) {
+  const float2 f = e4m3x2_to_f2(two);
+  return pack_bf16x2(f.x, f.y);
+}
+
+// Two E2M1 codes (bits 0..7, first in the low nibble) times a block scale -> bf16x2.  hs is half the
+// E4M3 block scale: fp4_to_f2x(c) * hs == fp4(c) * scale exactly (power-of-two 1/2 fold).
+__device__ __forceinline__ uint32_t fp4x2_scaled_bf16x2(uint32_t two, float hs) {
+  return pack_bf16x2(__fmul_rn(fp4_to_f2x(two & 15u), hs), __fmul_rn(fp4_to_f2x((two >> 4) & 15u), hs));
+}
+
+template <int FMT>
+struct TcGeom {
+  static constexpr int lane_k = FMT == kBF16 ? 8 : (FMT == kNVFP4 ? 32 : 16);  // K per 16-byte lane chunk
+  static constexpr int seg_k = 4 * lane_k;                                      // K per 64-byte row segment
+  static constexpr int xwords = lane_k / 2;                                     // bf16x2 activation words
+  static constexpr int steps = lane_k / 4;                                      // m16n8k16 steps per segment
+  // Weight byte offset of K element k within a row.
+  __device__ static __forceinline__ long long wbytes(int k) {
+    return FMT == kBF16 ? 2LL * k : (FMT == kNVFP4 ? static_cast<long long>(k >> 1) : static_cast<long long>(k));
+  }
+};
+
+// Weight / scale row pointers of one warp tile for NMAT matrices sharing the activations:
+// w[j][0] = row n0 + g, w[j][1] = row n0 + g + 8 (nullptr: column out of range, contributes 0).
+template <int NMAT>
+struct TcRows {
+  const uint8_t* w[NMAT][2];
+  const uint8_t* s[NMAT][2];
+};
+
+// lane_k activations starting at p (2-byte aligned) as bf16x2 words; zeros when !live.
+template <int NW>
+__device__ __forceinline__ void tc_load_x(const uint16_t* p, bool live, bool vec, uint32_t (&xw)[NW]) {
+  if (!live) {
+#pragma unroll
+    for (int i = 0; i < NW; ++i) xw[i] = 0u;
+    return;
+  }
+  if (vec) {
+#pragma unroll
+    for (int q = 0; q < NW / 4; ++q) {
+      const uint4 v = *reinterpret_cast<const uint4*>(p + 8 * q);
+      xw[4 * q + 0] = v.x;
+      xw[4 * q + 1] = v.y;
+      xw[4 * q + 2] = v.z;
+      xw[4 * q + 3] = v.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < NW; ++i) xw[i] = uint32_t(p[2 * i]) | (uint32_t(p[2 * i + 1]) << 16);
+  }
+}
+
+// Consumes one segment: wv[j][h] = 16-byte chunk of matrix j, row half h; sv[j][h] = its scale bits
+// (MXFP8: byte 0 = block 2*seg, byte 1 = block 2*seg + 1; NVFP4: byte 0 / 1 = the chunk's two
+// 16-element blocks); xw = the lane's activations.
+template <int FMT, int NMAT>
+__device__ __forceinline__ void tc_consume(const uint4 (&wv)[NMAT][2], const uint32_t (&sv)[NMAT][2],
+                                           const uint32_t (&xw)[TcGeom<FMT>::xwords], int t, float (&acc)[NMAT][4]) {
+#pragma unroll
+  for (int j = 0; j < NMAT; ++j) {
+    const uint32_t lo[4] = {wv[j][0].x, wv[j][0].y, wv[j][0].z, wv[j][0].w};
+    const uint32_t hi[4] = {wv[j][1].x, wv[j][1].y, wv[j][1].z, wv[j][1].w};
+    if constexpr (FMT == kBF16) {
+#pragma unroll
+      for (int s = 0; s < 2; ++s)
+        mma_bf16_16816(acc[j], lo[2 * s], hi[2 * s], lo[2 * s + 1], hi[2 * s + 1], xw[2 * s], xw[2 * s + 1]);
+    } else if constexpr (FMT == kW8A16) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s)
+        mma_bf16_16816(acc[j], i8x2_to_bf16x2(lo[s]), i8x2_to_bf16x2(hi[s]), i8x2_to_bf16x2(lo[s] >> 16),
+                       i8x2_to_bf16x2(hi[s] >> 16), xw[2 * s], xw[2 * s + 1]);
+    } else if constexpr (FMT == kMXFP8) {
+      float p0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, p1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const bool first = t < 2;  // lanes 0, 1 hold block 2*seg; lanes 2, 3 hold block 2*seg + 1
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const uint32_t a0 = e4m3x2_to_bf16x2(lo[s]), a1 = e4m3x2_to_bf16x2(hi[s]);
+        const uint32_t a2 = e4m3x2_to_bf16x2(lo[s] >> 16), a3 = e4m3x2_to_bf16x2(hi[s] >> 16);
+        mma_bf16_16816(p0, first ? a0 : 0u, first ? a1 : 0u, first ? a2 : 0u, first ? a3 : 0u, xw[2 * s],
+                       xw[2 * s + 1]);
+        mma_bf16_16816(p1, first ? 0u : a0, first ? 0u : a1, first ? 0u : a2, first ? 0u : a3, xw[2 * s],
+                       xw[2 * s + 1]);
+      }
+      const float s0lo = ue8m0_to_f(sv[j][0] & 0xffu), s1lo = ue8m0_to_f((sv[j][0] >> 8) & 0xffu);
+      const float s0hi = ue8m0_to_f(sv[j][1] & 0xffu), s1hi = ue8m0_to_f((sv[j][1] >> 8) & 0xffu);
+      acc[j][0] = __fmaf_rn(p1[0], s1lo, __fmaf_rn(p0[0], s0lo, acc[j][0]));
+      acc[j][1] = __fmaf_rn(p1[1], s1lo, __fmaf_rn(p0[1], s0lo, acc[j][1]));
+      acc[j][2] = __fmaf_rn(p1[2], s1hi, __fmaf_rn(p0[2], s0hi, acc[j][2]));
+      acc[j][3] = __fmaf_rn(p1[3], s1hi, __fmaf_rn(p0[3], s0hi, acc[j][3]));
+    } else {  // NVFP4
+      const float h0lo = __fmul_rn(e4m3_to_f_fast(sv[j][0] & 0xffu), 0.5f);
+      const float h1lo = __fmul_rn(e4m3_to_f_fast((sv[j][0] >> 8) & 0xffu), 0.5f);
+      const float h0hi = __fmul_rn(e4m3_to_f_fast(sv[j][1] & 0xffu), 0.5f);
+      const float h1hi = __fmul_rn(e4m3_to_f_fast((sv[j][1] >> 8) & 0xffu), 0.5f);
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        // Elements 4s .. 4s+3 = bytes 2s, 2s+1 of the chunk = half (s & 1) of word s >> 1; block s >> 2.
+        const uint32_t hl = lo[s >> 1] >> (16 * (s & 1)), hh = hi[s >> 1] >> (16 * (s & 1));
+        const float sl = s < 4 ? h0lo : h1lo, sh = s < 4 ? h0hi : h1hi;
+        mma_bf16_16816(acc[j], fp4x2_scaled_bf16x2(hl, sl), fp4x2_scaled_bf16x2(hh, sh),
+                       fp4x2_scaled_bf16x2(hl >> 8, sl), fp4x2_scaled_bf16x2(hh >> 8, sh), xw[2 * s], xw[2 * s + 1]);
+      }
+    }
+  }
+}
+
+// acc[j][*] += the tile's dot products over the segments seg0, seg0 + sstep, ... (in that order) of
+// K.  Requirements: K % 16 == 0 (NVFP4 / MXFP8: K % 32 == 0).  xrow: activation row g of the tile
+// (nullptr: zeros); xvec: xrow is 16-byte aligned.  U segments are loaded before any is consumed.
+// All 32 lanes must call it together (mma.sync.aligned).
+template <int FMT, int NMAT, int U>
+__device__ __forceinline__ void tc_tile_dot(const TcRows<NMAT>& rw, const uint16_t* xrow, bool xvec, int K, int seg0,
+                                            int sstep, int t, float (&acc)[NMAT][4]) {
+  using G = TcGeom<FMT>;
+  const int nseg = (K + G::seg_k - 1) / G::seg_k;
+  const int nsb = K / 32;  // MXFP8 scale blocks per row
+  bool wvec[NMAT][2];
+#pragma unroll
+  for (int j = 0; j < NMAT; ++j)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) wvec[j][h] = aligned_to(rw.w[j][h], 16);
+  for (int s0 = seg0; s0 < nseg; s0 += sstep * U) {
+    uint4 wv[U][NMAT][2];
+    uint32_t sv[U][NMAT][2];
+    uint32_t xw[U][G::xwords];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int seg = s0 + u * sstep;
+      const int kc = seg * G::seg_k + t * G::lane_k;
+      const bool live = seg < nseg && kc < K;
+#pragma unroll
+      for (int j = 0; j < NMAT; ++j) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint8_t* wp = rw.w[j][h];
+          const uint8_t* sp = rw.s[j][h];
+          wv[u][j][h] = (live && wp) ? ld_chunk(wp + G::wbytes(kc), 16, wvec[j][h]) : make_uint4(0u, 0u, 0u, 0u);
+          sv[u][j][h] = 0u;
+          if constexpr (FMT == kMXFP8) {
+            if (seg < nseg && sp) {
+              sv[u][j][h] = uint32_t(__ldg(sp + 2 * seg));
+              if (2 * seg + 1 < nsb) sv[u][j][h] |= uint32_t(__ldg(sp + 2 * seg + 1)) << 8;
+            }
+          } else if constexpr (FMT == kNVFP4) {
+            if (live && sp) sv[u][j][h] = uint32_t(__ldg(sp + (kc >> 4))) | (uint32_t(__ldg(sp + (kc >> 4) + 1)) << 8);
+          }
+        }
+      }
+      const bool xlive = live && xrow != nullptr;
+      tc_load_x<G::xwords>(xlive ? xrow + kc : xrow, xlive, xvec, xw[u]);
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      if (s0 + u * sstep < nseg) tc_consume<FMT, NMAT>(wv[u], sv[u], xw[u], t, acc);  // warp-uniform
+    }
+  }
+}
+
+// Sums v over the kw warps of the CTA in warp order ((v_0 + v_1) + v_2) + ... into warp 0's lanes.
+// red holds kw * NV * 32 floats.  Every thread of the CTA must call it.
+template <int NV>
+__device__ __forceinline__ void tc_reduce_warps(float (&v)[NV], float* red, int warp, int lane, int kw) {
+  __syncthreads();  // a previous call's readers are done with red
+#pragma unroll
+  for (int i = 0; i < NV; ++i) red[(warp * NV + i) * 32 + lane] = v[i];
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+      float s = red[i * 32 + lane];
+      for (int w = 1; w < kw; ++w) s = __fadd_rn(s, red[(w * NV + i) * 32 + lane]);
+      v[i] = s;
+    }
+  }
+}
+
+// BLACKFOLD_TC=0 selects the scalar warp kernels (A/B testing); the choice is process-wide and
+// never depends on the row count.
+inline bool tc_enabled() {
+  static const bool on = [] {
+    const char* env = std::getenv("BLACKFOLD_TC");
+    return !(env && env[0] == '0');
+  }();
+  return on;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Host launch helpers.
 // ---------------------------------------------------------------------------------------------
@@ -487,6 +754,34 @@ inline cudaError_t launch_maybe_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 bl
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = bf::qwen4::pdl_enabled() ? 1u : 0u;
+  return cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+// As launch_maybe_pdl, with a (1, cluster_y, 1) thread-block cluster when cluster_y > 1.
+template <typename... KArgs, typename... Args>
+inline cudaError_t launch_cluster_maybe_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, unsigned cluster_y,
+                                            cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[2];
+  unsigned na = 0;
+  if (cluster_y > 1) {
+    attr[na].id = cudaLaunchAttributeClusterDimension;
+    attr[na].val.clusterDim.x = 1;
+    attr[na].val.clusterDim.y = cluster_y;
+    attr[na].val.clusterDim.z = 1;
+    ++na;
+  }
+  if (bf::qwen4::pdl_enabled()) {
+    attr[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[na].val.programmaticStreamSerializationAllowed = 1;
+    ++na;
+  }
+  cfg.attrs = attr;
+  cfg.numAttrs = na;
   return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 

@@ -261,6 +261,7 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
         [&](uint32_t tid) {
           if (consume_cancel(conn)) return false;
           if (is_text) {
+            if (gpu().tok.is_eos(tid)) return true;
             const std::string piece = gpu().tok.decode_token(tid);
             bf::FrameHeader tok{};
             tok.opcode = bf::Opcode::Token;
@@ -446,8 +447,10 @@ int main(int argc, char** argv) {
             << opt.bind_host << ":" << listener.bound_port() << " (bf_transport v"
             << static_cast<int>(bf::kWireVersion) << ")\n";
 
+  bf::TcpTuneOptions accept_opts{};
+  accept_opts.io_timeout_ms = 0;  // persistent pooled router connections may sit idle between requests
   while (!g_stop.load(std::memory_order_acquire)) {
-    bf::TcpTransport conn = listener.accept();
+    bf::TcpTransport conn = listener.accept(accept_opts);
     if (!conn.is_open()) {
       if (g_stop.load(std::memory_order_acquire)) break;
       continue;

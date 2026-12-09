@@ -1,0 +1,20 @@
+[Unit]
+Description=Blackfold.cpp Sticky DP Router (Qwen4-35B-A3B-BLACKFOLDX)
+After=network-online.target blackfold-qwen4-worker.service
+Wants=network-online.target blackfold-qwen4-worker.service
+
+[Service]
+Type=simple
+User={{USER}}
+Group={{USER}}
+WorkingDirectory={{REPO_DIR}}
+ExecStart={{REPO_DIR}}/build/blackfold-router \
+  --bind 0.0.0.0 --port {{ROUTER_PORT}} \
+  --model-name Qwen4-35B-A3B-BLACKFOLDX \
+  --routing sticky --spillover-slots 1 \
+  {{WORKER_ARGS}}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

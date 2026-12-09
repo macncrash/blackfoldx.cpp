@@ -43,6 +43,7 @@ No Python, no multi-backend abstraction tax, no feature-parity bloat. The initia
 
 ## Documentation
 
+- [recipes/README.md](recipes/README.md) — Turnkey model × hardware deployment recipes (`-BLACKFOLDX`), starting with [Qwen4-35B-A3B on DGX Spark GB10 (`DP=1` / `DP=2`)](recipes/qwen4-35b-a3b/dgx-spark-gb10/README.md).
 - [docs/DESIGN.md](docs/DESIGN.md) — Silicon bandwidth math, Blackwell SM120/SM121 kernel & CUDA-graph architecture, exactness contract, and fork-vs-fresh plan from `tensorfold.cpp`.
 - [docs/TRANSPORT.md](docs/TRANSPORT.md) — Router ↔ worker latency budget, comparison of persistent TCP / ZeroMQ / hash-broadcast / AF_XDP / DPDK / RoCEv2, and `bf_transport` wire spec.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Milestones M0–M4 and DGX Spark safe testing & restore protocol.

@@ -1,0 +1,23 @@
+[Unit]
+Description=Blackfold.cpp Qwen4-35B-A3B-BLACKFOLDX CUDA Worker (DGX Spark GB10)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{USER}}
+Group={{USER}}
+WorkingDirectory={{REPO_DIR}}
+ExecStart={{REPO_DIR}}/build/blackfold-worker \
+  --bind 0.0.0.0 --port {{WORKER_PORT}} \
+  --model {{MODEL_DIR}} \
+  --drafter {{DRAFTER_DIR}} \
+  --draft-block 8 \
+  --w4a16-dense \
+  --max-ctx 32768
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

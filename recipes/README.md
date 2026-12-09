@@ -1,0 +1,39 @@
+# Blackfold Recipes
+
+Turnkey, reproducible deployment recipes for serving models with [`blackfold.cpp`](../README.md) across supported accelerators and multi-node data-parallel (`DP=N`) topologies.
+
+Each recipe is self-contained under `recipes/<model>/<platform>/` so it can be maintained cleanly inside this repository — or mirrored out into a standalone repository whenever independent distribution is useful.
+
+## Naming Convention
+
+Served OpenAI model IDs produced by these recipes use the **`-BLACKFOLDX`** suffix (for example, `Qwen4-35B-A3B-BLACKFOLDX`) so Blackfold deployments can coexist alongside reference engines (TensorFold, Basalt, HyperFlare, vLLM, SGLang) behind a shared cluster router without colliding on model IDs. Override with `MODEL_NAME=...` or `--model-name ...` if desired.
+
+## Recipe Index
+
+| Model | Platform / Target | Topology | Served Model ID | Status | Recipe |
+|---|---|---|---|---|---|
+| `Qwen4-35B-A3B` | NVIDIA DGX Spark (GB10, `sm_121a`) | `DP=1`, `DP=2`, `DP=N` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** | [qwen4-35b-a3b/dgx-spark-gb10](qwen4-35b-a3b/dgx-spark-gb10/README.md) |
+| `Qwen4-35B-A3B` | NVIDIA RTX PRO 6000 Blackwell (`sm_120a`) | `DP=1` / `DP=3` | `Qwen4-35B-A3B-BLACKFOLDX` | Planned | *(contributions welcome)* |
+| `Qwen4-35B-A3B` | Intel Arc Pro B65 (Battlemage XPU) | `DP=1` | `Qwen4-35B-A3B-BLACKFOLDX` | Experimental | See [backends/xpu/README.md](../backends/xpu/README.md) |
+
+## Adding a Recipe
+
+Contributions for new models or hardware targets (Blackwell `sm_120a`/`sm_121a`, Intel XPU, etc.) are welcome. Follow this layout:
+
+```text
+recipes/
+└── <model-slug>/
+    └── <platform-slug>/
+        ├── README.md        # Architecture, pinned HF snapshots, measured stats, credits & licenses
+        ├── install.sh       # Build + optional pinned weight/drafter download (--skip-download for offline)
+        ├── start.sh         # One-command start (single-node or multi-node DP=N) + health check
+        ├── stop.sh          # Graceful shutdown
+        └── systemd/         # Parameterized systemd unit templates (no hardcoded IPs/usernames)
+```
+
+### Checklist for Every Recipe
+
+1. **Pin exact upstream snapshots** (HuggingFace repo ID + commit SHA) for every target checkpoint and drafter.
+2. **Attribute upstream work & licenses** accurately (model authors, quantizers, drafter authors, kernel/routing prior art).
+3. **Include real measured results** (hardware, driver/CUDA version, exact flags, cold/warm load time, single-stream 4-cat tok/s, multi-stream `DP=N` aggregate tok/s, TTFT, and error rate).
+4. **Never commit secrets, internal IPs, hostnames, or personal paths** — parameterize via environment variables and CLI flags.

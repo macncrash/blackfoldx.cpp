@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -79,16 +80,32 @@ struct WorkerEndpoint {
     addr = host + ":" + std::to_string(port);
   }
 
+  static bf::TcpTuneOptions req_tcp_opts() {
+    bf::TcpTuneOptions o{};
+    o.io_timeout_ms = 120000;
+    return o;
+  }
+
+  static bool idle_socket_alive(const bf::TcpTransport& c) {
+    if (!c.is_open()) return false;
+    pollfd pfd{};
+    pfd.fd = c.fd();
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    const int rc = ::poll(&pfd, 1, 0);
+    // An idle bf_transport connection should have no pending bytes or EOF/RST.
+    return rc == 0;
+  }
+
   bf::TcpTransport checkout() {
     {
       std::lock_guard<std::mutex> lock(pool_mu);
       while (!idle.empty()) {
         bf::TcpTransport c = std::move(idle.back());
         idle.pop_back();
-        if (c.is_open()) return c;
+        if (idle_socket_alive(c)) return c;
       }
     }
-    return bf::TcpTransport::connect(host, port);
+    return bf::TcpTransport::connect(host, port, req_tcp_opts());
   }
 
   void checkin(bf::TcpTransport c) {
@@ -1055,10 +1072,14 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
 
   if (!conn.is_open() ||
       !conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
-    worker->healthy.store(false, std::memory_order_relaxed);
-    send_http(fd, 503, "application/json", "{\"error\":\"worker unavailable\"}");
-    ::close(fd);
-    return;
+    conn = bf::TcpTransport::connect(worker->host, worker->port, WorkerEndpoint::req_tcp_opts());
+    if (!conn.is_open() ||
+        !conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
+      worker->healthy.store(false, std::memory_order_relaxed);
+      send_http(fd, 503, "application/json", "{\"error\":\"worker unavailable\"}");
+      ::close(fd);
+      return;
+    }
   }
   worker->healthy.store(true, std::memory_order_relaxed);
 
@@ -1176,9 +1197,13 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   }
   record_ttft(have_first, t_first);
   recycle.reuse = synced && conn.is_open();
-  if (failed && full.empty()) {
+  if ((failed || !synced) && full.empty()) {
     send_http(fd, 502, "application/json",
-              "{\"error\":\"" + json_escape(err_msg.empty() ? "worker error" : err_msg) + "\"}");
+              "{\"error\":\"" +
+                  json_escape(err_msg.empty() ? (failed ? "worker error" : "worker disconnected")
+                                              : err_msg) +
+                  "\"}");
+    acct.finish(false);
     ::close(fd);
     return;
   }

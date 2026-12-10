@@ -915,6 +915,8 @@ struct QsaPrepArgs {
   uint16_t* qn;
   uint16_t* iq;
   const int32_t* dpos;  // when set, the step position is *dpos (graph decode) instead of pos0
+  const int32_t* mrope_pos;     // optional [rows, 3] (t, h, w) for interleaved 3D mRoPE prefill
+  const int32_t* d_rope_delta;  // optional device scalar added to pos for post-image decode RoPE
   // Multi-slot decode (kc_tab != nullptr): row r uses the caches kc_tab[r] / vc_tab[r] / ikc_tab[r]
   // at position dpos[r].
   uint16_t* const* kc_tab;
@@ -998,12 +1000,14 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaPrepArgs a) {
   for (int d = t; d < width; d += blockDim.x) sm[d] = qsa_norm_apply(bf2f(src[d]), rinv, nw, d, a.centered);
   __syncthreads();
   const int half = a.rot / 2;
+  const int32_t rope_delta = a.d_rope_delta ? *a.d_rope_delta : 0;
   for (int d = t; d < width; d += blockDim.x) {
     float y = sm[d];
     if (rope && d < a.rot) {
       const int i = d < half ? d : d - half;
+      const int32_t rpos = a.mrope_pos ? a.mrope_pos[r * 3 + (i % 3)] : (pos + rope_delta);
       const float inv_freq = __fdiv_rn(1.0f, powf(a.theta, __fdiv_rn(static_cast<float>(2 * i), static_cast<float>(a.rot))));
-      const float ang = __fmul_rn(static_cast<float>(pos), inv_freq);
+      const float ang = __fmul_rn(static_cast<float>(rpos), inv_freq);
       const float cv = rbf(cosf(ang)), sv = rbf(sinf(ang));
       const float partner = d < half ? -sm[d + half] : sm[d - half];
       y = rbf(__fadd_rn(rbf(__fmul_rn(y, cv)), rbf(__fmul_rn(partner, sv))));
@@ -2217,7 +2221,8 @@ int qsa_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_
                const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out,
                int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0, const int32_t* dpos,
                int max_ctx, const QsaConfig& c, Stream stream, uint16_t* const* kc_tab = nullptr,
-               uint16_t* const* vc_tab = nullptr, uint16_t* const* ikc_tab = nullptr) {
+               uint16_t* const* vc_tab = nullptr, uint16_t* const* ikc_tab = nullptr,
+               const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr) {
   const bool batched = kc_tab != nullptr;
   if (batched && (!vc_tab || !dpos)) return kInvalid;
   if (!q_gate || !k_new || !v_new || !out || !workspace) return kInvalid;
@@ -2253,6 +2258,8 @@ int qsa_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_
   pa.qn = ws.qn;
   pa.iq = ws.iq;
   pa.dpos = dpos;
+  pa.mrope_pos = mrope_pos;
+  pa.d_rope_delta = d_rope_delta;
   pa.kc_tab = kc_tab;
   pa.vc_tab = vc_tab;
   pa.ikc_tab = ikc_tab;
@@ -2354,35 +2361,62 @@ __global__ void __launch_bounds__(256) tap_mean_kernel(const uint16_t* __restric
   taps[(static_cast<long long>(r) * num_taps + tap_idx) * hidden + d] =
       f2bf(__fdiv_rn(sum, static_cast<float>(streams)));
 }
+__global__ void __launch_bounds__(256) inject_vision_embeds_kernel(
+    const int32_t* __restrict__ vis_slot_idx, const uint16_t* __restrict__ vis_embeds,
+    uint16_t* __restrict__ h_out, int rows, int hidden, int streams) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows || d >= hidden) return;
+  const int32_t slot = vis_slot_idx[r];
+  if (slot < 0) return;
+  const uint16_t v = vis_embeds[static_cast<long long>(slot) * hidden + d];
+  for (int s = 0; s < streams; ++s) {
+    h_out[(static_cast<long long>(r) * streams + s) * hidden + d] = v;
+  }
+}
 }  // namespace
+
+int launch_inject_vision_embeds(const int32_t* vis_slot_idx, const uint16_t* vis_embeds, uint16_t* h_out,
+                                int rows, int hidden, int streams, Stream stream) {
+  if (!vis_slot_idx || !vis_embeds || !h_out || rows <= 0 || hidden <= 0 || streams <= 0) return kInvalid;
+  inject_vision_embeds_kernel<<<dim3(blocks_for(hidden, 256), rows), 256, 0, stream>>>(
+      vis_slot_idx, vis_embeds, h_out, rows, hidden, streams);
+  return last_error();
+}
 
 int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new, const uint16_t* index_qk,
                     const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
                     const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
-                    int max_ctx, const QsaConfig& c, Stream stream) {
+                    int max_ctx, const QsaConfig& c, Stream stream,
+                    const int32_t* mrope_pos, const int32_t* d_rope_delta) {
   return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
-                    idx_k_cache, out, sel_tok_out, sel_cnt_out, workspace, rows, pos0, nullptr, max_ctx, c, stream);
+                    idx_k_cache, out, sel_tok_out, sel_cnt_out, workspace, rows, pos0, nullptr, max_ctx, c, stream,
+                    nullptr, nullptr, nullptr, mrope_pos, d_rope_delta);
 }
 
 int launch_qsa_decode_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
                              const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
                              const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
                              uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
-                             const int32_t* d_pos, int max_ctx, const QsaConfig& c, Stream stream) {
+                             const int32_t* d_pos, int max_ctx, const QsaConfig& c, Stream stream,
+                             const int32_t* d_rope_delta) {
   if (!d_pos) return kInvalid;
   return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
-                    idx_k_cache, out, nullptr, nullptr, workspace, 1, 0, d_pos, max_ctx, c, stream);
+                    idx_k_cache, out, nullptr, nullptr, workspace, 1, 0, d_pos, max_ctx, c, stream,
+                    nullptr, nullptr, nullptr, nullptr, d_rope_delta);
 }
 
 int launch_qsa_verify_devpos(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
                              const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
                              const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
                              uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
-                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& c, Stream stream) {
+                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& c, Stream stream,
+                             const int32_t* d_rope_delta) {
   if (!d_pos || rows <= 0) return kInvalid;
   return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache, v_cache,
-                    idx_k_cache, out, nullptr, nullptr, workspace, rows, 0, d_pos, max_ctx, c, stream);
+                    idx_k_cache, out, nullptr, nullptr, workspace, rows, 0, d_pos, max_ctx, c, stream,
+                    nullptr, nullptr, nullptr, nullptr, d_rope_delta);
 }
 
 int launch_qsa_decode_batched(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,

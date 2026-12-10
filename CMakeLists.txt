@@ -19,12 +19,15 @@ add_library(blackfold_core STATIC
     src/loader/safetensors.cpp
     src/loader/dflash2_loader.cpp
     src/tokenizer/bpe_tokenizer.cpp
+    src/engine/image_decode.cpp
 )
 target_include_directories(blackfold_core PUBLIC include)
+target_include_directories(blackfold_core SYSTEM PRIVATE third_party)
 target_compile_options(blackfold_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BLACKFOLD_ENABLE_CUDA)
     enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     # Blackwell-only AOT SASS: sm_120a (RTX PRO 6000) and sm_121a (DGX Spark GB10/GX10).
@@ -44,9 +47,10 @@ if(BLACKFOLD_ENABLE_CUDA)
 
     add_library(blackfold_engine STATIC
         src/engine/parallel_upload.cu
+        src/engine/qwen4_vision.cu
         src/engine/qwen4_engine.cu
     )
-    target_link_libraries(blackfold_engine PUBLIC blackfold_core)
+    target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas)
 
     add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
     target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)

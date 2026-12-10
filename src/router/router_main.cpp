@@ -221,9 +221,60 @@ struct ChatRequest {
   bool has_messages = false;
   int64_t max_tokens = 256;
   std::vector<ChatMessage> messages;
+  std::vector<std::vector<uint8_t>> images;
   std::optional<std::string> prompt;
   std::optional<std::string> content;
 };
+
+constexpr const char* kImageMarker = "<|blackfold_image|>";
+
+bool decode_base64(std::string_view in, std::vector<uint8_t>& out) {
+  static constexpr int8_t kDec[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  out.clear();
+  out.reserve((in.size() * 3) / 4 + 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char ch : in) {
+    if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+    if (ch == '=') break;
+    const int8_t v = kDec[ch];
+    if (v < 0) return false;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+    }
+  }
+  return !out.empty();
+}
+
+bool append_data_url_image(std::string_view url, std::vector<std::vector<uint8_t>>& images) {
+  const auto comma = url.find(',');
+  if (comma == std::string_view::npos) return false;
+  const std::string_view meta = url.substr(0, comma);
+  if (meta.find("base64") == std::string_view::npos) return false;
+  std::vector<uint8_t> bytes;
+  if (!decode_base64(url.substr(comma + 1), bytes)) return false;
+  images.push_back(std::move(bytes));
+  return true;
+}
 
 bool write_all(int fd, const char* buf, size_t len) {
   size_t off = 0;
@@ -548,20 +599,14 @@ struct Cursor {
   }
 };
 
-bool parse_text_part(Cursor& c, std::string& out) {
+bool parse_image_url_object(Cursor& c, std::string& url_out) {
   if (!c.consume('{')) return false;
   if (c.try_consume('}')) return true;
   while (true) {
     std::string key;
     if (!c.parse_string(key) || !c.consume(':')) return false;
-    if (key == "text" || key == "content") {
-      if (c.peek() == '"') {
-        std::string part;
-        if (!c.parse_string(part)) return false;
-        out += part;
-      } else if (!c.skip_value()) {
-        return false;
-      }
+    if (key == "url" && c.peek() == '"') {
+      if (!c.parse_string(url_out)) return false;
     } else if (!c.skip_value()) {
       return false;
     }
@@ -573,7 +618,54 @@ bool parse_text_part(Cursor& c, std::string& out) {
   }
 }
 
-bool parse_content_value(Cursor& c, std::string& out) {
+bool parse_text_part(Cursor& c, std::string& out, std::vector<std::vector<uint8_t>>& images) {
+  if (!c.consume('{')) return false;
+  if (c.try_consume('}')) return true;
+  std::string text_part;
+  std::string img_url;
+  while (true) {
+    std::string key;
+    if (!c.parse_string(key) || !c.consume(':')) return false;
+    if (key == "text" || key == "content") {
+      if (c.peek() == '"') {
+        std::string part;
+        if (!c.parse_string(part)) return false;
+        text_part += part;
+      } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "image_url") {
+      if (c.peek() == '{') {
+        if (!parse_image_url_object(c, img_url)) return false;
+      } else if (c.peek() == '"') {
+        if (!c.parse_string(img_url)) return false;
+      } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "url" && c.peek() == '"') {
+      if (!c.parse_string(img_url)) return false;
+    } else if (!c.skip_value()) {
+      return false;
+    }
+    if (c.try_consume(',')) {
+      if (c.try_consume('}')) break;
+      continue;
+    }
+    if (!c.consume('}')) return false;
+    break;
+  }
+  if (!img_url.empty()) {
+    if (append_data_url_image(img_url, images)) {
+      out += kImageMarker;
+    }
+  }
+  if (!text_part.empty()) {
+    out += text_part;
+  }
+  return true;
+}
+
+bool parse_content_value(Cursor& c, std::string& out, std::vector<std::vector<uint8_t>>& images) {
   const char p = c.peek();
   if (p == '"') return c.parse_string(out);
   if (p == 'n') return c.skip_value();
@@ -587,7 +679,7 @@ bool parse_content_value(Cursor& c, std::string& out) {
       if (!c.parse_string(part)) return false;
       out += part;
     } else if (q == '{') {
-      if (!parse_text_part(c, out)) return false;
+      if (!parse_text_part(c, out, images)) return false;
     } else if (!c.skip_value()) {
       return false;
     }
@@ -599,7 +691,7 @@ bool parse_content_value(Cursor& c, std::string& out) {
   }
 }
 
-bool parse_message_object(Cursor& c, ChatMessage& msg) {
+bool parse_message_object(Cursor& c, ChatMessage& msg, std::vector<std::vector<uint8_t>>& images) {
   if (!c.consume('{')) return false;
   if (c.try_consume('}')) return true;
   while (true) {
@@ -608,7 +700,7 @@ bool parse_message_object(Cursor& c, ChatMessage& msg) {
     if (key == "role") {
       if (!c.parse_string(msg.role)) return false;
     } else if (key == "content") {
-      if (!parse_content_value(c, msg.content)) return false;
+      if (!parse_content_value(c, msg.content, images)) return false;
     } else if (!c.skip_value()) {
       return false;
     }
@@ -620,19 +712,39 @@ bool parse_message_object(Cursor& c, ChatMessage& msg) {
   }
 }
 
-bool parse_messages(Cursor& c, std::vector<ChatMessage>& out) {
+bool parse_messages(Cursor& c, std::vector<ChatMessage>& out,
+                    std::vector<std::vector<uint8_t>>& images) {
   if (!c.consume('[')) return false;
   out.clear();
   if (c.try_consume(']')) return true;
   while (true) {
     ChatMessage msg;
-    if (!parse_message_object(c, msg)) return false;
+    if (!parse_message_object(c, msg, images)) return false;
     out.push_back(std::move(msg));
     if (c.try_consume(',')) {
       if (c.try_consume(']')) return true;
       continue;
     }
     return c.consume(']');
+  }
+}
+
+bool parse_chat_template_kwargs(Cursor& c, ChatRequest& req) {
+  if (!c.consume('{')) return false;
+  if (c.try_consume('}')) return true;
+  while (true) {
+    std::string key;
+    if (!c.parse_string(key) || !c.consume(':')) return false;
+    if (key == "enable_thinking") {
+      if (!c.parse_bool(req.enable_thinking)) return false;
+    } else if (!c.skip_value()) {
+      return false;
+    }
+    if (c.try_consume(',')) {
+      if (c.try_consume('}')) return true;
+      continue;
+    }
+    return c.consume('}');
   }
 }
 
@@ -646,17 +758,27 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
       if (!c.parse_string(req.model)) return false;
     } else if (key == "stream") {
       if (!c.parse_bool(req.stream)) return false;
-    } else if (key == "max_tokens") {
-      if (!c.parse_i64(req.max_tokens)) return false;
-      req.has_max_tokens = true;
+    } else if (key == "max_tokens" || key == "max_completion_tokens") {
+      int64_t val = 0;
+      if (!c.parse_i64(val)) return false;
+      if (!req.has_max_tokens || key == "max_tokens") {
+        req.max_tokens = val;
+        req.has_max_tokens = true;
+      }
     } else if (key == "enable_thinking") {
       if (!c.parse_bool(req.enable_thinking)) return false;
+    } else if (key == "chat_template_kwargs") {
+      if (c.peek() == '{') {
+        if (!parse_chat_template_kwargs(c, req)) return false;
+      } else if (!c.skip_value()) {
+        return false;
+      }
     } else if (key == "messages") {
       const char p = c.peek();
       if (p == 'n') {
         if (!c.skip_value()) return false;
       } else {
-        if (!parse_messages(c, req.messages)) return false;
+        if (!parse_messages(c, req.messages, req.images)) return false;
         req.has_messages = true;
       }
     } else if (key == "prompt") {
@@ -772,7 +894,7 @@ bool read_http(int fd, HttpRequest& req) {
       return false;
     }
   }
-  if (clen > (16u << 20)) return false;
+  if (clen > (32u << 20)) return false;
   const size_t bstart = hend + 4;
   while (buf.size() - bstart < clen) {
     const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
@@ -1070,11 +1192,42 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     g_ttft.push(ms);
   };
 
-  if (!conn.is_open() ||
-      !conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
+  std::vector<uint8_t> frame_buf;
+  const uint8_t* payload_ptr = reinterpret_cast<const uint8_t*>(prompt.data());
+  size_t payload_len = prompt.size();
+  if (!chat.images.empty()) {
+    size_t total = 16 + prompt.size();
+    for (const auto& img : chat.images) total += 4 + img.size();
+    frame_buf.resize(total);
+    uint8_t* p = frame_buf.data();
+    p[0] = 'B';
+    p[1] = 'F';
+    p[2] = 'R';
+    p[3] = '2';
+    bf::write_u32_le(p + 4, max_tokens);
+    bf::write_u16_le(p + 8, chat.enable_thinking ? bf::wire_flags::kReasoning : 0);
+    bf::write_u16_le(p + 10, static_cast<uint16_t>(chat.images.size()));
+    bf::write_u32_le(p + 12, static_cast<uint32_t>(prompt.size()));
+    size_t off = 16;
+    if (!prompt.empty()) {
+      std::memcpy(p + off, prompt.data(), prompt.size());
+      off += prompt.size();
+    }
+    for (const auto& img : chat.images) {
+      bf::write_u32_le(p + off, static_cast<uint32_t>(img.size()));
+      off += 4;
+      if (!img.empty()) {
+        std::memcpy(p + off, img.data(), img.size());
+        off += img.size();
+      }
+    }
+    payload_ptr = frame_buf.data();
+    payload_len = frame_buf.size();
+  }
+
+  if (!conn.is_open() || !conn.send_frame(hdr, payload_ptr, payload_len)) {
     conn = bf::TcpTransport::connect(worker->host, worker->port, WorkerEndpoint::req_tcp_opts());
-    if (!conn.is_open() ||
-        !conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size())) {
+    if (!conn.is_open() || !conn.send_frame(hdr, payload_ptr, payload_len)) {
       worker->healthy.store(false, std::memory_order_relaxed);
       send_http(fd, 503, "application/json", "{\"error\":\"worker unavailable\"}");
       ::close(fd);

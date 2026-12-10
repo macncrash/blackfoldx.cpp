@@ -196,9 +196,12 @@ struct TextReq {
   std::string text;
   int max_tokens = 256;
   bool thinking = false;
+  std::vector<std::vector<uint8_t>> images;
 };
 
-// Optional kText prefix: 'B','F','R','1' | u32le max_tokens | u16le flags | u16le reserved.
+// Optional kText prefix:
+//   'B','F','R','1' | u32le max_tokens | u16le flags | u16le reserved | text
+//   'B','F','R','2' | u32le max_tokens | u16le flags | u16le num_images | u32le text_len | text | [u32le len | img]...
 // max_tokens 0 keeps FrameHeader::seq (itself 0 means 256). kReasoning enables thinking.
 TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
   TextReq out;
@@ -207,7 +210,26 @@ TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
   const uint8_t* p = req.payload.data();
   const size_t n = req.payload.size();
   std::string_view body(reinterpret_cast<const char*>(p), n);
-  if (n >= 12 && p[0] == 'B' && p[1] == 'F' && p[2] == 'R' && p[3] == '1') {
+  if (n >= 16 && p[0] == 'B' && p[1] == 'F' && p[2] == 'R' && p[3] == '2') {
+    const uint32_t pref = bf::read_u32_le(p + 4);
+    const uint16_t fl = bf::read_u16_le(p + 8);
+    const uint16_t nimg = bf::read_u16_le(p + 10);
+    const uint32_t tlen = bf::read_u32_le(p + 12);
+    if (pref > 0) mt = pref;
+    if ((fl & bf::wire_flags::kReasoning) != 0) out.thinking = true;
+    if (16u + static_cast<size_t>(tlen) <= n) {
+      body = std::string_view(reinterpret_cast<const char*>(p + 16), tlen);
+      size_t off = 16u + static_cast<size_t>(tlen);
+      out.images.reserve(nimg);
+      for (uint16_t i = 0; i < nimg && off + 4 <= n; ++i) {
+        const uint32_t ilen = bf::read_u32_le(p + off);
+        off += 4;
+        if (off + ilen > n) break;
+        out.images.emplace_back(p + off, p + off + ilen);
+        off += ilen;
+      }
+    }
+  } else if (n >= 12 && p[0] == 'B' && p[1] == 'F' && p[2] == 'R' && p[3] == '1') {
     const uint32_t pref = bf::read_u32_le(p + 4);
     const uint16_t fl = bf::read_u16_le(p + 8);
     if (pref > 0) mt = pref;
@@ -226,11 +248,17 @@ TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
 bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
   std::vector<uint32_t> ids;
+  TextReq text;
   int max_tokens = 256;
+  bool is_multimodal = false;
   if (is_text) {
-    TextReq text = decode_text_request(req, gpu().cli_thinking);
+    text = decode_text_request(req, gpu().cli_thinking);
     max_tokens = text.max_tokens;
-    ids = gpu().tok.encode(text.text, true);
+    if (!text.images.empty()) {
+      is_multimodal = true;
+    } else {
+      ids = gpu().tok.encode(text.text, true);
+    }
   } else {
     max_tokens = clamp_max_tokens(req.header.seq);
     if (req.payload.size() % 4 != 0) {
@@ -242,7 +270,7 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
       ids[i] = bf::read_u32_le(req.payload.data() + i * 4);
     }
   }
-  if (ids.empty()) {
+  if (!is_multimodal && ids.empty()) {
     send_err(conn, req, "empty prompt");
     return conn.is_open();
   }
@@ -256,41 +284,141 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     SlotGuard slot(g_active_slots);
     gpu().engine.reset();
     uint32_t seq = 0;
-    gen_ok = gpu().engine.generate_greedy(
-        ids, max_tokens,
-        [&](uint32_t tid) {
-          if (consume_cancel(conn)) return false;
-          if (is_text) {
-            if (gpu().tok.is_eos(tid)) return true;
-            const std::string piece = gpu().tok.decode_token(tid);
-            bf::FrameHeader tok{};
-            tok.opcode = bf::Opcode::Token;
-            tok.flags = bf::wire_flags::kText;
-            tok.req_id = req.header.req_id;
-            tok.session_hash = req.header.session_hash;
-            tok.seq = seq++;
-            if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()),
-                                 piece.size())) {
-              dropped = true;
-              return false;
-            }
-          } else {
-            uint8_t body[12]{};
-            bf::write_u32_le(body + 0, tid);
-            bf::write_u64_le(body + 4, bf::steady_now_ns());
-            bf::FrameHeader tok{};
-            tok.opcode = bf::Opcode::Token;
-            tok.req_id = req.header.req_id;
-            tok.session_hash = req.header.session_hash;
-            tok.seq = seq++;
-            if (!conn.send_frame(tok, body, sizeof(body))) {
-              dropped = true;
-              return false;
-            }
+    auto on_token = [&](uint32_t tid) {
+      if (consume_cancel(conn)) return false;
+      if (is_text) {
+        if (gpu().tok.is_eos(tid)) return true;
+        const std::string piece = gpu().tok.decode_token(tid);
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()),
+                             piece.size())) {
+          dropped = true;
+          return false;
+        }
+      } else {
+        uint8_t body[12]{};
+        bf::write_u32_le(body + 0, tid);
+        bf::write_u64_le(body + 4, bf::steady_now_ns());
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, body, sizeof(body))) {
+          dropped = true;
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (is_multimodal) {
+      if (!gpu().engine.has_vision()) {
+        err = "vision encoder not loaded on worker";
+        gen_ok = false;
+      } else {
+        constexpr uint32_t kVisionStart = 248053u;
+        constexpr uint32_t kVisionEnd = 248054u;
+        constexpr uint32_t kImagePad = 248056u;
+        constexpr std::string_view kMarker = "<|blackfold_image|>";
+
+        std::vector<bf::EncodedImage> encoded(text.images.size());
+        bool enc_ok = true;
+        for (size_t i = 0; i < text.images.size(); ++i) {
+          if (!gpu().engine.encode_image(text.images[i].data(), text.images[i].size(), encoded[i],
+                                         err)) {
+            enc_ok = false;
+            break;
           }
-          return true;
-        },
-        generated, err);
+        }
+        if (enc_ok) {
+          std::vector<uint32_t> mm_ids;
+          std::vector<int32_t> vis_slot_idx;
+          std::vector<int32_t> mrope_pos_3d;
+          std::vector<uint16_t> all_vis_embeds;
+          int32_t cur_pos = 0;
+          int32_t vis_slot = 0;
+
+          auto push_text_seg = [&](const std::string& seg) {
+            if (seg.empty()) return;
+            auto toks = gpu().tok.encode(seg, true);
+            for (uint32_t t : toks) {
+              mm_ids.push_back(t);
+              vis_slot_idx.push_back(-1);
+              mrope_pos_3d.push_back(cur_pos);
+              mrope_pos_3d.push_back(cur_pos);
+              mrope_pos_3d.push_back(cur_pos);
+              ++cur_pos;
+            }
+          };
+
+          auto push_image = [&](const bf::EncodedImage& enc) {
+            mm_ids.push_back(kVisionStart);
+            vis_slot_idx.push_back(-1);
+            mrope_pos_3d.push_back(cur_pos);
+            mrope_pos_3d.push_back(cur_pos);
+            mrope_pos_3d.push_back(cur_pos);
+            ++cur_pos;
+
+            all_vis_embeds.insert(all_vis_embeds.end(), enc.embeds_bf16.begin(),
+                                  enc.embeds_bf16.end());
+            const int32_t p0 = cur_pos;
+            for (int r = 0; r < enc.merged_h; ++r) {
+              for (int c = 0; c < enc.merged_w; ++c) {
+                mm_ids.push_back(kImagePad);
+                vis_slot_idx.push_back(vis_slot++);
+                mrope_pos_3d.push_back(p0);
+                mrope_pos_3d.push_back(p0 + r);
+                mrope_pos_3d.push_back(p0 + c);
+              }
+            }
+            cur_pos = p0 + std::max(enc.merged_h, enc.merged_w);
+
+            mm_ids.push_back(kVisionEnd);
+            vis_slot_idx.push_back(-1);
+            mrope_pos_3d.push_back(cur_pos);
+            mrope_pos_3d.push_back(cur_pos);
+            mrope_pos_3d.push_back(cur_pos);
+            ++cur_pos;
+          };
+
+          size_t search_from = 0;
+          size_t img_idx = 0;
+          while (search_from < text.text.size()) {
+            const size_t hit = text.text.find(kMarker, search_from);
+            if (hit == std::string::npos) {
+              push_text_seg(text.text.substr(search_from));
+              break;
+            }
+            push_text_seg(text.text.substr(search_from, hit - search_from));
+            if (img_idx < encoded.size()) {
+              push_image(encoded[img_idx++]);
+            }
+            search_from = hit + kMarker.size();
+          }
+          while (img_idx < encoded.size()) {
+            push_image(encoded[img_idx++]);
+          }
+
+          if (mm_ids.empty()) {
+            err = "empty multimodal prompt";
+            gen_ok = false;
+          } else {
+            const int32_t rope_delta = cur_pos - static_cast<int32_t>(mm_ids.size());
+            gen_ok = gpu().engine.generate_greedy_multimodal(mm_ids, vis_slot_idx, all_vis_embeds,
+                                                             mrope_pos_3d, rope_delta, max_tokens,
+                                                             on_token, generated, err);
+          }
+        }
+      }
+    } else {
+      gen_ok = gpu().engine.generate_greedy(ids, max_tokens, on_token, generated, err);
+    }
     if (gen_ok) {
       const bf::Qwen4Stats& st = gpu().engine.stats();
       if (st.generated_tokens > 1 && st.decode_ms > 0.0) {
@@ -344,6 +472,7 @@ bool load_engine(const WorkerOptions& opt) {
             << " GiB | top_k=" << gpu().engine.top_k() << " | max_ctx=" << eopt.max_ctx
             << " | dflash2=" << (st.dflash2_active ? 1 : 0)
             << " | spec_graph=" << (st.spec_graph_active ? 1 : 0)
+            << " | vision=" << (st.vision_active ? 1 : 0)
             << " | thinking=" << (opt.thinking ? 1 : 0) << "\n";
   return true;
 }

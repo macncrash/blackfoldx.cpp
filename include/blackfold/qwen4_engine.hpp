@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "blackfold/qwen4_vision.hpp"
+
 namespace bf {
 
 struct Qwen4EngineOptions {
@@ -46,6 +48,7 @@ struct Qwen4Stats {
   bool dflash2_active = false;
   bool spec_graph_active = false;
   bool draft_shortlist_active = false;
+  bool vision_active = false;
 };
 
 class Qwen4Engine {
@@ -68,6 +71,24 @@ class Qwen4Engine {
   bool generate_greedy(const std::vector<uint32_t>& prompt_tokens, int max_new_tokens,
                        const std::function<bool(uint32_t)>& on_token,
                        std::vector<uint32_t>& generated, std::string& err);
+
+  // Multimodal vision support (qwen4_moe_vision ViT + 3D interleaved mRoPE).
+  bool has_vision() const;
+  bool encode_image(const uint8_t* data, size_t len, EncodedImage& out, std::string& err);
+  bool prefill_multimodal(const std::vector<uint32_t>& tokens,
+                          const std::vector<int32_t>& vis_slot_idx,
+                          const std::vector<uint16_t>& vis_embeds_bf16,
+                          const std::vector<int32_t>& mrope_pos_3d,
+                          int32_t post_prefill_rope_delta,
+                          uint32_t& next_token, std::string& err);
+  bool generate_greedy_multimodal(const std::vector<uint32_t>& prompt_tokens,
+                                  const std::vector<int32_t>& vis_slot_idx,
+                                  const std::vector<uint16_t>& vis_embeds_bf16,
+                                  const std::vector<int32_t>& mrope_pos_3d,
+                                  int32_t post_prefill_rope_delta,
+                                  int max_new_tokens,
+                                  const std::function<bool(uint32_t)>& on_token,
+                                  std::vector<uint32_t>& generated, std::string& err);
 
   const Qwen4Stats& stats() const;
   int vocab_size() const;

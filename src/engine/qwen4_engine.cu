@@ -238,9 +238,16 @@ struct Qwen4Engine::Impl {
   int top_k = 8;
   int pos = 0;
 
+  Qwen4VisionEncoder vision;
+  int32_t rope_delta = 0;
+
   // Device-resident decode state (for static CUDA Graph replay)
-  DevAlloc d_pos;         // [1] int32
-  DevAlloc d_ple_hist2;   // [2] int32
+  DevAlloc d_pos;           // [1] int32
+  DevAlloc d_rope_delta;    // [1] int32 (post-prefill mRoPE offset for multimodal decode)
+  DevAlloc d_ple_hist2;     // [2] int32
+  DevAlloc d_mrope_pos;     // [R * 3] int32 (3D mRoPE (T, H, W) per row during multimodal prefill)
+  DevAlloc d_vis_slot_idx;  // [R] int32 (index into d_vis_embeds or -1)
+  DevAlloc d_vis_embeds;    // [total_vis_tokens, D] BF16 (grown dynamically)
   DevAlloc d_tokens;      // [R] int32
   DevAlloc d_ngram_toks;  // [R * 3] int32
   DevAlloc d_h;           // [R, S*D] BF16
@@ -1121,7 +1128,10 @@ struct Qwen4Engine::Impl {
     const int MI = static_cast<int>(cfg.moe_intermediate_size);
     const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
 
-    if (!d_pos.alloc(sizeof(int32_t), err) || !d_ple_hist2.alloc(2 * sizeof(int32_t), err) ||
+    if (!d_pos.alloc(sizeof(int32_t), err) || !d_rope_delta.alloc(sizeof(int32_t), err) ||
+        !d_ple_hist2.alloc(2 * sizeof(int32_t), err) ||
+        !d_mrope_pos.alloc(static_cast<size_t>(R) * 3 * sizeof(int32_t), err) ||
+        !d_vis_slot_idx.alloc(static_cast<size_t>(R) * sizeof(int32_t), err) ||
         !d_tokens.alloc(R * sizeof(int32_t), err) ||
         !d_ngram_toks.alloc(R * 3 * sizeof(int32_t), err) ||
         !d_h.alloc(static_cast<size_t>(R) * W * 2, err) ||
@@ -1214,6 +1224,11 @@ struct Qwen4Engine::Impl {
       }
     }
 
+    // 5b. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
+    if (!vision.load(store, err)) return false;
+    stats.vision_active = vision.is_loaded();
+    stats.device_weight_bytes += vision.device_bytes();
+
     reset();
     cudaDeviceSynchronize();
     stats.load_ms = elapsed_ms(t0);
@@ -1257,12 +1272,14 @@ struct Qwen4Engine::Impl {
   void sync_dev_state_from_host() {
     int32_t p32 = static_cast<int32_t>(pos);
     cudaMemcpyAsync(d_pos.ptr, &p32, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_rope_delta.ptr, &rope_delta, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_ple_hist2.ptr, ple_state.hist, 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
                     stream);
   }
 
   void reset() {
     pos = 0;
+    rope_delta = 0;
     stats.spec_rounds = 0;
     stats.spec_accepted_tokens = 0;
     stats.spec_avg_accept = 0.0;
@@ -1397,7 +1414,7 @@ struct Qwen4Engine::Impl {
 
   // Enqueues the full 40-layer forward pass for `rows` (prefill or W=1 decode).
   bool enqueue_forward(int rows, bool devpos_decode, bool compute_next, bool capture_taps,
-                       std::string& err) {
+                       std::string& err, bool has_vis_chunk = false, bool has_mrope_chunk = false) {
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
     const int V = static_cast<int>(cfg.vocab_size);
@@ -1430,6 +1447,14 @@ struct Qwen4Engine::Impl {
                                           static_cast<uint16_t*>(d_h.ptr), rows, D, S, V, stream),
                "embed"))
       return false;
+    if (has_vis_chunk) {
+      if (!check(qwen4::launch_inject_vision_embeds(
+                     static_cast<const int32_t*>(d_vis_slot_idx.ptr),
+                     static_cast<const uint16_t*>(d_vis_embeds.ptr),
+                     static_cast<uint16_t*>(d_h.ptr), rows, D, S, stream),
+                 "inject_vision_embeds"))
+        return false;
+    }
 
     for (int i = 0; i < L; ++i) {
       const LayerWeights& lw = layers[i];
@@ -1491,7 +1516,8 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t*>(qs.v_cache.ptr),
                          static_cast<uint16_t*>(qs.idx_k_cache.ptr),
                          static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
-                         static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream),
+                         static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream,
+                         static_cast<const int32_t*>(d_rope_delta.ptr)),
                      "qsa_decode_devpos"))
             return false;
         } else {
@@ -1504,7 +1530,9 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t*>(qs.v_cache.ptr),
                          static_cast<uint16_t*>(qs.idx_k_cache.ptr),
                          static_cast<uint16_t*>(d_z.ptr), nullptr, nullptr, d_qsa_ws.ptr, rows, pos,
-                         opts.max_ctx, qsa_cfg, stream),
+                         opts.max_ctx, qsa_cfg, stream,
+                         has_mrope_chunk ? static_cast<const int32_t*>(d_mrope_pos.ptr) : nullptr,
+                         static_cast<const int32_t*>(d_rope_delta.ptr)),
                      "qsa_step"))
             return false;
         }
@@ -1963,7 +1991,7 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t*>(qs.v_cache.ptr),
                          static_cast<uint16_t*>(qs.idx_k_cache.ptr), static_cast<uint16_t*>(d_z.ptr),
                          d_qsa_ws.ptr, static_cast<const int32_t*>(d_pos.ptr), B, opts.max_ctx,
-                         qsa_cfg, stream),
+                         qsa_cfg, stream, static_cast<const int32_t*>(d_rope_delta.ptr)),
                      "qsa_verify_devpos");
         })) return false;
         if (!mark(t_qsa_proj, [&]() {
@@ -2210,7 +2238,8 @@ struct Qwen4Engine::Impl {
   }
 
   bool prefill_chunk(const uint32_t* tokens, int rows, bool compute_next, uint32_t& next_token,
-                     std::string& err) {
+                     std::string& err, const int32_t* vis_slot_chunk = nullptr,
+                     const int32_t* mrope_chunk = nullptr) {
     if (rows <= 0 || rows > opts.max_batch_rows || pos + rows > opts.max_ctx) {
       err = "invalid chunk rows or max_ctx exceeded";
       return false;
@@ -2239,8 +2268,17 @@ struct Qwen4Engine::Impl {
       cudaMemcpyAsync(d_ngram_toks.ptr, h_ngrams.data(), rows * 3 * sizeof(int32_t),
                       cudaMemcpyHostToDevice, stream);
     }
+    if (vis_slot_chunk != nullptr) {
+      cudaMemcpyAsync(d_vis_slot_idx.ptr, vis_slot_chunk, rows * sizeof(int32_t),
+                      cudaMemcpyHostToDevice, stream);
+    }
+    if (mrope_chunk != nullptr) {
+      cudaMemcpyAsync(d_mrope_pos.ptr, mrope_chunk, static_cast<size_t>(rows) * 3 * sizeof(int32_t),
+                      cudaMemcpyHostToDevice, stream);
+    }
     if (!enqueue_forward(rows, /*devpos_decode=*/false, compute_next,
-                         /*capture_taps=*/dflash2_ready, err))
+                         /*capture_taps=*/dflash2_ready, err, vis_slot_chunk != nullptr,
+                         mrope_chunk != nullptr))
       return false;
     if (dflash2_ready) {
       if (!enqueue_dflash2_ctx_append(nullptr, chunk_pos0, nullptr, rows, err)) return false;
@@ -2447,6 +2485,142 @@ bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, in
   }
 
   // Serial W=1 decode (either drafter disabled, or final tail near max_ctx)
+  while (keep_going) {
+    uint32_t next = 0;
+    if (!decode_step(tok, next, err)) return false;
+    tok = next;
+    generated.push_back(tok);
+    if (on_token && !on_token(tok)) break;
+    if (is_stop(tok) || static_cast<int>(generated.size()) >= max_new_tokens) break;
+  }
+
+  impl_->stats.decode_ms = elapsed_ms(t0);
+  impl_->stats.generated_tokens = static_cast<int>(generated.size());
+  return true;
+}
+
+bool Qwen4Engine::has_vision() const { return impl_->vision.is_loaded(); }
+
+bool Qwen4Engine::encode_image(const uint8_t* data, size_t len, EncodedImage& out,
+                               std::string& err) {
+  if (!impl_->vision.is_loaded()) {
+    err = "vision encoder not loaded";
+    return false;
+  }
+  return impl_->vision.encode_image_bytes(data, len, out, err);
+}
+
+bool Qwen4Engine::prefill_multimodal(const std::vector<uint32_t>& tokens,
+                                     const std::vector<int32_t>& vis_slot_idx,
+                                     const std::vector<uint16_t>& vis_embeds_bf16,
+                                     const std::vector<int32_t>& mrope_pos_3d,
+                                     int32_t post_prefill_rope_delta, uint32_t& next_token,
+                                     std::string& err) {
+  if (tokens.empty()) {
+    err = "empty prompt";
+    return false;
+  }
+  const int n = static_cast<int>(tokens.size());
+  if (static_cast<int>(vis_slot_idx.size()) != n ||
+      static_cast<int>(mrope_pos_3d.size()) != n * 3) {
+    err = "multimodal metadata size mismatch";
+    return false;
+  }
+  const size_t vis_bytes = vis_embeds_bf16.size() * sizeof(uint16_t);
+  if (vis_bytes > 0) {
+    if (impl_->d_vis_embeds.bytes < vis_bytes) {
+      if (!impl_->d_vis_embeds.alloc(vis_bytes, err)) return false;
+    }
+    cudaError_t ce = cudaMemcpyAsync(impl_->d_vis_embeds.ptr, vis_embeds_bf16.data(), vis_bytes,
+                                     cudaMemcpyHostToDevice, impl_->stream);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaMemcpyAsync(vis_embeds) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+  }
+  auto t0 = Clock::now();
+  impl_->rope_delta = 0;
+  impl_->sync_dev_state_from_host();
+  const int chunk = impl_->opts.max_batch_rows;
+  for (int off = 0; off < n; off += chunk) {
+    int rows = std::min(chunk, n - off);
+    bool last = (off + rows == n);
+    if (!impl_->prefill_chunk(tokens.data() + off, rows, last, next_token, err,
+                              vis_bytes > 0 ? (vis_slot_idx.data() + off) : nullptr,
+                              mrope_pos_3d.data() + static_cast<size_t>(off) * 3)) {
+      return false;
+    }
+  }
+  impl_->rope_delta = post_prefill_rope_delta;
+  impl_->sync_dev_state_from_host();
+  cudaStreamSynchronize(impl_->stream);
+  impl_->stats.prefill_ms = elapsed_ms(t0);
+  impl_->stats.prompt_tokens = n;
+  return true;
+}
+
+bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt_tokens,
+                                             const std::vector<int32_t>& vis_slot_idx,
+                                             const std::vector<uint16_t>& vis_embeds_bf16,
+                                             const std::vector<int32_t>& mrope_pos_3d,
+                                             int32_t post_prefill_rope_delta, int max_new_tokens,
+                                             const std::function<bool(uint32_t)>& on_token,
+                                             std::vector<uint32_t>& generated, std::string& err) {
+  generated.clear();
+  if (max_new_tokens <= 0) return true;
+
+  uint32_t tok = 0;
+  if (!prefill_multimodal(prompt_tokens, vis_slot_idx, vis_embeds_bf16, mrope_pos_3d,
+                          post_prefill_rope_delta, tok, err)) {
+    return false;
+  }
+
+  auto t0 = Clock::now();
+  const uint32_t eos = static_cast<uint32_t>(eos_token_id());
+  auto is_stop = [&](uint32_t t) { return t == eos || t == 248046u /* <|im_end|> */; };
+
+  generated.push_back(tok);
+  bool keep_going = (!on_token || on_token(tok)) && !is_stop(tok) &&
+                    static_cast<int>(generated.size()) < max_new_tokens;
+
+  if (keep_going && impl_->dflash2_ready) {
+    *impl_->h_tok_in = static_cast<int32_t>(tok);
+    cudaMemcpyAsync(impl_->d_anchor.ptr, impl_->h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice,
+                    impl_->stream);
+
+    int32_t round_toks[16];
+    int cur_w = impl_->draft_block;
+    double ewma_acc = static_cast<double>(cur_w) * 0.5;
+    const bool can_adapt = impl_->opts.adaptive_w && impl_->draft_block > 4 &&
+                           impl_->spec_graph_exec_w4 != nullptr;
+    while (keep_going && impl_->pos + cur_w <= impl_->opts.max_ctx) {
+      int acc = 0;
+      if (!impl_->run_spec_round_once(cur_w, acc, round_toks, err)) return false;
+      if (can_adapt) {
+        ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
+        if (cur_w == impl_->draft_block && ewma_acc < 2.6) {
+          cur_w = 4;
+        } else if (cur_w == 4 && acc == 4) {
+          cur_w = impl_->draft_block;
+          ewma_acc = 4.0;
+        }
+      }
+      for (int i = 0; i < acc; ++i) {
+        uint32_t t = static_cast<uint32_t>(round_toks[i]);
+        tok = t;
+        generated.push_back(t);
+        if (on_token && !on_token(t)) {
+          keep_going = false;
+          break;
+        }
+        if (is_stop(t) || static_cast<int>(generated.size()) >= max_new_tokens) {
+          keep_going = false;
+          break;
+        }
+      }
+    }
+  }
+
   while (keep_going) {
     uint32_t next = 0;
     if (!decode_step(tok, next, err)) return false;

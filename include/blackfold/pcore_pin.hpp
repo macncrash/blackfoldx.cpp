@@ -11,7 +11,7 @@
 namespace bf {
 
 // Pin calling thread to NVIDIA GB10's 10 Cortex-X925 3.9 GHz P-cores (CPUs 5-9, 15-19)
-// to eliminate Cortex-A725 2.8 GHz E-core dispatch jitter (verified on dgx9 via lscpu).
+// to eliminate Cortex-A725 2.8 GHz E-core dispatch jitter (verified on GB10 via lscpu).
 inline bool pin_to_gb10_pcores(bool verbose = false) noexcept {
 #if defined(__linux__) && (defined(__aarch64__) || defined(__arm64__))
   long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);

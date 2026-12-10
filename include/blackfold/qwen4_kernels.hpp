@@ -178,7 +178,8 @@ int launch_qsa_step(const uint16_t* q_gate, const uint16_t* k_new, const uint16_
                     const uint16_t* q_norm_w, const uint16_t* k_norm_w, const uint16_t* idx_q_norm_w,
                     const uint16_t* idx_k_norm_w, uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0,
-                    int max_ctx, const QsaConfig& cfg, Stream stream);
+                    int max_ctx, const QsaConfig& cfg, Stream stream,
+                    const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr);
 
 // Graph-capturable rows = 1 decode step: identical to launch_qsa_step(rows = 1, pos0 = *d_pos)
 // (bit for bit), but the position is read on the device, so a captured CUDA Graph can be replayed
@@ -189,7 +190,12 @@ int launch_qsa_decode_devpos(const uint16_t* q_gate, const uint16_t* k_new, cons
                              const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
                              const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
                              uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
-                             const int32_t* d_pos, int max_ctx, const QsaConfig& cfg, Stream stream);
+                             const int32_t* d_pos, int max_ctx, const QsaConfig& cfg, Stream stream,
+                             const int32_t* d_rope_delta = nullptr);
+
+// Overwrites h_out[r, s, :] for all streams s in [0, streams) wherever vis_slot_idx[r] >= 0.
+int launch_inject_vision_embeds(const int32_t* vis_slot_idx, const uint16_t* vis_embeds, uint16_t* h_out,
+                                int rows, int hidden, int streams, Stream stream);
 
 // ---------------------------------------------------------------------------------------------
 // Device-resident decode state (CUDA Graph helpers, all single-thread kernels).
@@ -326,7 +332,8 @@ int launch_qsa_verify_devpos(const uint16_t* q_gate, const uint16_t* k_new, cons
                              const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
                              const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w, uint16_t* k_cache,
                              uint16_t* v_cache, uint16_t* idx_k_cache, uint16_t* out, void* workspace,
-                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& cfg, Stream stream);
+                             const int32_t* d_pos, int rows, int max_ctx, const QsaConfig& cfg, Stream stream,
+                             const int32_t* d_rope_delta = nullptr);
 
 // PLE n-grams for a verify window without touching the history: d_ngram_out[r, 0..2] is what
 // launch_ple_decode_prep would produce for d_tokens[r] after d_tokens[0 .. r-1] (same EOS cut).

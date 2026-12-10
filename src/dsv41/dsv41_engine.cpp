@@ -1,0 +1,3166 @@
+#include "blackfold/dsv41_engine.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "blackfold/dsv41_aot.hpp"
+#include "blackfold/dsv41_engram.hpp"
+#include "blackfold/dsv41_exl3.hpp"
+#include "blackfold/dsv41_ops.hpp"
+#include "blackfold/dsv41_rank_cache.hpp"
+#include "blackfold/dsv41_rdma.hpp"
+#include "blackfold/dsv41_tri.hpp"
+
+#ifdef BLACKFOLD_HAS_CUDA
+#include <cublas_v2.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace bf::dsv41 {
+
+namespace {
+
+constexpr size_t kChunkRows = 2048;
+constexpr size_t kRingExtra = 16;
+constexpr size_t kRawRows = 64;
+constexpr size_t kRoundMaxRows = 16;
+constexpr size_t kBucketMin = 1024;
+constexpr size_t kKeyElems = size_t(1) << 24;
+constexpr size_t kPrunedRows = 512;
+constexpr size_t kExactRows = 64;
+constexpr size_t kMaxDraftStages = 4;
+constexpr size_t kMaxDraftBlock = 8;
+constexpr size_t kPickPad = 16;
+constexpr size_t kBlasWorkspaceBytes = 32ull << 20;
+
+// 256 frequent tokens cached for DSpark Markov loop (MIT, ExLlamaV3 calibration ranking).
+constexpr int64_t kMarkovCachedTokens[256] = {
+    14,   201,   270,   223,    16,     361,   528,   304,   294,   65,    305,    260,  438,   295,   344,   18,
+    5230, 775,   1823,  28,     603,    362,   2280,  1137,  855,   29617, 271,    262,  339,   19,    343,   71315,
+    1313, 905,   90,    582,    4,      682,   11,    66,    396,   366,   554,    21,   1507,  20,    412,   455,
+    418,  1281,  10,    469,    3395,   1354,  290,   9,     513,   85,    377,    15,   30,    2366,  989,   3730,
+    566,  32,    944,   31,     6248,   477,   436,   13,    12,    6666,  515,    1351, 877,   538,   200,   22,
+    9952, 426,   411,   30781,  818,    1445,  13969, 17,    3682,  26,    93352,  23,   25,    29,    28029, 848,
+    7854, 982,   69,    106130, 24,     6013,  759,   80,    61311, 1341,  67,     1018, 868,   734,   5832,  61,
+    5,    4245,  4181,  509,    3,      2672,  1760,  27,    440,   46,    1915,   565,  1922,  33,    2272,  4216,
+    63,   835,   1990,  26702,  588,    13587, 72,    28381, 2329,  1162,  116230, 7515, 70,    15136, 3964,  671,
+    329,  1492,  267,   71,     778,    12006, 769,   1505,  611,   5395,  1718,   1698, 2852,  3006,  37,    68,
+    4099, 15156, 7302,  87,     6407,   710,   2704,  3390,  1393,  1142,  342,    1082, 1780,  369,   345,   5224,
+    979,  510,   11853, 84,     504,    17239, 47825, 1347,  3104,  50928, 5538,   2052, 13755, 6107,  334,   2606,
+    3816, 3608,  834,   764,    105366, 790,   75,    754,   915,   56,    1117,   2613, 1017,  16617, 643,   47058,
+    4941, 2292,  35,    990,    2310,   4757,  1178,  26495, 2161,  14235, 8201,   940,  1353,  16153, 10993, 9000,
+    82,   58,    18691, 91,     36,     442,   20038, 1647,  79,    875,   1257,   86,   12124, 3316,  4731,  3767,
+    792,  14239, 1009,  579,    6723,   53,    52,    11493, 793,   94,    29611,  8567, 2296,  782,   9405,  881,
+};
+
+constexpr double kRoundMs[6] = {30.0, 35.2, 39.9, 44.9, 48.6, 52.1};
+constexpr double kDraftMs = 3.5;
+
+size_t choose_k_single(const float* conf, size_t kmax) {
+  size_t best = 0;
+  double best_v = -1.0;
+  double surv = 1.0;
+  double exp_toks = 1.0;
+  for (size_t kk = 0; kk <= kmax; ++kk) {
+    if (kk > 0) {
+      surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(conf[kk - 1])));
+      exp_toks += surv;
+    }
+    const size_t rows = std::min<size_t>(6, kk + 1);
+    const double v = exp_toks / (kRoundMs[rows - 1] + kDraftMs);
+    if (v > best_v) {
+      best = kk;
+      best_v = v;
+    }
+  }
+  return best;
+}
+
+size_t bucket_for(size_t n, size_t cap) {
+  size_t b = kBucketMin;
+  while (b < n) b *= 2;
+  return std::min(b, std::max(cap, kBucketMin));
+}
+
+float attn_scale(size_t hd) { return static_cast<float>(std::pow(static_cast<double>(hd), -0.5)); }
+float index_scale(size_t id, size_t ih) {
+  return static_cast<float>(std::pow(static_cast<double>(id), -0.5) *
+                            std::pow(static_cast<double>(ih), -0.5));
+}
+
+void build_hadamard_bf16(uint16_t out[128 * 128]) {
+  for (size_t i = 0; i < 128; ++i) {
+    for (size_t j = 0; j < 128; ++j) {
+      out[i * 128 + j] = (__builtin_popcountll(i & j) & 1) ? 0xbf80u : 0x3f80u;
+    }
+  }
+}
+
+inline int64_t div_floor(int64_t a, int64_t b) {
+  int64_t q = a / b;
+  int64_t r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) --q;
+  return q;
+}
+inline int64_t mod_pos(int64_t a, int64_t b) {
+  int64_t r = a % b;
+  return (r < 0) ? (r + b) : r;
+}
+
+// Lockstep protocol opcodes between Rank 0 and Rank 1
+enum : uint32_t {
+  kCmdFillPrompt = 1,
+  kCmdVerifyRound = 2,
+  kCmdDraftPass = 3,
+  kCmdShutdown = 4,
+};
+
+struct ByteBuf {
+  std::vector<uint8_t> data;
+  template <typename T>
+  void put(const T& v) {
+    const size_t off = data.size();
+    data.resize(off + sizeof(T));
+    std::memcpy(data.data() + off, &v, sizeof(T));
+  }
+  void put_bytes(const void* p, size_t n) {
+    const size_t off = data.size();
+    data.resize(off + n);
+    if (n) std::memcpy(data.data() + off, p, n);
+  }
+};
+
+struct ByteReader {
+  const uint8_t* p = nullptr;
+  size_t len = 0;
+  size_t off = 0;
+  template <typename T>
+  bool get(T& out) {
+    if (off + sizeof(T) > len) return false;
+    std::memcpy(&out, p + off, sizeof(T));
+    off += sizeof(T);
+    return true;
+  }
+  bool get_bytes(void* out, size_t n) {
+    if (off + n > len) return false;
+    if (n) std::memcpy(out, p + off, n);
+    off += n;
+    return true;
+  }
+};
+
+}  // namespace
+
+#ifdef BLACKFOLD_HAS_CUDA
+
+namespace {
+
+class DevArena {
+ public:
+  ~DevArena() { free_all(); }
+
+  uint64_t take(size_t bytes, std::string& err) {
+    if (bytes == 0) bytes = 256;
+    const size_t aligned = (bytes + 255ull) & ~255ull;
+    constexpr size_t kOwn = 64ull << 20;
+    constexpr size_t kBlock = 256ull << 20;
+    if (aligned >= kOwn) {
+      void* p = nullptr;
+      if (cudaMalloc(&p, aligned) != cudaSuccess) {
+        err = "cudaMalloc(" + std::to_string(aligned) + ") failed";
+        return 0;
+      }
+      blocks_.push_back({p, aligned});
+      used_ += aligned;
+      return reinterpret_cast<uint64_t>(p);
+    }
+    const size_t at = (cur_off_ + 255ull) & ~255ull;
+    if (!cur_ptr_ || at + aligned > cur_len_) {
+      void* p = nullptr;
+      if (cudaMalloc(&p, kBlock) != cudaSuccess) {
+        err = "cudaMalloc(256MiB arena block) failed";
+        return 0;
+      }
+      blocks_.push_back({p, kBlock});
+      cur_ptr_ = reinterpret_cast<uint64_t>(p);
+      cur_len_ = kBlock;
+      cur_off_ = aligned;
+      used_ += aligned;
+      return cur_ptr_;
+    }
+    cur_off_ = at + aligned;
+    used_ += aligned;
+    return cur_ptr_ + at;
+  }
+
+  void free_all() {
+    for (auto& b : blocks_) {
+      if (b.ptr) cudaFree(b.ptr);
+    }
+    blocks_.clear();
+    cur_ptr_ = 0;
+    cur_len_ = 0;
+    cur_off_ = 0;
+    used_ = 0;
+  }
+
+  size_t used_bytes() const { return used_; }
+
+ private:
+  struct Block {
+    void* ptr = nullptr;
+    size_t len = 0;
+  };
+  std::vector<Block> blocks_;
+  uint64_t cur_ptr_ = 0;
+  size_t cur_len_ = 0;
+  size_t cur_off_ = 0;
+  size_t used_ = 0;
+};
+
+struct RopePair {
+  uint64_t cos = 0;
+  uint64_t sin = 0;
+};
+
+struct PromptShared {
+  int kv_layer = -1;
+  int kk = -1;
+  bool pool = false;
+};
+
+enum GlueIdx : size_t {
+  kWslot = 0,
+  kWbase = 1,
+  kCbase1 = 2,
+  kCtarget1 = 3,
+  kGpos1 = 4,
+  kVis1 = 5,
+  kCbase2 = 6,
+  kCtarget2 = 7,
+  kGpos2 = 8,
+  kVis2 = 9,
+  kRslot = 10,
+  kGi = 11,
+  kGlueCount = 13,  // gi takes 2 rows of max_rows
+};
+
+struct RoundCarry {
+  uint64_t h = 0;
+  uint64_t spare = 0;
+  uint64_t pre = 0;
+  uint64_t pre_f = 0;
+  size_t ntap = 0;
+  PromptShared sh;
+  size_t kk = 0;
+  bool has_cand = false;
+  bool has_cblk = false;
+
+  bool operator==(const RoundCarry& o) const {
+    return h == o.h && spare == o.spare && pre == o.pre && pre_f == o.pre_f && ntap == o.ntap &&
+           sh.kv_layer == o.sh.kv_layer && sh.kk == o.sh.kk && sh.pool == o.sh.pool &&
+           kk == o.kk && has_cand == o.has_cand && has_cblk == o.has_cblk;
+  }
+};
+
+struct RoundGraphKey {
+  uint32_t rows = 0;
+  uint64_t bucket = 0;
+  uint32_t stretch = 0;
+  bool operator<(const RoundGraphKey& o) const {
+    if (rows != o.rows) return rows < o.rows;
+    if (bucket != o.bucket) return bucket < o.bucket;
+    return stretch < o.stretch;
+  }
+};
+
+struct RoundGraphEntry {
+  cudaGraphExec_t exec = nullptr;
+  RoundCarry start;
+  RoundCarry end;
+};
+
+struct DraftGraphKey {
+  uint32_t streams = 0;
+  uint32_t steps = 0;
+  bool operator<(const DraftGraphKey& o) const {
+    if (streams != o.streams) return streams < o.streams;
+    return steps < o.steps;
+  }
+};
+
+// Prompt Chunk scratch buffers
+struct ChunkBufs {
+  size_t cap = kChunkRows;
+  size_t n = 0;
+  size_t start = 0;
+  bool pending = false;
+
+  uint64_t ids = 0, pos = 0, pos0 = 0;
+  uint64_t h = 0, h_alt = 0, x = 0, part = 0;
+  uint64_t pre = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
+  uint64_t qa = 0, y = 0, qr = 0, q = 0, wsrc = 0, wlo = 0, o = 0, u = 0, pa = 0, ga = 0;
+  uint64_t neg = 0, ring_idx = 0, rslot = 0, pm_ = 0, pl_ = 0, po_ = 0;
+  uint64_t kvc = 0, scc = 0, lat = 0, lat2 = 0, ik = 0, groups = 0, gpos = 0, raw_idx = 0;
+  uint64_t iq = 0, iq4 = 0, wl = 0, iw = 0, vis = 0, vis_blk = 0;
+  uint64_t keys = 0, score = 0, tmax = 0, cidx = 0, ktop = 0, cidxp = 0;
+  size_t max_comp = 0;
+  uint64_t pool = 0, bmax = 0, pidx = 0, every = 0;
+  size_t pool_ms = 0;
+  tri::PrunedBufs pbufs;
+  uint64_t xf = 0, gate_f = 0, logits = 0, pick = 0, wts = 0, pm = 0, gm = 0, gl = 0;
+  Exl3PromptScratch xs;
+  Exl3DecodeScratch xsd;
+  uint64_t eb = 0, ek = 0, ekg = 0, kv = 0;
+  uint64_t ws_xh = 0, ws_w = 0, ws_h = 0, blas_ws = 0;
+  uint64_t gxh = 0, gz = 0;
+  uint64_t taps = 0, head_x = 0, head_l = 0, head_g = 0;
+  std::unordered_map<uint64_t, uint64_t> counters;
+};
+
+struct CompressedCaches {
+  uint64_t comp_codes[kMaxLayers]{};
+  uint64_t comp_scales[kMaxLayers]{};
+  uint64_t idx_codes[kMaxLayers]{};
+  uint64_t idx_scales[kMaxLayers]{};
+  uint64_t raw_kv[kMaxLayers]{};
+  uint64_t raw_score[kMaxLayers]{};
+  size_t cap = 0;
+};
+
+struct RoundBufs {
+  size_t r = 0;
+  size_t bucket = 0;
+  size_t kk = 0;
+  bool has_cand = false;
+  bool has_cblk = false;
+
+  uint64_t glue = 0, inputs = 0, ids = 0, pos = 0, zero = 0;
+  uint64_t h = 0, h_alt = 0, x = 0, part = 0;
+  uint64_t pre = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
+  uint64_t qa = 0, ykv = 0, ckv = 0, cgate = 0, qr = 0, kout = 0, xhq = 0;
+  uint64_t q = 0, iq = 0, iq4 = 0, iw = 0;
+  uint64_t keys = 0, score = 0, cand = 0, bmax = 0, pidx = 0, cblk = 0, cidx = 0, ktop = 0, tmax = 0;
+  tri::PrunedBufs pbufs;
+  uint64_t kvg = 0, sg = 0, lat2 = 0, lat = 0, ikp = 0, ik = 0;
+  uint64_t o = 0, pm_ = 0, pl_ = 0, po_ = 0, xhwo = 0, xb = 0, u = 0, pa = 0, ga = 0;
+  uint64_t gl = 0, pick = 0, mw = 0, pm = 0, gm = 0;
+  uint64_t e_in = 0, ek = 0, ekg = 0, ekv = 0;
+  uint64_t xc = 0, hl = 0, hg = 0, logits = 0, taps = 0;
+  std::vector<uint64_t> wo_suh;
+
+  cudaStream_t side_stream = nullptr;
+  cudaEvent_t fork_ev = nullptr;
+  cudaEvent_t join_ev = nullptr;
+  bool side_out = false;
+
+  cudaStream_t pf_stream = nullptr;
+  cudaEvent_t pf_fork_ev = nullptr;
+  cudaEvent_t pf_join_ev = nullptr;
+  bool pf_out = false;
+
+  uint64_t g(GlueIdx k) const { return glue + static_cast<uint64_t>(k) * kRoundMaxRows * 8ull; }
+};
+
+struct DraftPoolBufs {
+  uint64_t rings[kMaxDraftStages]{};
+  size_t stages = 0;
+  size_t ring = 0;
+  size_t hd = 0;
+  size_t absorbed = 0;
+};
+
+struct DrafterBufs {
+  size_t n = 5;
+  int64_t noise = 128799;
+  size_t topk = 3;
+  size_t slots_moe = 4;
+  size_t taps_w = 0;
+  size_t max_rows = 20;  // 4 streams * 5
+
+  uint64_t rows = 0, bidx = 0, wlo = 0;
+  uint64_t h = 0, h_alt = 0, x = 0, part = 0;
+  uint64_t pre = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
+  uint64_t qa = 0, ykv = 0, qr = 0, xhq = 0, q = 0, kvb = 0;
+  uint64_t o = 0, pm_ = 0, pl_ = 0, po_ = 0, u = 0, xb = 0, pa = 0, ga = 0;
+  uint64_t gl = 0, xf = 0, pick = 0, mw = 0, pm = 0, gm = 0;
+  uint64_t gate_f[kMaxDraftStages]{};
+  Exl3DecodeScratch xsd;
+  uint64_t xc = 0, xn = 0, local = 0;
+  tri::Markov mk;
+  tri::MarkovScratch msc;
+  uint64_t mg = 0, out = 0;
+  uint64_t embs = 0, xcf = 0, ef = 0, conf_in = 0, confw = 0, conf = 0;
+  uint64_t at = 0, ay = 0, ax = 0, ao = 0, apos = 0, arows = 0;
+  uint64_t ak[kMaxDraftStages]{};
+
+  uint64_t row(size_t i) const { return rows + i * max_rows * 8ull; }
+};
+
+}  // namespace
+
+struct DeepSeekV41Engine::Impl {
+  Dsv41EngineOptions opts;
+  Dsv41Config cfg;
+  Dsv41Split split;
+  bool loaded = false;
+
+  Dsv41Weights w;
+  Dsv41AotSet aot;
+  Dsv41Exl3Kernels exl3;
+  Dsv41Engram engram;
+  Dsv41Link link;
+  Dsv41RdmaRing rdma;
+
+  cudaStream_t stream = nullptr;
+  cublasHandle_t blas = nullptr;
+  DevArena arena;
+
+  RopePair plain_rope;
+  RopePair comp_rope;
+  void* rope_dev = nullptr;
+
+  ChunkBufs ch;
+  CompressedCaches caches;
+  std::vector<uint64_t> rings;
+  RoundBufs rd;
+  DraftPoolBufs dpool;
+  DrafterBufs dr;
+  uint64_t amax_dev = 0;
+
+  std::map<RoundGraphKey, RoundGraphEntry> round_graphs;
+  std::map<DraftGraphKey, cudaGraphExec_t> draft_graphs;
+
+  // Reusable host staging (pinned for zero-stall async HtoD/DtoH)
+  std::vector<int64_t> host_pos;
+  std::vector<int64_t> host_ids64;
+  std::vector<uint16_t> engram_buf[2];
+  std::vector<float> host_logits;
+
+  int64_t* pin_glue = nullptr;
+  int64_t* pin_inputs = nullptr;
+  uint16_t* pin_engram[2]{nullptr, nullptr};
+  size_t pin_engram_elems = 0;
+  int64_t* pin_dr_hv = nullptr;
+  int64_t* pin_dr_hb = nullptr;
+  int64_t* pin_dr_ho = nullptr;
+  float* pin_dr_conf = nullptr;
+  uint32_t* pin_amax = nullptr;
+
+  // Persistent background Engram prefetch worker (eliminates per-round thread spawns!)
+  std::thread eng_thread;
+  std::mutex eng_mu;
+  std::condition_variable eng_cv_req;
+  std::condition_variable eng_cv_done;
+  bool eng_stop = false;
+  bool eng_has_job = false;
+  bool eng_job_done = true;
+  bool eng_job_ok = true;
+  int eng_job_layer = 0;
+  int eng_job_slot = 0;
+  const int32_t* eng_job_seq = nullptr;
+  size_t eng_job_seq_len = 0;
+  size_t eng_job_start = 0;
+  size_t eng_job_R = 0;
+  std::string eng_job_err;
+
+  size_t dirty_pos = 0;  // tracks highest written cache position for fast targeted reset
+
+  void start_engram_worker() {
+    eng_stop = false;
+    eng_has_job = false;
+    eng_job_done = true;
+    eng_thread = std::thread([this]() {
+      while (true) {
+        std::unique_lock<std::mutex> lk(eng_mu);
+        eng_cv_req.wait(lk, [this]() { return eng_stop || eng_has_job; });
+        if (eng_stop) break;
+        const int layer = eng_job_layer;
+        const int slot = eng_job_slot;
+        const int32_t* seq = eng_job_seq;
+        const size_t seq_len = eng_job_seq_len;
+        const size_t start = eng_job_start;
+        const size_t R = eng_job_R;
+        eng_has_job = false;
+        lk.unlock();
+
+        std::string lerr;
+        bool ok = engram.fetch_rows(layer, seq, seq_len, start, R, engram_buf[slot], lerr);
+        if (ok && pin_engram[slot] && engram_buf[slot].size() <= pin_engram_elems) {
+          std::memcpy(pin_engram[slot], engram_buf[slot].data(), engram_buf[slot].size() * 2);
+        }
+
+        lk.lock();
+        eng_job_ok = ok;
+        eng_job_err = std::move(lerr);
+        eng_job_done = true;
+        lk.unlock();
+        eng_cv_done.notify_one();
+      }
+    });
+  }
+
+  void stop_engram_worker() {
+    if (eng_thread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        eng_stop = true;
+      }
+      eng_cv_req.notify_one();
+      eng_thread.join();
+    }
+  }
+
+  void kick_engram_job(int layer, int slot, const int32_t* seq, size_t seq_len, size_t start,
+                       size_t R) {
+    {
+      std::lock_guard<std::mutex> lk(eng_mu);
+      eng_job_layer = layer;
+      eng_job_slot = slot;
+      eng_job_seq = seq;
+      eng_job_seq_len = seq_len;
+      eng_job_start = start;
+      eng_job_R = R;
+      eng_job_done = false;
+      eng_has_job = true;
+    }
+    eng_cv_req.notify_one();
+  }
+
+  bool wait_engram_job(std::string& err) {
+    std::unique_lock<std::mutex> lk(eng_mu);
+    eng_cv_done.wait(lk, [this]() { return eng_job_done; });
+    if (!eng_job_ok) {
+      err = eng_job_err;
+      return false;
+    }
+    return true;
+  }
+
+  tri::Ctx tctx(size_t decode_rows = tri::kDecodeRowsDefault) const {
+    tri::Ctx t;
+    t.set = &aot;
+    t.stream = reinterpret_cast<Stream>(stream);
+    t.pdl = true;
+    t.decode_rows = decode_rows;
+    return t;
+  }
+
+  Stream cu_stream() const { return reinterpret_cast<Stream>(stream); }
+
+  bool upload(uint64_t dst, const void* src, size_t bytes, std::string& err) const {
+    if (cudaMemcpyAsync(reinterpret_cast<void*>(dst), src, bytes, cudaMemcpyHostToDevice, stream) !=
+        cudaSuccess) {
+      err = "cudaMemcpyAsync(HtoD) failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool memset8(uint64_t dst, int val, size_t bytes, std::string& err) const {
+    if (cudaMemsetAsync(reinterpret_cast<void*>(dst), val, bytes, stream) != cudaSuccess) {
+      err = "cudaMemsetAsync failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool blas_xwT(uint64_t x, uint64_t w_mat, uint64_t out, size_t rows, size_t k, size_t n,
+                std::string& err) const {
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(n), static_cast<int>(rows),
+                    static_cast<int>(k), &one, reinterpret_cast<const float*>(w_mat),
+                    static_cast<int>(k), reinterpret_cast<const float*>(x), static_cast<int>(k),
+                    &zero, reinterpret_cast<float*>(out), static_cast<int>(n)) !=
+        CUBLAS_STATUS_SUCCESS) {
+      err = "cublasSgemm(xwT) failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool blas_xv(uint64_t x, uint64_t v, uint64_t out, size_t rows, size_t k,
+               std::string& err) const {
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, 1, static_cast<int>(rows), static_cast<int>(k),
+                    &one, reinterpret_cast<const float*>(v), 1, reinterpret_cast<const float*>(x),
+                    static_cast<int>(k), &zero, reinterpret_cast<float*>(out), 1) !=
+        CUBLAS_STATUS_SUCCESS) {
+      err = "cublasSgemm(xv) failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool gather_f32(uint64_t src, uint64_t dst, size_t count_f32, std::string& err) {
+    return rdma.all_gather_f32(src, dst, count_f32, cu_stream(), err);
+  }
+
+  bool counter_of(const Dsv41Linear& l, uint64_t& out, std::string& err) const {
+    auto it = ch.counters.find(l.words);
+    if (it == ch.counters.end()) {
+      err = "missing split-K counter for EXL3 linear";
+      return false;
+    }
+    out = it->second;
+    return true;
+  }
+
+  bool grouped(size_t m, const Dsv41Linear* ls, const uint64_t* xs, const size_t* ldxs,
+               const uint64_t* outs, const size_t* ldos, const Exl3DType* types, size_t ncalls,
+               std::string& err) const {
+    Exl3Call calls[8]{};
+    size_t off = 0;
+    for (size_t i = 0; i < ncalls; ++i) {
+      uint64_t cnt = 0;
+      if (!counter_of(ls[i], cnt, err)) return false;
+      calls[i].layer = ls[i];
+      calls[i].x = xs[i];
+      calls[i].ldx = static_cast<int64_t>(ldxs[i]);
+      calls[i].x_dtype = Exl3DType::BF16;
+      calls[i].xh = ch.gxh + off * 2ull;
+      calls[i].y = outs[i];
+      calls[i].ldy = static_cast<int64_t>(ldos[i]);
+      calls[i].y_dtype = types[i];
+      calls[i].counters = cnt;
+      off += m * ls[i].k;
+    }
+    if (!exl3.rot_many(cu_stream(), calls, ncalls, m, true, err)) return false;
+    return exl3.glinear(cu_stream(), calls, ncalls, m, ch.gz, true, true, err);
+  }
+
+  bool grouped_rotated(size_t m, Exl3Call* calls, size_t ncalls, std::string& err) const {
+    for (size_t i = 0; i < ncalls; ++i) {
+      if (!counter_of(calls[i].layer, calls[i].counters, err)) return false;
+    }
+    return exl3.glinear(cu_stream(), calls, ncalls, m, ch.gz, true, true, err);
+  }
+
+  bool mm_rows(size_t m, const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
+               size_t os, std::string& err) const {
+    if (m > 128) {
+      if (!exl3.rot_in(cu_stream(), x, Exl3DType::BF16, ldx, l.suh, ch.ws_xh, m, l.k, err))
+        return false;
+      if (!exl3.unpack(cu_stream(), l, ch.ws_w, err)) return false;
+      return tri::prefill_gemm(tctx(), ch.ws_xh, ch.ws_w, ch.ws_h, l.svh, out, out_fp32, os, m, l.k,
+                               l.n, err);
+    }
+    const Exl3DType dt = out_fp32 ? Exl3DType::F32 : Exl3DType::BF16;
+    return grouped(m, &l, &x, &ldx, &out, &os, &dt, 1, err);
+  }
+
+  bool mm_chunk(const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
+                size_t os, std::string& err) const {
+    return mm_rows(ch.n, l, x, ldx, out, out_fp32, os, err);
+  }
+
+  bool alloc_decode_scratch(const Dsv41Experts& ex, size_t slots, Exl3DecodeScratch& sc,
+                            std::string& err) {
+    const size_t rows = kExactRows;
+    const size_t p = rows * slots;
+    const size_t d = ex.dims, inter = ex.width, e = ex.count;
+    const size_t maxu = std::min(p, e);
+    // For D=5120, I=1152: cgu splits=4, cd splits=1 -> zrow = max(2*4*I, 1*D)
+    const size_t gu_splits = (d % (16 * 4 * 4) == 0) ? 4 : ((d % (16 * 2 * 4) == 0) ? 2 : 1);
+    const size_t zrow = std::max(2 * gu_splits * inter, d);
+    sc.rows = rows;
+    sc.slots = slots;
+    const size_t sz[13] = {
+        2 * p * d,
+        2 * p * d,
+        2 * p * inter,
+        4 * zrow * p,
+        4 * p * d,
+        4 * maxu * std::max<size_t>(1, inter / 128),
+        4 * rows * std::max<size_t>(1, d / 128),
+        4,
+        4 * std::max<size_t>(1, maxu),
+        4 * std::max<size_t>(1, maxu),
+        4 * maxu,
+        4,
+        4 * maxu * (((rows + 127) / 128) * 128),
+    };
+    uint64_t* fields[13] = {&sc.xg,     &sc.xu,  &sc.xd,    &sc.z,         &sc.y,
+                            &sc.cnt_gu, &sc.cnt_d, &sc.epoch, &sc.ready,   &sc.ready_cnt,
+                            &sc.ids,    &sc.count, &sc.members};
+    for (int i = 0; i < 13; ++i) {
+      *fields[i] = arena.take(sz[i], err);
+      if (!*fields[i]) return false;
+      if (!memset8(*fields[i], (i == 12) ? 0xff : 0, sz[i], err)) return false;
+    }
+    return true;
+  }
+
+  bool add_linear_counter(const Dsv41Linear& l, size_t& max_gk, size_t& max_gz, std::string& err) {
+    if (!l.present()) return true;
+    max_gk = std::max<size_t>(max_gk, l.k);
+    max_gz = std::max<size_t>(max_gz, Dsv41Exl3Kernels::linear_z_floats({l}, 128));
+    if (ch.counters.count(l.words)) return true;
+    const size_t bytes = 8 * (l.n / 128) * 4;
+    uint64_t ptr = arena.take(bytes, err);
+    if (!ptr || !memset8(ptr, 0, bytes, err)) return false;
+    ch.counters.emplace(l.words, ptr);
+    return true;
+  }
+
+  bool add_layer_linears(const Dsv41LayerWeights& lay, size_t& max_gk, size_t& max_gz,
+                         std::string& err) {
+    max_gk = std::max<size_t>(max_gk, lay.wq_a.k + lay.wkv.k);
+    max_gz = std::max<size_t>(max_gz, Dsv41Exl3Kernels::linear_z_floats({lay.wq_a, lay.wkv}, 128));
+    size_t wo_k = 0;
+    std::vector<Dsv41Linear> wos;
+    for (uint32_t g = 0; g < lay.groups; ++g) {
+      wo_k += lay.wo_a[g].k;
+      wos.push_back(lay.wo_a[g]);
+    }
+    max_gk = std::max<size_t>(max_gk, wo_k);
+    max_gz = std::max<size_t>(max_gz, Dsv41Exl3Kernels::linear_z_floats(wos, 128));
+    if (lay.comp_wkv.present()) {
+      std::vector<Dsv41Linear> grp = {lay.wq_a, lay.wkv, lay.comp_wkv};
+      if (lay.comp_wgate.present()) grp.push_back(lay.comp_wgate);
+      size_t gk = 0;
+      for (auto& g : grp) gk += g.k;
+      max_gk = std::max(max_gk, gk);
+      max_gz = std::max(max_gz, Dsv41Exl3Kernels::linear_z_floats(grp, 128));
+    }
+    if (lay.idx_wq_b.present()) {
+      max_gk = std::max<size_t>(max_gk, lay.wq_b.k + lay.idx_wq_b.k);
+      max_gz =
+          std::max<size_t>(max_gz, Dsv41Exl3Kernels::linear_z_floats({lay.wq_b, lay.idx_wq_b}, 128));
+    }
+    const Dsv41Linear all[] = {lay.wq_a,   lay.wkv,      lay.wq_b,      lay.wo_b,
+                               lay.wo_a[0], lay.wo_a[1], lay.wo_a[2],   lay.wo_a[3],
+                               lay.comp_wkv, lay.comp_wgate, lay.idx_wq_b, lay.idx_wk,
+                               lay.engram_wkv};
+    for (const auto& l : all) {
+      if (!add_linear_counter(l, max_gk, max_gz, err)) return false;
+    }
+    return true;
+  }
+
+  void clear_graphs() {
+    for (auto& [k, e] : round_graphs) {
+      if (e.exec) cudaGraphExecDestroy(e.exec);
+    }
+    round_graphs.clear();
+    for (auto& [k, g] : draft_graphs) {
+      if (g) cudaGraphExecDestroy(g);
+    }
+    draft_graphs.clear();
+  }
+
+  void unload() {
+    stop_engram_worker();
+    if (stream) cudaStreamSynchronize(stream);
+    clear_graphs();
+    auto free_pin = [](auto*& p) {
+      if (p) { cudaFreeHost(p); p = nullptr; }
+    };
+    free_pin(pin_glue);
+    free_pin(pin_inputs);
+    free_pin(pin_engram[0]);
+    free_pin(pin_engram[1]);
+    free_pin(pin_dr_hv);
+    free_pin(pin_dr_hb);
+    free_pin(pin_dr_ho);
+    free_pin(pin_dr_conf);
+    free_pin(pin_amax);
+    if (rd.pf_join_ev) { cudaEventDestroy(rd.pf_join_ev); rd.pf_join_ev = nullptr; }
+    if (rd.pf_fork_ev) { cudaEventDestroy(rd.pf_fork_ev); rd.pf_fork_ev = nullptr; }
+    if (rd.pf_stream) { cudaStreamDestroy(rd.pf_stream); rd.pf_stream = nullptr; }
+    if (rd.join_ev) { cudaEventDestroy(rd.join_ev); rd.join_ev = nullptr; }
+    if (rd.fork_ev) { cudaEventDestroy(rd.fork_ev); rd.fork_ev = nullptr; }
+    if (rd.side_stream) { cudaStreamDestroy(rd.side_stream); rd.side_stream = nullptr; }
+    if (blas) { cublasDestroy(blas); blas = nullptr; }
+    if (rope_dev) { cudaFree(rope_dev); rope_dev = nullptr; }
+    arena.free_all();
+    rdma.shutdown();
+    link.close();
+    engram.shutdown();
+    exl3.unload();
+    aot.unload();
+    w.free_all();
+    if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    loaded = false;
+  }
+
+  bool clear_state_caches(bool full_clear, std::string& err) {
+    const size_t ring_bytes = (cfg.window + kRingExtra) * cfg.head_dim * 2;
+    for (auto r : rings) {
+      if (!memset8(r, 0, ring_bytes, err)) return false;
+    }
+    const size_t limit_pos = full_clear ? caches.cap : std::min(caches.cap, dirty_pos + 64);
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!w.layers[i].comp_wkv.present()) continue;
+      const size_t r = w.layers[i].ratio;
+      const size_t rows = limit_pos / r + 2;
+      if (!memset8(caches.comp_codes[i], 0, rows * cfg.head_dim / 2, err)) return false;
+      if (!memset8(caches.comp_scales[i], 0, rows * cfg.head_dim / 16, err)) return false;
+      if (w.layers[i].idx_wk.present()) {
+        if (!memset8(caches.idx_codes[i], 0, rows * cfg.index_head_dim / 2, err)) return false;
+        if (!memset8(caches.idx_scales[i], 127, rows * cfg.index_head_dim / 32, err)) return false;
+      }
+      if (r > 1) {
+        if (!memset8(caches.raw_kv[i], 0, kRawRows * cfg.head_dim * 4, err)) return false;
+        if (!memset8(caches.raw_score[i], 0, kRawRows * cfg.head_dim * 4, err)) return false;
+      }
+    }
+    if (opts.use_dspark && w.dspark.present()) {
+      const size_t pbytes = dpool.ring * dpool.hd * 2;
+      for (size_t j = 0; j < dpool.stages; ++j) {
+        if (!memset8(dpool.rings[j], 0, pbytes, err)) return false;
+      }
+      dpool.absorbed = 0;
+    }
+    dirty_pos = 0;
+    return true;
+  }
+
+  bool load(const Dsv41EngineOptions& o, std::string& err) {
+    unload();
+    opts = o;
+    split.rank = o.rank;
+    split.world = o.world;
+
+    if (!load_dsv41_config(o.model_dir, cfg, err)) return false;
+    if (cudaSetDevice(0) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+      err = "CUDA stream init failed";
+      return false;
+    }
+
+    // 1. Load 99 GB rank weights
+    if (!load_dsv41_weights(o.cache_dir, cfg, split, o.use_dspark, w, err)) return false;
+
+    // 2. Open TCP control link + pure libibverbs RoCEv2 RDMA ring (zero NCCL!)
+    if (!link.open(o.master_host, o.master_port, o.rank, err)) return false;
+    RdmaSettings rcfg;
+    rcfg.devices = o.rdma_devices;
+    if (!rdma.init_and_connect(link, o.rank, o.world, rcfg, err)) return false;
+
+    // 3. Load Triton AOT (197 cubins) + EXL3 (4 cubins) + Engram NVMe reader
+    if (!aot.load(o.kit_dir + "/aot", err)) return false;
+    if (!exl3.load(o.kit_dir, err)) return false;
+    if (!cfg.engram_layers.empty()) {
+      if (!engram.init(cfg, split, o.kit_dir, o.engram_dir, o.token_map_path, err)) return false;
+    }
+
+    // 4. Load RoPE tables from kit_dir
+    const size_t half = cfg.rope_dim / 2;
+    size_t rope_rows = o.pool_cap + kRoundMaxRows + 1;
+    const char* rfiles[4] = {"rope-plain-cos.f32", "rope-plain-sin.f32",
+                             "rope-compressed-cos.f32", "rope-compressed-sin.f32"};
+    {
+      std::ifstream tf(o.kit_dir + "/" + rfiles[0], std::ios::binary | std::ios::ate);
+      if (!tf) {
+        err = "missing RoPE table in kit_dir: " + o.kit_dir + "/" + rfiles[0];
+        return false;
+      }
+      const size_t avail_rows = static_cast<size_t>(tf.tellg()) / (half * 4);
+      if (rope_rows > avail_rows) {
+        rope_rows = avail_rows;
+        opts.pool_cap = (avail_rows > kRoundMaxRows + 1) ? (avail_rows - kRoundMaxRows - 1) : 1024;
+      }
+    }
+    const size_t tbl_bytes = rope_rows * half * 4;
+    if (cudaMalloc(&rope_dev, 4 * tbl_bytes) != cudaSuccess) {
+      err = "cudaMalloc(rope) failed";
+      return false;
+    }
+    std::vector<uint8_t> rbuf(tbl_bytes);
+    for (int j = 0; j < 4; ++j) {
+      std::ifstream rf(o.kit_dir + "/" + rfiles[j], std::ios::binary);
+      if (!rf || !rf.read(reinterpret_cast<char*>(rbuf.data()), static_cast<std::streamsize>(tbl_bytes))) {
+        err = std::string("failed reading RoPE table ") + rfiles[j];
+        return false;
+      }
+      if (cudaMemcpy(reinterpret_cast<uint8_t*>(rope_dev) + j * tbl_bytes, rbuf.data(), tbl_bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "cudaMemcpy(rope) failed";
+        return false;
+      }
+    }
+    const uint64_t rbase = reinterpret_cast<uint64_t>(rope_dev);
+    plain_rope = {rbase, rbase + tbl_bytes};
+    comp_rope = {rbase + 2 * tbl_bytes, rbase + 3 * tbl_bytes};
+
+    // 5. Allocate Chunk, Caches, Window Rings, Round, Drafter
+    const size_t d = cfg.hidden;
+    const size_t hc = cfg.hc;
+    const size_t hd = cfg.head_dim;
+    const size_t hl = split.heads(cfg);
+    const size_t sl = cfg.top_k + 1;
+    const auto& l0 = w.layers[0];
+    const size_t groups = l0.groups;
+    const size_t o_lora = l0.wo_a[0].n;
+    const size_t cap = kChunkRows;
+    const size_t pool_cap = opts.pool_cap;
+
+    auto take = [&](size_t bytes) -> uint64_t { return arena.take(bytes, err); };
+
+    ch.cap = cap;
+    ch.ids = take(cap * 8);
+    ch.pos0 = take(cap * 8);
+    ch.pos = ch.pos0;
+    ch.h = take(cap * hc * d * 2);
+    ch.h_alt = take(cap * hc * d * 2);
+    ch.x = take(cap * d * 2);
+    ch.part = take(cap * tri::kHcBlocks * 32 * 4);
+    ch.pre = take(cap * hc * 4);
+    ch.pre_a = take(cap * hc * 4);
+    ch.pre_f = take(cap * hc * 4);
+    ch.post = take(cap * hc * 4);
+    ch.comb = take(cap * hc * hc * 4);
+    ch.qa = take(cap * l0.wq_a.n * 2);
+    ch.y = take(cap * hd * 2);
+    ch.qr = take(cap * l0.wq_a.n * 2);
+    ch.q = take(cap * hl * hd * 2);
+    ch.wsrc = take((cfg.window - 1 + cap) * hd * 2);
+    ch.wlo = take(8);
+    ch.o = take(cap * hl * hd * 2);
+    ch.u = take(cap * groups * o_lora * 2);
+    ch.pa = take(cap * d * 4);
+    ch.ga = take(split.world * cap * d * 4);
+    ch.neg = take(cap * 8);
+    ch.ring_idx = take((cfg.window + kRingExtra) * 8);
+    ch.rslot = take(kRingExtra * 8);
+    ch.pm_ = take(kRingExtra * hl * tri::kAttnSplits * 4);
+    ch.pl_ = take(kRingExtra * hl * tri::kAttnSplits * 4);
+    ch.po_ = take(kRingExtra * hl * tri::kAttnSplits * hd * 4);
+    ch.xf = take(cap * d * 4);
+    ch.gate_f = take(cfg.experts * d * 4);
+    ch.logits = take(cap * cfg.experts * 4);
+    ch.pick = take(cap * sl * 4);
+    ch.wts = take(cap * sl * 4);
+    ch.pm = take(cap * d * 4);
+    ch.gm = take(split.world * cap * d * 4);
+    ch.gl = take(16 * (d / 256) * cfg.experts * 4);
+
+    // Compressed chunk scratch
+    size_t min_ratio = 0;
+    for (const auto& lay : w.layers) {
+      if (lay.ratio != 0 && (min_ratio == 0 || lay.ratio < min_ratio)) min_ratio = lay.ratio;
+    }
+    if (min_ratio != 0) {
+      const size_t ih = cfg.index_heads * cfg.index_head_dim;
+      ch.max_comp = pool_cap / min_ratio;
+      ch.kvc = take(cap * hd * 4);
+      ch.scc = take(cap * hd * 4);
+      ch.lat = take(cap * hd * 2);
+      ch.lat2 = take(cap * hd * 2);
+      ch.ik = take(cap * cfg.index_head_dim * 2);
+      ch.groups = take(cap * 8);
+      ch.gpos = take(cap * 8);
+      ch.raw_idx = take(kRawRows * 8);
+      ch.iq = take(cap * ih * 2);
+      ch.iq4 = take(cap * ih * 2);
+      ch.wl = take(cap * cfg.index_heads * 4);
+      ch.iw = take(cap * cfg.index_heads * 2);
+      ch.vis = take(cap * 8);
+      ch.vis_blk = take(cap * 8);
+      const size_t ke = std::min(cap * ch.max_comp, kKeyElems);
+      ch.keys = take(ke * 8);
+      ch.score = take(ke * 4);
+      ch.tmax = take((ke / tri::kIndexTile + cap) * 8);
+      ch.cidx = take(cap * cfg.index_topk * 8);
+      ch.ktop = take(cap * cfg.index_topk * 8);
+      ch.cidxp = take(cap * (cfg.index_topk + 16) * 8);
+      const size_t cb = cfg.candidate_block;
+      ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+      if (ch.pool_ms > static_cast<size_t>(cfg.candidate_blocks)) {
+        ch.pool = take(cap * ch.pool_ms);
+        ch.bmax = take(std::max(16 * ch.pool_ms, kKeyElems / cb + cap) * 4);
+        ch.pidx = take(cap * cfg.candidate_blocks * 8);
+      }
+      ch.every = take(cap * 8);
+      std::vector<int64_t> ev(cap, tri::kEveryVis);
+      if (!upload(ch.every, ev.data(), cap * 8, err)) return false;
+      if (tri::prunes(ch.max_comp, cfg.index_topk)) {
+        ch.pbufs.tpos = take(kPrunedRows * cfg.index_topk * 8);
+        ch.pbufs.cand = take(kPrunedRows * cfg.index_topk * tri::kIndexTile * 8);
+        ch.pbufs.every = ch.every;
+      }
+    }
+
+    // Engram chunk scratch
+    for (const auto& lay : w.layers) {
+      if (!lay.engram_wkv.present()) continue;
+      ch.eb = take(cap * lay.engram_wkv.k * 2);
+      ch.ek = take(cap * lay.engram_wkv.n * 4);
+      ch.ekg = take(split.world * cap * lay.engram_wkv.n * 4);
+      ch.kv = take(cap * lay.engram_wkv.n * 2);
+      break;
+    }
+
+    // Prompt experts scratch + decode experts scratch
+    {
+      const auto& ex = l0.experts;
+      const size_t p = cap * sl;
+      const size_t maxu = std::min<size_t>(p, ex.count);
+      ch.xs.rows = cap;
+      ch.xs.slots = sl;
+      const size_t sz[11] = {
+          2 * p * ex.dims,
+          2 * p * ex.dims,
+          2 * p * ex.width,
+          4 * Exl3PromptScratch::prompt_z_floats(ex.dims, ex.width) * p,
+          4,
+          4 * maxu,
+          4,
+          4 * ex.count,
+          4 * maxu * (((cap + 127) / 128) * 128),
+          8 * Exl3PromptScratch::list_len(p, maxu, 64),
+          8 * Exl3PromptScratch::list_len(p, maxu, 32),
+      };
+      uint64_t* flds[11] = {&ch.xs.xg,    &ch.xs.xu,      &ch.xs.xd,      &ch.xs.z,
+                            &ch.xs.no_y,  &ch.xs.ids,     &ch.xs.count,   &ch.xs.counts,
+                            &ch.xs.members, &ch.xs.work_gu, &ch.xs.work_d};
+      for (int i = 0; i < 11; ++i) {
+        *flds[i] = take(sz[i]);
+        if (!*flds[i]) return false;
+        if (i < 8) {
+          if (!memset8(*flds[i], 0, sz[i], err)) return false;
+        } else if (i == 8) {
+          if (!memset8(*flds[i], 0xff, sz[i], err)) return false;
+        }
+      }
+      if (!alloc_decode_scratch(ex, sl, ch.xsd, err)) return false;
+    }
+
+    // Prefill workspace + Hadamard + cuBLAS workspace
+    size_t max_xk = 0, max_kn = 0;
+    for (const auto& lay : w.layers) {
+      const Dsv41Linear all[] = {lay.wq_a,   lay.wkv,      lay.wq_b,      lay.wo_b,
+                                 lay.wo_a[0], lay.wo_a[1], lay.wo_a[2],   lay.wo_a[3],
+                                 lay.comp_wkv, lay.comp_wgate, lay.idx_wq_b, lay.idx_wk,
+                                 lay.engram_wkv};
+      for (const auto& l : all) {
+        if (!l.present()) continue;
+        max_xk = std::max<size_t>(max_xk, l.k);
+        max_kn = std::max<size_t>(max_kn, size_t(l.k) * l.n);
+      }
+    }
+    ch.ws_xh = take(cap * max_xk * 2);
+    ch.ws_w = take(max_kn * 2);
+    ch.ws_h = take(128 * 128 * 2);
+    ch.blas_ws = take(kBlasWorkspaceBytes);
+
+    uint16_t had[128 * 128];
+    build_hadamard_bf16(had);
+    if (!upload(ch.ws_h, had, sizeof(had), err)) return false;
+    if (!memset8(ch.neg, 0xff, cap * 8, err)) return false;
+
+    // Split-K counters & grouped linear workspace
+    size_t max_gk = 0, max_gz = 0;
+    for (const auto& lay : w.layers) {
+      if (!add_layer_linears(lay, max_gk, max_gz, err)) return false;
+    }
+    if (!add_linear_counter(w.head, max_gk, max_gz, err)) return false;
+    ch.head_x = take(d * 2);
+    ch.head_l = take(w.head.n * 4);
+    ch.head_g = take(split.world * w.head.n * 4);
+
+    if (opts.use_dspark && w.dspark.present()) {
+      size_t kv_k = 0;
+      std::vector<Dsv41Linear> kvs;
+      for (const auto& lay : w.dspark.blocks) {
+        if (!add_layer_linears(lay, max_gk, max_gz, err)) return false;
+        kvs.push_back(lay.wkv);
+        kv_k += lay.wkv.k;
+      }
+      max_gk = std::max(max_gk, kv_k);
+      max_gz = std::max(max_gz, Dsv41Exl3Kernels::linear_z_floats(kvs, 128));
+      if (!add_linear_counter(w.dspark.main_proj, max_gk, max_gz, err)) return false;
+    }
+    ch.taps = take(std::max<size_t>(cfg.dspark_taps.size(), 1) * cap * d * 2);
+    ch.gxh = take(128 * max_gk * 2);
+    ch.gz = take(std::max<size_t>(max_gz, 1) * 4);
+
+    // cuBLAS handle
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(blas, reinterpret_cast<void*>(ch.blas_ws), kBlasWorkspaceBytes) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS) {
+      err = "cuBLAS init failed";
+      return false;
+    }
+
+    // Compressed caches & window rings (1 slot)
+    caches.cap = pool_cap;
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!w.layers[i].comp_wkv.present()) continue;
+      const size_t r = w.layers[i].ratio;
+      const size_t rows = pool_cap / r + 2;
+      caches.comp_codes[i] = take(rows * hd / 2);
+      caches.comp_scales[i] = take(rows * hd / 16);
+      if (w.layers[i].idx_wk.present()) {
+        caches.idx_codes[i] = take(rows * cfg.index_head_dim / 2);
+        caches.idx_scales[i] = take(rows * cfg.index_head_dim / 32);
+      }
+      if (r > 1) {
+        caches.raw_kv[i] = take(kRawRows * hd * 4);
+        caches.raw_score[i] = take(kRawRows * hd * 4);
+      }
+    }
+    rings.resize(cfg.layers);
+    const size_t ring_bytes = (cfg.window + kRingExtra) * hd * 2;
+    for (int i = 0; i < cfg.layers; ++i) {
+      rings[i] = take(ring_bytes);
+      if (!rings[i]) return false;
+    }
+
+    // Round buffers
+    {
+      const size_t R = kRoundMaxRows;
+      const size_t nb_max = bucket_for(pool_cap, pool_cap);
+      rd.glue = take(kGlueCount * R * 8);
+      rd.inputs = take(5 * R * 8);
+      rd.zero = take(8);
+      if (!memset8(rd.zero, 0, 8, err)) return false;
+      rd.h = take(R * hc * d * 2);
+      rd.h_alt = take(R * hc * d * 2);
+      rd.x = take(R * d * 2);
+      rd.part = take(R * tri::kHcBlocks * 32 * 4);
+      rd.pre = take(R * hc * 4);
+      rd.pre_a = take(R * hc * 4);
+      rd.pre_f = take(R * hc * 4);
+      rd.post = take(R * hc * 4);
+      rd.comb = take(R * hc * hc * 4);
+      rd.qa = take(R * cfg.q_lora * 2);
+      rd.ykv = take(R * hd * 2);
+      rd.ckv = take(R * hd * 4);
+      rd.cgate = take(R * hd * 4);
+      rd.qr = take(R * cfg.q_lora * 2);
+      rd.kout = take(R * hd * 2);
+      rd.xhq = take(2 * R * cfg.q_lora * 2);
+      rd.q = take(R * hl * hd * 2);
+      rd.iq = take(R * cfg.index_heads * cfg.index_head_dim * 2);
+      rd.iq4 = take(R * cfg.index_heads * cfg.index_head_dim * 2);
+      rd.iw = take(R * cfg.index_heads * 2);
+      rd.keys = take(R * nb_max * 8);
+      rd.score = take(R * nb_max * 4);
+      rd.cand = take(R * (nb_max / cfg.candidate_block + 1));
+      rd.bmax = take(R * (nb_max / cfg.candidate_block + 1) * 4);
+      rd.pidx = take(R * cfg.candidate_blocks * 8);
+      rd.cblk = take(R * cfg.candidate_blocks * 4);
+      rd.cidx = take(R * cfg.index_topk * 8);
+      rd.ktop = take(R * cfg.index_topk * 8);
+      rd.tmax = take(R * (nb_max / tri::kIndexTile + 1) * 8);
+      rd.pbufs.tpos = take(R * cfg.index_topk * 8);
+      rd.pbufs.cand = take(R * cfg.index_topk * tri::kIndexTile * 8);
+      rd.pbufs.every = take(R * 8);
+      std::vector<int64_t> ev(R, tri::kEveryVis);
+      if (!upload(rd.pbufs.every, ev.data(), R * 8, err)) return false;
+      rd.kvg = take(R * 2 * hd * 4);
+      rd.sg = take(R * 2 * hd * 4);
+      rd.lat2 = take(R * hd * 2);
+      rd.lat = take(R * hd * 2);
+      rd.ikp = take(R * cfg.index_head_dim * 2);
+      rd.ik = take(R * cfg.index_head_dim * 2);
+      rd.o = take(R * hl * hd * 2);
+      rd.pm_ = take(R * hl * tri::kAttnSplits * 4);
+      rd.pl_ = take(R * hl * tri::kAttnSplits * 4);
+      rd.po_ = take(R * hl * tri::kAttnSplits * hd * 4);
+      size_t wo_k = 0;
+      for (uint32_t g = 0; g < groups; ++g) wo_k += l0.wo_a[g].k;
+      rd.xhwo = take(R * wo_k * 2);
+      rd.xb = take(R * l0.wo_b.k * 2);
+      rd.u = take(R * groups * o_lora * 2);
+      rd.pa = take(R * d * 4);
+      rd.ga = take(split.world * R * d * 4);
+      rd.gl = take(R * (d / 256) * cfg.experts * 4);
+      rd.pick = take(R * sl * 4);
+      rd.mw = take(R * sl * 4);
+      rd.pm = take(R * d * 4);
+      rd.gm = take(split.world * R * d * 4);
+      for (const auto& lay : w.layers) {
+        if (!lay.engram_wkv.present()) continue;
+        rd.e_in = take(R * lay.engram_wkv.k * 2);
+        rd.ek = take(R * lay.engram_wkv.n * 4);
+        rd.ekg = take(split.world * R * lay.engram_wkv.n * 4);
+        rd.ekv = take(R * lay.engram_wkv.n * 2);
+        break;
+      }
+      rd.xc = take(R * d * 2);
+      rd.hl = take(R * w.head.n * 4);
+      rd.hg = take(split.world * R * w.head.n * 4);
+      rd.logits = take(R * split.world * w.head.n * 4);
+      rd.taps = take(R * std::max<size_t>(cfg.dspark_taps.size(), 1) * d * 2);
+
+      rd.wo_suh.resize(cfg.layers);
+      for (int li = 0; li < cfg.layers; ++li) {
+        size_t wk = 0;
+        for (uint32_t g = 0; g < w.layers[li].groups; ++g) wk += w.layers[li].wo_a[g].k;
+        uint64_t dst = take(wk * 2);
+        size_t off = 0;
+        for (uint32_t g = 0; g < w.layers[li].groups; ++g) {
+          const auto& wo = w.layers[li].wo_a[g];
+          cudaMemcpyAsync(reinterpret_cast<void*>(dst + off * 2),
+                          reinterpret_cast<const void*>(wo.suh), wo.k * 2,
+                          cudaMemcpyDeviceToDevice, stream);
+          off += wo.k;
+        }
+        rd.wo_suh[li] = dst;
+      }
+
+      if (cudaEventCreateWithFlags(&rd.fork_ev, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&rd.join_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cudaEventCreate failed";
+        return false;
+      }
+      if (opts.use_side_stream) {
+        if (cudaStreamCreateWithFlags(&rd.side_stream, cudaStreamNonBlocking) != cudaSuccess) {
+          err = "side cudaStreamCreate failed";
+          return false;
+        }
+      }
+      if (cudaStreamCreateWithFlags(&rd.pf_stream, cudaStreamNonBlocking) != cudaSuccess ||
+          cudaEventCreateWithFlags(&rd.pf_fork_ev, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&rd.pf_join_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "prefetch stream/event create failed";
+        return false;
+      }
+    }
+
+    // DSpark Drafter + DraftPool
+    if (opts.use_dspark && w.dspark.present()) {
+      const auto& ds = w.dspark;
+      dpool.stages = ds.blocks.size();
+      dpool.ring = cfg.window + kRingExtra;
+      dpool.hd = hd;
+      for (size_t j = 0; j < dpool.stages; ++j) {
+        dpool.rings[j] = take(dpool.ring * hd * 2);
+      }
+
+      const auto& b0 = ds.blocks[0];
+      const size_t dhl = b0.wq_b.n / hd;
+      const size_t DR = dr.max_rows;
+      dr.n = cfg.dspark_block;
+      dr.noise = cfg.dspark_noise;
+      dr.topk = cfg.draft_top_k;
+      dr.slots_moe = cfg.draft_top_k + 1;
+      dr.taps_w = cfg.dspark_taps.size() * d;
+
+      dr.rows = take(6 * DR * 8);
+      dr.bidx = take(DR * kPickPad * 8);
+      dr.wlo = take(8);
+      if (!memset8(dr.wlo, 0, 8, err)) return false;
+      dr.h = take(DR * hc * d * 2);
+      dr.h_alt = take(DR * hc * d * 2);
+      dr.x = take(DR * d * 2);
+      dr.part = take(DR * tri::kHcBlocks * 32 * 4);
+      dr.pre = take(DR * hc * 4);
+      dr.pre_a = take(DR * hc * 4);
+      dr.pre_f = take(DR * hc * 4);
+      dr.post = take(DR * hc * 4);
+      dr.comb = take(DR * hc * hc * 4);
+      dr.qa = take(DR * b0.wq_a.n * 2);
+      dr.ykv = take(DR * hd * 2);
+      dr.qr = take(DR * b0.wq_a.n * 2);
+      dr.xhq = take(DR * b0.wq_b.k * 2);
+      dr.q = take(DR * dhl * hd * 2);
+      dr.kvb = take(DR * hd * 2);
+      dr.o = take(DR * dhl * hd * 2);
+      dr.pm_ = take(DR * dhl * tri::kAttnSplits * 4);
+      dr.pl_ = take(DR * dhl * tri::kAttnSplits * 4);
+      dr.po_ = take(DR * dhl * tri::kAttnSplits * hd * 4);
+      dr.u = take(DR * b0.groups * b0.wo_a[0].n * 2);
+      dr.xb = take(DR * b0.wo_b.k * 2);
+      dr.pa = take(DR * d * 4);
+      dr.ga = take(split.world * DR * d * 4);
+      const size_t ne = b0.experts.count - 1;
+      dr.gl = take(std::max<size_t>(16 * (d / 256), DR) * ne * 4);
+      dr.xf = take(DR * d * 4);
+      for (size_t j = 0; j < ds.blocks.size(); ++j) {
+        dr.gate_f[j] = take(ne * d * 4);
+        launch_f16_to_f32(ds.blocks[j].gate_w, dr.gate_f[j], ne * d, cu_stream());
+      }
+      dr.pick = take(DR * dr.slots_moe * 4);
+      dr.mw = take(DR * dr.slots_moe * 4);
+      dr.pm = take(DR * d * 4);
+      dr.gm = take(split.world * DR * d * 4);
+      if (!alloc_decode_scratch(b0.experts, dr.slots_moe, dr.xsd, err)) return false;
+
+      dr.xc = take(DR * d * 2);
+      dr.xn = take(DR * d * 2);
+      dr.local = take(DR * w.head.n * 4);
+
+      // Markov bias cache (256 frequent tokens)
+      uint64_t none_buf = take(cfg.vocab * 4);
+      if (!memset8(none_buf, 0xff, cfg.vocab * 4, err)) return false;
+      dr.mk.init(cfg, split, ds.markov_head, ds.markov_embed, none_buf);
+      constexpr size_t kMkCache = 256;
+      uint64_t tok_dev = take(kMkCache * 8);
+      if (!upload(tok_dev, kMarkovCachedTokens, kMkCache * 8, err)) return false;
+      uint64_t cache_dev = take(kMkCache * dr.mk.cols * 2);
+      uint64_t slot_dev = take(cfg.vocab * 4);
+      std::vector<int32_t> slot_host(cfg.vocab, -1);
+      for (size_t j = 0; j < kMkCache; ++j) {
+        if (kMarkovCachedTokens[j] >= 0 && kMarkovCachedTokens[j] < cfg.vocab)
+          slot_host[kMarkovCachedTokens[j]] = static_cast<int32_t>(j);
+      }
+      if (!upload(slot_dev, slot_host.data(), cfg.vocab * 4, err)) return false;
+      if (!dr.mk.fill(tctx(), tok_dev, kMkCache, cache_dev, slot_dev, err)) return false;
+
+      dr.msc.pv = take(4 * dr.mk.n_part * 4);
+      dr.msc.pi = take(4 * dr.mk.n_part * 4);
+      dr.msc.send = take(4 * 4 * 4);
+      dr.msc.stage = take(4 * dr.mk.cols * 2);
+      if (!memset8(dr.msc.send, 0, 4 * 4 * 4, err)) return false;
+      dr.mg = take(split.world * 4 * 4 * 4);
+      dr.out = take(4 * (kMaxDraftBlock + 1) * 8);
+
+      const size_t mrank = cfg.markov_rank;
+      dr.embs = take(DR * mrank * 2);
+      dr.xcf = take(DR * d * 4);
+      dr.ef = take(DR * mrank * 4);
+      dr.conf_in = take(DR * (d + mrank) * 4);
+      dr.confw = take((d + mrank) * 4);
+      launch_f16_to_f32(ds.conf, dr.confw, d + mrank, cu_stream());
+      dr.conf = take(DR * 4);
+
+      const size_t ring_sz = cfg.window + kRingExtra;
+      dr.at = take(ring_sz * dr.taps_w * 2);
+      dr.ay = take(ring_sz * d * 2);
+      dr.ax = take(ring_sz * d * 2);
+      for (size_t j = 0; j < ds.blocks.size(); ++j) dr.ak[j] = take(ring_sz * hd * 2);
+      dr.ao = take(ring_sz * hd * 2);
+      dr.apos = take(ring_sz * 8);
+      dr.arows = take(ring_sz * 8);
+    }
+
+    amax_dev = take(kRoundMaxRows * 4);
+    if (!err.empty()) return false;
+    if (!clear_state_caches(true, err)) return false;
+
+    // Pinned host buffers for zero-stall per-round HtoD / DtoH copies
+    cudaMallocHost(&pin_glue, kGlueCount * kRoundMaxRows * sizeof(int64_t));
+    cudaMallocHost(&pin_inputs, 5 * kRoundMaxRows * sizeof(int64_t));
+    pin_engram_elems = kRoundMaxRows * split.engram_rows(cfg);
+    cudaMallocHost(&pin_engram[0], std::max<size_t>(pin_engram_elems, 16) * sizeof(uint16_t));
+    cudaMallocHost(&pin_engram[1], std::max<size_t>(pin_engram_elems, 16) * sizeof(uint16_t));
+    cudaMallocHost(&pin_dr_hv, 6 * 20 * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_hb, 20 * kPickPad * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_ho, (kMaxDraftBlock + 1) * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_conf, kMaxDraftBlock * sizeof(float));
+    cudaMallocHost(&pin_amax, kRoundMaxRows * sizeof(uint32_t));
+    start_engram_worker();
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "initial CUDA sync failed";
+      return false;
+    }
+
+    host_pos.resize(cap);
+    host_ids64.resize(cap);
+    host_logits.resize(kRoundMaxRows * cfg.vocab);
+    loaded = true;
+    std::fprintf(stderr,
+                 "blackfold-dsv41: rank %u/%u READY | weights %.2f GiB | arena %.2f GiB | "
+                 "rdma_rails=%u | pool_cap=%zu | dspark=%d | graphs=%d | side=%d\n",
+                 split.rank, split.world, double(w.total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                 double(arena.used_bytes()) / (1024.0 * 1024.0 * 1024.0), rdma.num_rails(),
+                 opts.pool_cap, opts.use_dspark ? 1 : 0, opts.use_graphs ? 1 : 0,
+                 opts.use_side_stream ? 1 : 0);
+    return true;
+  }
+
+  // ==================== PROMPT PREFILL PATH ====================
+
+  bool prompt_attn_mixes(int li, std::string& err) {
+    const auto& lay = w.layers[li];
+    if (ch.pending) {
+      uint64_t src = 0;
+      tri::Posted ps{ch.gm, split.world, ch.h_alt, true};
+      if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre,
+                          lay.attn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_a,
+                          ch.post, ch.comb, ch.part, ps, ch.n, cfg.hidden, src, err))
+        return false;
+      std::swap(ch.h, ch.h_alt);
+      ch.pending = false;
+    } else {
+      if (!tri::hc_pre(tctx(), ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre,
+                       lay.attn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_a, ch.post,
+                       ch.comb, ch.part, ch.n, cfg.hidden, err))
+        return false;
+    }
+    return true;
+  }
+
+  bool prompt_kv_source_update(int li, PromptShared& sh, std::string& err) {
+    const auto& lay = w.layers[li];
+    const size_t n = ch.n, start = ch.start, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
+    const size_t r = lay.ratio;
+    if (start % r != 0) {
+      err = "prompt chunk start not divisible by compress ratio";
+      return false;
+    }
+    const size_t full = n / r;
+    if (r == 1) {
+      if (!mm_chunk(lay.comp_wkv, ch.x, cfg.hidden, ch.lat2, false, hd, err)) return false;
+      launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, n, hd, cfg.eps, cu_stream());
+    } else {
+      if (!mm_chunk(lay.comp_wkv, ch.x, cfg.hidden, ch.kvc, true, hd, err)) return false;
+      if (!mm_chunk(lay.comp_wgate, ch.x, cfg.hidden, ch.scc, true, hd, err)) return false;
+      const size_t keep = std::min(n, kRawRows);
+      int64_t ridx[kRawRows];
+      for (size_t j = 0; j < keep; ++j) ridx[j] = static_cast<int64_t>((start + n - keep + j) % kRawRows);
+      if (!upload(ch.raw_idx, ridx, keep * 8, err)) return false;
+      launch_scatter_rows(ch.kvc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, caches.raw_kv[li],
+                          hd * 4, hd * 4, keep, cu_stream());
+      launch_scatter_rows(ch.scc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, caches.raw_score[li],
+                          hd * 4, hd * 4, keep, cu_stream());
+      if (full == 0) {
+        sh.kv_layer = li;
+        return true;
+      }
+      launch_exact_compress2(ch.kvc, ch.scc, ch.lat2, full, hd, cu_stream());
+      launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, full, hd, cfg.eps, cu_stream());
+    }
+    sh.kv_layer = li;
+    std::vector<int64_t> g_host(full), p_host(full);
+    for (size_t j = 0; j < full; ++j) {
+      g_host[j] = static_cast<int64_t>(start / r + j);
+      p_host[j] = static_cast<int64_t>((start / r + j) * r);
+    }
+    if (!upload(ch.groups, g_host.data(), full * 8, err)) return false;
+    if (!upload(ch.gpos, p_host.data(), full * 8, err)) return false;
+    if (lay.idx_wk.present()) {
+      const size_t id = cfg.index_head_dim;
+      if (!mm_rows(full, lay.idx_wk, ch.lat, hd, ch.lat2, false, id, err)) return false;
+      launch_exact_rms_norm(ch.lat2, id, lay.idx_k_norm, ch.ik, id, full, id, cfg.eps, cu_stream());
+      launch_exact_rope(ch.ik, id, id - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full,
+                        rd_dim / 2, false, cu_stream());
+      if (!tri::fp4_store(tctx(), ch.ik, id, caches.idx_codes[li], caches.idx_scales[li],
+                          ch.groups, full, id, 32, false, err))
+        return false;
+    }
+    launch_copy_rows(ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full, cu_stream());
+    launch_exact_rope(ch.lat2, hd, hd - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full,
+                      rd_dim / 2, false, cu_stream());
+    return tri::fp4_store(tctx(), ch.lat2, hd, caches.comp_codes[li], caches.comp_scales[li],
+                          ch.groups, full, hd, 16, true, err);
+  }
+
+  bool prompt_indexer(int li, int src, size_t n_comp_end, const RopePair& rope, PromptShared& sh,
+                      std::string& err) {
+    const auto& lay = w.layers[li];
+    const size_t n = ch.n, ih = cfg.index_heads, id = cfg.index_head_dim;
+    if (n_comp_end == 0) {
+      sh.kk = 0;
+      return true;
+    }
+    if (!mm_chunk(lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, ih * id, err)) return false;
+    if (!tri::rope_heads(tctx(), ch.iq, rope.cos, rope.sin, ch.pos, cfg.rope_dim, false, n, ih, id,
+                         err))
+      return false;
+    if (!tri::fp4_qd_p2(tctx(), ch.iq, ch.iq4, n * ih * id, err)) return false;
+    if (n <= tri::kDecodeRowsDefault) {
+      if (!tri::rowmm2(tctx(), ch.x, cfg.hidden, lay.idx_proj_h, ch.wl, n, cfg.hidden, ih, err))
+        return false;
+    } else {
+      launch_bf16_to_f32(ch.x, ch.xf, n * cfg.hidden, cu_stream());
+      if (!blas_xwT(ch.xf, lay.idx_proj, ch.wl, n, cfg.hidden, ih, err)) return false;
+    }
+    launch_exact_bf16_scale(ch.wl, ch.iw, n * ih, index_scale(id, ih), cu_stream());
+
+    const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
+    const size_t rb =
+        std::max<size_t>(16, std::min(n, (size_t(1) << 26) / (4 * std::max<size_t>(n_comp_end, 1))));
+    const bool keyed =
+        (li != cfg.candidate_source) && !(cfg.candidate_source < li) && ((kk & (kk - 1)) == 0);
+    const size_t cb = cfg.candidate_block;
+    const size_t nbk = (n_comp_end + cb - 1) / cb;
+    const bool pooled = !keyed && nbk > static_cast<size_t>(cfg.candidate_blocks);
+    const size_t pk = std::min<size_t>(cfg.candidate_blocks, nbk);
+
+    auto topk_cb = [&](uint64_t keys, size_t ks, size_t rows, size_t nn, size_t k, uint64_t top) {
+      return launch_topk_i64(keys, ks, rows, nn, k, top, cu_stream()) == 0;
+    };
+
+    for (size_t r0 = 0; r0 < n; r0 += rb) {
+      const size_t m = std::min(n, r0 + rb) - r0;
+      const uint64_t q = ch.iq4 + r0 * ih * id * 2;
+      const uint64_t wb = ch.iw + r0 * ih * 2;
+      uint64_t vr = ch.vis + r0 * 8;
+      if (vr % 16 != 0) {
+        launch_copy_rows(vr, m * 8, ch.vis_blk, m * 8, m * 8, 1, cu_stream());
+        vr = ch.vis_blk;
+      }
+      const uint64_t out = ch.cidx + r0 * kk * 8;
+      if (keyed) {
+        if (!tri::index_score(tctx(), q, caches.idx_codes[src], caches.idx_scales[src], wb, vr,
+                              n_comp_end, ch.keys, 0, false, true, ch.tmax, true, false, m, ih, id,
+                              err))
+          return false;
+        if (!tri::topk_select_pruned(tctx(), ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs,
+                                     ch.ktop, topk_cb, m, n_comp_end, err))
+          return false;
+      } else {
+        if (!tri::index_score(tctx(), q, caches.idx_codes[src], caches.idx_scales[src], wb, vr,
+                              n_comp_end, ch.score, 0, false, false, 0, false, false, m, ih, id,
+                              err))
+          return false;
+        const uint64_t mrows = ch.pool + r0 * ch.pool_ms;
+        if (pooled && li == cfg.candidate_source) {
+          launch_block_max(ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m, cu_stream());
+          launch_topk_indices(ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx, cu_stream());
+          launch_pool_pick(ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m, cu_stream());
+        } else if (pooled && cfg.candidate_source < li) {
+          launch_apply_pool(ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m,
+                            cu_stream());
+        }
+        launch_topk_indices(ch.score, n_comp_end, m, n_comp_end, kk, vr, out, cu_stream());
+      }
+    }
+    if (pooled && li == cfg.candidate_source) sh.pool = true;
+    sh.kk = static_cast<int>(kk);
+    return true;
+  }
+
+  bool prompt_attention(int li, size_t floor, bool kv_done, PromptShared& sh, std::string& err) {
+    const auto& lay = w.layers[li];
+    const size_t n = ch.n, start = ch.start, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
+    const size_t hl = split.heads(cfg);
+    const RopePair rope = (lay.ratio != 0) ? comp_rope : plain_rope;
+    const size_t ring_rows = cfg.window + kRingExtra;
+    const uint64_t ring = rings[li];
+    const bool ring_mode = (n <= kRingExtra);
+    const bool one_split = (!ring_mode && n <= tri::kDecodeRowsDefault);
+
+    if (n > 128) {
+      if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err)) return false;
+      if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err)) return false;
+    } else {
+      Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
+      uint64_t xs[2] = {ch.x, ch.x};
+      size_t ldxs[2] = {size_t(cfg.hidden), size_t(cfg.hidden)};
+      uint64_t outs[2] = {ch.qa, ch.y};
+      size_t ldos[2] = {lay.wq_a.n, hd};
+      Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
+      if (!grouped(n, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+    }
+    if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, n,
+                      lay.wq_a.n, err))
+      return false;
+    if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl * hd, err)) return false;
+    if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd, err))
+      return false;
+
+    const size_t win_lo = (start >= size_t(cfg.window - 1)) ? (start - (cfg.window - 1)) : 0;
+    const size_t lo = std::max(floor, win_lo);
+    const size_t wsrc_rows = ring_mode ? ring_rows : (start - lo + n);
+    if (ring_mode) {
+      int64_t slots[kRingExtra];
+      for (size_t j = 0; j < n; ++j) slots[j] = static_cast<int64_t>((start + j) % ring_rows);
+      if (!upload(ch.rslot, slots, n * 8, err)) return false;
+      if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows,
+                             ch.rslot, cfg.eps, true, rd_dim, ch.wsrc, n, hd, err))
+        return false;
+    } else if (start > lo) {
+      int64_t ridx[256];
+      for (size_t j = 0; j < start - lo; ++j) ridx[j] = static_cast<int64_t>((lo + j) % ring_rows);
+      if (!upload(ch.ring_idx, ridx, (start - lo) * 8, err)) return false;
+      launch_gather_rows(ring, hd * 2, ch.ring_idx, ch.wsrc, hd * 2, hd * 2, start - lo,
+                         cu_stream());
+    }
+    int64_t lo64 = ring_mode ? 0 : static_cast<int64_t>(lo);
+    if (!upload(ch.wlo, &lo64, 8, err)) return false;
+    const uint64_t kv = ch.wsrc + (start - lo) * hd * 2;
+    if (!ring_mode) {
+      if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows,
+                             ch.neg, cfg.eps, true, rd_dim, kv, n, hd, err))
+        return false;
+    }
+
+    tri::AttnComp comp{};
+    size_t n_idx = 0;
+    bool padded = false;
+    if (lay.ratio != 0) {
+      const size_t r = lay.ratio;
+      if (lay.comp_wkv.present() && !kv_done) {
+        if (!prompt_kv_source_update(li, sh, err)) return false;
+      }
+      const int src = sh.kv_layer;
+      const size_t n_comp_end = (start + n) / r;
+      std::vector<int64_t> vis_host(n);
+      for (size_t i = 0; i < n; ++i) vis_host[i] = static_cast<int64_t>((start + i + 1) / r);
+      if (!upload(ch.vis, vis_host.data(), n * 8, err)) return false;
+      if (lay.idx_wq_b.present()) {
+        if (!prompt_indexer(li, src, n_comp_end, rope, sh, err)) return false;
+      }
+      const size_t kk = static_cast<size_t>(sh.kk);
+      comp.kind = tri::AttnComp::Kind::Fp4;
+      comp.codes = caches.comp_codes[src];
+      comp.scales = caches.comp_scales[src];
+      n_idx = kk;
+      if (kk % 16 != 0 && (n > tri::kDecodeRowsDefault || one_split)) {
+        const size_t kp = ((kk + 15) / 16) * 16;
+        if (!memset8(ch.cidxp, 0xff, n * kp * 8, err)) return false;
+        launch_copy_rows(ch.cidx, kk * 8, ch.cidxp, kp * 8, kk * 8, n, cu_stream());
+        padded = true;
+      }
+    }
+
+    tri::AttnParams ap{};
+    ap.q = ch.q;
+    ap.out = ch.o;
+    ap.rows = n;
+    ap.h = hl;
+    ap.hd = hd;
+    ap.sink = lay.sink;
+    ap.wsrc = ring_mode ? ring : ch.wsrc;
+    ap.wsrc_rows = wsrc_rows;
+    ap.wlo = ch.wlo;
+    ap.ring = ring_mode;
+    ap.pm = ch.pm_;
+    ap.pl = ch.pl_;
+    ap.po = ch.po_;
+    ap.comp = comp;
+    ap.idx = n_idx > 0 ? (padded ? ch.cidxp : ch.cidx) : 0;
+    ap.n_idx = n_idx;
+    ap.pos = ch.pos;
+    ap.scale = attn_scale(hd);
+    ap.window = cfg.window;
+    ap.one_split = one_split;
+    if (!tri::sparse_attn(tctx(), ap, err)) return false;
+    if (!tri::rope_heads(tctx(), ch.o, rope.cos, rope.sin, ch.pos, rd_dim, true, n, hl, hd, err))
+      return false;
+
+    const size_t keep = ring_mode ? 0 : std::min(n, ring_rows);
+    if (keep > 0) {
+      int64_t idx[256];
+      for (size_t j = 0; j < keep; ++j) idx[j] = static_cast<int64_t>((start + n - keep + j) % ring_rows);
+      if (!upload(ch.ring_idx, idx, keep * 8, err)) return false;
+      launch_scatter_rows(kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep,
+                          cu_stream());
+    }
+
+    const size_t groups = lay.groups;
+    const size_t gk = hl * hd / groups;
+    const size_t uw = groups * lay.wo_a[0].n;
+    if (n > 128) {
+      size_t col = 0;
+      for (size_t g = 0; g < groups; ++g) {
+        if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl * hd, ch.u + col * 2, false, uw, err))
+          return false;
+        col += lay.wo_a[g].n;
+      }
+    } else {
+      uint64_t xs[4], outs[4];
+      size_t lds[4] = {hl * hd, hl * hd, hl * hd, hl * hd};
+      size_t oss[4] = {uw, uw, uw, uw};
+      Exl3DType dts[4] = {Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16};
+      size_t col = 0;
+      for (size_t g = 0; g < groups; ++g) {
+        xs[g] = ch.o + g * gk * 2;
+        outs[g] = ch.u + col * 2;
+        col += lay.wo_a[g].n;
+      }
+      if (!grouped(n, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
+    }
+    return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, true, cfg.hidden, err);
+  }
+
+  bool prompt_engram_apply(int li, const int32_t* seq, size_t seq_len, std::string& err) {
+    const auto& lay = w.layers[li];
+    if (!lay.engram_wkv.present()) return true;
+    const size_t n = ch.n;
+    if (ch.pending) {
+      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, split.world, n, cfg.hidden,
+                        err))
+        return false;
+      ch.pending = false;
+    }
+    if (!engram.fetch_rows(li, seq, seq_len, ch.start, n, engram_buf[0], err)) return false;
+    if (!upload(ch.eb, engram_buf[0].data(), engram_buf[0].size() * 2, err)) return false;
+    if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, true, lay.engram_wkv.n, err))
+      return false;
+    const size_t en = lay.engram_wkv.n;
+    if (!gather_f32(ch.ek, ch.ekg, n * en, err)) return false;
+    launch_add2_bf16(ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en, cu_stream());
+    if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, n, cfg.hidden,
+                          err))
+      return false;
+    std::swap(ch.h, ch.h_alt);
+    return true;
+  }
+
+  bool prompt_replay_cut(int li, size_t replay, PromptShared& sh, bool& keep_going,
+                         std::string& err) {
+    if (!prompt_attn_mixes(li, err)) return false;
+    if (!prompt_kv_source_update(li, sh, err)) return false;
+    const size_t first = std::max(ch.start, replay) - ch.start;
+    if (first >= ch.n) {
+      keep_going = false;
+      return true;
+    }
+    if (first > 0) {
+      const size_t n = ch.n - first;
+      const size_t row_h = cfg.hc * cfg.hidden * 2;
+      launch_copy_rows(ch.h + first * row_h, row_h, ch.h_alt, row_h, row_h, n, cu_stream());
+      std::swap(ch.h, ch.h_alt);
+      const size_t row_p = cfg.hc * 4;
+      launch_copy_rows(ch.pre + first * row_p, row_p, ch.pre_f, row_p, row_p, n, cu_stream());
+      std::swap(ch.pre, ch.pre_f);
+      ch.start += first;
+      ch.n = n;
+      ch.pos += first * 8;
+    }
+    keep_going = true;
+    return true;
+  }
+
+  bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
+                         bool& reached_head, std::string& err) {
+    reached_head = false;
+    ch.n = n;
+    ch.start = start;
+    ch.pending = false;
+    for (size_t j = 0; j < n; ++j) {
+      host_ids64[j] = seq[start + j];
+      host_pos[j] = static_cast<int64_t>(start + j);
+    }
+    if (!upload(ch.ids, host_ids64.data(), n * 8, err)) return false;
+    ch.pos = ch.pos0;
+    if (!upload(ch.pos, host_pos.data(), n * 8, err)) return false;
+    if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, n, cfg.hidden, cfg.hc, err))
+      return false;
+
+    PromptShared sh{};
+    size_t floor = 0;
+    int kv_done = -1;
+    for (int li = 0; li < cfg.layers; ++li) {
+      if (li == cfg.layers / 2) {
+        bool keep = false;
+        if (!prompt_replay_cut(li, replay, sh, keep, err)) return false;
+        if (!keep) return true;  // encoder-only chunk done
+        floor = replay;
+        kv_done = li;
+      }
+      if (w.layers[li].engram_wkv.present()) {
+        if (!prompt_engram_apply(li, seq, seq_len, err)) return false;
+      }
+      if (opts.use_dspark && w.dspark.present()) {
+        for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
+          if (cfg.dspark_taps[j] == li) {
+            if (ch.pending) {
+              if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, split.world, ch.n,
+                                cfg.hidden, err))
+                return false;
+              ch.pending = false;
+            }
+            launch_exact_hc_mean4(ch.h, ch.taps + j * ch.cap * cfg.hidden * 2, cfg.hidden, ch.n,
+                                  cfg.hidden, cu_stream());
+          }
+        }
+      }
+      if (!prompt_attn_mixes(li, err)) return false;
+      if (!prompt_attention(li, floor, kv_done == li, sh, err)) return false;
+      if (!gather_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err)) return false;
+      {
+        const auto& lay = w.layers[li];
+        uint64_t src = 0;
+        tri::Posted ps{ch.ga, split.world, ch.h_alt, true};
+        if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a,
+                            lay.ffn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_f,
+                            ch.post, ch.comb, ch.part, ps, ch.n, cfg.hidden, src, err))
+          return false;
+        std::swap(ch.h, ch.h_alt);
+      }
+      {
+        const auto& lay = w.layers[li];
+        const size_t sl = cfg.top_k + 1;
+        const size_t shared_id = lay.experts.count - 1;
+        if (ch.n <= tri::kDecodeRowsDefault) {
+          size_t kc = 0;
+          if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
+                               cfg.experts, kc, err))
+            return false;
+          if (!tri::route(tctx(), ch.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling, shared_id,
+                          ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
+            return false;
+        } else {
+          launch_bf16_to_f32(ch.x, ch.xf, ch.n * cfg.hidden, cu_stream());
+          launch_f16_to_f32(lay.gate_w, ch.gate_f, cfg.experts * cfg.hidden, cu_stream());
+          if (!blas_xwT(ch.xf, ch.gate_f, ch.logits, ch.n, cfg.hidden, cfg.experts, err))
+            return false;
+          if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                          shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
+            return false;
+        }
+        if (ch.n < kExactRows) {
+          if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden, ch.pick,
+                                   ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err))
+            return false;
+        } else {
+          if (!exl3.experts_prompt(cu_stream(), lay.experts, ch.xs, ch.x, cfg.hidden, ch.pick,
+                                   ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err))
+            return false;
+        }
+      }
+      if (!gather_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err)) return false;
+      ch.pending = true;
+      std::swap(ch.pre, ch.pre_f);
+    }
+
+    // Final head on last row
+    if (ch.pending) {
+      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, split.world, ch.n, cfg.hidden,
+                        err))
+        return false;
+      ch.pending = false;
+    }
+    const uint64_t last_h = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
+    const uint64_t last_pre = ch.pre + (ch.n - 1) * cfg.hc * 4;
+    if (!tri::collapse_norm(tctx(), last_h, last_pre, w.norm, ch.head_x, cfg.eps, 1, cfg.hidden,
+                            err))
+      return false;
+    if (!mm_rows(1, w.head, ch.head_x, cfg.hidden, ch.head_l, true, w.head.n, err)) return false;
+    if (!gather_f32(ch.head_l, ch.head_g, w.head.n, err)) return false;
+
+    if (opts.use_dspark && w.dspark.present()) {
+      const size_t dw = cfg.hidden;
+      for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
+        launch_copy_rows(ch.taps + j * ch.cap * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2,
+                         dw * 2, ch.n, cu_stream());
+      }
+      if (!drafter_absorb(dr.at, ch.n, ch.start, err)) return false;
+    }
+    reached_head = true;
+    return true;
+  }
+
+  bool fill_prompt(const int32_t* seq, size_t seq_len, std::string& err) {
+    if (seq_len == 0 || seq_len > opts.pool_cap) {
+      err = "prompt length out of bounds";
+      return false;
+    }
+    if (!clear_state_caches(false, err)) return false;
+    dirty_pos = seq_len;
+    const size_t replay = (seq_len > size_t(cfg.window)) ? (seq_len - cfg.window) : 0;
+    for (size_t start = 0; start < seq_len; start += kChunkRows) {
+      const size_t n = std::min(kChunkRows, seq_len - start);
+      bool reached = false;
+      if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err)) return false;
+    }
+    return true;
+  }
+
+  // ==================== DECODE ROUND PATH (CUDA GRAPH CAPTURED) ====================
+
+  static std::pair<uint64_t, uint64_t> linear_range(const Dsv41Linear& l) {
+    if (!l.present()) return {0, 0};
+    return {l.words, static_cast<uint64_t>(l.k) * l.n * l.k2 / 16};
+  }
+
+  void round_prefetch(const std::pair<uint64_t, uint64_t>* ranges, size_t n_ranges,
+                      uint64_t budget) {
+    if (!rd.pf_stream) return;
+    L2PrefetchArgs a{};
+    uint64_t left = budget;
+    for (size_t i = 0; i < n_ranges && a.n < 16 && left > 0; ++i) {
+      if (ranges[i].second == 0) continue;
+      const uint64_t take = std::min(ranges[i].second, left);
+      a.ptr[a.n] = ranges[i].first;
+      a.bytes[a.n] = take;
+      ++a.n;
+      left -= take;
+    }
+    if (a.n == 0) return;
+    cudaEventRecord(rd.pf_fork_ev, stream);
+    cudaStreamWaitEvent(rd.pf_stream, rd.pf_fork_ev, 0);
+    launch_l2_prefetch(a, reinterpret_cast<Stream>(rd.pf_stream));
+    cudaEventRecord(rd.pf_join_ev, rd.pf_stream);
+    rd.pf_out = true;
+  }
+
+  bool round_join_prefetch(std::string& err) {
+    if (!rd.pf_out) return true;
+    if (cudaStreamWaitEvent(stream, rd.pf_join_ev, 0) != cudaSuccess) {
+      err = "cudaStreamWaitEvent(pf_join_ev) failed";
+      return false;
+    }
+    rd.pf_out = false;
+    return true;
+  }
+
+  bool round_join_side(std::string& err) {
+    if (!rd.side_out) return true;
+    if (cudaStreamWaitEvent(stream, rd.join_ev, 0) != cudaSuccess) {
+      err = "cudaStreamWaitEvent(join_ev) failed";
+      return false;
+    }
+    rd.side_out = false;
+    return true;
+  }
+
+  bool round_mix(uint64_t& h, uint64_t& spare, uint64_t& pending, const uint64_t params[3],
+                 uint64_t pre_in, uint64_t norm, uint64_t pre_out, size_t R, std::string& err) {
+    if (!round_join_side(err)) return false;
+    tri::Sink sk{};
+    sk.s = reinterpret_cast<Stream>(rd.side_stream ? rd.side_stream : stream);
+    sk.fork_event = rd.fork_ev;
+    sk.active = true;
+    tri::Posted ps{};
+    if (pending != 0) {
+      ps.gathered = pending;
+      ps.world = split.world;
+      ps.h_out = spare;
+      ps.active = true;
+    }
+    uint64_t out_h = 0;
+    if (!tri::hc_pre2(tctx(), h, params[0], params[1], params[2], pre_in, norm, cfg.eps, cfg.hc_eps,
+                      cfg.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, ps, sk, R, cfg.hidden,
+                      out_h, err))
+      return false;
+    if (rd.side_stream) {
+      cudaEventRecord(rd.join_ev, rd.side_stream);
+      rd.side_out = true;
+    }
+    if (pending != 0) {
+      pending = 0;
+      spare = h;
+      h = out_h;
+    }
+    return true;
+  }
+
+  bool round_attention(int li, PromptShared& sh, std::string& err) {
+    const auto& lay = w.layers[li];
+    const size_t R = rd.r, hd = cfg.head_dim, rd_dim = cfg.rope_dim, hl = split.heads(cfg);
+    const size_t ratio = lay.ratio;
+    const RopePair rope = (ratio != 0) ? comp_rope : plain_rope;
+    const uint64_t ring = rings[li];
+    const size_t ring_rows = cfg.window + kRingExtra;
+    const uint64_t pos = rd.pos;
+    const tri::Ctx t = tctx();
+
+    // 1. attn_in group
+    {
+      Dsv41Linear ls[4];
+      uint64_t outs[4];
+      size_t lds[4];
+      Exl3DType dts[4];
+      size_t ng = 0;
+      ls[ng] = lay.wq_a; outs[ng] = rd.qa; lds[ng] = lay.wq_a.n; dts[ng] = Exl3DType::BF16; ++ng;
+      ls[ng] = lay.wkv;  outs[ng] = rd.ykv; lds[ng] = hd;        dts[ng] = Exl3DType::BF16; ++ng;
+      if (ratio != 0 && lay.comp_wkv.present()) {
+        ls[ng] = lay.comp_wkv;
+        outs[ng] = rd.ckv;
+        lds[ng] = hd;
+        dts[ng] = (ratio == 1) ? Exl3DType::BF16 : Exl3DType::F32;
+        ++ng;
+        if (lay.comp_wgate.present()) {
+          ls[ng] = lay.comp_wgate;
+          outs[ng] = rd.cgate;
+          lds[ng] = hd;
+          dts[ng] = Exl3DType::F32;
+          ++ng;
+        }
+      }
+      uint64_t xs[4] = {rd.x, rd.x, rd.x, rd.x};
+      size_t ldxs[4] = {size_t(cfg.hidden), size_t(cfg.hidden), size_t(cfg.hidden),
+                        size_t(cfg.hidden)};
+      if (!grouped(R, ls, xs, ldxs, outs, lds, dts, ng, err)) return false;
+    }
+
+    const bool has_idx = (ratio != 0 && lay.idx_wq_b.present());
+    const size_t nb = (ratio != 0) ? (rd.bucket / ratio) : 0;
+    const bool idx_all = has_idx && (li != cfg.candidate_source) && (nb <= size_t(cfg.index_topk));
+    const bool need_iq = has_idx && !idx_all;
+
+    // 2. q_kv_norm + wq_b (+ idx_wq_b)
+    {
+      tri::NormRot rot[2]{};
+      Exl3Call calls[2]{};
+      size_t nc = 0;
+      const Dsv41Linear qls[2] = {lay.wq_b, need_iq ? lay.idx_wq_b : Dsv41Linear{}};
+      const uint64_t outs[2] = {rd.q, rd.iq};
+      for (int i = 0; i < 2; ++i) {
+        if (!qls[i].present()) continue;
+        const uint64_t xh = rd.xhq + nc * R * cfg.q_lora * 2;
+        rot[nc] = {qls[i].suh, xh};
+        calls[nc].layer = qls[i];
+        calls[nc].x_dtype = Exl3DType::BF16;
+        calls[nc].xh = xh;
+        calls[nc].y = outs[i];
+        calls[nc].ldy = static_cast<int64_t>(qls[i].n);
+        calls[nc].y_dtype = Exl3DType::BF16;
+        if (nc == 0) {
+          calls[nc].rope = {rope.cos, rope.sin, pos, static_cast<uint32_t>(hd),
+                            static_cast<uint32_t>(rd_dim), true};
+        }
+        ++nc;
+      }
+      if (!tri::q_kv_norm(t, rd.qa, lay.wq_a.n, lay.q_norm, cfg.eps, rot, nc, rd.ykv, lay.kv_norm,
+                          rope.cos, rope.sin, pos, ring, ring_rows, rd.g(kWslot), true, rd_dim,
+                          rd.qr, rd.kout, R, lay.wq_a.n, hd, err))
+        return false;
+      if (!grouped_rotated(R, calls, nc, err)) return false;
+    }
+
+    // Paced L2 prefetch: this layer's wo_a and wo_b behind q_proj (16 MiB budget)
+    {
+      std::pair<uint64_t, uint64_t> r[5]{};
+      for (uint32_t g = 0; g < lay.groups; ++g) r[g] = linear_range(lay.wo_a[g]);
+      r[4] = linear_range(lay.wo_b);
+      round_prefetch(r, 5, 16ull << 20);
+    }
+
+    // 3. Compressor & indexer
+    tri::AttnComp comp{};
+    uint64_t cbase = 0;
+    if (ratio != 0) {
+      cbase = rd.g(ratio == 1 ? kCbase1 : kCbase2);
+      if (lay.comp_wkv.present()) {
+        if (ratio == 1) {
+          if (!tri::rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, cfg.eps, R, hd, err))
+            return false;
+        } else {
+          launch_scatter_rows(rd.ckv, hd * 4, rd.g(kRslot), caches.raw_kv[li], hd * 4, hd * 4, R,
+                              cu_stream());
+          launch_scatter_rows(rd.cgate, hd * 4, rd.g(kRslot), caches.raw_score[li], hd * 4, hd * 4,
+                              R, cu_stream());
+          launch_gather_rows(caches.raw_kv[li], hd * 4, rd.g(kGi), rd.kvg, hd * 4, hd * 4, 2 * R,
+                             cu_stream());
+          launch_gather_rows(caches.raw_score[li], hd * 4, rd.g(kGi), rd.sg, hd * 4, hd * 4, 2 * R,
+                             cu_stream());
+          launch_exact_compress2(rd.kvg, rd.sg, rd.lat2, R, hd, cu_stream());
+          if (!tri::rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, cfg.eps, R, hd, err))
+            return false;
+        }
+        sh.kv_layer = li;
+        const uint64_t ctarget = rd.g(ratio == 1 ? kCtarget1 : kCtarget2);
+        const uint64_t gpos = rd.g(ratio == 1 ? kGpos1 : kGpos2);
+        if (lay.idx_wk.present()) {
+          const size_t id = cfg.index_head_dim;
+          uint64_t x = rd.lat, out = rd.ikp;
+          size_t ldx = hd, ldo = id;
+          Exl3DType dt = Exl3DType::BF16;
+          if (!grouped(R, &lay.idx_wk, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+          if (!tri::rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, cfg.eps, R, id, err))
+            return false;
+          if (!tri::rope_heads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id, err))
+            return false;
+          if (!tri::fp4_store(t, rd.ik, id, caches.idx_codes[li], caches.idx_scales[li], ctarget, R,
+                              id, 32, false, err))
+            return false;
+        }
+        if (!tri::rope_heads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd, err))
+          return false;
+        if (!tri::fp4_store(t, rd.lat, hd, caches.comp_codes[li], caches.comp_scales[li], ctarget,
+                            R, hd, 16, true, err))
+          return false;
+      }
+
+      const int src = sh.kv_layer;
+      const uint64_t vis = rd.g(ratio == 1 ? kVis1 : kVis2);
+      if (idx_all) {
+        launch_iota_vis(vis, rd.cidx, nb, R, cu_stream());
+        rd.kk = nb;
+      } else if (lay.idx_wq_b.present()) {
+        const size_t ih = cfg.index_heads, id = cfg.index_head_dim;
+        if (!tri::rope_heads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id, err))
+          return false;
+        if (!tri::fp4_qd_p2(t, rd.iq, rd.iq4, R * ih * id, err)) return false;
+        if (!tri::rowmm_wts(t, rd.x, cfg.hidden, lay.idx_proj_h, index_scale(id, ih), rd.iw, R,
+                            cfg.hidden, ih, err))
+          return false;
+        const size_t kk = std::min<size_t>(cfg.index_topk, nb);
+        const bool after_src = cfg.candidate_source < li;
+        auto topk_cb = [&](uint64_t keys, size_t ks, size_t rows, size_t nn, size_t k,
+                           uint64_t top) {
+          return launch_topk_i64(keys, ks, rows, nn, k, top, cu_stream()) == 0;
+        };
+        if (after_src && rd.has_cblk) {
+          const size_t nblk = cfg.candidate_blocks;
+          if (!tri::index_keys_cand(t, rd.iq4, caches.idx_codes[src], caches.idx_scales[src], rd.iw,
+                                    vis, nb, rd.cblk, nblk, nblk, cfg.candidate_block, cbase, true,
+                                    rd.keys, R, ih, id, err))
+            return false;
+          if (!tri::topk_select(t, rd.keys, nblk * cfg.candidate_block, kk, vis, rd.cidx, rd.ktop,
+                                topk_cb, R, nblk * cfg.candidate_block, err))
+            return false;
+        } else if (li != cfg.candidate_source) {
+          const bool has_cand = after_src && rd.has_cand;
+          const size_t cstride = nb / cfg.candidate_block;
+          if (nb > tri::kTopkFusedMax) {
+            if (!tri::index_keys(t, rd.iq4, caches.idx_codes[src], caches.idx_scales[src], rd.iw,
+                                 vis, nb, cbase, true, rd.cand, cstride, has_cand,
+                                 cfg.candidate_block, rd.tmax, true, kk, rd.keys, R, ih, id, err))
+              return false;
+            if (!tri::topk_select_pruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs,
+                                         rd.ktop, topk_cb, R, nb, err))
+              return false;
+          } else {
+            if (!tri::index_keys(t, rd.iq4, caches.idx_codes[src], caches.idx_scales[src], rd.iw,
+                                 vis, nb, cbase, true, rd.cand, cstride, has_cand,
+                                 cfg.candidate_block, 0, false, kk, rd.keys, R, ih, id, err))
+              return false;
+            if (!tri::topk_select(t, rd.keys, nb, kk, vis, rd.cidx, rd.ktop, topk_cb, R, nb, err))
+              return false;
+          }
+        } else {
+          if (!tri::index_score(t, rd.iq4, caches.idx_codes[src], caches.idx_scales[src], rd.iw,
+                                vis, nb, rd.score, cbase, true, false, 0, false, false, R, ih, id,
+                                err))
+            return false;
+          const size_t cb = cfg.candidate_block;
+          if (nb > size_t(cfg.candidate_blocks) * cb) {
+            const size_t nbk = (nb + cb - 1) / cb;
+            launch_block_max(rd.score, nb, nb, cb, vis, rd.bmax, nbk, R, cu_stream());
+            launch_topk_indices(rd.bmax, nbk, R, nbk, cfg.candidate_blocks, rd.pbufs.every, rd.pidx,
+                                cu_stream());
+            launch_pool_pick(rd.bmax, nbk, nbk, rd.pidx, cfg.candidate_blocks, 0, 0, rd.cblk, R,
+                             cu_stream());
+            rd.has_cblk = true;
+          } else {
+            launch_cand_fast(rd.score, nb, nb / cb, cb, vis, rd.cand, nb / cb, R, cu_stream());
+            rd.has_cand = true;
+          }
+          if (nb > tri::kTopkFusedMax) {
+            if (!tri::score_keys(t, rd.score, rd.tmax, true, rd.keys, R, nb, err)) return false;
+            if (!tri::topk_select_pruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs,
+                                         rd.ktop, topk_cb, R, nb, err))
+              return false;
+          } else {
+            if (!tri::score_keys(t, rd.score, 0, false, rd.keys, R, nb, err)) return false;
+            if (!tri::topk_select(t, rd.keys, nb, kk, vis, rd.cidx, rd.ktop, topk_cb, R, nb, err))
+              return false;
+          }
+        }
+        rd.kk = kk;
+      }
+      comp.kind = tri::AttnComp::Kind::Fp4;
+      comp.codes = caches.comp_codes[src];
+      comp.scales = caches.comp_scales[src];
+    }
+
+    // 4. Sparse attention with fused inv-RoPE + wo_a rotation
+    tri::AttnParams ap{};
+    ap.q = rd.q;
+    ap.out = rd.o;
+    ap.rows = R;
+    ap.h = hl;
+    ap.hd = hd;
+    ap.sink = lay.sink;
+    ap.wsrc = ring;
+    ap.wsrc_rows = ring_rows;
+    ap.wlo = rd.zero;
+    ap.ring = true;
+    ap.comp = comp;
+    ap.idx = (ratio != 0) ? rd.cidx : 0;
+    ap.n_idx = (ratio != 0) ? rd.kk : 0;
+    ap.pos = pos;
+    ap.scale = attn_scale(hd);
+    ap.window = cfg.window;
+    ap.wbase = rd.g(kWbase);
+    ap.cbase = cbase;
+    ap.has_base = true;
+    ap.ring_rows = ring_rows;
+    ap.rot = {rope.cos, rope.sin, rd_dim, rd.wo_suh[li], rd.xhwo, lay.wo_a[0].k / hd, true};
+    ap.pm = rd.pm_;
+    ap.pl = rd.pl_;
+    ap.po = rd.po_;
+    if (!tri::sparse_attn(t, ap, err)) return false;
+
+    // 5. wo_a (fused wo_b rot) -> wo_b
+    Exl3Call wcalls[4]{};
+    const size_t uw = lay.groups * lay.wo_a[0].n;
+    size_t col = 0, off = 0;
+    for (uint32_t g = 0; g < lay.groups; ++g) {
+      wcalls[g].layer = lay.wo_a[g];
+      wcalls[g].x_dtype = Exl3DType::BF16;
+      wcalls[g].xh = rd.xhwo + off * 2;
+      wcalls[g].y = rd.u + col * 2;
+      wcalls[g].ldy = static_cast<int64_t>(uw);
+      wcalls[g].y_dtype = Exl3DType::BF16;
+      wcalls[g].rot = {lay.wo_b.suh, rd.xb, static_cast<int64_t>(lay.wo_b.k),
+                       static_cast<uint32_t>(col), true};
+      col += lay.wo_a[g].n;
+      off += R * lay.wo_a[g].k;
+    }
+    if (!grouped_rotated(R, wcalls, lay.groups, err)) return false;
+
+    Exl3Call bcall{};
+    bcall.layer = lay.wo_b;
+    bcall.x_dtype = Exl3DType::BF16;
+    bcall.xh = rd.xb;
+    bcall.y = rd.pa;
+    bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
+    bcall.y_dtype = Exl3DType::F32;
+    if (!grouped_rotated(R, &bcall, 1, err)) return false;
+
+    // Paced L2 prefetch behind wo_b: ffn mix, router, shared expert (8 MiB budget)
+    {
+      const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
+      const uint64_t gate_bytes = uint64_t(cfg.experts) * cfg.hidden * 2ull;
+      std::pair<uint64_t, uint64_t> r[5] = {
+          {lay.hc_ffn[0], hc_bytes},
+          {lay.gate_w, gate_bytes},
+          {lay.experts.shared_gate[0], lay.experts.shared_gate[1]},
+          {lay.experts.shared_up[0], lay.experts.shared_up[1]},
+          {lay.experts.shared_down[0], lay.experts.shared_down[1]},
+      };
+      round_prefetch(r, 5, 8ull << 20);
+    }
+    return true;
+  }
+
+  bool round_stretch(RoundCarry& cy, int li, int end, std::string& err) {
+    const size_t R = rd.r, d = cfg.hidden;
+    const tri::Ctx t = tctx();
+    if (li == 0) {
+      if (!tri::embed_init(t, w.embed, rd.ids, cy.h, cy.pre, R, d, cfg.hc, err)) return false;
+    }
+    PromptShared sh = cy.sh;
+    uint64_t h = cy.h, spare = cy.spare, pre = cy.pre, pre_f = cy.pre_f;
+    size_t ntap = cy.ntap;
+    uint64_t pending = 0;
+
+    for (int l = li; l < end; ++l) {
+      const auto& lay = w.layers[l];
+      if (lay.engram_wkv.present()) {
+        if (pending != 0) {
+          if (!tri::hc_post(t, pending, h, rd.post, rd.comb, h, split.world, R, d, err))
+            return false;
+          pending = 0;
+        }
+        uint64_t x = rd.e_in, out = rd.ek;
+        size_t ldx = lay.engram_wkv.k, ldo = lay.engram_wkv.n;
+        Exl3DType dt = Exl3DType::F32;
+        if (!grouped(R, &lay.engram_wkv, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+        const size_t en = lay.engram_wkv.n;
+        if (!gather_f32(rd.ek, rd.ekg, R * en, err)) return false;
+        launch_add2_bf16(rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en, cu_stream());
+        if (!tri::engram_gate(t, h, rd.ekv, lay.engram_qk, spare, cfg.eps, R, d, err)) return false;
+        std::swap(h, spare);
+      }
+
+      if (!round_mix(h, spare, pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R, err))
+        return false;
+      for (int tap_l : cfg.dspark_taps) {
+        if (tap_l == l) {
+          if (!tri::tap(t, h, rd.taps + ntap * d * 2, cfg.dspark_taps.size() * d, R, d, err))
+            return false;
+          ++ntap;
+        }
+      }
+      if (!round_attention(l, sh, err)) return false;
+      if (!gather_f32(rd.pa, rd.ga, R * d, err)) return false;
+      pending = rd.ga;
+
+      if (!round_mix(h, spare, pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R, err))
+        return false;
+      {
+        const size_t sl = cfg.top_k + 1;
+        size_t kc = 0;
+        if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
+          return false;
+        if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                        lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
+          return false;
+        if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, rd.x, d, rd.pick, rd.mw, rd.pm,
+                                 R, cfg.swiglu_limit, err))
+          return false;
+        // Paced L2 prefetch behind experts: next layer's attention input linears (16 MiB) or Engram (4 MiB)
+        if (l + 1 < cfg.layers) {
+          const auto& nx = w.layers[l + 1];
+          if (nx.engram_wkv.present()) {
+            std::pair<uint64_t, uint64_t> r[1] = {linear_range(nx.engram_wkv)};
+            round_prefetch(r, 1, 4ull << 20);
+          } else {
+            const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
+            std::pair<uint64_t, uint64_t> r[6] = {
+                {nx.hc_attn[0], hc_bytes},       linear_range(nx.wq_a),
+                linear_range(nx.wkv),            linear_range(nx.comp_wkv),
+                linear_range(nx.comp_wgate),     linear_range(nx.wq_b),
+            };
+            round_prefetch(r, 6, 16ull << 20);
+          }
+        } else {
+          std::pair<uint64_t, uint64_t> r[1] = {linear_range(w.head)};
+          round_prefetch(r, 1, 16ull << 20);
+        }
+      }
+      if (!gather_f32(rd.pm, rd.gm, R * d, err)) return false;
+      pending = rd.gm;
+      std::swap(pre, pre_f);
+    }
+
+    if (!round_join_side(err)) return false;
+    if (!round_join_prefetch(err)) return false;
+    if (pending != 0) {
+      if (!tri::hc_post(t, pending, h, rd.post, rd.comb, h, split.world, R, d, err)) return false;
+    }
+    cy = {h, spare, pre, pre_f, ntap, sh, rd.kk, rd.has_cand, rd.has_cblk};
+    if (end < cfg.layers) return true;
+
+    if (!tri::collapse_norm(t, h, pre, w.norm, rd.xc, cfg.eps, R, d, err)) return false;
+    {
+      uint64_t x = rd.xc, out = rd.hl;
+      size_t ldx = d, ldo = w.head.n;
+      Exl3DType dt = Exl3DType::F32;
+      if (!grouped(R, &w.head, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+    }
+    if (!gather_f32(rd.hl, rd.hg, R * w.head.n, err)) return false;
+    const size_t hh = w.head.n;
+    for (uint32_t k = 0; k < split.world; ++k) {
+      launch_copy_rows(rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4,
+                       split.world * hh * 4, hh * 4, R, cu_stream());
+    }
+    return true;
+  }
+
+  bool run_round_stretch_graphed(const RoundGraphKey& key, RoundCarry& cy, int li, int end,
+                                 std::string& err) {
+    if (!opts.use_graphs) return round_stretch(cy, li, end, err);
+    auto it = round_graphs.find(key);
+    if (it != round_graphs.end()) {
+      if (!(it->second.start == cy)) {
+        err = "round CUDA graph state mismatch";
+        return false;
+      }
+      if (cudaGraphLaunch(it->second.exec, stream) != cudaSuccess) {
+        err = "cudaGraphLaunch(round) failed";
+        return false;
+      }
+      cy = it->second.end;
+      rd.kk = cy.kk;
+      rd.has_cand = cy.has_cand;
+      rd.has_cblk = cy.has_cblk;
+      return true;
+    }
+    const RoundCarry start_cy = cy;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      err = "cudaStreamBeginCapture(round) failed";
+      return false;
+    }
+    if (!round_stretch(cy, li, end, err)) {
+      cudaGraph_t tmp = nullptr;
+      cudaStreamEndCapture(stream, &tmp);
+      if (tmp) cudaGraphDestroy(tmp);
+      return false;
+    }
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !graph) {
+      err = "cudaStreamEndCapture(round) failed";
+      return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+      cudaGraphDestroy(graph);
+      err = "cudaGraphInstantiate(round) failed";
+      return false;
+    }
+    cudaGraphDestroy(graph);
+    round_graphs.emplace(key, RoundGraphEntry{exec, start_cy, cy});
+    if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+      err = "cudaGraphLaunch(round first) failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool verify_round(const int32_t* seq, size_t seq_len, const int64_t* row_ids,
+                    const int64_t* row_pos, size_t R, std::string& err) {
+    if (R == 0 || R > kRoundMaxRows) {
+      err = "bad round row count";
+      return false;
+    }
+    rd.r = R;
+    size_t deepest = 0;
+    for (size_t i = 0; i < R; ++i) deepest = std::max<size_t>(deepest, row_pos[i] + 1);
+    dirty_pos = std::max(dirty_pos, deepest);
+    rd.bucket = bucket_for(deepest, opts.pool_cap);
+    rd.has_cand = false;
+    rd.has_cblk = false;
+    rd.kk = 0;
+
+    // Upload glue + inputs from pinned host memory (zero-stall async HtoD!)
+    int64_t* hg = pin_glue;
+    std::memset(hg, 0, kGlueCount * kRoundMaxRows * sizeof(int64_t));
+    const int64_t rs = static_cast<int64_t>(cfg.window + kRingExtra);
+    const int64_t raw = static_cast<int64_t>(kRawRows);
+    const int64_t end_ext = static_cast<int64_t>(opts.pool_cap);
+    for (size_t i = 0; i < R; ++i) {
+      const int64_t p = row_pos[i];
+      hg[kWbase * kRoundMaxRows + i] = 0;
+      hg[kWslot * kRoundMaxRows + i] = mod_pos(p, rs);
+      hg[kCbase1 * kRoundMaxRows + i] = 0;
+      hg[kCtarget1 * kRoundMaxRows + i] = p;
+      hg[kGpos1 * kRoundMaxRows + i] = p;
+      hg[kVis1 * kRoundMaxRows + i] = p + 1;
+      const int64_t groups = div_floor(p, 2);
+      const int64_t scratch = div_floor(end_ext, 2) - 1;
+      hg[kCbase2 * kRoundMaxRows + i] = 0;
+      hg[kCtarget2 * kRoundMaxRows + i] = (mod_pos(p + 1, 2) == 0) ? groups : scratch;
+      hg[kGpos2 * kRoundMaxRows + i] = groups * 2;
+      hg[kVis2 * kRoundMaxRows + i] = div_floor(p + 1, 2);
+      hg[kRslot * kRoundMaxRows + i] = mod_pos(p, raw);
+      hg[kGi * kRoundMaxRows + 2 * i] = mod_pos(groups * 2, raw);
+      hg[kGi * kRoundMaxRows + 2 * i + 1] = mod_pos(groups * 2 + 1, raw);
+    }
+    if (!upload(rd.glue, hg, kGlueCount * kRoundMaxRows * sizeof(int64_t), err)) return false;
+
+    int64_t* in = pin_inputs;
+    for (size_t i = 0; i < R; ++i) {
+      in[i] = row_ids[i];
+      in[R + i] = row_pos[i];
+      in[2 * R + i] = 0;
+      in[3 * R + i] = 0;
+      in[4 * R + i] = end_ext;
+    }
+    if (!upload(rd.inputs, in, 5 * R * 8, err)) return false;
+    rd.ids = rd.inputs;
+    rd.pos = rd.inputs + R * 8;
+
+    RoundCarry cy{rd.h, rd.h_alt, rd.pre, rd.pre_f, 0, {}, 0, false, false};
+
+    // Overlap Engram NVMe reads using persistent worker thread (zero pthread_create overhead!)
+    const size_t start_pos = static_cast<size_t>(row_pos[0]);
+    bool job_in_flight = false;
+
+    int li = 0;
+    uint32_t sn = 0;
+    while (li < cfg.layers) {
+      int end = li + 1;
+      while (end < cfg.layers && !w.layers[end].engram_wkv.present()) ++end;
+
+      if (w.layers[li].engram_wkv.present()) {
+        const int eslot = cfg.engram_slot(li);
+        if (eslot >= 0 && eslot < 2) {
+          if (job_in_flight) {
+            if (!wait_engram_job(err)) return false;
+            job_in_flight = false;
+          } else {
+            if (!engram.fetch_rows(li, seq, seq_len, start_pos, R, engram_buf[eslot], err))
+              return false;
+            std::memcpy(pin_engram[eslot], engram_buf[eslot].data(), engram_buf[eslot].size() * 2);
+          }
+          if (!upload(rd.e_in, pin_engram[eslot], engram_buf[eslot].size() * 2, err)) return false;
+        }
+      }
+
+      RoundGraphKey gkey{static_cast<uint32_t>(R), static_cast<uint64_t>(rd.bucket), sn};
+      if (!run_round_stretch_graphed(gkey, cy, li, end, err)) return false;
+
+      // Kick off the NEXT Engram layer's NVMe read while the GPU runs this stretch!
+      if (end < cfg.layers && w.layers[end].engram_wkv.present()) {
+        const int next_slot = cfg.engram_slot(end);
+        if (next_slot >= 0 && next_slot < 2) {
+          kick_engram_job(end, next_slot, seq, seq_len, start_pos, R);
+          job_in_flight = true;
+        }
+      }
+      li = end;
+      ++sn;
+    }
+
+    if (job_in_flight) {
+      if (!wait_engram_job(err)) return false;
+    }
+
+    // Eager absorb of all R verify rows into DSpark draft pool
+    if (opts.use_dspark && w.dspark.present()) {
+      if (!drafter_absorb_many(rd.taps, R, start_pos, err)) return false;
+    }
+    return true;
+  }
+
+  // ==================== DSPARK DRAFTER PATH ====================
+
+  bool drafter_main_keys(uint64_t taps, size_t n, std::string& err) {
+    const size_t d = cfg.hidden, hd = cfg.head_dim;
+    {
+      uint64_t x = taps, out = dr.ay;
+      size_t ldx = dr.taps_w, ldo = d;
+      Exl3DType dt = Exl3DType::BF16;
+      if (!grouped(n, &w.dspark.main_proj, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+    }
+    if (!tri::rmsnorm(tctx(), dr.ay, d, w.dspark.main_norm, dr.ax, d, cfg.eps, n, d, err))
+      return false;
+    const size_t S = w.dspark.blocks.size();
+    Dsv41Linear ls[kMaxDraftStages];
+    uint64_t xs[kMaxDraftStages];
+    size_t ldxs[kMaxDraftStages], ldos[kMaxDraftStages];
+    Exl3DType dts[kMaxDraftStages];
+    for (size_t j = 0; j < S; ++j) {
+      ls[j] = w.dspark.blocks[j].wkv;
+      xs[j] = dr.ax;
+      ldxs[j] = d;
+      ldos[j] = hd;
+      dts[j] = Exl3DType::BF16;
+    }
+    return grouped(n, ls, xs, ldxs, dr.ak, ldos, dts, S, err);
+  }
+
+  bool drafter_absorb(uint64_t taps, size_t n, size_t start, std::string& err) {
+    const size_t keep = std::min(n, dpool.ring);
+    const size_t first = start + n - keep;
+    std::vector<int64_t> pos(keep), rows(keep);
+    for (size_t r = 0; r < keep; ++r) {
+      pos[r] = static_cast<int64_t>(first + r);
+      rows[r] = static_cast<int64_t>((first + r) % dpool.ring);
+    }
+    if (!upload(dr.apos, pos.data(), keep * 8, err)) return false;
+    if (!upload(dr.arows, rows.data(), keep * 8, err)) return false;
+    if (!drafter_main_keys(taps + (n - keep) * dr.taps_w * 2, keep, err)) return false;
+    for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
+      if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
+                             plain_rope.sin, dr.apos, dpool.rings[j], dpool.ring, dr.arows, cfg.eps,
+                             true, cfg.rope_dim, dr.ao, keep, cfg.head_dim, err))
+        return false;
+    }
+    dpool.absorbed = start + n;
+    return true;
+  }
+
+  bool drafter_absorb_many(uint64_t taps, size_t n, size_t start, std::string& err) {
+    if (n == 0) return true;
+    int64_t pos[kRoundMaxRows], rows[kRoundMaxRows];
+    for (size_t r = 0; r < n; ++r) {
+      pos[r] = static_cast<int64_t>(start + r);
+      rows[r] = static_cast<int64_t>((start + r) % dpool.ring);
+    }
+    if (!upload(dr.apos, pos, n * 8, err)) return false;
+    if (!upload(dr.arows, rows, n * 8, err)) return false;
+    if (!drafter_main_keys(taps, n, err)) return false;
+    for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
+      if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
+                             plain_rope.sin, dr.apos, dpool.rings[j], dpool.ring, dr.arows, cfg.eps,
+                             true, cfg.rope_dim, dr.ao, n, cfg.head_dim, err))
+        return false;
+    }
+    return true;
+  }
+
+  bool drafter_body(size_t N, size_t steps, std::string& err) {
+    const size_t n = dr.n, R = N * n, d = cfg.hidden, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
+    const tri::Ctx t = tctx();
+    if (!tri::embed_init(t, w.embed, dr.row(0), dr.h, dr.pre, R, d, cfg.hc, err)) return false;
+
+    uint64_t h = dr.h, spare = dr.h_alt, pre = dr.pre, pre_f = dr.pre_f, pending = 0;
+    const tri::Sink no_sink{};
+    for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
+      const auto& lay = w.dspark.blocks[j];
+      {
+        tri::Posted ps{pending, split.world, spare, pending != 0};
+        uint64_t out_h = 0;
+        if (!tri::hc_pre2(t, h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], pre, lay.attn_norm,
+                          cfg.eps, cfg.hc_eps, cfg.hc_iters, dr.x, dr.pre_a, dr.post, dr.comb,
+                          dr.part, ps, no_sink, R, d, out_h, err))
+          return false;
+        if (pending != 0) {
+          pending = 0;
+          spare = h;
+          h = out_h;
+        }
+      }
+      // Drafter stage attention
+      {
+        const size_t hl = lay.wq_b.n / hd;
+        const uint64_t pos = dr.row(1);
+        Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
+        uint64_t xs[2] = {dr.x, dr.x};
+        size_t ldxs[2] = {d, d};
+        uint64_t outs[2] = {dr.qa, dr.ykv};
+        size_t ldos[2] = {lay.wq_a.n, hd};
+        Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
+        if (!grouped(R, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+
+        tri::NormRot nrot = {lay.wq_b.suh, dr.xhq};
+        if (!tri::rmsnorm_rot(t, dr.qa, lay.wq_a.n, lay.q_norm, cfg.eps, &nrot, 1, dr.qr,
+                              lay.wq_a.n, R, lay.wq_a.n, err))
+          return false;
+        Exl3Call qc{};
+        qc.layer = lay.wq_b;
+        qc.x_dtype = Exl3DType::BF16;
+        qc.xh = dr.xhq;
+        qc.y = dr.q;
+        qc.ldy = static_cast<int64_t>(lay.wq_b.n);
+        qc.y_dtype = Exl3DType::BF16;
+        qc.rope = {plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
+                   static_cast<uint32_t>(rd_dim), true};
+        if (!grouped_rotated(R, &qc, 1, err)) return false;
+
+        if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
+                               dpool.rings[j], dpool.ring, dr.row(5), cfg.eps, true, rd_dim, dr.kvb,
+                               R, hd, err))
+          return false;
+
+        tri::AttnParams ap{};
+        ap.q = dr.q;
+        ap.out = dr.o;
+        ap.rows = R;
+        ap.h = hl;
+        ap.hd = hd;
+        ap.sink = lay.sink;
+        ap.wsrc = dpool.rings[j];
+        ap.wsrc_rows = dpool.ring;
+        ap.wlo = dr.wlo;
+        ap.ring = true;
+        ap.comp.kind = tri::AttnComp::Kind::Bf16;
+        ap.comp.codes = dr.kvb;
+        ap.idx = dr.bidx;
+        ap.n_idx = dr.n;
+        ap.pos = dr.row(2);
+        ap.scale = attn_scale(hd);
+        ap.window = cfg.window;
+        ap.wbase = dr.row(3);
+        ap.cbase = dr.row(4);
+        ap.has_base = true;
+        ap.ring_rows = dpool.ring;
+        ap.pm = dr.pm_;
+        ap.pl = dr.pl_;
+        ap.po = dr.po_;
+        if (!tri::sparse_attn(t, ap, err)) return false;
+        if (!tri::rope_heads(t, dr.o, plain_rope.cos, plain_rope.sin, pos, rd_dim, true, R, hl, hd,
+                             err))
+          return false;
+
+        Exl3Call wcalls[4]{};
+        const size_t uw = lay.groups * lay.wo_a[0].n;
+        const size_t gw = hl * hd / lay.groups;
+        size_t col = 0, off = 0;
+        for (uint32_t g = 0; g < lay.groups; ++g) {
+          uint64_t cnt = 0;
+          if (!counter_of(lay.wo_a[g], cnt, err)) return false;
+          wcalls[g].layer = lay.wo_a[g];
+          wcalls[g].x = dr.o + g * gw * 2;
+          wcalls[g].ldx = static_cast<int64_t>(hl * hd);
+          wcalls[g].x_dtype = Exl3DType::BF16;
+          wcalls[g].xh = ch.gxh + off * 2;
+          wcalls[g].y = dr.u + col * 2;
+          wcalls[g].ldy = static_cast<int64_t>(uw);
+          wcalls[g].y_dtype = Exl3DType::BF16;
+          wcalls[g].counters = cnt;
+          wcalls[g].rot = {lay.wo_b.suh, dr.xb, static_cast<int64_t>(lay.wo_b.k),
+                           static_cast<uint32_t>(col), true};
+          col += lay.wo_a[g].n;
+          off += R * lay.wo_a[g].k;
+        }
+        if (!exl3.rot_many(cu_stream(), wcalls, lay.groups, R, true, err)) return false;
+        if (!exl3.glinear(cu_stream(), wcalls, lay.groups, R, ch.gz, true, true, err)) return false;
+        Exl3Call bcall{};
+        bcall.layer = lay.wo_b;
+        bcall.x_dtype = Exl3DType::BF16;
+        bcall.xh = dr.xb;
+        bcall.y = dr.pa;
+        bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
+        bcall.y_dtype = Exl3DType::F32;
+        if (!grouped_rotated(R, &bcall, 1, err)) return false;
+      }
+      if (!gather_f32(dr.pa, dr.ga, R * d, err)) return false;
+      pending = dr.ga;
+
+      {
+        tri::Posted ps{pending, split.world, spare, true};
+        uint64_t out_h = 0;
+        if (!tri::hc_pre2(t, h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], dr.pre_a, lay.ffn_norm,
+                          cfg.eps, cfg.hc_eps, cfg.hc_iters, dr.x, pre_f, dr.post, dr.comb, dr.part,
+                          ps, no_sink, R, d, out_h, err))
+          return false;
+        pending = 0;
+        spare = h;
+        h = out_h;
+      }
+      // Drafter stage MoE
+      {
+        const size_t ne = lay.experts.count - 1;
+        size_t kc = 0;
+        if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
+        if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
+                        R, ne, dr.slots_moe, err))
+          return false;
+        if (!exl3.experts_decode(cu_stream(), lay.experts, dr.xsd, dr.x, d, dr.pick, dr.mw, dr.pm,
+                                 R, cfg.swiglu_limit, err))
+          return false;
+      }
+      if (!gather_f32(dr.pm, dr.gm, R * d, err)) return false;
+      pending = dr.gm;
+      std::swap(pre, pre_f);
+    }
+
+    if (!tri::hc_post(t, dr.gm, h, dr.post, dr.comb, h, split.world, R, d, err)) return false;
+    if (!tri::collapse(t, h, pre, dr.xc, R, d, err)) return false;
+    if (!tri::rmsnorm(t, dr.xc, d, w.dspark.norm, dr.xn, d, cfg.eps, R, d, err)) return false;
+    {
+      uint64_t x = dr.xn, out = dr.local;
+      size_t ldx = d, ldo = w.head.n;
+      Exl3DType dt = Exl3DType::F32;
+      if (!grouped(R, &w.head, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+    }
+
+    const size_t ts = steps + 1;
+    for (size_t i = 0; i < steps; ++i) {
+      if (!dr.mk.local_best(t, dr.local, dr.out, ts, N, n, i, dr.msc, err)) return false;
+      if (dr.mk.split) {
+        if (!gather_f32(dr.msc.send, dr.mg, N * 4, err)) return false;
+        if (!dr.mk.pick(t, dr.mg, dr.out, ts, N, i, err)) return false;
+      }
+    }
+
+    const size_t mrank = cfg.markov_rank;
+    const size_t cw = d + mrank;
+    for (size_t i = 0; i < N; ++i) {
+      launch_gather_rows(w.dspark.markov_embed, mrank * 2, dr.out + i * ts * 8,
+                         dr.embs + i * steps * mrank * 2, mrank * 2, mrank * 2, steps, cu_stream());
+      launch_bf16_to_f32(dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d, cu_stream());
+    }
+    launch_bf16_to_f32(dr.embs, dr.ef, N * steps * mrank, cu_stream());
+    launch_copy_rows(dr.xcf, d * 4, dr.conf_in, cw * 4, d * 4, N * steps, cu_stream());
+    launch_copy_rows(dr.ef, mrank * 4, dr.conf_in + d * 4, cw * 4, mrank * 4, N * steps,
+                     cu_stream());
+    return blas_xv(dr.conf_in, dr.confw, dr.conf, N * steps, cw, err);
+  }
+
+  bool draft_pass(int64_t token, int64_t q0, size_t steps, int64_t out_drafts[kMaxDraftBlock],
+                  float out_confs[kMaxDraftBlock], bool readback_host, std::string& err) {
+    const size_t N = 1, n = dr.n, R = n;
+    int64_t* hv = pin_dr_hv;
+    int64_t* hb = pin_dr_hb;
+    std::memset(hv, 0, 6 * 20 * sizeof(int64_t));
+    for (size_t i = 0; i < R * n; ++i) hb[i] = -1;
+    for (size_t j = 0; j < n; ++j) {
+      hv[0 * dr.max_rows + j] = (j == 0) ? token : dr.noise;
+      hv[1 * dr.max_rows + j] = q0 + static_cast<int64_t>(j);
+      hv[2 * dr.max_rows + j] = q0 - 1;
+      hv[3 * dr.max_rows + j] = 0;
+      hv[4 * dr.max_rows + j] = 0;
+      hv[5 * dr.max_rows + j] = -1;
+      for (size_t k = 0; k < n; ++k) hb[j * n + k] = static_cast<int64_t>(k);
+    }
+    if (!upload(dr.rows, hv, 6 * dr.max_rows * 8, err)) return false;
+    if (!upload(dr.bidx, hb, R * n * 8, err)) return false;
+    const size_t ts = steps + 1;
+    int64_t* ho = pin_dr_ho;
+    std::memset(ho, 0, ts * sizeof(int64_t));
+    ho[0] = token;
+    if (!upload(dr.out, ho, ts * 8, err)) return false;
+
+    if (opts.use_graphs) {
+      DraftGraphKey key{static_cast<uint32_t>(N), static_cast<uint32_t>(steps)};
+      auto it = draft_graphs.find(key);
+      if (it != draft_graphs.end()) {
+        if (cudaGraphLaunch(it->second, stream) != cudaSuccess) {
+          err = "cudaGraphLaunch(draft) failed";
+          return false;
+        }
+      } else {
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+          err = "cudaStreamBeginCapture(draft) failed";
+          return false;
+        }
+        if (!drafter_body(N, steps, err)) {
+          cudaGraph_t tmp = nullptr;
+          cudaStreamEndCapture(stream, &tmp);
+          if (tmp) cudaGraphDestroy(tmp);
+          return false;
+        }
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !graph) {
+          err = "cudaStreamEndCapture(draft) failed";
+          return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+          cudaGraphDestroy(graph);
+          err = "cudaGraphInstantiate(draft) failed";
+          return false;
+        }
+        cudaGraphDestroy(graph);
+        draft_graphs.emplace(key, exec);
+        if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+          err = "cudaGraphLaunch(draft first) failed";
+          return false;
+        }
+      }
+    } else {
+      if (!drafter_body(N, steps, err)) return false;
+    }
+
+    if (!readback_host) return true;
+    if (cudaMemcpyAsync(ho, reinterpret_cast<const void*>(dr.out), ts * 8, cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess ||
+        cudaMemcpyAsync(pin_dr_conf, reinterpret_cast<const void*>(dr.conf), steps * 4,
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "cudaMemcpyAsync(draft out) failed";
+      return false;
+    }
+    for (size_t j = 0; j < steps; ++j) {
+      out_drafts[j] = ho[1 + j];
+      out_confs[j] = pin_dr_conf[j];
+    }
+    return true;
+  }
+
+  // ==================== SAMPLING & GENERATION ====================
+
+  int32_t sample_logits_host(const float* logits, const Dsv41GenerateParams& p,
+                             std::mt19937_64& rng) const {
+    const int V = cfg.vocab;
+    if (p.temperature <= 1e-5f) {
+      int best = 0;
+      float best_v = logits[0];
+      for (int i = 1; i < V; ++i) {
+        if (logits[i] > best_v) {
+          best_v = logits[i];
+          best = i;
+        }
+      }
+      return best;
+    }
+    const float inv_t = 1.0f / p.temperature;
+    float max_v = logits[0];
+    for (int i = 1; i < V; ++i)
+      if (logits[i] > max_v) max_v = logits[i];
+
+    std::vector<std::pair<float, int>> cand;
+    cand.reserve(256);
+    float sum = 0.0f;
+    for (int i = 0; i < V; ++i) {
+      float z = (logits[i] - max_v) * inv_t;
+      if (z > -20.0f) {
+        float w_val = std::exp(z);
+        sum += w_val;
+        cand.emplace_back(w_val, i);
+      }
+    }
+    if (cand.empty()) return 0;
+    std::sort(cand.begin(), cand.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (p.top_k > 0 && static_cast<size_t>(p.top_k) < cand.size()) cand.resize(p.top_k);
+    float keep_sum = 0.0f;
+    size_t keep_n = 0;
+    const float cutoff = p.top_p * sum;
+    for (; keep_n < cand.size(); ++keep_n) {
+      keep_sum += cand[keep_n].first;
+      if (keep_sum >= cutoff) {
+        ++keep_n;
+        break;
+      }
+    }
+    cand.resize(std::max<size_t>(1, keep_n));
+    std::uniform_real_distribution<float> dist(0.0f, keep_sum);
+    float r = dist(rng);
+    float acc = 0.0f;
+    for (const auto& [prob, idx] : cand) {
+      acc += prob;
+      if (acc >= r) return idx;
+    }
+    return cand.back().second;
+  }
+
+  bool is_stop_token(int32_t tok, const Dsv41GenerateParams& p) const {
+    if (tok == static_cast<int32_t>(cfg.eos)) return true;
+    for (int32_t s : p.stop_token_ids)
+      if (tok == s) return true;
+    return false;
+  }
+
+  bool send_fill_cmd(const std::vector<int32_t>& seq, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdFillPrompt);
+    buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
+    buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
+    return link.send_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_verify_cmd(const std::vector<int32_t>& seq, const int64_t* rids, const int64_t* rpos,
+                       size_t R, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdVerifyRound);
+    buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
+    buf.put<uint32_t>(static_cast<uint32_t>(R));
+    buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
+    buf.put_bytes(rids, R * sizeof(int64_t));
+    buf.put_bytes(rpos, R * sizeof(int64_t));
+    return link.send_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_draft_cmd(int64_t token, int64_t q0, size_t steps, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdDraftPass);
+    buf.put<int64_t>(token);
+    buf.put<int64_t>(q0);
+    buf.put<uint32_t>(static_cast<uint32_t>(steps));
+    return link.send_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
+                std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
+                const TokenCallback& on_token, std::string& err) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_start = Clock::now();
+    out_tokens.clear();
+    stats = {};
+    stats.prompt_tokens = prompt_ids.size();
+
+    if (split.rank != 0) {
+      err = "generate() must be called on rank 0";
+      return false;
+    }
+    if (prompt_ids.empty() || prompt_ids.size() + params.max_tokens + 8 > opts.pool_cap) {
+      err = "prompt + max_tokens exceeds pool_cap";
+      return false;
+    }
+
+    std::mt19937_64 rng(params.seed);
+    std::vector<int32_t> seq = prompt_ids;
+
+    // 1. Prefill prompt on both ranks in lockstep
+    if (!send_fill_cmd(seq, err)) return false;
+    if (!fill_prompt(seq.data(), seq.size(), err)) return false;
+
+    const bool greedy = (params.temperature <= 1e-5f);
+    int32_t next_tok = 0;
+    if (greedy) {
+      launch_argmax_rows_f32(ch.head_g, cfg.vocab, cfg.vocab, 1, amax_dev, cu_stream());
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after prefill failed";
+        return false;
+      }
+      uint32_t tok_u32 = 0;
+      cudaMemcpy(&tok_u32, reinterpret_cast<const void*>(amax_dev), 4, cudaMemcpyDeviceToHost);
+      next_tok = static_cast<int32_t>(tok_u32);
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after prefill failed";
+        return false;
+      }
+      cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(ch.head_g),
+                 cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+      next_tok = sample_logits_host(host_logits.data(), params, rng);
+    }
+
+    const auto t_prefill_done = Clock::now();
+    stats.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_done - t_start).count();
+
+    auto emit = [&](int32_t tok) -> bool {
+      if (is_stop_token(tok, params)) {
+        stats.hit_eos = true;
+        return false;
+      }
+      out_tokens.push_back(tok);
+      stats.generated_tokens = out_tokens.size();
+      if (on_token && !on_token(tok)) return false;
+      return static_cast<int>(out_tokens.size()) < params.max_tokens;
+    };
+
+    if (!emit(next_tok)) {
+      stats.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+      return true;
+    }
+
+    // 2. Decode loop with DSpark block-5 speculation
+    const bool use_spec = opts.use_dspark && w.dspark.present() && greedy;
+    int64_t pending_tok = next_tok;
+
+    while (static_cast<int>(out_tokens.size()) < params.max_tokens) {
+      size_t k_draft = 0;
+      int64_t drafts[kMaxDraftBlock]{};
+      float confs[kMaxDraftBlock]{};
+      const size_t remaining = params.max_tokens - out_tokens.size();
+
+      if (use_spec && remaining > 1) {
+        const size_t steps = std::min<size_t>(cfg.dspark_block, remaining);
+        const int64_t q0 = static_cast<int64_t>(seq.size());
+        if (!send_draft_cmd(pending_tok, q0, steps, err)) return false;
+        if (!draft_pass(pending_tok, q0, steps, drafts, confs, true, err)) return false;
+        k_draft = choose_k_single(confs, steps);
+        if (k_draft >= remaining) k_draft = remaining - 1;
+      }
+
+      const size_t R = 1 + k_draft;
+      int64_t rids[kRoundMaxRows]{};
+      int64_t rpos[kRoundMaxRows]{};
+      const size_t base_pos = seq.size();
+      rids[0] = pending_tok;
+      rpos[0] = static_cast<int64_t>(base_pos);
+      for (size_t j = 0; j < k_draft; ++j) {
+        rids[1 + j] = drafts[j];
+        rpos[1 + j] = static_cast<int64_t>(base_pos + 1 + j);
+      }
+
+      // Append candidate rows to seq so Engram hashes see the exact speculative window tokens
+      for (size_t j = 0; j < R; ++j) seq.push_back(static_cast<int32_t>(rids[j]));
+
+      if (!send_verify_cmd(seq, rids, rpos, R, err)) return false;
+      if (!verify_round(seq.data(), seq.size(), rids, rpos, R, err)) return false;
+      ++stats.verify_rounds;
+      stats.draft_proposed += k_draft;
+
+      int32_t picked[kRoundMaxRows]{};
+      if (greedy) {
+        launch_argmax_rows_f32(rd.logits, cfg.vocab, cfg.vocab, R, amax_dev, cu_stream());
+        if (cudaMemcpyAsync(pin_amax, reinterpret_cast<const void*>(amax_dev), R * 4,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+          err = "sync after verify_round failed";
+          return false;
+        }
+        for (size_t j = 0; j < R; ++j) picked[j] = static_cast<int32_t>(pin_amax[j]);
+      } else {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+          err = "sync after verify_round failed";
+          return false;
+        }
+        cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(rd.logits),
+                   R * cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t j = 0; j < R; ++j) {
+          picked[j] = sample_logits_host(host_logits.data() + j * cfg.vocab, params, rng);
+        }
+      }
+
+      // Verify drafts against target greedy picks
+      size_t accepted = 0;
+      bool stop_now = false;
+      int32_t next_pending = picked[0];
+      for (size_t j = 0; j < k_draft; ++j) {
+        if (picked[j] == static_cast<int32_t>(drafts[j])) {
+          ++accepted;
+          ++stats.draft_accepted;
+          if (!emit(picked[j])) {
+            stop_now = true;
+            break;
+          }
+          next_pending = picked[j + 1];
+        } else {
+          next_pending = picked[j];
+          break;
+        }
+      }
+      // Trim rejected speculative tokens from seq (keep base_pos + 1 + accepted tokens)
+      seq.resize(base_pos + 1 + accepted);
+
+      if (stop_now) break;
+      if (!emit(next_pending)) break;
+      pending_tok = next_pending;
+    }
+
+    const auto t_end = Clock::now();
+    stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill_done).count();
+    stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return true;
+  }
+
+  bool run_follower_loop(std::string& err) {
+    std::vector<uint8_t> msg;
+    while (true) {
+      if (!link.recv_msg(msg, err)) return false;
+      ByteReader r{msg.data(), msg.size(), 0};
+      uint32_t cmd = 0;
+      if (!r.get(cmd)) {
+        err = "truncated follower cmd";
+        return false;
+      }
+      if (cmd == kCmdShutdown) return true;
+      if (cmd == kCmdFillPrompt) {
+        uint32_t n = 0;
+        if (!r.get(n)) return false;
+        std::vector<int32_t> seq(n);
+        if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
+        if (!fill_prompt(seq.data(), seq.size(), err)) return false;
+      } else if (cmd == kCmdVerifyRound) {
+        uint32_t seq_n = 0, R = 0;
+        if (!r.get(seq_n) || !r.get(R)) return false;
+        std::vector<int32_t> seq(seq_n);
+        std::vector<int64_t> rids(R), rpos(R);
+        if (!r.get_bytes(seq.data(), seq_n * sizeof(int32_t)) ||
+            !r.get_bytes(rids.data(), R * sizeof(int64_t)) ||
+            !r.get_bytes(rpos.data(), R * sizeof(int64_t)))
+          return false;
+        if (!verify_round(seq.data(), seq.size(), rids.data(), rpos.data(), R, err)) return false;
+      } else if (cmd == kCmdDraftPass) {
+        int64_t tok = 0, q0 = 0;
+        uint32_t steps = 0;
+        if (!r.get(tok) || !r.get(q0) || !r.get(steps)) return false;
+        int64_t drafts[kMaxDraftBlock]{};
+        float confs[kMaxDraftBlock]{};
+        if (!draft_pass(tok, q0, steps, drafts, confs, false, err)) return false;
+      } else {
+        err = "unknown follower cmd: " + std::to_string(cmd);
+        return false;
+      }
+    }
+  }
+
+  void send_shutdown() {
+    if (split.rank == 0 && link.is_open()) {
+      ByteBuf buf;
+      buf.put<uint32_t>(kCmdShutdown);
+      std::string ignored;
+      link.send_msg(buf.data.data(), buf.data.size(), ignored);
+    }
+  }
+};
+
+#else
+
+struct DeepSeekV41Engine::Impl {
+  Dsv41Config cfg;
+  Dsv41Split split;
+  bool loaded = false;
+  Dsv41RdmaRing rdma;
+  bool load(const Dsv41EngineOptions&, std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  void unload() {}
+  bool generate(const std::vector<int32_t>&, const Dsv41GenerateParams&, std::vector<int32_t>&,
+                Dsv41GenerateStats&, const TokenCallback&, std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  bool run_follower_loop(std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  void send_shutdown() {}
+};
+
+#endif
+
+DeepSeekV41Engine::DeepSeekV41Engine() : impl_(std::make_unique<Impl>()) {}
+DeepSeekV41Engine::~DeepSeekV41Engine() { unload(); }
+bool DeepSeekV41Engine::load(const Dsv41EngineOptions& opts, std::string& err) {
+  return impl_->load(opts, err);
+}
+void DeepSeekV41Engine::unload() { impl_->unload(); }
+const Dsv41Config& DeepSeekV41Engine::config() const { return impl_->cfg; }
+uint32_t DeepSeekV41Engine::rank() const { return impl_->split.rank; }
+uint32_t DeepSeekV41Engine::world() const { return impl_->split.world; }
+uint32_t DeepSeekV41Engine::num_rdma_rails() const { return impl_->rdma.num_rails(); }
+bool DeepSeekV41Engine::is_loaded() const { return impl_->loaded; }
+bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
+                                 const Dsv41GenerateParams& params,
+                                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
+                                 const TokenCallback& on_token, std::string& err) {
+  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err);
+}
+bool DeepSeekV41Engine::run_follower_loop(std::string& err) {
+  return impl_->run_follower_loop(err);
+}
+void DeepSeekV41Engine::send_shutdown() { impl_->send_shutdown(); }
+
+}  // namespace bf::dsv41

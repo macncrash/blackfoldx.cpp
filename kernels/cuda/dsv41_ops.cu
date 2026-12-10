@@ -1,0 +1,730 @@
+// Exact Blackwell CUDA helper kernels for DeepSeek-V4.1 (ops.zig + exact.zig).
+#include "blackfold/dsv41_ops.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+
+namespace bf::dsv41 {
+namespace {
+
+uint32_t blk_cap(size_t count, size_t threads) {
+  return static_cast<uint32_t>(std::min<size_t>((count + threads - 1) / threads, 65535));
+}
+
+size_t last_pow2(size_t n) {
+  if (n == 0) return 0;
+  size_t p = 1;
+  while ((p << 1) <= n) p <<= 1;
+  return p;
+}
+
+size_t rms_lanes(size_t d, size_t rows) {
+  const size_t dim0 = d / 4;
+  const size_t d0 = (dim0 < 512) ? last_pow2(dim0) : 512;
+  const size_t d1 = (rows < 512) ? last_pow2(rows) : 512;
+  const size_t bw = std::min<size_t>(d0, 32);
+  const size_t bh = std::min<size_t>(d1, 512 / bw);
+  return std::min<size_t>(d0, 512 / bh);
+}
+
+__global__ void k_bf16_to_f32(const __nv_bfloat16* in, float* out, uint64_t n) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __bfloat162float(in[i]);
+}
+
+__global__ void k_f16_to_f32(const __half* in, float* out, uint64_t n) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __half2float(in[i]);
+}
+
+__global__ void k_f32_to_bf16(const float* in, __nv_bfloat16* out, uint64_t n) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __float2bfloat16_rn(in[i]);
+}
+
+__global__ void k_add2_bf16(const float* g0, const float* g1, __nv_bfloat16* out, uint64_t n) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __float2bfloat16_rn(__fadd_rn(g0[i], g1[i]));
+}
+
+__global__ void k_copy_rows16(const uint4* src, uint64_t sld, uint4* dst, uint64_t dld,
+                              uint64_t n16) {
+  const uint64_t r = blockIdx.y;
+  const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n16) dst[r * dld + i] = src[r * sld + i];
+}
+
+__global__ void k_copy_rows_bytes(const uint8_t* src, uint64_t sld, uint8_t* dst, uint64_t dld,
+                                  uint64_t bytes) {
+  const uint64_t r = blockIdx.x;
+  for (uint64_t j = threadIdx.x; j < bytes; j += blockDim.x) dst[r * dld + j] = src[r * sld + j];
+}
+
+__global__ void k_scatter_rows(const uint8_t* src, int64_t sld, const int64_t* idx, uint8_t* dst,
+                               int64_t dld, int64_t bytes, int rows) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const uint8_t* s = src + int64_t(r) * sld;
+  uint8_t* d = dst + idx[r] * dld;
+  if ((((uintptr_t)s | (uintptr_t)d | (uintptr_t)bytes) & 15) == 0) {
+    const auto* s4 = reinterpret_cast<const uint4*>(s);
+    auto* d4 = reinterpret_cast<uint4*>(d);
+    for (int64_t j = threadIdx.x; j < bytes / 16; j += blockDim.x) d4[j] = s4[j];
+  } else {
+    for (int64_t j = threadIdx.x; j < bytes; j += blockDim.x) d[j] = s[j];
+  }
+}
+
+__global__ void k_gather_rows(const uint8_t* src, int64_t sld, const int64_t* idx, uint8_t* dst,
+                              int64_t dld, int64_t bytes, int rows) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const uint8_t* s = src + idx[r] * sld;
+  uint8_t* d = dst + int64_t(r) * dld;
+  if ((((uintptr_t)s | (uintptr_t)d | (uintptr_t)bytes) & 15) == 0) {
+    const auto* s4 = reinterpret_cast<const uint4*>(s);
+    auto* d4 = reinterpret_cast<uint4*>(d);
+    for (int64_t j = threadIdx.x; j < bytes / 16; j += blockDim.x) d4[j] = s4[j];
+  } else {
+    for (int64_t j = threadIdx.x; j < bytes; j += blockDim.x) d[j] = s[j];
+  }
+}
+
+__device__ __forceinline__ unsigned long long score_key(float x, int j) {
+  unsigned int bits = __float_as_uint(x);
+  if (bits == 0x80000000u) bits = 0u;
+  const int sb = static_cast<int>(bits);
+  const int ordered = (sb < 0) ? (sb ^ 0x7FFFFFFF) : sb;
+  const unsigned long long key = (static_cast<unsigned long long>(static_cast<long long>(ordered)) << 32) |
+                                 static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<unsigned int>(j));
+  return key ^ 0x8000000000000000ull;
+}
+
+__global__ void __launch_bounds__(1024) k_topk_i64(const long long* keys, long long ks, int n,
+                                                   int k, long long* top) {
+  __shared__ unsigned int hist[256];
+  __shared__ unsigned long long prefix_s, mask_s;
+  __shared__ int want_s, count_s;
+  const long long* row = keys + static_cast<long long>(blockIdx.x) * ks;
+  long long* out = top + static_cast<long long>(blockIdx.x) * k;
+  if (threadIdx.x == 0) {
+    prefix_s = 0;
+    mask_s = 0;
+    want_s = k;
+    count_s = 0;
+  }
+  __syncthreads();
+  for (int d = 7; d >= 0; --d) {
+    for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+    __syncthreads();
+    const unsigned long long prefix = prefix_s, mask = mask_s;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
+      if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      int want = want_s;
+      int b = 255;
+      for (; b > 0; --b) {
+        if (static_cast<int>(hist[b]) >= want) break;
+        want -= static_cast<int>(hist[b]);
+      }
+      want_s = want;
+      prefix_s = prefix | (static_cast<unsigned long long>(b) << (8 * d));
+      mask_s = mask | (0xffull << (8 * d));
+    }
+    __syncthreads();
+  }
+  const unsigned long long kth = prefix_s;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
+    if (u > kth) out[atomicAdd(&count_s, 1)] = row[i];
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
+    if (u == kth) {
+      const int at = atomicAdd(&count_s, 1);
+      if (at < k) out[at] = row[i];
+    }
+  }
+}
+
+__global__ void __launch_bounds__(1024) k_topk_indices(const float* score, long long ss, int n,
+                                                       int k, const long long* vis,
+                                                       long long* out) {
+  __shared__ unsigned int hist[256];
+  __shared__ unsigned long long prefix_s, mask_s;
+  __shared__ int want_s, count_s;
+  __shared__ long long cols[2048];
+  const float* row = score + static_cast<long long>(blockIdx.x) * ss;
+  if (threadIdx.x == 0) {
+    prefix_s = 0;
+    mask_s = 0;
+    want_s = k;
+    count_s = 0;
+  }
+  __syncthreads();
+  for (int d = 7; d >= 0; --d) {
+    for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+    __syncthreads();
+    const unsigned long long prefix = prefix_s, mask = mask_s;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const unsigned long long u = score_key(row[i], i);
+      if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      int want = want_s;
+      int b = 255;
+      for (; b > 0; --b) {
+        if (static_cast<int>(hist[b]) >= want) break;
+        want -= static_cast<int>(hist[b]);
+      }
+      want_s = want;
+      prefix_s = prefix | (static_cast<unsigned long long>(b) << (8 * d));
+      mask_s = mask | (0xffull << (8 * d));
+    }
+    __syncthreads();
+  }
+  const unsigned long long kth = prefix_s;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    if (score_key(row[i], i) >= kth) {
+      const int at = atomicAdd(&count_s, 1);
+      if (at < k) cols[at] = i;
+    }
+  }
+  int p = 1;
+  while (p < k) p <<= 1;
+  for (int i = k + threadIdx.x; i < p; i += blockDim.x) cols[i] = 0x7FFFFFFFFFFFFFFFll;
+  for (int size = 2; size <= p; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      __syncthreads();
+      for (int i = threadIdx.x; i < p; i += blockDim.x) {
+        const int j = i ^ stride;
+        if (j > i) {
+          const bool up = (i & size) == 0;
+          const long long a = cols[i], b = cols[j];
+          if ((a > b) == up) {
+            cols[i] = b;
+            cols[j] = a;
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+  const long long v = vis[blockIdx.x];
+  long long* o = out + static_cast<long long>(blockIdx.x) * k;
+  for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = (cols[i] < v) ? cols[i] : -1;
+}
+
+__global__ void k_iota_vis(const long long* vis, long long* out, int nb) {
+  const int r = blockIdx.y;
+  const long long v = vis[r];
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nb; j += gridDim.x * blockDim.x) {
+    out[static_cast<long long>(r) * nb + j] = (j < v) ? static_cast<long long>(j) : -1;
+  }
+}
+
+__global__ void k_cand_fast(const float* score, long long ss, int nb, int bsize,
+                            const long long* vis, uint8_t* out, long long os) {
+  const int r = blockIdx.y;
+  const long long t = vis[r] - 1;
+  const long long last = (t >= 0) ? (t / bsize) : -((-t + bsize - 1) / bsize);
+  for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += gridDim.x * blockDim.x) {
+    const float* s = score + static_cast<long long>(r) * ss + static_cast<long long>(b) * bsize;
+    bool nan = false, above = false;
+    for (int j = 0; j < bsize; ++j) {
+      const float x = s[j];
+      if (x != x) nan = true;
+      else if (x > -__int_as_float(0x7f800000)) above = true;
+    }
+    out[static_cast<long long>(r) * os + b] = static_cast<uint8_t>((!nan && above) || b == last);
+  }
+}
+
+__global__ void k_block_max(const float* score, long long ss, int width, int bsize,
+                            const long long* vis, float* out, long long os, int nb) {
+  const int r = blockIdx.y;
+  const long long t = vis[r] - 1;
+  const long long last = (t >= 0) ? (t / bsize) : -((-t + bsize - 1) / bsize);
+  const float ninf = -__int_as_float(0x7f800000);
+  for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += gridDim.x * blockDim.x) {
+    const float* s = score + static_cast<long long>(r) * ss + static_cast<long long>(b) * bsize;
+    float m = ninf;
+    bool nan = false;
+    for (int j = 0; j < bsize && b * bsize + j < width; ++j) {
+      const float x = s[j];
+      if (x != x) nan = true;
+      else if (x > m) m = x;
+    }
+    float v = nan ? __int_as_float(0x7fc00000) : m;
+    if (b == last) v = __int_as_float(0x7f800000);
+    out[static_cast<long long>(r) * os + b] = v;
+  }
+}
+
+__global__ void k_pool_pick(const float* bmax, long long bs, int nb, const long long* idx, int k,
+                            uint8_t* mask, long long ms, int* cblk) {
+  const int r = blockIdx.x;
+  const float ninf = -__int_as_float(0x7f800000);
+  if (mask != nullptr) {
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) mask[static_cast<long long>(r) * ms + b] = 0;
+    __syncthreads();
+  }
+  for (int j = threadIdx.x; j < k; j += blockDim.x) {
+    const long long c = idx[static_cast<long long>(r) * k + j];
+    const bool ok = bmax[static_cast<long long>(r) * bs + c] > ninf;
+    if (mask != nullptr && ok) mask[static_cast<long long>(r) * ms + c] = 1;
+    if (cblk != nullptr) cblk[static_cast<long long>(r) * k + j] = ok ? static_cast<int>(c) : -1;
+  }
+}
+
+__global__ void k_apply_pool(float* score, long long ss, int width, int bsize, const uint8_t* mask,
+                             long long ms) {
+  const int r = blockIdx.y;
+  const float ninf = -__int_as_float(0x7f800000);
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x) {
+    if (!mask[static_cast<long long>(r) * ms + j / bsize])
+      score[static_cast<long long>(r) * ss + j] = ninf;
+  }
+}
+
+__global__ void __launch_bounds__(1024) k_argmax_rows_f32(const float* logits, uint64_t ld, int n,
+                                                          uint32_t* out) {
+  const float* row = logits + uint64_t(blockIdx.x) * ld;
+  const float ninf = -__int_as_float(0x7f800000);
+  float bv = ninf;
+  int bi = 0x7fffffff;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const float v = row[i];
+    if (v == v && (v > bv || (v == bv && i < bi))) {
+      bv = v;
+      bi = i;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  __shared__ float sv[32];
+  __shared__ int si[32];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) {
+    sv[warp] = bv;
+    si[warp] = bi;
+  }
+  __syncthreads();
+  if (warp != 0) return;
+  const int nw = (blockDim.x + 31) >> 5;
+  bv = (lane < nw) ? sv[lane] : ninf;
+  bi = (lane < nw) ? si[lane] : 0x7fffffff;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  if (lane == 0) {
+    const float f0 = row[0];
+    out[blockIdx.x] = (f0 != f0 || bi == 0x7fffffff) ? 0u : static_cast<uint32_t>(bi);
+  }
+}
+
+__global__ void k_exact_rms_norm(const __nv_bfloat16* x, long long ldx, const __nv_bfloat16* w,
+                                 __nv_bfloat16* out, long long ldo, int rows, int D, float factor,
+                                 float eps) {
+  extern __shared__ float shared[];
+  __shared__ float rs[64];
+  const int L = blockDim.x;
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  const bool live = row < rows;
+  const __nv_bfloat16* xr = x + static_cast<long long>(live ? row : 0) * ldx;
+  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+  if (live) {
+    for (int idx = lane; idx * 4 + 3 < D; idx += L) {
+      const float a = __bfloat162float(xr[idx * 4 + 0]);
+      const float b = __bfloat162float(xr[idx * 4 + 1]);
+      const float c = __bfloat162float(xr[idx * 4 + 2]);
+      const float d = __bfloat162float(xr[idx * 4 + 3]);
+      acc0 = __fadd_rn(acc0, __fmul_rn(a, a));
+      acc1 = __fadd_rn(acc1, __fmul_rn(b, b));
+      acc2 = __fadd_rn(acc2, __fmul_rn(c, c));
+      acc3 = __fadd_rn(acc3, __fmul_rn(d, d));
+    }
+  }
+  float v = __fadd_rn(__fadd_rn(__fadd_rn(acc0, acc1), acc2), acc3);
+  int dim_x = L;
+  if (L > 32) {
+    const int base = threadIdx.x + threadIdx.y * L;
+    shared[base] = v;
+    for (int offset = L / 2; offset >= 32; offset >>= 1) {
+      __syncthreads();
+      if (lane < offset && lane + offset < L) {
+        v = __fadd_rn(v, shared[base + offset]);
+        shared[base] = v;
+      }
+    }
+    dim_x = 32;
+  }
+  __syncthreads();
+  for (int offset = dim_x >> 1; offset > 0; offset >>= 1)
+    v = __fadd_rn(v, __shfl_down_sync(0xffffffffu, v, offset));
+  if (lane == 0) rs[threadIdx.y] = rsqrtf(__fadd_rn(__fmul_rn(v, factor), eps));
+  __syncthreads();
+  if (!live) return;
+  const float r = rs[threadIdx.y];
+  __nv_bfloat16* o = out + static_cast<long long>(row) * ldo;
+  for (int j = lane; j < D; j += L) {
+    const float y = __fmul_rn(__bfloat162float(xr[j]), r);
+    o[j] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(w[j]), y));
+  }
+}
+
+__global__ void k_exact_compress2(const float* kv, const float* score, __nv_bfloat16* out, int G,
+                                  int C) {
+  const long long n = static_cast<long long>(G) * C;
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<long long>(gridDim.x) * blockDim.x) {
+    const long long g = i / C, c = i % C;
+    const float s0 = score[(g * 2) * C + c];
+    const float s1 = score[(g * 2 + 1) * C + c];
+    float m = -3.402823466e+38f;
+    m = (m < s0) ? s0 : m;
+    m = (m < s1) ? s1 : m;
+    float sum = 0.f;
+    sum = __fadd_rn(sum, expf(__fsub_rn(s0, m)));
+    sum = __fadd_rn(sum, expf(__fsub_rn(s1, m)));
+    const float p0 = __fdiv_rn(expf(__fsub_rn(s0, m)), sum);
+    const float p1 = __fdiv_rn(expf(__fsub_rn(s1, m)), sum);
+    const float y0 = __fmul_rn(kv[(g * 2) * C + c], p0);
+    const float y1 = __fmul_rn(kv[(g * 2 + 1) * C + c], p1);
+    float t = __fadd_rn(__fadd_rn(0.f, y0), __fadd_rn(0.f, y1));
+    out[i] = __float2bfloat16_rn(t);
+  }
+}
+
+__global__ void k_exact_rope(__nv_bfloat16* x, long long ldx, int off, const float* cos_t,
+                             const float* sin_t, const long long* pos, int n, int half,
+                             int inverse) {
+  const long long total = static_cast<long long>(n) * half;
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += static_cast<long long>(gridDim.x) * blockDim.x) {
+    const long long r = i / half, k = i % half;
+    __nv_bfloat16* p = x + r * ldx + off + 2 * k;
+    const float a = __bfloat162float(p[0]);
+    const float b = __bfloat162float(p[1]);
+    const long long t = pos[r] * half + k;
+    const float c = cos_t[t];
+    const float d = inverse ? -sin_t[t] : sin_t[t];
+    p[0] = __float2bfloat16_rn(__fmaf_rn(a, c, -__fmul_rn(b, d)));
+    p[1] = __float2bfloat16_rn(__fmaf_rn(b, c, __fmul_rn(a, d)));
+  }
+}
+
+__global__ void k_exact_bf16_scale(const float* in, __nv_bfloat16* out, uint64_t count, float s) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(__float2bfloat16_rn(in[i])), s));
+}
+
+__global__ void k_exact_hc_mean4(const __nv_bfloat16* h, __nv_bfloat16* out, long long os, int rows,
+                                 int D) {
+  const long long total = static_cast<long long>(rows) * D;
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += static_cast<long long>(gridDim.x) * blockDim.x) {
+    const long long r = i / D, d = i % D;
+    const __nv_bfloat16* x = h + r * 4 * D + d;
+    const float a0 = __bfloat162float(x[0]);
+    const float a1 = __bfloat162float(x[D]);
+    const float a2 = __bfloat162float(x[2 * D]);
+    const float a3 = __bfloat162float(x[3 * D]);
+    const float s = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    out[r * os + d] = __float2bfloat16_rn(__fmul_rn(s, 0.25f));
+  }
+}
+
+}  // namespace
+
+int launch_bf16_to_f32(uint64_t in_bf16, uint64_t out_f32, size_t count, Stream stream) {
+  if (count == 0) return 0;
+  k_bf16_to_f32<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(in_bf16), reinterpret_cast<float*>(out_f32), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_f16_to_f32(uint64_t in_f16, uint64_t out_f32, size_t count, Stream stream) {
+  if (count == 0) return 0;
+  k_f16_to_f32<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const __half*>(in_f16), reinterpret_cast<float*>(out_f32), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_f32_to_bf16(uint64_t in_f32, uint64_t out_bf16, size_t count, Stream stream) {
+  if (count == 0) return 0;
+  k_f32_to_bf16<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(in_f32), reinterpret_cast<__nv_bfloat16*>(out_bf16), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_add2_bf16(uint64_t g0_f32, uint64_t g1_f32, uint64_t out_bf16, size_t count,
+                     Stream stream) {
+  if (count == 0) return 0;
+  k_add2_bf16<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(g0_f32), reinterpret_cast<const float*>(g1_f32),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_copy_rows(uint64_t src, size_t src_ld_bytes, uint64_t dst, size_t dst_ld_bytes,
+                     size_t row_bytes, size_t rows, Stream stream) {
+  if (rows == 0 || row_bytes == 0) return 0;
+  if (((src | dst | src_ld_bytes | dst_ld_bytes | row_bytes) & 15) == 0 && rows <= 65535) {
+    dim3 g(blk_cap(row_bytes / 16, 256), static_cast<uint32_t>(rows), 1);
+    k_copy_rows16<<<g, 256, 0, stream>>>(reinterpret_cast<const uint4*>(src), src_ld_bytes / 16,
+                                         reinterpret_cast<uint4*>(dst), dst_ld_bytes / 16,
+                                         row_bytes / 16);
+  } else {
+    k_copy_rows_bytes<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(src), src_ld_bytes, reinterpret_cast<uint8_t*>(dst),
+        dst_ld_bytes, row_bytes);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_scatter_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
+                        size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  k_scatter_rows<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(src), static_cast<int64_t>(src_ld_bytes),
+      reinterpret_cast<const int64_t*>(idx_i64), reinterpret_cast<uint8_t*>(dst),
+      static_cast<int64_t>(dst_ld_bytes), static_cast<int64_t>(row_bytes), static_cast<int>(rows));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
+                       size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  k_gather_rows<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(src), static_cast<int64_t>(src_ld_bytes),
+      reinterpret_cast<const int64_t*>(idx_i64), reinterpret_cast<uint8_t*>(dst),
+      static_cast<int64_t>(dst_ld_bytes), static_cast<int64_t>(row_bytes), static_cast<int>(rows));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_topk_i64(uint64_t keys_i64, size_t ks, size_t rows, size_t n, size_t k, uint64_t top_i64,
+                    Stream stream) {
+  if (rows == 0) return 0;
+  k_topk_i64<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const long long*>(keys_i64), static_cast<long long>(ks), static_cast<int>(n),
+      static_cast<int>(k), reinterpret_cast<long long*>(top_i64));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_topk_indices(uint64_t score_f32, size_t ss, size_t rows, size_t n, size_t k,
+                        uint64_t vis_i64, uint64_t out_i64, Stream stream) {
+  if (rows == 0) return 0;
+  k_topk_indices<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(score_f32), static_cast<long long>(ss), static_cast<int>(n),
+      static_cast<int>(k), reinterpret_cast<const long long*>(vis_i64),
+      reinterpret_cast<long long*>(out_i64));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_iota_vis(uint64_t vis_i64, uint64_t out_i64, size_t nb, size_t rows, Stream stream) {
+  if (rows == 0 || nb == 0) return 0;
+  dim3 g(blk_cap(nb, 256), static_cast<uint32_t>(rows), 1);
+  k_iota_vis<<<g, 256, 0, stream>>>(reinterpret_cast<const long long*>(vis_i64),
+                                    reinterpret_cast<long long*>(out_i64), static_cast<int>(nb));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_cand_fast(uint64_t score_f32, size_t ss, size_t nb, size_t bsize, uint64_t vis_i64,
+                     uint64_t out_u8, size_t os, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  dim3 g(blk_cap(nb, 256), static_cast<uint32_t>(rows), 1);
+  k_cand_fast<<<g, 256, 0, stream>>>(
+      reinterpret_cast<const float*>(score_f32), static_cast<long long>(ss), static_cast<int>(nb),
+      static_cast<int>(bsize), reinterpret_cast<const long long*>(vis_i64),
+      reinterpret_cast<uint8_t*>(out_u8), static_cast<long long>(os));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_block_max(uint64_t score_f32, size_t ss, size_t width, size_t bsize, uint64_t vis_i64,
+                     uint64_t out_f32, size_t os, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  const size_t nb = (width + bsize - 1) / bsize;
+  dim3 g(blk_cap(nb, 256), static_cast<uint32_t>(rows), 1);
+  k_block_max<<<g, 256, 0, stream>>>(
+      reinterpret_cast<const float*>(score_f32), static_cast<long long>(ss),
+      static_cast<int>(width), static_cast<int>(bsize), reinterpret_cast<const long long*>(vis_i64),
+      reinterpret_cast<float*>(out_f32), static_cast<long long>(os), static_cast<int>(nb));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_pool_pick(uint64_t bmax_f32, size_t bs, size_t nb, uint64_t idx_i64, size_t k,
+                     uint64_t mask_u8, size_t ms, uint64_t cblk_i32, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  k_pool_pick<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(bmax_f32), static_cast<long long>(bs), static_cast<int>(nb),
+      reinterpret_cast<const long long*>(idx_i64), static_cast<int>(k),
+      reinterpret_cast<uint8_t*>(mask_u8), static_cast<long long>(ms),
+      reinterpret_cast<int*>(cblk_i32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_apply_pool(uint64_t score_f32, size_t ss, size_t width, size_t bsize, uint64_t mask_u8,
+                      size_t ms, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  dim3 g(blk_cap(width, 256), static_cast<uint32_t>(rows), 1);
+  k_apply_pool<<<g, 256, 0, stream>>>(
+      reinterpret_cast<float*>(score_f32), static_cast<long long>(ss), static_cast<int>(width),
+      static_cast<int>(bsize), reinterpret_cast<const uint8_t*>(mask_u8), static_cast<long long>(ms));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows, uint64_t out_u32,
+                           Stream stream) {
+  if (rows == 0 || n == 0) return 0;
+  k_argmax_rows_f32<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
+      reinterpret_cast<uint32_t*>(out_u32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_exact_rms_norm(uint64_t x_bf16, size_t ldx, uint64_t w_bf16, uint64_t out_bf16,
+                          size_t ldo, size_t rows, size_t d, float eps, Stream stream) {
+  if (rows == 0) return 0;
+  const size_t lanes = rms_lanes(d, rows);
+  const size_t h = std::max<size_t>(1, std::min<size_t>(512 / lanes, 64));
+  const float factor = static_cast<float>(rows) / static_cast<float>(rows * d);
+  const size_t smem = (lanes > 32) ? (lanes * h * 4) : 0;
+  dim3 g(static_cast<uint32_t>((rows + h - 1) / h), 1, 1);
+  dim3 b(static_cast<uint32_t>(lanes), static_cast<uint32_t>(h), 1);
+  k_exact_rms_norm<<<g, b, smem, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<long long>(ldx),
+      reinterpret_cast<const __nv_bfloat16*>(w_bf16), reinterpret_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<long long>(ldo), static_cast<int>(rows), static_cast<int>(d), factor, eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_exact_compress2(uint64_t kv_f32, uint64_t score_f32, uint64_t out_bf16, size_t g,
+                           size_t c, Stream stream) {
+  if (g == 0) return 0;
+  k_exact_compress2<<<std::min<uint32_t>(4096, blk_cap(g * c, 256)), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(kv_f32), reinterpret_cast<const float*>(score_f32),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), static_cast<int>(g), static_cast<int>(c));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_exact_rope(uint64_t x_bf16, size_t ldx, size_t off, uint64_t cos_f32, uint64_t sin_f32,
+                      uint64_t pos_i64, size_t n, size_t half, bool inverse, Stream stream) {
+  if (n == 0) return 0;
+  k_exact_rope<<<std::min<uint32_t>(4096, blk_cap(n * half, 256)), 256, 0, stream>>>(
+      reinterpret_cast<__nv_bfloat16*>(x_bf16), static_cast<long long>(ldx), static_cast<int>(off),
+      reinterpret_cast<const float*>(cos_f32), reinterpret_cast<const float*>(sin_f32),
+      reinterpret_cast<const long long*>(pos_i64), static_cast<int>(n), static_cast<int>(half),
+      inverse ? 1 : 0);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_exact_bf16_scale(uint64_t in_f32, uint64_t out_bf16, size_t count, float scale,
+                            Stream stream) {
+  if (count == 0) return 0;
+  k_exact_bf16_scale<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(in_f32), reinterpret_cast<__nv_bfloat16*>(out_bf16), count,
+      scale);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_exact_hc_mean4(uint64_t h_bf16, uint64_t out_bf16, size_t os, size_t rows, size_t d,
+                          Stream stream) {
+  if (rows == 0) return 0;
+  k_exact_hc_mean4<<<std::min<uint32_t>(4096, blk_cap(rows * d, 256)), 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(h_bf16), reinterpret_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<long long>(os), static_cast<int>(rows), static_cast<int>(d));
+  return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(128)
+    k_l2_prefetch(L2PrefetchArgs a, long long delay_ns, long long wave_ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const long long chunk = 8 << 10;
+  if (delay_ns > 0) {
+    unsigned long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    for (;;) {
+      unsigned long long t;
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+      if (t - t0 >= static_cast<unsigned long long>(delay_ns)) break;
+      __nanosleep(500);
+    }
+  }
+  long long end[16];
+  long long total = 0;
+  for (int t = 0; t < a.n; ++t) {
+    total += (static_cast<long long>((a.bytes[t] / 16) * 16) + chunk - 1) / chunk;
+    end[t] = total;
+  }
+  const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+  int r = 0;
+  unsigned long long t0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  long long wave = 0;
+  for (long long c = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       c - threadIdx.x < total; c += stride) {
+    if (wave_ns > 0) {
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        for (;;) {
+          unsigned long long t;
+          asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+          if (t - t0 >= static_cast<unsigned long long>(wave * wave_ns)) break;
+          __nanosleep(256);
+        }
+      }
+      __syncthreads();
+      ++wave;
+    }
+    if (c >= total) continue;
+    while (c >= end[r]) ++r;
+    const long long off = (c - (r ? end[r - 1] : 0)) * chunk;
+    const long long left = static_cast<long long>((a.bytes[r] / 16) * 16) - off;
+    const unsigned size = static_cast<unsigned>(left < chunk ? left : chunk);
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a.ptr[r] + off), "r"(size)
+                 : "memory");
+  }
+#else
+  (void)a;
+  (void)delay_ns;
+  (void)wave_ns;
+#endif
+}
+
+int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream) {
+  if (args.n <= 0) return 0;
+  constexpr long long kDelayNs = 3000;
+  constexpr long long kWaveNs = 4559;  // 128 * 8192 / 230 GB/s
+  k_l2_prefetch<<<1, 128, 0, stream>>>(args, kDelayNs, kWaveNs);
+  return static_cast<int>(cudaGetLastError());
+}
+
+}  // namespace bf::dsv41

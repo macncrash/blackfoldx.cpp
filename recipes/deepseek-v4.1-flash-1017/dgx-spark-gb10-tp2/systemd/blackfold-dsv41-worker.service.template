@@ -1,0 +1,45 @@
+# Parameterized systemd unit for DeepSeek-V4.1-Flash-1017-BLACKFOLDX TP=2 worker.
+# Replace all <PLACEHOLDERS> and install to /etc/systemd/system/blackfold-dsv41-worker.service.
+#
+# Notes:
+# - Apply recipes/platform/dgx-spark-gb10/gb10-tune.sh --apply on both Sparks first.
+# - ExecStartPre drops page caches and compacts UMA memory before the 98.9 GiB O_DIRECT load.
+# - LimitMEMLOCK=infinity is required for libibverbs RoCEv2 MR registration.
+
+[Unit]
+Description=Blackfold DeepSeek-V4.1-Flash-1017 TP=2 Worker (Rank <TP_RANK>)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+Group=<SERVICE_GROUP>
+WorkingDirectory=<BLACKFOLD_REPO_DIR>
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+# Run pre-load UMA cache drop & compaction as root (+) before dropping privileges
+ExecStartPre=+/bin/sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
+
+ExecStart=<BLACKFOLD_REPO_DIR>/build/blackfold-worker \
+  --arch dsv41 \
+  --bind <WORKER_BIND_IP> \
+  --port <WORKER_PORT> \
+  --model <MODEL_DIR> \
+  --cache-dir <CACHE_DIR> \
+  --kit-dir <KIT_DIR> \
+  --engram-dir <ENGRAM_DIR> \
+  --tp-rank <TP_RANK> \
+  --tp-world 2 \
+  --tp-master <RANK0_RAIL0_IP> \
+  --tp-port 29620 \
+  --rdma rocep1s0f1,roceP2p1s0f1 \
+  --pool-cap 32768
+
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+# Parameterized systemd unit for DeepSeek-V4.1-Flash-1017-BLACKFOLDX OpenAI HTTP/SSE router.
+# Replace all <PLACEHOLDERS> and install to /etc/systemd/system/blackfold-dsv41-router.service.
+# Add additional --worker <LANE_N_RANK0_IP>:9120 lines to scale across DP=N TP=2 lanes.
+
+[Unit]
+Description=Blackfold DeepSeek-V4.1-Flash-1017 OpenAI Router
+After=network-online.target blackfold-dsv41-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+Group=<SERVICE_GROUP>
+WorkingDirectory=<BLACKFOLD_REPO_DIR>
+LimitNOFILE=1048576
+
+ExecStart=<BLACKFOLD_REPO_DIR>/build/blackfold-router \
+  --bind <ROUTER_BIND_IP> \
+  --port <ROUTER_PORT> \
+  --model-name DeepSeek-V4.1-Flash-1017-BLACKFOLDX \
+  --chat-template deepseek \
+  --worker 127.0.0.1:<WORKER_PORT> \
+  --routing sticky \
+  --spillover-slots 1
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -20,6 +20,8 @@ add_library(blackfold_core STATIC
     src/loader/dflash2_loader.cpp
     src/tokenizer/bpe_tokenizer.cpp
     src/engine/image_decode.cpp
+    src/dsv41/dsv41_config.cpp
+    src/dsv41/dsv41_engram.cpp
 )
 target_include_directories(blackfold_core PUBLIC include)
 target_include_directories(blackfold_core SYSTEM PRIVATE third_party)
@@ -28,6 +30,7 @@ target_compile_options(blackfold_core PRIVATE -Wall -Wextra -Wpedantic)
 if(BLACKFOLD_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
+    find_library(IBVERBS_LIB ibverbs)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     # Blackwell-only AOT SASS: sm_120a (RTX PRO 6000) and sm_121a (DGX Spark GB10/GX10).
@@ -37,6 +40,8 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/qwen4_gemv.cu
         kernels/cuda/qwen4_layers.cu
         kernels/cuda/dflash2_kernels.cu
+        kernels/cuda/dsv41_rdma.cu
+        kernels/cuda/dsv41_ops.cu
     )
     target_include_directories(blackfold_cuda PUBLIC include kernels/cuda)
     target_compile_options(blackfold_cuda PRIVATE
@@ -49,12 +54,29 @@ if(BLACKFOLD_ENABLE_CUDA)
         src/engine/parallel_upload.cu
         src/engine/qwen4_vision.cu
         src/engine/qwen4_engine.cu
+        src/dsv41/dsv41_rdma.cpp
+        src/dsv41/dsv41_rank_cache.cpp
+        src/dsv41/dsv41_aot.cpp
+        src/dsv41/dsv41_exl3.cpp
+        src/dsv41/dsv41_engine.cpp
     )
-    target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas)
+    target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver)
+    if(IBVERBS_LIB)
+        target_compile_definitions(blackfold_engine PUBLIC BLACKFOLD_HAS_IBVERBS=1)
+        target_link_libraries(blackfold_engine PUBLIC ${IBVERBS_LIB})
+    endif()
 
     add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
     target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold-dsv41-cli tools/dsv41_cli.cpp)
+    target_link_libraries(blackfold-dsv41-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-dsv41-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
+    target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)
+    target_compile_options(blackfold-dsv41-smoke PRIVATE -Wall -Wextra -Wpedantic)
 elseif(BLACKFOLD_ENABLE_XPU)
     add_library(blackfold_xpu STATIC
         backends/xpu/ze_runtime.cpp

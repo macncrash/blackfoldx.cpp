@@ -1,0 +1,61 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+struct CUstream_st;
+
+namespace bf::dsv41 {
+
+using Stream = CUstream_st*;
+
+// Exact Blackwell CUDA helper kernels for DeepSeek-V4.1 (matching ops.zig & exact.zig).
+int launch_bf16_to_f32(uint64_t in_bf16, uint64_t out_f32, size_t count, Stream stream);
+int launch_f16_to_f32(uint64_t in_f16, uint64_t out_f32, size_t count, Stream stream);
+int launch_f32_to_bf16(uint64_t in_f32, uint64_t out_bf16, size_t count, Stream stream);
+int launch_add2_bf16(uint64_t g0_f32, uint64_t g1_f32, uint64_t out_bf16, size_t count, Stream stream);
+
+int launch_copy_rows(uint64_t src, size_t src_ld_bytes, uint64_t dst, size_t dst_ld_bytes,
+                     size_t row_bytes, size_t rows, Stream stream);
+int launch_scatter_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
+                        size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream);
+int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
+                       size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream);
+
+int launch_topk_i64(uint64_t keys_i64, size_t ks, size_t rows, size_t n, size_t k, uint64_t top_i64,
+                    Stream stream);
+int launch_topk_indices(uint64_t score_f32, size_t ss, size_t rows, size_t n, size_t k,
+                        uint64_t vis_i64, uint64_t out_i64, Stream stream);
+int launch_iota_vis(uint64_t vis_i64, uint64_t out_i64, size_t nb, size_t rows, Stream stream);
+int launch_cand_fast(uint64_t score_f32, size_t ss, size_t nb, size_t bsize, uint64_t vis_i64,
+                     uint64_t out_u8, size_t os, size_t rows, Stream stream);
+int launch_block_max(uint64_t score_f32, size_t ss, size_t width, size_t bsize, uint64_t vis_i64,
+                     uint64_t out_f32, size_t os, size_t rows, Stream stream);
+int launch_pool_pick(uint64_t bmax_f32, size_t bs, size_t nb, uint64_t idx_i64, size_t k,
+                     uint64_t mask_u8, size_t ms, uint64_t cblk_i32, size_t rows, Stream stream);
+int launch_apply_pool(uint64_t score_f32, size_t ss, size_t width, size_t bsize, uint64_t mask_u8,
+                      size_t ms, size_t rows, Stream stream);
+int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows, uint64_t out_u32,
+                           Stream stream);
+
+// Torch-exact math helpers (exact.zig)
+int launch_exact_rms_norm(uint64_t x_bf16, size_t ldx, uint64_t w_bf16, uint64_t out_bf16,
+                          size_t ldo, size_t rows, size_t d, float eps, Stream stream);
+int launch_exact_compress2(uint64_t kv_f32, uint64_t score_f32, uint64_t out_bf16, size_t g,
+                           size_t c, Stream stream);
+int launch_exact_rope(uint64_t x_bf16, size_t ldx, size_t off, uint64_t cos_f32, uint64_t sin_f32,
+                      uint64_t pos_i64, size_t n, size_t half, bool inverse, Stream stream);
+int launch_exact_bf16_scale(uint64_t in_f32, uint64_t out_bf16, size_t count, float scale,
+                            Stream stream);
+int launch_exact_hc_mean4(uint64_t h_bf16, uint64_t out_bf16, size_t os, size_t rows, size_t d,
+                          Stream stream);
+
+struct L2PrefetchArgs {
+  uint64_t ptr[16]{};
+  uint64_t bytes[16]{};
+  int32_t n = 0;
+};
+
+int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream);
+
+}  // namespace bf::dsv41

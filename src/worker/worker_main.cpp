@@ -32,6 +32,9 @@
 
 #include "blackfold/qwen4_engine.hpp"
 #include "blackfold/tokenizer.hpp"
+#ifdef BLACKFOLD_HAS_CUDA
+#include "blackfold/dsv41_engine.hpp"
+#endif
 #endif
 
 namespace {
@@ -41,6 +44,7 @@ std::atomic<uint32_t> g_active_slots{0};
 std::atomic<uint32_t> g_ewma_tps_x10{2000};  // 200.0 tok/s until a real decode lands
 
 struct WorkerOptions {
+  std::string arch = "qwen4";  // qwen4 | dsv41
   std::string bind_host = "127.0.0.1";
   uint16_t port = 9110;
   std::string model_dir;
@@ -53,6 +57,20 @@ struct WorkerOptions {
   bool thinking = false;
   bool w4a16_dense = false;
   bool adaptive_w = true;
+  // DeepSeek-V4.1 TP=2 options
+  uint32_t tp_rank = 0;
+  uint32_t tp_world = 2;
+  std::string tp_master = "127.0.0.1";
+  uint16_t tp_port = 29620;
+  std::string cache_dir;
+  std::string kit_dir;
+  std::string engram_dir;
+  std::string token_map_path;
+  std::string rdma_devices;
+  size_t pool_cap = 32768;
+  bool use_dspark = true;
+  bool use_graphs = true;
+  bool use_side = true;
 };
 
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
@@ -172,7 +190,7 @@ bool consume_cancel(bf::TcpTransport& conn) {
 }
 
 int clamp_max_tokens(uint32_t raw) {
-  if (raw == 0) return 256;
+  if (raw == 0) return 4096;
   if (raw > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
     return std::numeric_limits<int>::max();
   }
@@ -182,8 +200,12 @@ int clamp_max_tokens(uint32_t raw) {
 struct GpuRuntime {
   bf::BpeTokenizer tok;
   bf::Qwen4Engine engine;
+#ifdef BLACKFOLD_HAS_CUDA
+  bf::dsv41::DeepSeekV41Engine dsv41_engine;
+#endif
   std::mutex mu;
   bool cli_thinking = false;
+  bool is_dsv41 = false;
   bool ready = false;
 };
 
@@ -442,8 +464,142 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
   return conn.send_frame(eos, nullptr, 0);
 }
 
+#ifdef BLACKFOLD_HAS_CUDA
+bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
+  const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  std::vector<uint32_t> u_ids;
+  int max_tokens = 4096;
+  if (is_text) {
+    TextReq text = decode_text_request(req, gpu().cli_thinking);
+    max_tokens = text.max_tokens;
+    u_ids = gpu().tok.encode(text.text, true);
+  } else {
+    max_tokens = clamp_max_tokens(req.header.seq);
+    if (req.payload.size() % 4 != 0) {
+      send_err(conn, req, "token payload is not a multiple of 4");
+      return conn.is_open();
+    }
+    u_ids.resize(req.payload.size() / 4);
+    for (size_t i = 0; i < u_ids.size(); ++i) {
+      u_ids[i] = bf::read_u32_le(req.payload.data() + i * 4);
+    }
+  }
+  if (u_ids.empty()) {
+    send_err(conn, req, "empty prompt");
+    return conn.is_open();
+  }
+  std::vector<int32_t> p_ids;
+  p_ids.reserve(u_ids.size());
+  for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
+
+  bool dropped = false;
+  std::string err;
+  std::vector<int32_t> generated;
+  bf::dsv41::Dsv41GenerateStats st;
+  bool gen_ok = false;
+  {
+    std::lock_guard<std::mutex> lock(gpu().mu);
+    SlotGuard slot(g_active_slots);
+    uint32_t seq = 0;
+    auto on_token = [&](int32_t tid32) -> bool {
+      if (consume_cancel(conn)) return false;
+      const uint32_t tid = static_cast<uint32_t>(tid32);
+      if (is_text) {
+        const std::string piece = gpu().tok.decode_token(tid);
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+          dropped = true;
+          return false;
+        }
+      } else {
+        uint8_t body[12]{};
+        bf::write_u32_le(body + 0, tid);
+        bf::write_u64_le(body + 4, bf::steady_now_ns());
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, body, sizeof(body))) {
+          dropped = true;
+          return false;
+        }
+      }
+      return true;
+    };
+
+    bf::dsv41::Dsv41GenerateParams gp;
+    gp.max_tokens = max_tokens;
+    gp.temperature = 0.0f;
+    gp.stop_token_ids = {static_cast<int32_t>(gpu().dsv41_engine.config().eos)};
+    gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err);
+    if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
+      note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
+    }
+  }
+  if (dropped || !conn.is_open()) return false;
+  if (!gen_ok) {
+    send_err(conn, req, err.empty() ? "dsv41 generation failed" : err);
+    return conn.is_open();
+  }
+  bf::FrameHeader eos{};
+  eos.opcode = bf::Opcode::Eos;
+  eos.flags = bf::wire_flags::kEos;
+  eos.req_id = req.header.req_id;
+  eos.session_hash = req.header.session_hash;
+  eos.seq = static_cast<uint32_t>(generated.size());
+  return conn.send_frame(eos, nullptr, 0);
+}
+#endif
+
 bool load_engine(const WorkerOptions& opt) {
   std::string err;
+#ifdef BLACKFOLD_HAS_CUDA
+  if (opt.arch == "dsv41") {
+    bf::dsv41::Dsv41EngineOptions dopt;
+    dopt.model_dir = opt.model_dir;
+    dopt.cache_dir = opt.cache_dir;
+    dopt.kit_dir = opt.kit_dir;
+    dopt.engram_dir = opt.engram_dir;
+    dopt.token_map_path = opt.token_map_path;
+    dopt.master_host = opt.tp_master;
+    dopt.master_port = opt.tp_port;
+    dopt.rank = opt.tp_rank;
+    dopt.world = opt.tp_world;
+    dopt.pool_cap = opt.pool_cap;
+    dopt.use_dspark = opt.use_dspark;
+    dopt.use_graphs = opt.use_graphs;
+    dopt.use_side_stream = opt.use_side;
+    size_t pos = 0;
+    while (pos < opt.rdma_devices.size()) {
+      size_t c = opt.rdma_devices.find(',', pos);
+      std::string dev = (c == std::string::npos) ? opt.rdma_devices.substr(pos)
+                                                 : opt.rdma_devices.substr(pos, c - pos);
+      if (!dev.empty()) dopt.rdma_devices.push_back(dev);
+      if (c == std::string::npos) break;
+      pos = c + 1;
+    }
+    if (opt.tp_rank == 0) {
+      if (!gpu().tok.load(opt.model_dir, err)) {
+        std::cerr << "blackfold-worker: tokenizer: " << err << "\n";
+        return false;
+      }
+    }
+    if (!gpu().dsv41_engine.load(dopt, err)) {
+      std::cerr << "blackfold-worker: dsv41 engine: " << err << "\n";
+      return false;
+    }
+    gpu().cli_thinking = opt.thinking;
+    gpu().is_dsv41 = true;
+    gpu().ready = true;
+    return true;
+  }
+#endif
   if (!gpu().tok.load(opt.model_dir, err)) {
     std::cerr << "blackfold-worker: tokenizer: " << err << "\n";
     return false;
@@ -504,6 +660,12 @@ void serve_router_conn(bf::TcpTransport conn) {
     }
 #ifdef BLACKFOLD_HAS_ENGINE
     if (gpu().ready) {
+#ifdef BLACKFOLD_HAS_CUDA
+      if (gpu().is_dsv41) {
+        if (!serve_dsv41(conn, req)) return;
+        continue;
+      }
+#endif
       if (!serve_engine(conn, req)) return;
       continue;
     }
@@ -520,7 +682,9 @@ int main(int argc, char** argv) {
   WorkerOptions opt;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "--bind" && i + 1 < argc) {
+    if (a == "--arch" && i + 1 < argc) {
+      opt.arch = argv[++i];
+    } else if (a == "--bind" && i + 1 < argc) {
       opt.bind_host = argv[++i];
     } else if (a == "--port" && i + 1 < argc) {
       opt.port = static_cast<uint16_t>(std::atoi(argv[++i]));
@@ -544,6 +708,32 @@ int main(int argc, char** argv) {
       opt.w4a16_dense = true;
     } else if (a == "--no-adaptive-w") {
       opt.adaptive_w = false;
+    } else if (a == "--tp-rank" && i + 1 < argc) {
+      opt.tp_rank = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--tp-world" && i + 1 < argc) {
+      opt.tp_world = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (a == "--tp-master" && i + 1 < argc) {
+      opt.tp_master = argv[++i];
+    } else if (a == "--tp-port" && i + 1 < argc) {
+      opt.tp_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    } else if (a == "--cache-dir" && i + 1 < argc) {
+      opt.cache_dir = argv[++i];
+    } else if (a == "--kit-dir" && i + 1 < argc) {
+      opt.kit_dir = argv[++i];
+    } else if (a == "--engram-dir" && i + 1 < argc) {
+      opt.engram_dir = argv[++i];
+    } else if (a == "--token-map" && i + 1 < argc) {
+      opt.token_map_path = argv[++i];
+    } else if (a == "--rdma" && i + 1 < argc) {
+      opt.rdma_devices = argv[++i];
+    } else if (a == "--pool-cap" && i + 1 < argc) {
+      opt.pool_cap = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (a == "--no-dspark") {
+      opt.use_dspark = false;
+    } else if (a == "--no-graphs") {
+      opt.use_graphs = false;
+    } else if (a == "--no-side") {
+      opt.use_side = false;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
@@ -560,6 +750,17 @@ int main(int argc, char** argv) {
   if (!opt.model_dir.empty()) {
     if (!load_engine(opt)) return 1;
     engine_ready = true;
+#ifdef BLACKFOLD_HAS_CUDA
+    if (gpu().is_dsv41 && opt.tp_rank != 0) {
+      std::string err;
+      std::cerr << "blackfold-worker dsv41 rank " << opt.tp_rank << " entering follower loop\n";
+      if (!gpu().dsv41_engine.run_follower_loop(err)) {
+        std::cerr << "blackfold-worker dsv41 follower stopped: " << err << "\n";
+        return 1;
+      }
+      return 0;
+    }
+#endif
   }
 #else
   if (!opt.model_dir.empty()) {
@@ -586,5 +787,8 @@ int main(int argc, char** argv) {
     }
     std::thread(serve_router_conn, std::move(conn)).detach();
   }
+#if defined(BLACKFOLD_HAS_ENGINE) && defined(BLACKFOLD_HAS_CUDA)
+  if (gpu().is_dsv41) gpu().dsv41_engine.send_shutdown();
+#endif
   return 0;
 }

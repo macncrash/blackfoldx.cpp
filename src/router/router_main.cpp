@@ -44,10 +44,12 @@
 namespace {
 
 enum class Routing { Sticky, LeastLoaded };
+enum class ChatTemplate { Auto, Qwen4, DeepSeek };
 
 struct RouterOptions {
   std::string model_name = "Qwen4-35B-A3B";
   Routing routing = Routing::Sticky;
+  ChatTemplate chat_template = ChatTemplate::Auto;
   uint32_t spillover_slots = 0;  // 0 = strict sticky, no overload spill
 };
 
@@ -835,15 +837,47 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
   return out;
 }
 
+std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool enable_thinking) {
+  std::string out = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+  for (const ChatMessage& m : messages) {
+    if (m.role == "system") {
+      out.append(m.content);
+    } else if (m.role == "user") {
+      out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+      out.append(m.content);
+    } else if (m.role == "assistant") {
+      out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+      out.append(m.content);
+      out.append("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+    } else {
+      out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+      out.append(m.content);
+    }
+  }
+  out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+  if (!enable_thinking) out.append("</think>");
+  return out;
+}
+
+bool use_deepseek_template() {
+  if (g_opt.chat_template == ChatTemplate::DeepSeek) return true;
+  if (g_opt.chat_template == ChatTemplate::Qwen4) return false;
+  const std::string low = lower_copy(g_opt.model_name);
+  return low.find("deepseek") != std::string::npos || low.find("dsv4") != std::string::npos;
+}
+
 std::string prompt_from_request(const ChatRequest& req) {
-  if (req.has_messages) return format_qwen4_chatml(req.messages, req.enable_thinking);
+  if (req.has_messages) {
+    if (use_deepseek_template()) return format_deepseek_chat(req.messages, req.enable_thinking);
+    return format_qwen4_chatml(req.messages, req.enable_thinking);
+  }
   if (req.prompt.has_value()) return *req.prompt;
   if (req.content.has_value()) return *req.content;
   return {};
 }
 
 uint32_t request_max_tokens(const ChatRequest& req) {
-  if (!req.has_max_tokens || req.max_tokens <= 0) return 256u;
+  if (!req.has_max_tokens || req.max_tokens <= 0) return 4096u;
   if (req.max_tokens > static_cast<int64_t>(UINT32_MAX)) return UINT32_MAX;
   return static_cast<uint32_t>(req.max_tokens);
 }
@@ -1391,6 +1425,15 @@ int main(int argc, char** argv) {
       port = static_cast<uint16_t>(std::atoi(argv[++i]));
     } else if (a == "--model-name" && i + 1 < argc) {
       g_opt.model_name = argv[++i];
+    } else if (a == "--chat-template" && i + 1 < argc) {
+      const std::string ct = argv[++i];
+      if (ct == "qwen4") g_opt.chat_template = ChatTemplate::Qwen4;
+      else if (ct == "deepseek") g_opt.chat_template = ChatTemplate::DeepSeek;
+      else if (ct == "auto") g_opt.chat_template = ChatTemplate::Auto;
+      else {
+        std::cerr << "blackfold-router: --chat-template must be auto|qwen4|deepseek\n";
+        return 2;
+      }
     } else if (a == "--worker" && i + 1 < argc) {
       if (!append_worker(workers, argv[++i])) {
         std::cerr << "blackfold-router: bad --worker spec\n";

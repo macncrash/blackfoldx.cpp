@@ -4,18 +4,20 @@ Turnkey Blackfold XPU deployment recipe for serving `Qwen4-35B-A3B` on a single 
 
 ## Highlights (Measured on Real Arc Pro B65 Hardware)
 
-- **Best configuration:** Lossless **W8A16 / MXFP8 dense** + native **NVFP4 MoE** + host-resident **PLE** (`W=1` serial decode) — **do NOT pass `--w4a16-dense` on Battlemage Xe2** (see below).
-- **4-Category Greedy Decode Mean:** **`34.69 tok/s`** (`code 34.35`, `math 34.87`, `struct 34.72`, `prose 34.83`) — **`3.0×–4.3×` faster** than `llama.cpp` Vulkan (`7.98–11.51 tok/s`) on the exact same GPU.
-- **Memory Footprint:** **`21.75 GB` / `33.56 GB` VRAM** (`11.8 GB` VRAM free for KV cache), plus host RAM for PLE shards (`11.5 GB` pinned host USM with NVFP4 PLE, or `20.48 GB` page-cache-warmed `mmap` with FP8 E4M3 PLE).
+- **Best configuration:** Lossless **W8A16 / MXFP8 dense** + native **NVFP4 MoE** + **NVFP4 PLE (`Qwen4-35B-A3B-BLACKFOLDX`) in pinned host USM** (`W=1` serial decode) — **do NOT pass `--w4a16-dense` on Battlemage Xe2** (see below).
+- **Live HTTP/SSE Decode (NVFP4 PLE, `Qwen4-35B-A3B-BLACKFOLDX`):** **`40.42 tok/s`** SSE decode (`228 ms` TTFT), **`37.5–38.6 tok/s`** end-to-end HTTP across 25/25 coherent requests (128–400 tok outputs + 2K context needle recall), **`30.9 s`** load — **`3.5×–5.0×` faster** than `llama.cpp` Vulkan (`7.98–11.51 tok/s`) on the exact same GPU.
+- **4-Category Greedy CLI Mean (FP8 E4M3 PLE, `Qwen4-35B-A3B-NVFP4`):** **`34.69 tok/s`** (`code 34.35`, `math 34.87`, `struct 34.72`, `prose 34.83`) — **`3.0×–4.3×` faster** than `llama.cpp` Vulkan.
+- **Memory Footprint:** **`22.42 GB` / `33.56 GB` VRAM** at `max_ctx=32768` (`21.51 GB` core weights + `0.82 GB` GDN/QSA/PLE state, `11.1 GB` VRAM free), plus **`11.52 GB`** pinned host USM for NVFP4 PLE (`20.48 GB` page-cache-warmed `mmap` if using FP8 E4M3 PLE).
 - **Zero-penalty PCIe PLE:** Hardware probe measured `13.3 µs` latency for pinned host USM over PCIe vs `13.3 µs` in VRAM (`+0.0 µs/token` penalty for the `1,152 B/token` 16-head gather).
 
 ## Measured Benchmarks (Intel Arc Pro B65, `0xe222`)
 
-| Configuration | Quantization | Code | Math | Struct | Prose | **4-Cat Mean** | Prefill (short) | VRAM Used |
+| Configuration | Quantization | Code | Math | Struct | Prose | **Mean / Live** | Prefill / TTFT | VRAM Used |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | `llama.cpp` Vulkan (`llama-b13017`) | `UD-Q4_K_M`, CPU PLE | `7.98` | `11.51` | — | — | `~9.7` | TTFT `1.2–2.8 s` | ~22 GB |
 | **Blackfold XPU (`--w4a16-dense`)** | Online NVFP4 dense + NVFP4 MoE + FP8 PLE | `32.78` | `33.62` | `33.25` | `33.22` | `33.22 tok/s` | `51–63 tok/s` | `20.70 GB` |
-| **Blackfold XPU (Recommended)** | **W8A16/MXFP8 dense + NVFP4 MoE + PLE** | **`34.35`** | **`34.87`** | **`34.72`** | **`34.83`** | **`34.69 tok/s`** | **`67–92 tok/s`** | **`21.75 GB`** |
+| **Blackfold XPU (FP8 PLE)** | W8A16/MXFP8 dense + NVFP4 MoE + FP8 PLE (`mmap`) | `34.35` | `34.87` | `34.72` | `34.83` | `34.69 tok/s` | `67–92 tok/s` | `21.75 GB` |
+| **Blackfold XPU (Recommended, NVFP4 PLE)** | **W8A16/MXFP8 dense + NVFP4 MoE + NVFP4 PLE (host USM)** | **`38.6–40.4`** | **`38.31`** | **`36.74`** | **`38.31`** | **`38.5 tok/s` e2e (`40.4` SSE)** | **TTFT `228 ms` (`121 tok/s` @ 2K)** | **`22.42 GB` (`32K` ctx)** |
 
 ### Microbenchmarks (`blackfold-xpu-probe`, native `ocloc -device bmg`)
 - Kernel launch overhead (in-order immediate command list): **`1.49 µs/launch`**

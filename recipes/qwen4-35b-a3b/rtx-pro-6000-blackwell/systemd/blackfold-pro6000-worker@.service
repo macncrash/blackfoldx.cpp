@@ -1,0 +1,31 @@
+[Unit]
+Description=Blackfold CUDA Worker GPU %i (Qwen4-35B-A3B on RTX PRO 6000 Blackwell)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=%i
+Environment=MODEL_DIR=/data/models/Qwen4-35B-A3B-BLACKFOLDX
+Environment=DRAFTER_DIR=/data/models/RadixArk--Qwen4-35B-A3B-Dflash2
+Environment=WORKER_BIND=127.0.0.1
+Environment=BASE_PORT=9120
+Environment=MAX_CTX=32768
+Environment=MAX_SLOTS=16
+Environment=DRAFT_BLOCK=8
+EnvironmentFile=-/etc/default/blackfold-pro6000
+ExecStart=/bin/sh -c 'exec /opt/blackfold/bin/blackfold-worker \
+  --bind "${WORKER_BIND}" \
+  --port "$((BASE_PORT + %i))" \
+  --model "${MODEL_DIR}" \
+  --drafter "${DRAFTER_DIR}" \
+  --w4a16-dense \
+  --draft-block "${DRAFT_BLOCK}" \
+  --max-ctx "${MAX_CTX}" \
+  --max-slots "${MAX_SLOTS}"'
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

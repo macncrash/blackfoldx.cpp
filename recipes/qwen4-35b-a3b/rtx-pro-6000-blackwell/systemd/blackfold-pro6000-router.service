@@ -1,0 +1,25 @@
+[Unit]
+Description=Blackfold OpenAI/Anthropic Router (3x RTX PRO 6000 DP=3)
+After=network-online.target blackfold-pro6000-worker@0.service blackfold-pro6000-worker@1.service blackfold-pro6000-worker@2.service
+Wants=blackfold-pro6000-worker@0.service blackfold-pro6000-worker@1.service blackfold-pro6000-worker@2.service
+
+[Service]
+Type=simple
+Environment=ROUTER_BIND=0.0.0.0
+Environment=ROUTER_PORT=8210
+Environment=MODEL_NAME=Qwen4-35B-A3B-BLACKFOLDX
+Environment=ROUTING=least-loaded
+Environment=WORKERS="--worker 127.0.0.1:9120 --worker 127.0.0.1:9121 --worker 127.0.0.1:9122"
+EnvironmentFile=-/etc/default/blackfold-pro6000
+ExecStart=/bin/sh -c 'exec /opt/blackfold/bin/blackfold-router \
+  --bind "${ROUTER_BIND}" \
+  --port "${ROUTER_PORT}" \
+  --model-name "${MODEL_NAME}" \
+  --routing "${ROUTING}" \
+  ${WORKERS}'
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

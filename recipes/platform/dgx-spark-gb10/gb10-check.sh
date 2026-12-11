@@ -89,9 +89,11 @@ if [[ -r "$EFI_VAR" ]]; then
   python3 - "$EFI_VAR" <<'PY'
 import struct, sys
 b = open(sys.argv[1], "rb").read()
-if len(b) >= 8:
-    mib = struct.unpack("<I", b[4:8])[0]
-    print(f"  uefi_display_res  : {mib} MiB" + ("  [OK]" if mib <= 512 else "  [INFO: headless can lower to 512 MiB]"))
+if len(b) >= 9:
+    mode = b[4]
+    mib = struct.unpack("<I", b[5:9])[0]
+    names = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
+    print(f"  uefi_display_res  : {names.get(mode, mode)} ({mib} MiB)" + ("  [OK]" if mib <= 512 else "  [INFO: headless can lower to 512 MiB]"))
 else:
     print(f"  uefi_display_res  : raw={b.hex()}")
 PY

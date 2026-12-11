@@ -197,7 +197,7 @@ EOF
     cat >/etc/systemd/system/dgxgb10-cpu.service <<EOF
 [Unit]
 Description=GB10 P-Core Frequency Cap (${CPU_MHZ} MHz)
-After=multi-user.target
+After=sysinit.target
 
 [Service]
 Type=oneshot

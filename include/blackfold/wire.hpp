@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +33,7 @@ inline constexpr uint16_t kHeartbeat = 1u << 2;
 inline constexpr uint16_t kDelta = 1u << 3;      // Suffix-only turn reusing resident KV/GDN
 inline constexpr uint16_t kText = 1u << 4;       // Payload is UTF-8 text (else packed u32 IDs)
 inline constexpr uint16_t kReasoning = 1u << 5;  // Reasoning/thinking token delta
+inline constexpr uint16_t kSampling = 1u << 6;   // Req payload prefixed with 24B SamplingWireHeader
 }  // namespace wire_flags
 
 // Fixed 32-byte little-endian frame header.
@@ -112,6 +114,81 @@ inline bool decode_header(const uint8_t* bytes, FrameHeader& out) noexcept {
   if (out.payload_len > kMaxFramePayloadBytes) return false;
   uint8_t op = static_cast<uint8_t>(out.opcode);
   return op >= static_cast<uint8_t>(Opcode::Req) && op <= static_cast<uint8_t>(Opcode::Tick);
+}
+
+inline constexpr size_t kSamplingHeaderBytes = 24u;
+
+// Optional 24-byte little-endian sampling parameters prefix on Opcode::Req
+// when wire_flags::kSampling is set. Followed immediately by text/token payload.
+struct SamplingWireHeader {
+  float temperature = 0.0f;       // <= 0.0f means greedy
+  float top_p = 1.0f;             // (0, 1]
+  int32_t top_k = 0;              // <= 0 means disabled
+  float presence_penalty = 0.0f;  // 0.0f means disabled
+  uint64_t seed = 0;              // 0 means default/deterministic
+};
+
+static_assert(sizeof(float) == 4, "IEEE-754 32-bit float required");
+
+inline void write_f32_le(uint8_t* p, float v) noexcept {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  write_u32_le(p, bits);
+}
+
+inline float read_f32_le(const uint8_t* p) noexcept {
+  const uint32_t bits = read_u32_le(p);
+  float v = 0.0f;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
+inline std::array<uint8_t, kSamplingHeaderBytes> encode_sampling_header(
+    const SamplingWireHeader& s) noexcept {
+  std::array<uint8_t, kSamplingHeaderBytes> out{};
+  write_f32_le(out.data() + 0, s.temperature);
+  write_f32_le(out.data() + 4, s.top_p);
+  write_u32_le(out.data() + 8, static_cast<uint32_t>(s.top_k));
+  write_f32_le(out.data() + 12, s.presence_penalty);
+  write_u64_le(out.data() + 16, s.seed);
+  return out;
+}
+
+inline bool decode_sampling_header(const uint8_t* bytes, size_t len,
+                                   SamplingWireHeader& out) noexcept {
+  if (bytes == nullptr || len < kSamplingHeaderBytes) return false;
+  float temp = read_f32_le(bytes + 0);
+  if (!std::isfinite(temp) || temp <= 0.0f) {
+    temp = 0.0f;
+  } else if (temp > 10.0f) {
+    temp = 10.0f;
+  }
+
+  float top_p = read_f32_le(bytes + 4);
+  if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) {
+    top_p = 1.0f;
+  }
+
+  int32_t top_k = static_cast<int32_t>(read_u32_le(bytes + 8));
+  if (top_k < 0) top_k = 0;
+
+  float pp = read_f32_le(bytes + 12);
+  if (!std::isfinite(pp)) {
+    pp = 0.0f;
+  } else if (pp < -2.0f) {
+    pp = -2.0f;
+  } else if (pp > 2.0f) {
+    pp = 2.0f;
+  }
+
+  const uint64_t seed = read_u64_le(bytes + 16);
+
+  out.temperature = temp;
+  out.top_p = top_p;
+  out.top_k = top_k;
+  out.presence_penalty = pp;
+  out.seed = seed;
+  return true;
 }
 
 // Fast 32-bit FNV-1a session affinity hash (O(1) owner = (n == 1) ? 0 : hash % n).

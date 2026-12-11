@@ -13,7 +13,7 @@ Served OpenAI model IDs produced by these recipes use the **`-BLACKFOLDX`** suff
 | Model | Platform / Target | Topology | Served Model ID | Status | Recipe |
 |---|---|---|---|---|---|
 | `DeepSeek-V4.1-Flash-1017` | NVIDIA DGX Spark (GB10, `sm_121a`, dual-rail 200G RoCEv2) | `TP=2`, `DP=N × TP=2` | `DeepSeek-V4.1-Flash-1017-BLACKFOLDX` | **Verified** | [deepseek-v4.1-flash-1017/dgx-spark-gb10-tp2](deepseek-v4.1-flash-1017/dgx-spark-gb10-tp2/README.md) |
-| `Qwen4-35B-A3B` | NVIDIA DGX Spark (GB10, `sm_121a`) | `DP=1`, `DP=2`, `DP=N` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** | [qwen4-35b-a3b/dgx-spark-gb10](qwen4-35b-a3b/dgx-spark-gb10/README.md) |
+| `Qwen4-35B-A3B` | NVIDIA DGX Spark (GB10, `sm_121a`) | `DP=1`, `DP=2`, `DP=N` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** (`mxf4nvf4` prefill, Dual-SAM, `.bfsnap`, FP8 1M KV, OpenAI + Anthropic `/v1/messages`) | [qwen4-35b-a3b/dgx-spark-gb10](qwen4-35b-a3b/dgx-spark-gb10/README.md) |
 | `Qwen4-35B-A3B` | NVIDIA RTX PRO 6000 Blackwell (`sm_120a`) | `DP=1` / `DP=3` | `Qwen4-35B-A3B-BLACKFOLDX` | Planned | *(contributions welcome)* |
 | `Qwen4-35B-A3B` | Intel Arc Pro B65 (Battlemage XPU) | `DP=1` | `Qwen4-35B-A3B-BLACKFOLDX` | Experimental | See [backends/xpu/README.md](../backends/xpu/README.md) |
 

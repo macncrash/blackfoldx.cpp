@@ -130,6 +130,32 @@ std::string expected_chatml() {
   return out;
 }
 
+std::string expected_chatml_with_noop_tool() {
+  const std::string system =
+      "You are a test.\n\n"
+      "# Tools\n\n"
+      "You may call one or more functions to assist with the user query.\n\n"
+      "You are provided with function signatures within <tools></tools> XML tags:\n"
+      "<tools>\n"
+      "{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"\", "
+      "\"parameters\": {\"type\":\"object\",\"properties\":{}}}}\n"
+      "</tools>\n\n"
+      "For each function call, return a json object with function name and "
+      "arguments within <tool_call></tool_call> XML tags:\n"
+      "<tool_call>\n"
+      "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+      "</tool_call>";
+  const std::string user = "Say \"hi\"\nnow";
+  std::string out;
+  out.append("<|im_start|>system\n");
+  out.append(system);
+  out.append("<|im_end|>\n<|im_start|>user\n");
+  out.append(user);
+  out.append("<|im_end|>\n<|im_start|>assistant\n");
+  out.append("<think>\n\n</think>\n\n");
+  return out;
+}
+
 std::string chat_body(bool stream) {
   const std::string user = "Say \"hi\"\nnow";
   std::ostringstream o;
@@ -144,6 +170,42 @@ std::string chat_body(bool stream) {
     << "{\"role\":\"system\",\"content\":\"You are a test.\"},"
     << "{\"role\":\"user\",\"content\":\"" << json_escape(user) << "\"}"
     << "]}";
+  return o.str();
+}
+
+std::string chat_body_sampled(bool stream) {
+  const std::string user = "Say \"hi\"\nnow";
+  std::ostringstream o;
+  o << "{"
+    << "\"model\":\"Qwen4-35B-A3B\","
+    << "\"stream\":" << (stream ? "true" : "false") << ","
+    << "\"max_tokens\":32,"
+    << "\"enable_thinking\":false,"
+    << "\"temperature\":0.6,"
+    << "\"top_p\":0.95,"
+    << "\"top_k\":20,"
+    << "\"seed\":42,"
+    << "\"messages\":["
+    << "{\"role\":\"system\",\"content\":\"You are a test.\"},"
+    << "{\"role\":\"user\",\"content\":\"" << json_escape(user) << "\"}"
+    << "]}";
+  return o.str();
+}
+
+std::string anthropic_messages_body(bool stream, const std::string& stop_seq = {}) {
+  std::ostringstream o;
+  o << "{"
+    << "\"model\":\"Qwen4-35B-A3B\","
+    << "\"max_tokens\":64,"
+    << "\"stream\":" << (stream ? "true" : "false") << ","
+    << "\"temperature\":0.6,"
+    << "\"top_p\":0.95,"
+    << "\"top_k\":20,"
+    << "\"system\":\"You are a test.\",";
+  if (!stop_seq.empty()) {
+    o << "\"stop_sequences\":[\"" << json_escape(stop_seq) << "\"],";
+  }
+  o << "\"messages\":[{\"role\":\"user\",\"content\":\"Say \\\"hi\\\"\\nnow\"}]}";
   return o.str();
 }
 
@@ -295,7 +357,8 @@ std::string http_exchange(uint16_t port, const std::string& raw) {
     }
     if (const auto clen = header_content_length(buf.substr(0, hend))) {
       if (buf.size() >= hend + 4 + *clen) break;
-    } else if (buf.find("data: [DONE]") != std::string::npos) {
+    } else if (buf.find("data: [DONE]") != std::string::npos ||
+               buf.find("event: message_stop\n") != std::string::npos) {
       break;
     }
     if (buf.size() > (8u << 20)) break;
@@ -396,6 +459,51 @@ std::string assemble_sse(const std::string& body, bool& saw_done, bool& saw_stop
   return out;
 }
 
+std::string assemble_anthropic_sse(const std::string& body,
+                                   bool& saw_start,
+                                   bool& saw_delta,
+                                   bool& saw_stop,
+                                   std::string& stop_reason_out) {
+  saw_start = false;
+  saw_delta = false;
+  saw_stop = false;
+  stop_reason_out.clear();
+  std::string out;
+  std::string cur_event;
+  size_t i = 0;
+  while (i < body.size()) {
+    size_t eol = body.find('\n', i);
+    if (eol == std::string::npos) eol = body.size();
+    std::string line = body.substr(i, eol - i);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    i = eol < body.size() ? eol + 1 : body.size();
+    if (line.empty()) {
+      cur_event.clear();
+      continue;
+    }
+    if (line.rfind("event:", 0) == 0) {
+      cur_event = line.substr(6);
+      if (!cur_event.empty() && cur_event.front() == ' ') cur_event.erase(cur_event.begin());
+      continue;
+    }
+    if (line.rfind("data:", 0) != 0) continue;
+    std::string data = line.substr(5);
+    if (!data.empty() && data.front() == ' ') data.erase(data.begin());
+    if (cur_event == "message_start") {
+      saw_start = true;
+    } else if (cur_event == "content_block_delta") {
+      saw_delta = true;
+      std::string piece;
+      if (json_string_field(data, "text", piece)) out += piece;
+    } else if (cur_event == "message_delta") {
+      json_string_field(data, "stop_reason", stop_reason_out);
+    } else if (cur_event == "message_stop") {
+      saw_stop = true;
+    }
+  }
+  return out;
+}
+
 std::string http_get(uint16_t port, const std::string& path) {
   std::ostringstream req;
   req << "GET " << path << " HTTP/1.1\r\n"
@@ -485,8 +593,9 @@ int main(int argc, char** argv) {
   BF_REQUIRE(models_body.find("\"id\":\"blackfold-e2e-model\"") != std::string::npos);
   BF_REQUIRE(models_body.find("\"object\":\"list\"") != std::string::npos);
 
-  const std::string expect = expected_chatml();
-  const std::string marker = "received " + std::to_string(expect.size()) + " bytes";
+  const std::string expect_plain = expected_chatml();
+  const std::string expect_tools = expected_chatml_with_noop_tool();
+  const std::string marker_tools = "received " + std::to_string(expect_tools.size()) + " bytes";
 
   const std::string plain = http_post_json(router_port, "/v1/chat/completions", chat_body(false));
   BF_REQUIRE(http_status(plain) == 200);
@@ -498,13 +607,14 @@ int main(int argc, char** argv) {
   std::string plain_content;
   BF_REQUIRE(json_string_field(plain_body, "content", plain_content));
   BF_REQUIRE(plain_content.find("Blackfold M0") != std::string::npos);
-  BF_REQUIRE(plain_content.find(marker) != std::string::npos);
-  check_usage(plain_body, plain_content, expect.size());
+  BF_REQUIRE(plain_content.find(marker_tools) != std::string::npos);
+  check_usage(plain_body, plain_content, expect_tools.size());
 
   const std::string streamed = http_post_json(router_port, "/v1/chat/completions", chat_body(true));
   BF_REQUIRE(http_status(streamed) == 200);
   BF_REQUIRE(streamed.find("text/event-stream") != std::string::npos);
   const std::string sse = http_body(streamed);
+  BF_REQUIRE(sse.find("\"delta\":{\"role\":\"assistant\"}") != std::string::npos);
   BF_REQUIRE(sse.find("data: [DONE]\n\n") != std::string::npos);
   const auto stop_at = sse.find("\"finish_reason\":\"stop\"");
   const auto done_at = sse.find("data: [DONE]\n\n");
@@ -516,14 +626,186 @@ int main(int argc, char** argv) {
   BF_REQUIRE(saw_stop);
   BF_REQUIRE(assembled == plain_content);
   BF_REQUIRE(sse.find("\"object\":\"chat.completion.chunk\"") != std::string::npos);
-  check_usage(sse, assembled, expect.size());
+  check_usage(sse, assembled, expect_tools.size());
+
+  // OpenAI /v1/chat/completions with sampling params (wire_flags::kSampling round-trip).
+  const std::string marker_plain = "received " + std::to_string(expect_plain.size()) + " bytes";
+  const std::string sampled =
+      http_post_json(router_port, "/v1/chat/completions", chat_body_sampled(false));
+  BF_REQUIRE(http_status(sampled) == 200);
+  const std::string sampled_body = http_body(sampled);
+  BF_REQUIRE(sampled_body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+  std::string sampled_content;
+  BF_REQUIRE(json_string_field(sampled_body, "content", sampled_content));
+  BF_REQUIRE(sampled_content.find("Blackfold M0") != std::string::npos);
+  BF_REQUIRE(sampled_content.find(marker_plain) != std::string::npos);
+  check_usage(sampled_body, sampled_content, expect_plain.size());
+
+  const std::string sampled_sse_resp =
+      http_post_json(router_port, "/v1/chat/completions", chat_body_sampled(true));
+  BF_REQUIRE(http_status(sampled_sse_resp) == 200);
+  bool samp_done = false;
+  bool samp_stop = false;
+  const std::string samp_assembled = assemble_sse(http_body(sampled_sse_resp), samp_done, samp_stop);
+  BF_REQUIRE(samp_done);
+  BF_REQUIRE(samp_stop);
+  BF_REQUIRE(samp_assembled == sampled_content);
+
+  // Anthropic POST /v1/messages (non-streaming JSON).
+  const std::string msg_plain =
+      http_post_json(router_port, "/v1/messages", anthropic_messages_body(false));
+  BF_REQUIRE(http_status(msg_plain) == 200);
+  const std::string msg_plain_body = http_body(msg_plain);
+  BF_REQUIRE(msg_plain_body.find("\"type\":\"message\"") != std::string::npos);
+  BF_REQUIRE(msg_plain_body.find("\"role\":\"assistant\"") != std::string::npos);
+  BF_REQUIRE(msg_plain_body.find("\"stop_reason\":\"end_turn\"") != std::string::npos);
+  std::string msg_plain_text;
+  BF_REQUIRE(json_string_field(msg_plain_body, "text", msg_plain_text));
+  BF_REQUIRE(msg_plain_text.find("Blackfold M0") != std::string::npos);
+  BF_REQUIRE(msg_plain_text.find(marker_plain) != std::string::npos);
+
+  // Anthropic POST /v1/messages (streaming SSE).
+  const std::string msg_stream =
+      http_post_json(router_port, "/v1/messages", anthropic_messages_body(true));
+  BF_REQUIRE(http_status(msg_stream) == 200);
+  BF_REQUIRE(msg_stream.find("text/event-stream") != std::string::npos);
+  const std::string msg_sse = http_body(msg_stream);
+  const auto ms_start = msg_sse.find("event: message_start\n");
+  const auto ms_delta = msg_sse.find("event: content_block_delta\n");
+  const auto ms_stop = msg_sse.find("event: message_stop\n");
+  BF_REQUIRE(ms_start != std::string::npos);
+  BF_REQUIRE(ms_delta != std::string::npos);
+  BF_REQUIRE(ms_stop != std::string::npos);
+  BF_REQUIRE(ms_start < ms_delta && ms_delta < ms_stop);
+  bool anth_start = false;
+  bool anth_delta = false;
+  bool anth_stop = false;
+  std::string anth_stop_reason;
+  const std::string anth_assembled =
+      assemble_anthropic_sse(msg_sse, anth_start, anth_delta, anth_stop, anth_stop_reason);
+  BF_REQUIRE(anth_start);
+  BF_REQUIRE(anth_delta);
+  BF_REQUIRE(anth_stop);
+  BF_REQUIRE(anth_stop_reason == "end_turn");
+  BF_REQUIRE(anth_assembled == msg_plain_text);
+
+  // Anthropic POST /v1/messages with stop_sequences (streaming SSE).
+  const std::string msg_stopseq =
+      http_post_json(router_port, "/v1/messages", anthropic_messages_body(true, "bytes."));
+  BF_REQUIRE(http_status(msg_stopseq) == 200);
+  bool ss_start = false;
+  bool ss_delta = false;
+  bool ss_stop = false;
+  std::string ss_reason;
+  const std::string ss_text =
+      assemble_anthropic_sse(http_body(msg_stopseq), ss_start, ss_delta, ss_stop, ss_reason);
+  BF_REQUIRE(ss_start && ss_delta && ss_stop);
+  BF_REQUIRE(ss_reason == "stop_sequence");
+  BF_REQUIRE(ss_text.find("bytes.") == std::string::npos);
+  BF_REQUIRE(ss_text.find("received ") != std::string::npos);
+
+  // Anthropic POST /v1/messages invalid request -> HTTP 400 error JSON.
+  const std::string msg_bad = http_post_json(router_port, "/v1/messages", "{\"model\":\"x\"}");
+  BF_REQUIRE(http_status(msg_bad) == 400);
+  BF_REQUIRE(http_body(msg_bad).find("\"invalid_request_error\"") != std::string::npos);
+
+  // Anthropic POST /v1/messages/count_tokens.
+  const std::string count_resp =
+      http_post_json(router_port, "/v1/messages/count_tokens", anthropic_messages_body(false));
+  BF_REQUIRE(http_status(count_resp) == 200);
+  const auto counted = json_uint_last(http_body(count_resp), "input_tokens");
+  BF_REQUIRE(counted.has_value());
+  BF_REQUIRE(*counted == (expect_plain.size() + 3u) / 4u);
+
+  // POST /tokenize.
+  const std::string tok_resp =
+      http_post_json(router_port, "/tokenize", "{\"content\":\"hello blackfold world\"}");
+  BF_REQUIRE(http_status(tok_resp) == 200);
+  const std::string tok_body = http_body(tok_resp);
+  BF_REQUIRE(tok_body.find("\"tokens\":[") != std::string::npos);
+  const auto tok_count = json_uint_last(tok_body, "count");
+  BF_REQUIRE(tok_count.has_value());
+  BF_REQUIRE(*tok_count == (std::strlen("hello blackfold world") + 3u) / 4u);
+
+  // Distinct message IDs across sequential Anthropic & OpenAI requests (boot nonce + monotonic rid).
+  const std::string msg_seq1 =
+      http_post_json(router_port, "/v1/messages", anthropic_messages_body(false));
+  const std::string msg_seq2 =
+      http_post_json(router_port, "/v1/messages", anthropic_messages_body(false));
+  BF_REQUIRE(http_status(msg_seq1) == 200 && http_status(msg_seq2) == 200);
+  std::string msg_id1, msg_id2;
+  BF_REQUIRE(json_string_field(http_body(msg_seq1), "id", msg_id1));
+  BF_REQUIRE(json_string_field(http_body(msg_seq2), "id", msg_id2));
+  BF_REQUIRE(msg_id1 != msg_id2);
+  BF_REQUIRE(msg_id1.rfind("msg_bf_", 0) == 0);
+  BF_REQUIRE(msg_id2.rfind("msg_bf_", 0) == 0);
+  // Expect `msg_bf_<8-hex>_<rid>`: at least two underscores after `msg_bf_`.
+  BF_REQUIRE(msg_id1.find('_', 7) != std::string::npos);
+  BF_REQUIRE(msg_id2.find('_', 7) != std::string::npos);
+
+  const std::string oai_seq1 =
+      http_post_json(router_port, "/v1/chat/completions", chat_body_sampled(false));
+  const std::string oai_seq2 =
+      http_post_json(router_port, "/v1/chat/completions", chat_body_sampled(false));
+  BF_REQUIRE(http_status(oai_seq1) == 200 && http_status(oai_seq2) == 200);
+  std::string oai_id1, oai_id2;
+  BF_REQUIRE(json_string_field(http_body(oai_seq1), "id", oai_id1));
+  BF_REQUIRE(json_string_field(http_body(oai_seq2), "id", oai_id2));
+  BF_REQUIRE(oai_id1 != oai_id2);
+
+  // OpenAI multi-turn history with assistant `tool_calls` + `role:"tool"` renders `<tool_call>` + `<tool_response>`.
+  {
+    const std::string mt_req =
+        R"json({"model":"Qwen4-35B-A3B","stream":false,"max_tokens":32,"enable_thinking":false,"messages":[)json"
+        R"json({"role":"user","content":"List files"},)json"
+        R"json({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"cmd\":\"ls\"}"}}]},)json"
+        R"json({"role":"tool","tool_call_id":"call_1","content":"README.md"}]})json";
+    const std::string expect_mt =
+        "<|im_start|>user\nList files<|im_end|>\n"
+        "<|im_start|>assistant\n<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"cmd\":\"ls\"}}\n</tool_call><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\nREADME.md\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string mt_resp = http_post_json(router_port, "/v1/chat/completions", mt_req);
+    BF_REQUIRE(http_status(mt_resp) == 200);
+    std::string mt_content;
+    BF_REQUIRE(json_string_field(http_body(mt_resp), "content", mt_content));
+    BF_REQUIRE(mt_content.find("received " + std::to_string(expect_mt.size()) + " bytes") !=
+               std::string::npos);
+  }
+
+  // Oversized >16 MiB request must return HTTP 413 without ejecting the healthy worker.
+  {
+    const std::string big_text(16u * 1024u * 1024u + 1024u, 'A');
+    const std::string big_anth =
+        "{\"model\":\"Qwen4-35B-A3B\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+        big_text + "\"}]}";
+    const std::string r413_anth = http_post_json(router_port, "/v1/messages", big_anth);
+    BF_REQUIRE(http_status(r413_anth) == 413);
+    BF_REQUIRE(http_body(r413_anth).find("\"request_too_large\"") != std::string::npos);
+
+    const std::string big_oai =
+        "{\"model\":\"Qwen4-35B-A3B\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+        big_text + "\"}]}";
+    const std::string r413_oai = http_post_json(router_port, "/v1/chat/completions", big_oai);
+    BF_REQUIRE(http_status(r413_oai) == 413);
+
+    // Worker must still be marked healthy in /metrics AND serve the very next request with 200!
+    const std::string metrics = http_get(router_port, "/metrics");
+    BF_REQUIRE(http_status(metrics) == 200);
+    BF_REQUIRE(http_body(metrics).find("\"healthy\":true") != std::string::npos);
+
+    const std::string after_413 =
+        http_post_json(router_port, "/v1/messages", anthropic_messages_body(false));
+    BF_REQUIRE(http_status(after_413) == 200);
+  }
 
   g_worker.stop();
   g_router.stop();
   BF_REQUIRE(g_worker.pid < 0);
   BF_REQUIRE(g_router.pid < 0);
 
-  std::printf("router_worker_e2e_test: PASS (worker=%u router=%u prompt=%zu)\n",
-              static_cast<unsigned>(worker_port), static_cast<unsigned>(router_port), expect.size());
+  std::printf("router_worker_e2e_test: PASS (worker=%u router=%u prompt=%zu tools_prompt=%zu)\n",
+              static_cast<unsigned>(worker_port), static_cast<unsigned>(router_port),
+              expect_plain.size(), expect_tools.size());
   return 0;
 }

@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -53,10 +55,21 @@ struct WorkerOptions {
   int shortlist_size = 65536;
   std::string tap_mode = "hc_mix_next";
   int max_ctx = 8192;
+  int prefill_chunk = 2048;
   int top_k = 0;
   bool thinking = false;
   bool w4a16_dense = false;
   bool adaptive_w = true;
+  bool use_mxf4_prefill = true;
+  bool fp8_kv = false;
+  bool lm_head_2pass = false;
+  bool dual_sam = true;
+  int dual_sam_min_match = 6;
+  int dual_sam_max_k = 64;
+  bool prefix_cache = true;
+  std::string snap_dir;
+  int snap_min_tokens = 1024;
+  int max_slots = 1;
   // DeepSeek-V4.1 TP=2 options
   uint32_t tp_rank = 0;
   uint32_t tp_world = 2;
@@ -93,16 +106,44 @@ bool send_err(bf::TcpTransport& conn, const bf::Frame& req, const std::string& m
   return conn.send_frame(err, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
 }
 
+struct PayloadSlice {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  bf::SamplingWireHeader sampling{};
+  bool has_sampling = false;
+};
+
+bool strip_sampling_prefix(const bf::Frame& req, PayloadSlice& out) {
+  out.data = req.payload.data();
+  out.size = req.payload.size();
+  out.sampling = bf::SamplingWireHeader{};
+  out.has_sampling = false;
+  if ((req.header.flags & bf::wire_flags::kSampling) != 0) {
+    if (!bf::decode_sampling_header(out.data, out.size, out.sampling)) {
+      return false;
+    }
+    out.data += bf::kSamplingHeaderBytes;
+    out.size -= bf::kSamplingHeaderBytes;
+    out.has_sampling = true;
+  }
+  return true;
+}
+
 bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
   const bool is_delta = (req.header.flags & bf::wire_flags::kDelta) != 0;
+  PayloadSlice slice;
+  if (!strip_sampling_prefix(req, slice)) {
+    send_err(conn, req, "truncated sampling header");
+    return conn.is_open();
+  }
 
   if (is_text) {
     const std::string reply =
         "Blackfold M0 (Qwen4-35B-A3B target, " +
         std::to_string(bf::Qwen4_35B_A3B_Config::kNumLayers) + "L / " +
         std::to_string(bf::Qwen4_35B_A3B_Config::kNumExperts) + "E) " +
-        (is_delta ? "[DELTA] " : "") + "received " + std::to_string(req.payload.size()) +
+        (is_delta ? "[DELTA] " : "") + "received " + std::to_string(slice.size) +
         " bytes.";
     uint32_t seq = 0;
     constexpr size_t kChunk = 12;
@@ -177,16 +218,52 @@ bool consume_cancel(bf::TcpTransport& conn) {
   pollfd pfd{};
   pfd.fd = conn.fd();
   pfd.events = POLLIN;
-  if (::poll(&pfd, 1, 0) <= 0) return false;
+  const int prc = ::poll(&pfd, 1, 0);
+  if (prc <= 0) return false;
+  if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) return true;
   uint8_t hdr[bf::kFrameHeaderBytes];
-  const ssize_t n = ::recv(conn.fd(), hdr, sizeof(hdr), MSG_PEEK);
+  const ssize_t n = ::recv(conn.fd(), hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+  if (n == 0) return true;  // Peer closed / EOF: cancel abandoned request immediately.
+  if (n < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return false;
+    return true;
+  }
   if (n < static_cast<ssize_t>(sizeof(hdr))) return false;
   bf::FrameHeader h{};
   if (!bf::decode_header(hdr, h)) return false;
   if (h.opcode != bf::Opcode::Cancel || h.payload_len != 0) return false;
   uint8_t discard[bf::kFrameHeaderBytes];
-  const ssize_t got = ::recv(conn.fd(), discard, sizeof(discard), 0);
-  return got == static_cast<ssize_t>(sizeof(discard));
+  const ssize_t got = ::recv(conn.fd(), discard, sizeof(discard), MSG_DONTWAIT);
+  return got <= 0 || got == static_cast<ssize_t>(sizeof(discard));
+}
+
+bool acquire_gpu_lock_with_ticks(std::unique_lock<std::mutex>& lock,
+                                 bf::TcpTransport& conn,
+                                 const bf::Frame& req,
+                                 bool& dropped) {
+  auto last_tick = std::chrono::steady_clock::now();
+  uint32_t tick_seq = 0;
+  while (!lock.try_lock()) {
+    if (g_stop.load(std::memory_order_acquire) || consume_cancel(conn)) {
+      dropped = true;
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_tick >= std::chrono::seconds(2)) {
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      last_tick = now;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return true;
 }
 
 int clamp_max_tokens(uint32_t raw) {
@@ -225,12 +302,11 @@ struct TextReq {
 //   'B','F','R','1' | u32le max_tokens | u16le flags | u16le reserved | text
 //   'B','F','R','2' | u32le max_tokens | u16le flags | u16le num_images | u32le text_len | text | [u32le len | img]...
 // max_tokens 0 keeps FrameHeader::seq (itself 0 means 256). kReasoning enables thinking.
-TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
+TextReq decode_text_request(const bf::Frame& req, const uint8_t* p, size_t n,
+                            bool cli_thinking) {
   TextReq out;
   out.thinking = cli_thinking || (req.header.flags & bf::wire_flags::kReasoning) != 0;
   uint32_t mt = req.header.seq;
-  const uint8_t* p = req.payload.data();
-  const size_t n = req.payload.size();
   std::string_view body(reinterpret_cast<const char*>(p), n);
   if (n >= 16 && p[0] == 'B' && p[1] == 'F' && p[2] == 'R' && p[3] == '2') {
     const uint32_t pref = bf::read_u32_le(p + 4);
@@ -269,12 +345,27 @@ TextReq decode_text_request(const bf::Frame& req, bool cli_thinking) {
 
 bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  PayloadSlice slice;
+  if (!strip_sampling_prefix(req, slice)) {
+    send_err(conn, req, "truncated sampling header");
+    return conn.is_open();
+  }
+  bf::SamplingParams sp{};
+  if (slice.has_sampling) {
+    sp.temperature = slice.sampling.temperature;
+    sp.top_p = slice.sampling.top_p;
+    sp.top_k = slice.sampling.top_k;
+    sp.presence_penalty = slice.sampling.presence_penalty;
+    sp.seed = slice.sampling.seed;
+  }
+  const bool use_sampling = sp.temperature > 0.0f;
+
   std::vector<uint32_t> ids;
   TextReq text;
   int max_tokens = 256;
   bool is_multimodal = false;
   if (is_text) {
-    text = decode_text_request(req, gpu().cli_thinking);
+    text = decode_text_request(req, slice.data, slice.size, gpu().cli_thinking);
     max_tokens = text.max_tokens;
     if (!text.images.empty()) {
       is_multimodal = true;
@@ -283,13 +374,13 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     }
   } else {
     max_tokens = clamp_max_tokens(req.header.seq);
-    if (req.payload.size() % 4 != 0) {
+    if (slice.size % 4 != 0) {
       send_err(conn, req, "token payload is not a multiple of 4");
       return conn.is_open();
     }
-    ids.resize(req.payload.size() / 4);
+    ids.resize(slice.size / 4);
     for (size_t i = 0; i < ids.size(); ++i) {
-      ids[i] = bf::read_u32_le(req.payload.data() + i * 4);
+      ids[i] = bf::read_u32_le(slice.data + i * 4);
     }
   }
   if (!is_multimodal && ids.empty()) {
@@ -302,7 +393,10 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
   std::vector<uint32_t> generated;
   bool gen_ok = false;
   {
-    std::lock_guard<std::mutex> lock(gpu().mu);
+    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+      return false;
+    }
     SlotGuard slot(g_active_slots);
     gpu().engine.reset();
     uint32_t seq = 0;
@@ -432,14 +526,24 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
             gen_ok = false;
           } else {
             const int32_t rope_delta = cur_pos - static_cast<int32_t>(mm_ids.size());
-            gen_ok = gpu().engine.generate_greedy_multimodal(mm_ids, vis_slot_idx, all_vis_embeds,
-                                                             mrope_pos_3d, rope_delta, max_tokens,
-                                                             on_token, generated, err);
+            if (use_sampling) {
+              gen_ok = gpu().engine.generate_sampled_multimodal(
+                  mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens, sp,
+                  on_token, generated, err);
+            } else {
+              gen_ok = gpu().engine.generate_greedy_multimodal(
+                  mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens,
+                  on_token, generated, err);
+            }
           }
         }
       }
     } else {
-      gen_ok = gpu().engine.generate_greedy(ids, max_tokens, on_token, generated, err);
+      if (use_sampling) {
+        gen_ok = gpu().engine.generate_sampled(ids, max_tokens, sp, on_token, generated, err);
+      } else {
+        gen_ok = gpu().engine.generate_greedy(ids, max_tokens, on_token, generated, err);
+      }
     }
     if (gen_ok) {
       const bf::Qwen4Stats& st = gpu().engine.stats();
@@ -467,21 +571,26 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
 #ifdef BLACKFOLD_HAS_CUDA
 bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  PayloadSlice slice;
+  if (!strip_sampling_prefix(req, slice)) {
+    send_err(conn, req, "truncated sampling header");
+    return conn.is_open();
+  }
   std::vector<uint32_t> u_ids;
   int max_tokens = 4096;
   if (is_text) {
-    TextReq text = decode_text_request(req, gpu().cli_thinking);
+    TextReq text = decode_text_request(req, slice.data, slice.size, gpu().cli_thinking);
     max_tokens = text.max_tokens;
     u_ids = gpu().tok.encode(text.text, true);
   } else {
     max_tokens = clamp_max_tokens(req.header.seq);
-    if (req.payload.size() % 4 != 0) {
+    if (slice.size % 4 != 0) {
       send_err(conn, req, "token payload is not a multiple of 4");
       return conn.is_open();
     }
-    u_ids.resize(req.payload.size() / 4);
+    u_ids.resize(slice.size / 4);
     for (size_t i = 0; i < u_ids.size(); ++i) {
-      u_ids[i] = bf::read_u32_le(req.payload.data() + i * 4);
+      u_ids[i] = bf::read_u32_le(slice.data + i * 4);
     }
   }
   if (u_ids.empty()) {
@@ -498,7 +607,10 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   bf::dsv41::Dsv41GenerateStats st;
   bool gen_ok = false;
   {
-    std::lock_guard<std::mutex> lock(gpu().mu);
+    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+      return false;
+    }
     SlotGuard slot(g_active_slots);
     uint32_t seq = 0;
     auto on_token = [&](int32_t tid32) -> bool {
@@ -535,7 +647,7 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
 
     bf::dsv41::Dsv41GenerateParams gp;
     gp.max_tokens = max_tokens;
-    gp.temperature = 0.0f;
+    gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
     gp.stop_token_ids = {static_cast<int32_t>(gpu().dsv41_engine.config().eos)};
     gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err);
     if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
@@ -606,6 +718,7 @@ bool load_engine(const WorkerOptions& opt) {
   }
   bf::Qwen4EngineOptions eopt;
   eopt.max_ctx = opt.max_ctx > 0 ? opt.max_ctx : 8192;
+  if (opt.prefill_chunk > 0) eopt.max_batch_rows = opt.prefill_chunk;
   eopt.override_top_k = opt.top_k;
   eopt.pin_pcores = true;
   eopt.drafter_dir = opt.drafter_dir;
@@ -615,6 +728,15 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.quantize_w4a16_dense = opt.w4a16_dense;
   eopt.quantize_w4a16_draft = opt.w4a16_dense;
   eopt.adaptive_w = opt.adaptive_w;
+  eopt.use_mxf4_prefill = opt.use_mxf4_prefill;
+  eopt.fp8_kv = opt.fp8_kv;
+  eopt.lm_head_2pass = opt.lm_head_2pass;
+  eopt.dual_sam = opt.dual_sam;
+  eopt.dual_sam_min_match = opt.dual_sam_min_match;
+  eopt.dual_sam_max_k = opt.dual_sam_max_k;
+  eopt.prefix_cache = opt.prefix_cache;
+  eopt.snap_dir = opt.snap_dir;
+  eopt.snap_min_tokens = opt.snap_min_tokens;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
     return false;
@@ -629,7 +751,15 @@ bool load_engine(const WorkerOptions& opt) {
             << " | dflash2=" << (st.dflash2_active ? 1 : 0)
             << " | spec_graph=" << (st.spec_graph_active ? 1 : 0)
             << " | vision=" << (st.vision_active ? 1 : 0)
-            << " | thinking=" << (opt.thinking ? 1 : 0) << "\n";
+            << " | thinking=" << (opt.thinking ? 1 : 0)
+            << " | fp8_kv=" << (st.fp8_kv_active ? 1 : 0)
+            << " | lm_2pass=" << (st.lm_2pass_active ? 1 : 0)
+            << " | mxf4_prefill=" << (st.mxf4_prefill_active ? 1 : 0)
+            << " | dual_sam=" << (eopt.dual_sam ? 1 : 0);
+  if (!eopt.snap_dir.empty()) {
+    std::cerr << " | snap_dir=" << eopt.snap_dir;
+  }
+  std::cerr << "\n";
   return true;
 }
 
@@ -700,6 +830,8 @@ int main(int argc, char** argv) {
       opt.tap_mode = argv[++i];
     } else if (a == "--max-ctx" && i + 1 < argc) {
       opt.max_ctx = std::atoi(argv[++i]);
+    } else if (a == "--prefill-chunk" && i + 1 < argc) {
+      opt.prefill_chunk = std::atoi(argv[++i]);
     } else if (a == "--top-k" && i + 1 < argc) {
       opt.top_k = std::atoi(argv[++i]);
     } else if (a == "--thinking") {
@@ -708,6 +840,26 @@ int main(int argc, char** argv) {
       opt.w4a16_dense = true;
     } else if (a == "--no-adaptive-w") {
       opt.adaptive_w = false;
+    } else if (a == "--fp8-kv") {
+      opt.fp8_kv = true;
+    } else if (a == "--lm-2pass") {
+      opt.lm_head_2pass = true;
+    } else if (a == "--no-dual-sam") {
+      opt.dual_sam = false;
+    } else if (a == "--dual-sam-min-match" && i + 1 < argc) {
+      opt.dual_sam_min_match = std::atoi(argv[++i]);
+    } else if (a == "--dual-sam-max-k" && i + 1 < argc) {
+      opt.dual_sam_max_k = std::atoi(argv[++i]);
+    } else if (a == "--no-mxf4-prefill") {
+      opt.use_mxf4_prefill = false;
+    } else if (a == "--no-prefix-cache") {
+      opt.prefix_cache = false;
+    } else if (a == "--snap-dir" && i + 1 < argc) {
+      opt.snap_dir = argv[++i];
+    } else if (a == "--snap-min-tokens" && i + 1 < argc) {
+      opt.snap_min_tokens = std::atoi(argv[++i]);
+    } else if (a == "--max-slots" && i + 1 < argc) {
+      opt.max_slots = std::atoi(argv[++i]);
     } else if (a == "--tp-rank" && i + 1 < argc) {
       opt.tp_rank = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--tp-world" && i + 1 < argc) {
@@ -738,7 +890,10 @@ int main(int argc, char** argv) {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
                    "[--tap-mode hc_mix_next] [--w4a16-dense] [--no-adaptive-w] "
-                   "[--max-ctx 8192] [--top-k 0] [--thinking]\n";
+                   "[--max-ctx 8192] [--prefill-chunk 2048] [--top-k 0] [--thinking] "
+                   "[--fp8-kv] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
+                   "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] "
+                   "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1]\n";
       return 0;
     }
   }

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -21,13 +22,254 @@
 
 #include "blackfold/dflash2.hpp"
 #include "blackfold/dflash2_loader.hpp"
+#include "blackfold/dual_sam.hpp"
 #include "blackfold/parallel_upload.hpp"
 #include "blackfold/pcore_pin.hpp"
+#include "blackfold/prefix_snapshot.hpp"
 #include "blackfold/qwen4_kernels.hpp"
+#include "blackfold/qwen4_prefill_kernels.hpp"
 #include "blackfold/safetensors.hpp"
 
 namespace bf {
 namespace {
+
+static constexpr int kSampleTopM = 64;
+static constexpr int kLm2PassTopCands = 512;
+static constexpr uint32_t kNumericsEpoch = 1u;
+
+std::string canonicalize_path(const std::string& p) {
+  if (p.empty()) return p;
+  char* resolved = ::realpath(p.c_str(), nullptr);
+  if (!resolved) return p;
+  std::string out(resolved);
+  std::free(resolved);
+  return out;
+}
+
+__global__ void mark_seen_tokens_kernel(uint8_t* __restrict__ seen,
+                                        const int32_t* __restrict__ tokens, int count, int vocab) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    const int32_t t = tokens[idx];
+    if (t >= 0 && t < vocab) {
+      seen[t] = 1u;
+    }
+  }
+}
+
+__global__ void mark_seen_tokens_dev_kernel(uint8_t* __restrict__ seen,
+                                            const int32_t* __restrict__ tokens,
+                                            const int32_t* __restrict__ d_count, int max_count,
+                                            int vocab) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = *d_count;
+  const int lim = (count < max_count) ? count : max_count;
+  if (idx < lim) {
+    const int32_t t = tokens[idx];
+    if (t >= 0 && t < vocab) {
+      seen[t] = 1u;
+    }
+  }
+}
+
+int launch_mark_seen_tokens(uint8_t* seen, const int32_t* tokens, int count, int vocab,
+                            cudaStream_t stream) {
+  if (!seen || !tokens || count <= 0 || vocab <= 0) return 0;
+  const int threads = (count < 256) ? ((count + 31) & ~31) : 256;
+  const int blocks = (count + threads - 1) / threads;
+  mark_seen_tokens_kernel<<<blocks, threads, 0, stream>>>(seen, tokens, count, vocab);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_mark_seen_token_one(uint8_t* seen, const int32_t* d_tok, int vocab,
+                               cudaStream_t stream) {
+  return launch_mark_seen_tokens(seen, d_tok, 1, vocab, stream);
+}
+
+int launch_mark_seen_tokens_dev(uint8_t* seen, const int32_t* tokens, const int32_t* d_count,
+                                int max_count, int vocab, cudaStream_t stream) {
+  if (!seen || !tokens || !d_count || max_count <= 0 || vocab <= 0) return 0;
+  const int threads = (max_count < 256) ? ((max_count + 31) & ~31) : 256;
+  const int blocks = (max_count + threads - 1) / threads;
+  mark_seen_tokens_dev_kernel<<<blocks, threads, 0, stream>>>(seen, tokens, d_count, max_count,
+                                                              vocab);
+  return static_cast<int>(cudaGetLastError());
+}
+
+__device__ __forceinline__ uint16_t bf16_order_key(uint16_t b) {
+  if ((b & 0x7fffu) > 0x7f80u) return 0u;  // NaN -> lowest
+  if ((b & 0x7fffu) == 0u) b = 0u;         // -0 == +0
+  return (b & 0x8000u) ? static_cast<uint16_t>(~b) : static_cast<uint16_t>(b | 0x8000u);
+}
+
+__device__ __forceinline__ float bf16_dev_to_f32(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ int topm_block_excl_scan(int v, int* wsum, int& total) {
+  const int lane = threadIdx.x & 31;
+  const int w = threadIdx.x >> 5;
+  const int nw = blockDim.x >> 5;
+  int inc = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, inc, o);
+    if (lane >= o) inc += n;
+  }
+  if (lane == 31) wsum[w] = inc;
+  __syncthreads();
+  if (w == 0) {
+    int s = (lane < nw) ? wsum[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, s, o);
+      if (lane >= o) s += n;
+    }
+    wsum[lane] = s;
+  }
+  __syncthreads();
+  const int prefix = (w > 0) ? wsum[w - 1] : 0;
+  total = wsum[nw - 1];
+  __syncthreads();
+  return prefix + inc - v;
+}
+
+// Exact 2-pass BF16 radix select + deterministic descending sort of top-M logits per row.
+// Used when sampled decoding is active without 2-pass sign-sketch lm_head.
+__global__ void __launch_bounds__(256) extract_topm_bf16_kernel(
+    const uint16_t* __restrict__ logits, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_logits, int32_t* __restrict__ out_argmax, int vocab, int M) {
+  __shared__ unsigned hist[256];
+  __shared__ int wsum[32];
+  __shared__ unsigned s_hi_bin;
+  __shared__ unsigned s_thresh;
+  __shared__ int s_need;
+  __shared__ int32_t s_ids[64];
+  __shared__ float s_vals[64];
+
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const uint16_t* row = logits + static_cast<long long>(r) * vocab;
+  const int eff_m = (M < vocab) ? M : vocab;
+
+  // Pass 1: upper 8 bits of bf16_order_key
+  hist[tid] = 0u;
+  __syncthreads();
+  for (int v = tid; v < vocab; v += 256) {
+    const uint16_t k = bf16_order_key(row[v]);
+    atomicAdd(&hist[k >> 8], 1u);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned cum = 0u;
+    const unsigned need = static_cast<unsigned>(eff_m);
+    s_hi_bin = 0u;
+    s_need = eff_m;
+    for (int bin = 255; bin >= 0; --bin) {
+      const unsigned hc = hist[bin];
+      if (cum + hc >= need) {
+        s_hi_bin = static_cast<unsigned>(bin);
+        s_need = static_cast<int>(need - cum);
+        break;
+      }
+      cum += hc;
+    }
+  }
+  __syncthreads();
+
+  // Pass 2: lower 8 bits among elements matching hi_bin
+  const unsigned hi_bin = s_hi_bin;
+  hist[tid] = 0u;
+  __syncthreads();
+  for (int v = tid; v < vocab; v += 256) {
+    const uint16_t k = bf16_order_key(row[v]);
+    if (static_cast<unsigned>(k >> 8) == hi_bin) {
+      atomicAdd(&hist[k & 0xffu], 1u);
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned cum = 0u;
+    const unsigned need = static_cast<unsigned>(s_need);
+    s_thresh = hi_bin << 8;
+    for (int bin = 255; bin >= 0; --bin) {
+      const unsigned hc = hist[bin];
+      if (cum + hc >= need) {
+        s_thresh = (hi_bin << 8) | static_cast<unsigned>(bin);
+        s_need = static_cast<int>(need - cum);
+        break;
+      }
+      cum += hc;
+    }
+  }
+  __syncthreads();
+
+  // Pass 3: deterministic collection (lowest token IDs win ties at threshold T)
+  const uint16_t T = static_cast<uint16_t>(s_thresh);
+  const int take_eq = s_need;
+  int carry_eq = 0;
+  int carry_sel = 0;
+  for (int base = 0; base < vocab; base += 256) {
+    const int v = base + tid;
+    const uint16_t raw = (v < vocab) ? row[v] : 0u;
+    const uint16_t k = (v < vocab) ? bf16_order_key(raw) : 0u;
+    const int is_eq = (v < vocab && k == T) ? 1 : 0;
+    int tot_eq = 0, tot_sel = 0;
+    const int eq_rank = carry_eq + topm_block_excl_scan(is_eq, wsum, tot_eq);
+    const int sel = (v < vocab && (k > T || (is_eq && eq_rank < take_eq))) ? 1 : 0;
+    const int idx = carry_sel + topm_block_excl_scan(sel, wsum, tot_sel);
+    if (sel && idx < eff_m) {
+      s_ids[idx] = v;
+      s_vals[idx] = bf16_dev_to_f32(raw);
+    }
+    carry_eq += tot_eq;
+    carry_sel += tot_sel;
+  }
+  __syncthreads();
+
+  // Pass 4: deterministic descending insertion sort on thread 0 (eff_m <= 64)
+  if (tid == 0) {
+    auto better = [](float la, int32_t ia, float lb, int32_t ib) {
+      const bool na = isnan(la), nb = isnan(lb);
+      if (na != nb) return !na;
+      if (la != lb) return la > lb;
+      return ia < ib;
+    };
+    for (int i = 1; i < eff_m; ++i) {
+      const float vl = s_vals[i];
+      const int32_t vi = s_ids[i];
+      int j = i - 1;
+      while (j >= 0 && better(vl, vi, s_vals[j], s_ids[j])) {
+        s_vals[j + 1] = s_vals[j];
+        s_ids[j + 1] = s_ids[j];
+        --j;
+      }
+      s_vals[j + 1] = vl;
+      s_ids[j + 1] = vi;
+    }
+    for (int i = eff_m; i < M; ++i) {
+      s_ids[i] = 0;
+      s_vals[i] = -__int_as_float(0x7f800000);
+    }
+    if (out_argmax) out_argmax[r] = (eff_m > 0) ? s_ids[0] : 0;
+  }
+  __syncthreads();
+
+  if (tid < M) {
+    if (out_ids) out_ids[static_cast<long long>(r) * M + tid] = s_ids[tid];
+    if (out_logits) out_logits[static_cast<long long>(r) * M + tid] = s_vals[tid];
+  }
+}
+
+int launch_extract_topm_bf16(const uint16_t* logits, int32_t* out_ids, float* out_logits,
+                             int32_t* out_argmax, int rows, int vocab, int M, cudaStream_t stream) {
+  if (!logits || rows <= 0 || vocab <= 0 || M <= 0 || M > 64) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  extract_topm_bf16_kernel<<<rows, 256, 0, stream>>>(logits, out_ids, out_logits, out_argmax, vocab,
+                                                     M);
+  return static_cast<int>(cudaGetLastError());
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -146,8 +388,12 @@ struct GdnState {
 };
 
 struct QsaState {
-  DevAlloc k_cache;      // [kv_heads, max_ctx, head_dim] BF16
-  DevAlloc v_cache;      // [kv_heads, max_ctx, head_dim] BF16
+  DevAlloc k_cache;      // [kv_heads, max_ctx, head_dim] BF16 (when !use_fp8_kv)
+  DevAlloc v_cache;      // [kv_heads, max_ctx, head_dim] BF16 (when !use_fp8_kv)
+  DevAlloc k_cache_fp8;  // [kv_heads, max_ctx, head_dim] FP8 E4M3 (when use_fp8_kv)
+  DevAlloc v_cache_fp8;  // [kv_heads, max_ctx, head_dim] FP8 E4M3 (when use_fp8_kv)
+  DevAlloc k_scale;      // [kv_heads, max_ctx] FP32 (when use_fp8_kv)
+  DevAlloc v_scale;      // [kv_heads, max_ctx] FP32 (when use_fp8_kv)
   DevAlloc idx_k_cache;  // [max_ctx, idx_dim] BF16
 };
 
@@ -216,7 +462,20 @@ struct Qwen4Engine::Impl {
   // Pinned host scalars for low-latency decode & speculative round I/O
   int32_t* h_tok_in = nullptr;
   int32_t* h_tok_out = nullptr;
-  int32_t* h_spec_out = nullptr;  // [1 + max_block] int32: [0]=accepted_count, [1..B]=accepted_tokens
+  int32_t* h_spec_out = nullptr;   // [1 + max_verify_rows] int32: [0]=accepted_count, [1..B]=tokens
+  int32_t* h_verify_in = nullptr;  // [max_verify_rows] int32: [anchor, sam_draft[0..k-1]]
+
+  // Track A/B active runtime configuration
+  bool use_fp8_kv = false;
+  bool use_lm_2pass = false;
+  bool use_mxf4_prefill = false;
+  bool poisoned = false;
+  bool ple_hist_dirty = false;
+  int cc_major = 0;
+  int cc_minor = 0;
+  int max_verify_rows = 1;
+  int qsa_max_rows = 1;
+  std::string loaded_model_dir;
 
   // Static CUDA Graphs
   cudaGraph_t decode_graph = nullptr;
@@ -269,12 +528,25 @@ struct Qwen4Engine::Impl {
   DevAlloc d_router_log;  // [R, E] BF16
   DevAlloc d_picks;       // [R, top_k] int32
   DevAlloc d_weights;     // [R, top_k] BF16
-  DevAlloc d_logits;      // [B_or_1, vocab] BF16
-  DevAlloc d_argmax_id;   // [B_or_1] int32
-  DevAlloc d_qsa_ws;
+  DevAlloc d_logits;      // [max_verify_rows, vocab] BF16 (only allocated when !use_lm_2pass)
+  DevAlloc d_argmax_id;   // [max_verify_rows] int32
+  DevAlloc d_qsa_ws;      // qsa_workspace_bytes(qsa_max_rows, max_ctx, qsa_cfg)
   DevAlloc d_ple_ws;
-  DevAlloc d_moe_ws;
-  DevAlloc d_gdn_prefill_ws;
+  DevAlloc d_prefill_ws;  // shared 256B-aligned workspace for mxf4 GEMM, MoE, and WY/TC GDN
+
+  // 2-pass sign-sketch lm_head + top-M sampling buffers
+  qwen4::LmHeadSignSketch lm_sketch;
+  DevAlloc d_lm_sketch_bits;   // [V, D/32] uint32
+  DevAlloc d_lm_sketch_norms;  // [V] FP32
+  DevAlloc d_lm_2pass_ws;      // lm_head_2pass_workspace_bytes(max_verify_rows, V, kLm2PassTopCands)
+  DevAlloc d_lm_top_ids;       // [max_verify_rows, kSampleTopM] int32
+  DevAlloc d_lm_top_logits;    // [max_verify_rows, kSampleTopM] FP32
+  DevAlloc d_gen_seen;         // [V] uint8 bitmap of generated tokens for exact 0-TV presence_penalty
+
+  // Track B: Dual-SAM suffix drafter + Prefix Cache / Persistent NVMe .bfsnap store
+  DualSamDrafter sam_drafter;
+  std::unique_ptr<PrefixSnapshotStore> snap_store;
+  SnapshotCompatKey snap_compat_key;
 
   // M3 DFlash2 drafter weights, state, and workspaces
   bool dflash2_ready = false;
@@ -353,6 +625,7 @@ struct Qwen4Engine::Impl {
     if (h_tok_in) cudaFreeHost(h_tok_in);
     if (h_tok_out) cudaFreeHost(h_tok_out);
     if (h_spec_out) cudaFreeHost(h_spec_out);
+    if (h_verify_in) cudaFreeHost(h_verify_in);
     for (void* p : registered_host_ptrs) {
       cudaHostUnregister(p);
     }
@@ -953,9 +1226,432 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
+  SnapshotCompatKey build_compat_key() const {
+    SnapshotCompatKey k{};
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    int n_qsa = 0;
+    int n_gdn = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa)
+        ++n_qsa;
+      else
+        ++n_gdn;
+    }
+    k.num_layers = static_cast<uint32_t>(L);
+    k.num_qsa_layers = static_cast<uint32_t>(n_qsa);
+    k.num_gdn_layers = static_cast<uint32_t>(n_gdn);
+    k.vocab_size = static_cast<uint32_t>(cfg.vocab_size);
+    k.kv_heads = static_cast<uint32_t>(qsa_cfg.kv_heads);
+    k.head_dim = static_cast<uint32_t>(qsa_cfg.head_dim);
+    k.idx_dim = static_cast<uint32_t>(qsa_cfg.index_head_dim);
+    k.gdn_nv = static_cast<uint32_t>(cfg.linear_num_value_heads);
+    k.gdn_dk = 128u;
+    if (ple_layer >= 0) {
+      const int taps =
+          static_cast<int>(cfg.ple_conv_kernel_size > 0 ? cfg.ple_conv_kernel_size : 4);
+      const int dil = static_cast<int>(cfg.ngram_size > 0 ? cfg.ngram_size : 3);
+      k.ple_tail_rows = static_cast<uint32_t>((taps - 1) * dil);
+      k.ple_width = static_cast<uint32_t>(cfg.hc_count * cfg.hidden_size);
+    }
+    uint32_t fl = 0u;
+    if (use_fp8_kv) fl |= snapshot_flags::kFp8Kv;
+    if (dflash2_ready) fl |= snapshot_flags::kHasDflash2;
+    if (opts.quantize_w4a16_dense) fl |= snapshot_flags::kW4A16Dense;
+    if (ple_layer >= 0) fl |= snapshot_flags::kHasPle;
+    k.flags = fl;
+
+    const std::string canon_model_dir = canonicalize_path(loaded_model_dir);
+    std::string fp = canon_model_dir + "|EPOCH=" + std::to_string(kNumericsEpoch) +
+                     "|CC=" + std::to_string(cc_major) + "." + std::to_string(cc_minor) +
+                     "|MXF4=" + std::to_string(opts.use_mxf4_prefill ? 1 : 0) + ":" +
+                     std::to_string(stats.mxf4_prefill_active ? 1 : 0) +
+                     "|MBR=" + std::to_string(opts.max_batch_rows) +
+                     "|H=" + std::to_string(cfg.hidden_size) +
+                     "|S=" + std::to_string(cfg.hc_count) +
+                     "|E=" + std::to_string(cfg.num_experts) + "|K=" + std::to_string(top_k) +
+                     "|NK=" + std::to_string(cfg.linear_num_key_heads) +
+                     "|W8=" + std::to_string(opts.quantize_w8a16 ? 1 : 0);
+
+    auto append_store_fingerprint = [](const SafetensorsStore& st, const char* tag,
+                                       std::string& out) {
+      auto shards = st.mapped_shards();
+      std::sort(shards.begin(), shards.end(), [](const MappedShard& a, const MappedShard& b) {
+        return a.filename < b.filename;
+      });
+      out += std::string("|") + tag + "SC=" + std::to_string(st.shard_count()) + "|TC=" +
+             std::to_string(st.tensor_count());
+      for (const auto& sh : shards) {
+        out += "|SH=" + sh.filename + ":" + std::to_string(sh.len);
+        if (sh.base != nullptr && sh.len >= 8) {
+          const auto* bytes = static_cast<const uint8_t*>(sh.base);
+          uint64_t hdr_len = 0;
+          std::memcpy(&hdr_len, bytes, sizeof(hdr_len));
+          // Hash the safetensors JSON header (all tensor names, dtypes, shapes, byte offsets).
+          const size_t hbytes = (hdr_len <= sh.len - 8)
+                                    ? static_cast<size_t>(std::min<uint64_t>(hdr_len, 4ull << 20))
+                                    : 0;
+          const uint64_t h_hdr = compute_payload_crc64(bytes, 8 + hbytes);
+          // Also sample start/mid/end 64B of shard data (already paged in by load()) to detect
+          // in-place weight replacements with identical tensor shapes.
+          uint64_t h_data = 0;
+          const size_t data_off = 8 + ((hdr_len <= sh.len - 8) ? static_cast<size_t>(hdr_len) : 0);
+          if (data_off < sh.len) {
+            const size_t data_len = sh.len - data_off;
+            const uint8_t* dp = bytes + data_off;
+            uint8_t sample[192] = {};
+            const size_t s1 = std::min<size_t>(64, data_len);
+            const size_t mid = data_len / 2;
+            const size_t s2 = std::min<size_t>(64, data_len - mid);
+            const size_t end_off = (data_len > 64) ? (data_len - 64) : 0;
+            const size_t s3 = std::min<size_t>(64, data_len - end_off);
+            std::memcpy(sample, dp, s1);
+            std::memcpy(sample + 64, dp + mid, s2);
+            std::memcpy(sample + 128, dp + end_off, s3);
+            h_data = compute_payload_crc64(sample, sizeof(sample));
+          }
+          out += ":" + std::to_string(h_hdr) + ":" + std::to_string(h_data);
+        }
+      }
+    };
+
+    append_store_fingerprint(store, "M", fp);
+    for (const char* key : {"model.language_model.embed_tokens.weight", "lm_head.weight"}) {
+      if (const TensorView* tv = store.find(key)) {
+        fp += "|KV=" + std::to_string(static_cast<uint32_t>(tv->dtype)) + ":" +
+              std::to_string(tv->nbytes);
+        for (int64_t dim : tv->shape) fp += "x" + std::to_string(dim);
+      }
+    }
+    if (dflash2_ready) {
+      fp += "|DF=" + canonicalize_path(opts.drafter_dir) + ":" + opts.tap_mode + ":" +
+            std::to_string(df_cfg.sliding_window);
+      append_store_fingerprint(df_files.store, "D", fp);
+    } else {
+      fp += "|DF=none";
+    }
+    k.model_fingerprint = compute_payload_crc64(fp.data(), fp.size());
+    return k;
+  }
+
+  bool restore_prefix_snapshot(const PrefixSnapshotStore::RestoredView& view, std::string& err) {
+    const int P = view.matched_tokens;
+    if (P <= 0 || P >= opts.max_ctx) return false;
+
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const int NK = static_cast<int>(cfg.linear_num_key_heads);
+    const int NV = static_cast<int>(cfg.linear_num_value_heads);
+    const int C_gdn = 2 * NK * 128 + NV * 128;
+    const size_t gdn_st_each = static_cast<size_t>(NV) * 128 * 128 * sizeof(float);
+    const size_t gdn_ct_each = static_cast<size_t>(3) * C_gdn * sizeof(uint16_t);
+    const size_t kv_heads = static_cast<size_t>(qsa_cfg.kv_heads);
+    const size_t head_dim = static_cast<size_t>(qsa_cfg.head_dim);
+    const size_t idx_dim = static_cast<size_t>(qsa_cfg.index_head_dim);
+    const size_t max_ctx_sz = static_cast<size_t>(opts.max_ctx);
+    const size_t p_sz = static_cast<size_t>(P);
+
+    size_t n_gdn = 0, n_qsa = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa)
+        ++n_qsa;
+      else
+        ++n_gdn;
+    }
+
+    const size_t exp_gdn_st = n_gdn * gdn_st_each;
+    const size_t exp_gdn_ct = n_gdn * gdn_ct_each;
+    const size_t exp_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
+    const size_t exp_qsa_kv_layer =
+        use_fp8_kv ? (2 * kv_heads * p_sz * (head_dim * sizeof(uint8_t) + sizeof(float)))
+                   : (2 * kv_heads * p_sz * head_dim * sizeof(uint16_t));
+    const size_t exp_qsa_kv = n_qsa * exp_qsa_kv_layer;
+    const size_t exp_qsa_ik = n_qsa * p_sz * idx_dim * sizeof(uint16_t);
+    size_t exp_df_ring = 0;
+    if (dflash2_ready) {
+      for (const auto& st : df_states) {
+        exp_df_ring += st.k_ring.bytes + st.v_ring.bytes;
+      }
+    }
+
+    if (view.gdn_state.size() != exp_gdn_st || view.gdn_conv_tail.size() != exp_gdn_ct ||
+        view.ple_conv_tail.size() != exp_ple_ct || view.qsa_kv.size() != exp_qsa_kv ||
+        view.qsa_idx_k.size() != exp_qsa_ik || view.dflash2_ring.size() != exp_df_ring) {
+      return false;
+    }
+
+    auto h2d = [&](void* dst, const uint8_t* src, size_t nbytes, const char* what) -> bool {
+      if (nbytes == 0) return true;
+      cudaError_t ce = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
+      if (ce != cudaSuccess) {
+        err = std::string("snapshot H2D (") + what + ") failed: " + cudaGetErrorString(ce);
+        return false;
+      }
+      return true;
+    };
+
+    size_t off_gdn_st = 0;
+    size_t off_gdn_ct = 0;
+    size_t off_qsa_kv = 0;
+    size_t off_qsa_ik = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa) {
+        auto& qs = qsa_states[i];
+        if (use_fp8_kv) {
+          const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint8_t);
+          const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint8_t);
+          const size_t head_sc_bytes = p_sz * sizeof(float);
+          const size_t head_sc_stride = max_ctx_sz * sizeof(float);
+          auto* k_dst = static_cast<uint8_t*>(qs.k_cache_fp8.ptr);
+          auto* v_dst = static_cast<uint8_t*>(qs.v_cache_fp8.ptr);
+          auto* ks_dst = static_cast<uint8_t*>(qs.k_scale.ptr);
+          auto* vs_dst = static_cast<uint8_t*>(qs.v_scale.ptr);
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(k_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
+                     "qsa_k_fp8"))
+              return false;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(v_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
+                     "qsa_v_fp8"))
+              return false;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(ks_dst + h * head_sc_stride, view.qsa_kv.data() + off_qsa_kv, head_sc_bytes,
+                     "qsa_k_scale"))
+              return false;
+            off_qsa_kv += head_sc_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(vs_dst + h * head_sc_stride, view.qsa_kv.data() + off_qsa_kv, head_sc_bytes,
+                     "qsa_v_scale"))
+              return false;
+            off_qsa_kv += head_sc_bytes;
+          }
+        } else {
+          const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint16_t);
+          const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint16_t);
+          auto* k_dst = static_cast<uint8_t*>(qs.k_cache.ptr);
+          auto* v_dst = static_cast<uint8_t*>(qs.v_cache.ptr);
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(k_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
+                     "qsa_k"))
+              return false;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!h2d(v_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
+                     "qsa_v"))
+              return false;
+            off_qsa_kv += head_kv_bytes;
+          }
+        }
+        const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
+        if (!h2d(qs.idx_k_cache.ptr, view.qsa_idx_k.data() + off_qsa_ik, ik_bytes, "qsa_idx_k"))
+          return false;
+        off_qsa_ik += ik_bytes;
+      } else {
+        auto& gs = gdn_states[i];
+        if (!h2d(gs.state.ptr, view.gdn_state.data() + off_gdn_st, gdn_st_each, "gdn_state"))
+          return false;
+        off_gdn_st += gdn_st_each;
+        if (!h2d(gs.conv_tail.ptr, view.gdn_conv_tail.data() + off_gdn_ct, gdn_ct_each,
+                 "gdn_conv_tail"))
+          return false;
+        off_gdn_ct += gdn_ct_each;
+      }
+    }
+
+    if (ple_layer >= 0 && exp_ple_ct > 0) {
+      if (!h2d(ple_state.conv_tail.ptr, view.ple_conv_tail.data(), exp_ple_ct, "ple_conv_tail"))
+        return false;
+    }
+
+    if (dflash2_ready && exp_df_ring > 0) {
+      size_t off_df = 0;
+      for (auto& st : df_states) {
+        if (!h2d(st.k_ring.ptr, view.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring"))
+          return false;
+        off_df += st.k_ring.bytes;
+        if (!h2d(st.v_ring.ptr, view.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring"))
+          return false;
+        off_df += st.v_ring.bytes;
+      }
+    }
+
+    pos = P;
+    rope_delta = view.rope_delta;
+    ple_state.hist[0] = view.ple_hist[0];
+    ple_state.hist[1] = view.ple_hist[1];
+    ple_hist_dirty = false;
+    sync_dev_state_from_host();
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      err = std::string("snapshot restore sync failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    return true;
+  }
+
+  void capture_and_enqueue_snapshot(const std::vector<int32_t>& i32_tokens) {
+    if (!snap_store) return;
+    const int P = static_cast<int>(i32_tokens.size());
+    if (P <= 0 || P != pos || P > opts.max_ctx) return;
+
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const int NK = static_cast<int>(cfg.linear_num_key_heads);
+    const int NV = static_cast<int>(cfg.linear_num_value_heads);
+    const int C_gdn = 2 * NK * 128 + NV * 128;
+    const size_t gdn_st_each = static_cast<size_t>(NV) * 128 * 128 * sizeof(float);
+    const size_t gdn_ct_each = static_cast<size_t>(3) * C_gdn * sizeof(uint16_t);
+    const size_t kv_heads = static_cast<size_t>(qsa_cfg.kv_heads);
+    const size_t head_dim = static_cast<size_t>(qsa_cfg.head_dim);
+    const size_t idx_dim = static_cast<size_t>(qsa_cfg.index_head_dim);
+    const size_t max_ctx_sz = static_cast<size_t>(opts.max_ctx);
+    const size_t p_sz = static_cast<size_t>(P);
+
+    size_t n_gdn = 0, n_qsa = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa)
+        ++n_qsa;
+      else
+        ++n_gdn;
+    }
+
+    // Compute exact expected snapshot size BEFORE allocating host vectors or issuing any D2H copy.
+    const size_t sz_tokens = p_sz * sizeof(int32_t);
+    const size_t sz_gdn_st = n_gdn * gdn_st_each;
+    const size_t sz_gdn_ct = n_gdn * gdn_ct_each;
+    const size_t sz_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
+    const size_t qsa_kv_layer =
+        use_fp8_kv ? (2 * kv_heads * p_sz * (head_dim * sizeof(uint8_t) + sizeof(float)))
+                   : (2 * kv_heads * p_sz * head_dim * sizeof(uint16_t));
+    const size_t sz_qsa_kv = n_qsa * qsa_kv_layer;
+    const size_t sz_qsa_ik = n_qsa * p_sz * idx_dim * sizeof(uint16_t);
+    size_t sz_df_ring = 0;
+    if (dflash2_ready) {
+      for (const auto& st : df_states) sz_df_ring += st.k_ring.bytes + st.v_ring.bytes;
+    }
+    const size_t est_bytes =
+        sz_tokens + sz_gdn_st + sz_gdn_ct + sz_ple_ct + sz_qsa_kv + sz_qsa_ik + sz_df_ring;
+
+    constexpr size_t kMaxSingleSnapshotBytes = 4ull << 30;  // 4 GiB hard safety cap
+    if (est_bytes > kMaxSingleSnapshotBytes) {
+      return;
+    }
+    const size_t max_mem_bytes = snap_store->options().max_mem_bytes;
+    if (opts.snap_dir.empty() && max_mem_bytes > 0 && est_bytes > max_mem_bytes) {
+      return;
+    }
+
+    auto blob = std::make_shared<PrefixStateBlob>();
+    blob->tokens = i32_tokens;
+    blob->rope_delta = rope_delta;
+    blob->ple_hist[0] = ple_state.hist[0];
+    blob->ple_hist[1] = ple_state.hist[1];
+
+    blob->gdn_state.resize(sz_gdn_st);
+    blob->gdn_conv_tail.resize(sz_gdn_ct);
+    if (sz_ple_ct > 0) blob->ple_conv_tail.resize(sz_ple_ct);
+    blob->qsa_kv.resize(sz_qsa_kv);
+    blob->qsa_idx_k.resize(sz_qsa_ik);
+    if (sz_df_ring > 0) blob->dflash2_ring.resize(sz_df_ring);
+
+    auto d2h = [&](uint8_t* dst, const void* src, size_t nbytes) -> bool {
+      if (nbytes == 0) return true;
+      return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    };
+
+    size_t off_gdn_st = 0;
+    size_t off_gdn_ct = 0;
+    size_t off_qsa_kv = 0;
+    size_t off_qsa_ik = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa) {
+        const auto& qs = qsa_states[i];
+        if (use_fp8_kv) {
+          const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint8_t);
+          const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint8_t);
+          const size_t head_sc_bytes = p_sz * sizeof(float);
+          const size_t head_sc_stride = max_ctx_sz * sizeof(float);
+          const auto* k_src = static_cast<const uint8_t*>(qs.k_cache_fp8.ptr);
+          const auto* v_src = static_cast<const uint8_t*>(qs.v_cache_fp8.ptr);
+          const auto* ks_src = static_cast<const uint8_t*>(qs.k_scale.ptr);
+          const auto* vs_src = static_cast<const uint8_t*>(qs.v_scale.ptr);
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
+              return;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
+              return;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, ks_src + h * head_sc_stride, head_sc_bytes))
+              return;
+            off_qsa_kv += head_sc_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, vs_src + h * head_sc_stride, head_sc_bytes))
+              return;
+            off_qsa_kv += head_sc_bytes;
+          }
+        } else {
+          const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint16_t);
+          const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint16_t);
+          const auto* k_src = static_cast<const uint8_t*>(qs.k_cache.ptr);
+          const auto* v_src = static_cast<const uint8_t*>(qs.v_cache.ptr);
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
+              return;
+            off_qsa_kv += head_kv_bytes;
+          }
+          for (size_t h = 0; h < kv_heads; ++h) {
+            if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
+              return;
+            off_qsa_kv += head_kv_bytes;
+          }
+        }
+        const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
+        if (!d2h(blob->qsa_idx_k.data() + off_qsa_ik, qs.idx_k_cache.ptr, ik_bytes)) return;
+        off_qsa_ik += ik_bytes;
+      } else {
+        const auto& gs = gdn_states[i];
+        if (!d2h(blob->gdn_state.data() + off_gdn_st, gs.state.ptr, gdn_st_each)) return;
+        off_gdn_st += gdn_st_each;
+        if (!d2h(blob->gdn_conv_tail.data() + off_gdn_ct, gs.conv_tail.ptr, gdn_ct_each)) return;
+        off_gdn_ct += gdn_ct_each;
+      }
+    }
+
+    if (ple_layer >= 0 && !blob->ple_conv_tail.empty()) {
+      if (!d2h(blob->ple_conv_tail.data(), ple_state.conv_tail.ptr, blob->ple_conv_tail.size()))
+        return;
+    }
+
+    if (dflash2_ready && !blob->dflash2_ring.empty()) {
+      size_t off_df = 0;
+      for (const auto& st : df_states) {
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) return;
+        off_df += st.k_ring.bytes;
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) return;
+        off_df += st.v_ring.bytes;
+      }
+    }
+
+    // Must synchronize D2H copies before handing host buffers to async background writer thread.
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    snap_store->enqueue_save(snap_compat_key, std::move(blob));
+  }
+
   bool load(const std::string& model_dir, const Qwen4EngineOptions& options, std::string& err) {
     auto t0 = Clock::now();
     opts = options;
+    loaded_model_dir = model_dir;
+    if (opts.max_batch_rows <= 0) opts.max_batch_rows = 2048;
+    if (opts.max_ctx <= 0) opts.max_ctx = 8192;
     if (opts.pin_pcores) pin_to_gb10_pcores(true);
 
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -963,8 +1659,7 @@ struct Qwen4Engine::Impl {
       return false;
     }
     if (cudaMallocHost(&h_tok_in, sizeof(int32_t)) != cudaSuccess ||
-        cudaMallocHost(&h_tok_out, sizeof(int32_t)) != cudaSuccess ||
-        cudaMallocHost(&h_spec_out, 32 * sizeof(int32_t)) != cudaSuccess) {
+        cudaMallocHost(&h_tok_out, sizeof(int32_t)) != cudaSuccess) {
       err = "cudaMallocHost failed for decode scalars";
       return false;
     }
@@ -974,6 +1669,21 @@ struct Qwen4Engine::Impl {
       err = "invalid config.json dimensions";
       return false;
     }
+
+    cc_major = 0;
+    cc_minor = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
+    use_mxf4_prefill = opts.use_mxf4_prefill;
+    stats.mxf4_prefill_active = opts.use_mxf4_prefill && (cc_major >= 12);
+
+    const bool auto_fp8_kv = (!opts.fp8_kv && opts.max_ctx > 65536);
+    use_fp8_kv = opts.fp8_kv || auto_fp8_kv;
+    if (auto_fp8_kv) {
+      std::fprintf(stderr, "blackfold: auto-enabled FP8 E4M3 KV cache (max_ctx=%d > 65536)\n",
+                   opts.max_ctx);
+    }
+    stats.fp8_kv_active = use_fp8_kv;
 
     top_k = opts.override_top_k > 0
                 ? opts.override_top_k
@@ -1034,14 +1744,28 @@ struct Qwen4Engine::Impl {
         if (!lw.qsa.q_norm || !lw.qsa.k_norm || !lw.qsa.idx_q_norm || !lw.qsa.idx_k_norm)
           return false;
 
-        size_t kv_bytes =
-            static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx * qsa_cfg.head_dim * sizeof(uint16_t);
-        size_t ik_bytes = static_cast<size_t>(opts.max_ctx) * qsa_cfg.index_head_dim * sizeof(uint16_t);
-        if (!qsa_states[i].k_cache.alloc(kv_bytes, err) ||
-            !qsa_states[i].v_cache.alloc(kv_bytes, err) ||
-            !qsa_states[i].idx_k_cache.alloc(ik_bytes, err))
-          return false;
-        stats.device_kv_bytes += 2 * kv_bytes + ik_bytes;
+        const size_t ik_bytes =
+            static_cast<size_t>(opts.max_ctx) * qsa_cfg.index_head_dim * sizeof(uint16_t);
+        if (!qsa_states[i].idx_k_cache.alloc(ik_bytes, err)) return false;
+        if (use_fp8_kv) {
+          const size_t kv_fp8_bytes = static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx *
+                                      qsa_cfg.head_dim * sizeof(uint8_t);
+          const size_t sc_bytes =
+              static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx * sizeof(float);
+          if (!qsa_states[i].k_cache_fp8.alloc(kv_fp8_bytes, err) ||
+              !qsa_states[i].v_cache_fp8.alloc(kv_fp8_bytes, err) ||
+              !qsa_states[i].k_scale.alloc(sc_bytes, err) ||
+              !qsa_states[i].v_scale.alloc(sc_bytes, err))
+            return false;
+          stats.device_kv_bytes += 2 * kv_fp8_bytes + 2 * sc_bytes + ik_bytes;
+        } else {
+          const size_t kv_bytes = static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx *
+                                  qsa_cfg.head_dim * sizeof(uint16_t);
+          if (!qsa_states[i].k_cache.alloc(kv_bytes, err) ||
+              !qsa_states[i].v_cache.alloc(kv_bytes, err))
+            return false;
+          stats.device_kv_bytes += 2 * kv_bytes + ik_bytes;
+        }
       } else {
         std::string lp = lpre + ".linear_attn";
         if (!stage_linear(lp + ".in_proj_qkv", lw.gdn.in_qkv, true, plan, err)) return false;
@@ -1118,22 +1842,82 @@ struct Qwen4Engine::Impl {
     }
 
     // 4. Allocate reusable activation & workspace buffers
-    const int B = dflash2_ready ? draft_block : 1;
-    const int R = std::max(opts.max_batch_rows, B);
+    const int B_df = dflash2_ready ? draft_block : 1;
+    const int sam_cap = opts.dual_sam ? (std::clamp(opts.dual_sam_max_k, 8, 160) + 1) : 1;
+    max_verify_rows = std::max({B_df, sam_cap, (dflash2_ready || opts.dual_sam) ? 16 : 1});
+    max_verify_rows = std::min(max_verify_rows, std::max(opts.max_batch_rows, B_df));
+
+    const int R = std::max(opts.max_batch_rows, max_verify_rows);
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
+    const int V = static_cast<int>(cfg.vocab_size);
     const int W = D * S;
     const int LR = static_cast<int>(cfg.hc_lowrank);
     const int E = static_cast<int>(cfg.num_experts);
     const int MI = static_cast<int>(cfg.moe_intermediate_size);
     const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
 
+    if (cudaMallocHost(&h_spec_out, static_cast<size_t>(1 + max_verify_rows) * sizeof(int32_t)) !=
+            cudaSuccess ||
+        cudaMallocHost(&h_verify_in, static_cast<size_t>(max_verify_rows) * sizeof(int32_t)) !=
+            cudaSuccess) {
+      err = "cudaMallocHost failed for speculative verify I/O buffers";
+      return false;
+    }
+
+    // Cap QSA prefill micro-chunk rows so d_qsa_ws stays bounded (<= ~128 MiB) at 131K-1M max_ctx,
+    // while always supporting at least max_verify_rows in a single launch.
+    qsa_max_rows = R;
+    constexpr size_t kQsaWsSoftCap = 128ull * 1024ull * 1024ull;
+    while (qsa_max_rows > max_verify_rows &&
+           qwen4::qsa_workspace_bytes(qsa_max_rows, opts.max_ctx, qsa_cfg) > kQsaWsSoftCap) {
+      qsa_max_rows = std::max(max_verify_rows, qsa_max_rows / 2);
+    }
+
+    // Unified 256B-aligned prefill/MoE/GDN workspace covering mxf4 GEMM, MoE, and WY/TC GDN
+    int max_k = std::max({W, D, C_gdn, NV * 128, qsa_cfg.heads * qsa_cfg.head_dim, SI, MI, 2048});
+    if (dflash2_ready) max_k = std::max(max_k, num_taps * D);
+    size_t prefill_ws_bytes = qwen4::moe_prefill_mxf4_workspace_bytes(R, D, MI, SI, top_k, E);
+    prefill_ws_bytes =
+        std::max(prefill_ws_bytes, qwen4::gemm_nvfp4_mxf4_workspace_bytes(R, max_k));
+    if (use_mxf4_prefill) {
+      prefill_ws_bytes =
+          std::max(prefill_ws_bytes, qwen4::gdn_prefill_tc_workspace_bytes(R, NK, NV));
+    } else {
+      prefill_ws_bytes =
+          std::max(prefill_ws_bytes, qwen4::gdn_prefill_workspace_bytes(R, NK, NV));
+    }
+
+    // Optional 2-pass 1-bit sign-sketch lm_head
+    use_lm_2pass = opts.lm_head_2pass && ((D % 32) == 0);
+    if (use_lm_2pass) {
+      const size_t bits_bytes = static_cast<size_t>(V) * (D / 32) * sizeof(uint32_t);
+      const size_t norms_bytes = static_cast<size_t>(V) * sizeof(float);
+      if (!d_lm_sketch_bits.alloc(bits_bytes, err) ||
+          !d_lm_sketch_norms.alloc(norms_bytes, err) ||
+          !d_lm_2pass_ws.alloc(
+              qwen4::lm_head_2pass_workspace_bytes(max_verify_rows, V, kLm2PassTopCands), err)) {
+        return false;
+      }
+      lm_sketch.bits = static_cast<uint32_t*>(d_lm_sketch_bits.ptr);
+      lm_sketch.row_norms = static_cast<float*>(d_lm_sketch_norms.ptr);
+      const int rc = qwen4::launch_quantize_lm_1bit(lm_head, lm_sketch, V, D, stream);
+      if (rc != 0) {
+        err = "launch_quantize_lm_1bit failed (cuda rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      stats.device_weight_bytes += bits_bytes + norms_bytes;
+    }
+    stats.lm_2pass_active = use_lm_2pass;
+
     if (!d_pos.alloc(sizeof(int32_t), err) || !d_rope_delta.alloc(sizeof(int32_t), err) ||
         !d_ple_hist2.alloc(2 * sizeof(int32_t), err) ||
+        !d_anchor.alloc(sizeof(int32_t), err) || !d_next_anchor.alloc(sizeof(int32_t), err) ||
+        !d_spec_out.alloc(static_cast<size_t>(1 + max_verify_rows) * sizeof(int32_t), err) ||
         !d_mrope_pos.alloc(static_cast<size_t>(R) * 3 * sizeof(int32_t), err) ||
         !d_vis_slot_idx.alloc(static_cast<size_t>(R) * sizeof(int32_t), err) ||
-        !d_tokens.alloc(R * sizeof(int32_t), err) ||
-        !d_ngram_toks.alloc(R * 3 * sizeof(int32_t), err) ||
+        !d_tokens.alloc(static_cast<size_t>(R) * sizeof(int32_t), err) ||
+        !d_ngram_toks.alloc(static_cast<size_t>(R) * 3 * sizeof(int32_t), err) ||
         !d_h.alloc(static_cast<size_t>(R) * W * 2, err) ||
         !d_normed.alloc(static_cast<size_t>(R) * W * 2, err) ||
         !d_hc_down.alloc(static_cast<size_t>(R) * LR * 2, err) ||
@@ -1156,17 +1940,42 @@ struct Qwen4Engine::Impl {
         !d_router_log.alloc(static_cast<size_t>(R) * E * 2, err) ||
         !d_picks.alloc(static_cast<size_t>(R) * top_k * sizeof(int32_t), err) ||
         !d_weights.alloc(static_cast<size_t>(R) * top_k * 2, err) ||
-        !d_logits.alloc(static_cast<size_t>(B) * cfg.vocab_size * 2, err) ||
-        !d_argmax_id.alloc(static_cast<size_t>(B) * sizeof(int32_t), err) ||
-        !d_qsa_ws.alloc(qwen4::qsa_workspace_bytes(R, opts.max_ctx, qsa_cfg), err) ||
+        (!use_lm_2pass && !d_logits.alloc(static_cast<size_t>(max_verify_rows) * V * 2, err)) ||
+        !d_argmax_id.alloc(static_cast<size_t>(max_verify_rows) * sizeof(int32_t), err) ||
+        !d_lm_top_ids.alloc(static_cast<size_t>(max_verify_rows) * kSampleTopM * sizeof(int32_t),
+                            err) ||
+        !d_lm_top_logits.alloc(static_cast<size_t>(max_verify_rows) * kSampleTopM * sizeof(float),
+                               err) ||
+        !d_gen_seen.alloc(static_cast<size_t>(V), err) ||
+        !d_qsa_ws.alloc(qwen4::qsa_workspace_bytes(qsa_max_rows, opts.max_ctx, qsa_cfg), err) ||
         !d_ple_ws.alloc(qwen4::ple_step_workspace_bytes(R, S, D, 2048), err) ||
-        !d_moe_ws.alloc(qwen4::moe_workspace_bytes(R, D, MI, SI, top_k), err) ||
-        !d_gdn_prefill_ws.alloc(qwen4::gdn_prefill_workspace_bytes(R, NK, NV), err)) {
+        !d_prefill_ws.alloc(prefill_ws_bytes, err)) {
       return false;
     }
 
-    // 5. Allocate speculative + DFlash2 scratch buffers
+    // 5a. Allocate zero-snapshot verify buffers whenever DFlash2 OR Dual-SAM is enabled
+    if (dflash2_ready || opts.dual_sam) {
+      for (int i = 0; i < L; ++i) {
+        if (!layers[i].is_qsa) {
+          if (!gdn_states[i].v_qkv.alloc(static_cast<size_t>(max_verify_rows) * C_gdn * 2, err) ||
+              !gdn_states[i].v_a.alloc(static_cast<size_t>(max_verify_rows) * NV * 2, err) ||
+              !gdn_states[i].v_b.alloc(static_cast<size_t>(max_verify_rows) * NV * 2, err))
+            return false;
+        }
+      }
+      if (ple_layer >= 0) {
+        if (!d_ple_emb.alloc(static_cast<size_t>(max_verify_rows) * 2048 * 2, err) ||
+            !d_ple_keys.alloc(static_cast<size_t>(max_verify_rows) * W * 2, err) ||
+            !d_ple_vals.alloc(static_cast<size_t>(max_verify_rows) * D * 2, err) ||
+            !d_ple_norm_gated.alloc(static_cast<size_t>(max_verify_rows) * W * 2, err)) {
+          return false;
+        }
+      }
+    }
+
+    // 5b. Allocate DFlash2-specific draft scratch buffers
     if (dflash2_ready) {
+      const int B = draft_block;
       const int slots = B - 1;
       const int df_qh = df_cfg.num_attention_heads;
       const int df_kvh = df_cfg.num_key_value_heads;
@@ -1176,22 +1985,7 @@ struct Qwen4Engine::Impl {
       const int df_topk = df_cfg.selector_top_k;
       const int df_rank = std::max(1, df_cfg.selector_rank);
 
-      for (int i = 0; i < L; ++i) {
-        if (!layers[i].is_qsa) {
-          if (!gdn_states[i].v_qkv.alloc(static_cast<size_t>(B) * C_gdn * 2, err) ||
-              !gdn_states[i].v_a.alloc(static_cast<size_t>(B) * NV * 2, err) ||
-              !gdn_states[i].v_b.alloc(static_cast<size_t>(B) * NV * 2, err))
-            return false;
-        }
-      }
-
-      if (!d_anchor.alloc(sizeof(int32_t), err) || !d_next_anchor.alloc(sizeof(int32_t), err) ||
-          !d_spec_out.alloc(static_cast<size_t>(1 + B) * sizeof(int32_t), err) ||
-          !d_ple_emb.alloc(static_cast<size_t>(B) * 2048 * 2, err) ||
-          !d_ple_keys.alloc(static_cast<size_t>(B) * W * 2, err) ||
-          !d_ple_vals.alloc(static_cast<size_t>(B) * D * 2, err) ||
-          !d_ple_norm_gated.alloc(static_cast<size_t>(B) * W * 2, err) ||
-          !d_taps.alloc(static_cast<size_t>(R) * num_taps * D * 2, err) ||
+      if (!d_taps.alloc(static_cast<size_t>(R) * num_taps * D * 2, err) ||
           !d_df_ctx_fc.alloc(static_cast<size_t>(R) * D * 2, err) ||
           !d_df_ctx_h.alloc(static_cast<size_t>(R) * D * 2, err) ||
           !d_df_ctx_k.alloc(static_cast<size_t>(R) * df_kvh * df_hd * 2, err) ||
@@ -1224,7 +2018,15 @@ struct Qwen4Engine::Impl {
       }
     }
 
-    // 5b. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
+    // 5c. Prefix Cache / Persistent NVMe .bfsnap store
+    if (opts.prefix_cache || !opts.snap_dir.empty()) {
+      PrefixSnapshotOptions sopts;
+      sopts.snap_dir = opts.snap_dir;
+      snap_store = std::make_unique<PrefixSnapshotStore>(std::move(sopts));
+      snap_compat_key = build_compat_key();
+    }
+
+    // 5d. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
     if (!vision.load(store, err)) return false;
     stats.vision_active = vision.is_loaded();
     stats.device_weight_bytes += vision.device_bytes();
@@ -1269,6 +2071,14 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
+  bool check_not_poisoned(std::string& err) const {
+    if (poisoned) {
+      err = "engine state poisoned after prior CUDA error; call reset() first";
+      return false;
+    }
+    return true;
+  }
+
   void sync_dev_state_from_host() {
     int32_t p32 = static_cast<int32_t>(pos);
     cudaMemcpyAsync(d_pos.ptr, &p32, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
@@ -1278,14 +2088,26 @@ struct Qwen4Engine::Impl {
   }
 
   void reset() {
+    poisoned = false;
+    ple_hist_dirty = false;
     pos = 0;
     rope_delta = 0;
     stats.spec_rounds = 0;
     stats.spec_accepted_tokens = 0;
     stats.spec_avg_accept = 0.0;
+    stats.prefix_cache_hit_tokens = 0;
+    stats.prefix_restored_from_disk = false;
+    stats.dual_sam_steps = 0;
+    stats.dual_sam_accepted_tokens = 0;
+    // Note: sam_drafter index is preserved across reset(); index_prompt() verifies the prefix
+    // and extends in O(delta) for multi-turn prompts or rebuilds automatically on divergence.
+    // Note: snap_store is intentionally preserved across reset() calls.
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
     ple_state.hist[0] = eos;
     ple_state.hist[1] = eos;
+    if (d_gen_seen.ptr) {
+      cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+    }
     if (ple_state.conv_tail.ptr) {
       cudaMemsetAsync(ple_state.conv_tail.ptr, 0, ple_state.conv_tail.bytes, stream);
     }
@@ -1297,7 +2119,52 @@ struct Qwen4Engine::Impl {
     cudaStreamSynchronize(stream);
   }
 
-  bool run_hc(const HcWeights& hc, int rows, std::string& err) {
+  int launch_linear(const qwen4::Weight& w, const uint16_t* x, uint16_t* y, int rows, int N, int K,
+                    bool prefill_mxf4) {
+    if (prefill_mxf4 && use_mxf4_prefill && rows >= 16 && w.format == qwen4::WeightFormat::NVFP4 &&
+        (K % 64) == 0 && d_prefill_ws.ptr != nullptr) {
+      return qwen4::launch_gemm_nvfp4_mxf4(x, w, y, nullptr, d_prefill_ws.ptr, rows, N, K, stream);
+    }
+    return qwen4::launch_gemv(w, x, y, nullptr, rows, N, K, stream);
+  }
+
+  bool enqueue_lm_head_readout(int rows, bool need_topm, std::string& err) {
+    const int D = static_cast<int>(cfg.hidden_size);
+    const int V = static_cast<int>(cfg.vocab_size);
+    auto check = [&](int rc, const char* what) -> bool {
+      if (rc == 0) return true;
+      err = std::string(what) + " failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    };
+    if (use_lm_2pass) {
+      return check(qwen4::launch_lm_head_2pass(
+                       static_cast<const uint16_t*>(d_mixed.ptr), lm_head, lm_sketch,
+                       static_cast<int32_t*>(d_lm_top_ids.ptr),
+                       static_cast<float*>(d_lm_top_logits.ptr),
+                       static_cast<int32_t*>(d_argmax_id.ptr), d_lm_2pass_ws.ptr, rows, V, D,
+                       kLm2PassTopCands, stream, kSampleTopM),
+                   "lm_head_2pass");
+    }
+    if (!check(qwen4::launch_gemv(lm_head, static_cast<const uint16_t*>(d_mixed.ptr),
+                                  static_cast<uint16_t*>(d_logits.ptr), nullptr, rows, V, D,
+                                  stream),
+               "lm_head"))
+      return false;
+    if (need_topm) {
+      return check(launch_extract_topm_bf16(static_cast<const uint16_t*>(d_logits.ptr),
+                                            static_cast<int32_t*>(d_lm_top_ids.ptr),
+                                            static_cast<float*>(d_lm_top_logits.ptr),
+                                            static_cast<int32_t*>(d_argmax_id.ptr), rows, V,
+                                            kSampleTopM, stream),
+                   "extract_topm_bf16");
+    }
+    return check(qwen4::launch_argmax_bf16(static_cast<const uint16_t*>(d_logits.ptr),
+                                           static_cast<int32_t*>(d_argmax_id.ptr), rows, V,
+                                           stream),
+                 "argmax");
+  }
+
+  bool run_hc(const HcWeights& hc, int rows, std::string& err, bool prefill_mxf4 = false) {
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
     const int W = D * S;
@@ -1315,9 +2182,8 @@ struct Qwen4Engine::Impl {
                                              1, stream),
                "hc_norm_streams"))
       return false;
-    if (!check(qwen4::launch_gemv(hc.down, static_cast<const uint16_t*>(d_normed.ptr),
-                                  static_cast<uint16_t*>(d_hc_down.ptr), nullptr, rows, LR, W,
-                                  stream),
+    if (!check(launch_linear(hc.down, static_cast<const uint16_t*>(d_normed.ptr),
+                             static_cast<uint16_t*>(d_hc_down.ptr), rows, LR, W, prefill_mxf4),
                "hc_down"))
       return false;
     if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_down.ptr),
@@ -1325,9 +2191,8 @@ struct Qwen4Engine::Impl {
                                     static_cast<long long>(rows) * LR, S, 0, stream),
                "hc_act_low"))
       return false;
-    if (!check(qwen4::launch_gemv(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
-                                  static_cast<uint16_t*>(d_hc_up.ptr), nullptr, rows, W, LR,
-                                  stream),
+    if (!check(launch_linear(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
+                             static_cast<uint16_t*>(d_hc_up.ptr), rows, W, LR, prefill_mxf4),
                "hc_up"))
       return false;
     if (!check(qwen4::launch_hc_mix_gated(static_cast<const uint16_t*>(d_normed.ptr),
@@ -1344,9 +2209,9 @@ struct Qwen4Engine::Impl {
                    "hc_fused_inject_act"))
           return false;
       } else {
-        if (!check(qwen4::launch_gemv(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
-                                      static_cast<uint16_t*>(d_hc_inj_raw.ptr), nullptr, rows, S, W,
-                                      stream),
+        if (!check(launch_linear(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
+                                 static_cast<uint16_t*>(d_hc_inj_raw.ptr), rows, S, W,
+                                 prefill_mxf4),
                    "hc_inject"))
           return false;
         if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
@@ -1370,6 +2235,7 @@ struct Qwen4Engine::Impl {
     const int ring = df_cfg.sliding_window;
     const float eps = df_cfg.rms_norm_eps;
     const float theta = df_cfg.rope_theta;
+    const bool prefill_mxf4 = (d_pos0 == nullptr && rows >= 16 && use_mxf4_prefill);
 
     auto check = [&](int rc, const char* what) -> bool {
       if (rc == 0) return true;
@@ -1377,9 +2243,9 @@ struct Qwen4Engine::Impl {
       return false;
     };
 
-    if (!check(qwen4::launch_gemv(df_fc, static_cast<const uint16_t*>(d_taps.ptr),
-                                  static_cast<uint16_t*>(d_df_ctx_fc.ptr), nullptr, rows, D,
-                                  num_taps * D, stream),
+    if (!check(launch_linear(df_fc, static_cast<const uint16_t*>(d_taps.ptr),
+                             static_cast<uint16_t*>(d_df_ctx_fc.ptr), rows, D, num_taps * D,
+                             prefill_mxf4),
                "df_fc"))
       return false;
     if (!check(dflash2::launch_rmsnorm(static_cast<const uint16_t*>(d_df_ctx_fc.ptr),
@@ -1391,14 +2257,14 @@ struct Qwen4Engine::Impl {
     for (int dl = 0; dl < df_cfg.num_hidden_layers; ++dl) {
       const auto& lw = df_layers[dl];
       auto& st = df_states[dl];
-      if (!check(qwen4::launch_gemv(lw.k_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
-                                    static_cast<uint16_t*>(d_df_ctx_k.ptr), nullptr, rows, kv_dim,
-                                    D, stream),
+      if (!check(launch_linear(lw.k_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
+                               static_cast<uint16_t*>(d_df_ctx_k.ptr), rows, kv_dim, D,
+                               prefill_mxf4),
                  "df_ctx_k"))
         return false;
-      if (!check(qwen4::launch_gemv(lw.v_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
-                                    static_cast<uint16_t*>(d_df_ctx_v.ptr), nullptr, rows, kv_dim,
-                                    D, stream),
+      if (!check(launch_linear(lw.v_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
+                               static_cast<uint16_t*>(d_df_ctx_v.ptr), rows, kv_dim, D,
+                               prefill_mxf4),
                  "df_ctx_v"))
         return false;
       if (!check(dflash2::launch_ctx_kv_append(
@@ -1414,7 +2280,8 @@ struct Qwen4Engine::Impl {
 
   // Enqueues the full 40-layer forward pass for `rows` (prefill or W=1 decode).
   bool enqueue_forward(int rows, bool devpos_decode, bool compute_next, bool capture_taps,
-                       std::string& err, bool has_vis_chunk = false, bool has_mrope_chunk = false) {
+                       std::string& err, bool has_vis_chunk = false, bool has_mrope_chunk = false,
+                       bool need_topm = false) {
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
     const int V = static_cast<int>(cfg.vocab_size);
@@ -1427,6 +2294,7 @@ struct Qwen4Engine::Impl {
     const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
     const float eps = static_cast<float>(cfg.rms_norm_eps);
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
+    const bool prefill_mxf4 = !devpos_decode && rows >= 16 && use_mxf4_prefill;
 
     auto check = [&](int rc, const char* what) -> bool {
       if (rc == 0) return true;
@@ -1472,7 +2340,7 @@ struct Qwen4Engine::Impl {
           return false;
       }
 
-      if (!run_hc(lw.attn_hc, rows, err)) return false;
+      if (!run_hc(lw.attn_hc, rows, err, prefill_mxf4)) return false;
 
       if (capture_taps && tap_mode != TapMode::MeanAfter && tap_layer_slot[i] >= 0) {
         if (!check(qwen4::launch_tap_copy_slot(static_cast<const uint16_t*>(d_mixed.ptr),
@@ -1485,86 +2353,142 @@ struct Qwen4Engine::Impl {
       if (lw.is_qsa) {
         const auto& q = lw.qsa;
         auto& qs = qsa_states[i];
-        if (!check(qwen4::launch_gemv(q.q_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_qkv.ptr), nullptr, rows,
-                                      2 * qsa_cfg.heads * qsa_cfg.head_dim, D, stream),
+        const int H = qsa_cfg.heads;
+        const int KV = qsa_cfg.kv_heads;
+        const int HD = qsa_cfg.head_dim;
+        const int IH = qsa_cfg.index_heads;
+        const int ID = qsa_cfg.index_head_dim;
+        if (!check(launch_linear(q.q_proj, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_qkv.ptr), rows, 2 * H * HD, D,
+                                 prefill_mxf4),
                    "qsa_q"))
           return false;
-        if (!check(qwen4::launch_gemv(q.k_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_k_new.ptr), nullptr, rows,
-                                      qsa_cfg.kv_heads * qsa_cfg.head_dim, D, stream),
+        if (!check(launch_linear(q.k_proj, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_k_new.ptr), rows, KV * HD, D,
+                                 prefill_mxf4),
                    "qsa_k"))
           return false;
-        if (!check(qwen4::launch_gemv(q.v_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_v_new.ptr), nullptr, rows,
-                                      qsa_cfg.kv_heads * qsa_cfg.head_dim, D, stream),
+        if (!check(launch_linear(q.v_proj, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_v_new.ptr), rows, KV * HD, D,
+                                 prefill_mxf4),
                    "qsa_v"))
           return false;
-        if (!check(qwen4::launch_gemv(q.index_qk, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_idx_qk.ptr), nullptr, rows,
-                                      (qsa_cfg.index_heads + 1) * qsa_cfg.index_head_dim, D,
-                                      stream),
+        if (!check(launch_linear(q.index_qk, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_idx_qk.ptr), rows, (IH + 1) * ID, D,
+                                 prefill_mxf4),
                    "qsa_idx"))
           return false;
         if (devpos_decode) {
-          if (!check(qwen4::launch_qsa_decode_devpos(
-                         static_cast<const uint16_t*>(d_qkv.ptr),
-                         static_cast<const uint16_t*>(d_k_new.ptr),
-                         static_cast<const uint16_t*>(d_v_new.ptr),
-                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
-                         q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
-                         static_cast<uint16_t*>(qs.v_cache.ptr),
-                         static_cast<uint16_t*>(qs.idx_k_cache.ptr),
-                         static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
-                         static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream,
-                         static_cast<const int32_t*>(d_rope_delta.ptr)),
-                     "qsa_decode_devpos"))
-            return false;
+          if (use_fp8_kv) {
+            if (!check(qwen4::launch_qsa_decode_devpos_fp8(
+                           static_cast<const uint16_t*>(d_qkv.ptr),
+                           static_cast<const uint16_t*>(d_k_new.ptr),
+                           static_cast<const uint16_t*>(d_v_new.ptr),
+                           static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                           q.idx_q_norm, q.idx_k_norm, static_cast<uint8_t*>(qs.k_cache_fp8.ptr),
+                           static_cast<uint8_t*>(qs.v_cache_fp8.ptr),
+                           static_cast<float*>(qs.k_scale.ptr),
+                           static_cast<float*>(qs.v_scale.ptr),
+                           static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                           static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                           static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream,
+                           static_cast<const int32_t*>(d_rope_delta.ptr)),
+                       "qsa_decode_devpos_fp8"))
+              return false;
+          } else {
+            if (!check(qwen4::launch_qsa_decode_devpos(
+                           static_cast<const uint16_t*>(d_qkv.ptr),
+                           static_cast<const uint16_t*>(d_k_new.ptr),
+                           static_cast<const uint16_t*>(d_v_new.ptr),
+                           static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                           q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
+                           static_cast<uint16_t*>(qs.v_cache.ptr),
+                           static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                           static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                           static_cast<const int32_t*>(d_pos.ptr), opts.max_ctx, qsa_cfg, stream,
+                           static_cast<const int32_t*>(d_rope_delta.ptr)),
+                       "qsa_decode_devpos"))
+              return false;
+          }
         } else {
-          if (!check(qwen4::launch_qsa_step(
-                         static_cast<const uint16_t*>(d_qkv.ptr),
-                         static_cast<const uint16_t*>(d_k_new.ptr),
-                         static_cast<const uint16_t*>(d_v_new.ptr),
-                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
-                         q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
-                         static_cast<uint16_t*>(qs.v_cache.ptr),
-                         static_cast<uint16_t*>(qs.idx_k_cache.ptr),
-                         static_cast<uint16_t*>(d_z.ptr), nullptr, nullptr, d_qsa_ws.ptr, rows, pos,
-                         opts.max_ctx, qsa_cfg, stream,
-                         has_mrope_chunk ? static_cast<const int32_t*>(d_mrope_pos.ptr) : nullptr,
-                         static_cast<const int32_t*>(d_rope_delta.ptr)),
-                     "qsa_step"))
-            return false;
+          // Micro-chunk QSA prefill to keep d_qsa_ws bounded at 131K-1M context lengths.
+          for (int r0 = 0; r0 < rows; r0 += qsa_max_rows) {
+            const int sub = std::min(qsa_max_rows, rows - r0);
+            const uint16_t* qg_p =
+                static_cast<const uint16_t*>(d_qkv.ptr) + static_cast<size_t>(r0) * 2 * H * HD;
+            const uint16_t* kn_p =
+                static_cast<const uint16_t*>(d_k_new.ptr) + static_cast<size_t>(r0) * KV * HD;
+            const uint16_t* vn_p =
+                static_cast<const uint16_t*>(d_v_new.ptr) + static_cast<size_t>(r0) * KV * HD;
+            const uint16_t* iq_p = static_cast<const uint16_t*>(d_idx_qk.ptr) +
+                                   static_cast<size_t>(r0) * (IH + 1) * ID;
+            uint16_t* out_p = static_cast<uint16_t*>(d_z.ptr) + static_cast<size_t>(r0) * H * HD;
+            const int32_t* mr_p =
+                has_mrope_chunk
+                    ? (static_cast<const int32_t*>(d_mrope_pos.ptr) + static_cast<size_t>(r0) * 3)
+                    : nullptr;
+            if (use_fp8_kv) {
+              if (!check(qwen4::launch_qsa_step_fp8(
+                             qg_p, kn_p, vn_p, iq_p, q.q_norm, q.k_norm, q.idx_q_norm, q.idx_k_norm,
+                             static_cast<uint8_t*>(qs.k_cache_fp8.ptr),
+                             static_cast<uint8_t*>(qs.v_cache_fp8.ptr),
+                             static_cast<float*>(qs.k_scale.ptr),
+                             static_cast<float*>(qs.v_scale.ptr),
+                             static_cast<uint16_t*>(qs.idx_k_cache.ptr), out_p, nullptr, nullptr,
+                             d_qsa_ws.ptr, sub, pos + r0, opts.max_ctx, qsa_cfg, stream, mr_p,
+                             static_cast<const int32_t*>(d_rope_delta.ptr)),
+                         "qsa_step_fp8"))
+                return false;
+            } else {
+              if (!check(qwen4::launch_qsa_step(
+                             qg_p, kn_p, vn_p, iq_p, q.q_norm, q.k_norm, q.idx_q_norm, q.idx_k_norm,
+                             static_cast<uint16_t*>(qs.k_cache.ptr),
+                             static_cast<uint16_t*>(qs.v_cache.ptr),
+                             static_cast<uint16_t*>(qs.idx_k_cache.ptr), out_p, nullptr, nullptr,
+                             d_qsa_ws.ptr, sub, pos + r0, opts.max_ctx, qsa_cfg, stream, mr_p,
+                             static_cast<const int32_t*>(d_rope_delta.ptr)),
+                         "qsa_step"))
+                return false;
+            }
+          }
         }
-        if (!check(qwen4::launch_gemv(q.o_proj, static_cast<const uint16_t*>(d_z.ptr),
-                                      static_cast<uint16_t*>(d_branch.ptr), nullptr, rows, D,
-                                      qsa_cfg.heads * qsa_cfg.head_dim, stream),
+        if (!check(launch_linear(q.o_proj, static_cast<const uint16_t*>(d_z.ptr),
+                                 static_cast<uint16_t*>(d_branch.ptr), rows, D, H * HD,
+                                 prefill_mxf4),
                    "qsa_o"))
           return false;
       } else {
         const auto& g = lw.gdn;
         auto& gs = gdn_states[i];
-        if (!check(qwen4::launch_gemv(g.in_qkv, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_qkv.ptr), nullptr, rows, C_gdn, D,
-                                      stream),
+        if (!check(launch_linear(g.in_qkv, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_qkv.ptr), rows, C_gdn, D, prefill_mxf4),
                    "gdn_qkv"))
           return false;
-        if (!check(qwen4::launch_gemv(g.in_z, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_z.ptr), nullptr, rows, NV * 128, D,
-                                      stream),
+        if (!check(launch_linear(g.in_z, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_z.ptr), rows, NV * 128, D, prefill_mxf4),
                    "gdn_z"))
           return false;
-        if (!check(qwen4::launch_gemv(g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_a.ptr), nullptr, rows, NV, D,
-                                      stream),
+        if (!check(launch_linear(g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_a.ptr), rows, NV, D, prefill_mxf4),
                    "gdn_a"))
           return false;
-        if (!check(qwen4::launch_gemv(g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
-                                      static_cast<uint16_t*>(d_b.ptr), nullptr, rows, NV, D,
-                                      stream),
+        if (!check(launch_linear(g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
+                                 static_cast<uint16_t*>(d_b.ptr), rows, NV, D, prefill_mxf4),
                    "gdn_b"))
           return false;
-        if (!devpos_decode && rows >= 32) {
+        if (!devpos_decode && rows >= 16 && use_mxf4_prefill) {
+          if (!check(qwen4::launch_gdn_prefill_tc(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_z.ptr),
+                         static_cast<const uint16_t*>(d_b.ptr),
+                         static_cast<const uint16_t*>(d_a.ptr),
+                         static_cast<uint16_t*>(gs.conv_tail.ptr), g.conv_w, g.a_log, g.dt_bias,
+                         g.norm_w, eps, static_cast<float*>(gs.state.ptr),
+                         static_cast<uint16_t*>(d_z.ptr), d_prefill_ws.ptr, rows, NK, NV,
+                         /*gate_sigmoid=*/1, g.flags, stream),
+                     "gdn_prefill_tc"))
+            return false;
+        } else if (!devpos_decode && rows >= 32) {
           if (!check(qwen4::launch_gdn_prefill(
                          static_cast<const uint16_t*>(d_qkv.ptr),
                          static_cast<const uint16_t*>(d_z.ptr),
@@ -1572,7 +2496,7 @@ struct Qwen4Engine::Impl {
                          static_cast<const uint16_t*>(d_a.ptr),
                          static_cast<uint16_t*>(gs.conv_tail.ptr), g.conv_w, g.a_log, g.dt_bias,
                          g.norm_w, eps, static_cast<float*>(gs.state.ptr),
-                         static_cast<uint16_t*>(d_z.ptr), d_gdn_prefill_ws.ptr, rows, NK, NV,
+                         static_cast<uint16_t*>(d_z.ptr), d_prefill_ws.ptr, rows, NK, NV,
                          /*gate_sigmoid=*/1, g.flags, stream),
                      "gdn_prefill"))
             return false;
@@ -1589,9 +2513,9 @@ struct Qwen4Engine::Impl {
                      "gdn_step"))
             return false;
         }
-        if (!check(qwen4::launch_gemv(g.out_proj, static_cast<const uint16_t*>(d_z.ptr),
-                                      static_cast<uint16_t*>(d_branch.ptr), nullptr, rows, D,
-                                      NV * 128, stream),
+        if (!check(launch_linear(g.out_proj, static_cast<const uint16_t*>(d_z.ptr),
+                                 static_cast<uint16_t*>(d_branch.ptr), rows, D, NV * 128,
+                                 prefill_mxf4),
                    "gdn_out"))
           return false;
       }
@@ -1604,11 +2528,10 @@ struct Qwen4Engine::Impl {
                  "attn_writeback"))
         return false;
 
-      if (!run_hc(lw.mlp_hc, rows, err)) return false;
+      if (!run_hc(lw.mlp_hc, rows, err, prefill_mxf4)) return false;
 
-      if (!check(qwen4::launch_gemv(lw.router, static_cast<const uint16_t*>(d_mixed.ptr),
-                                    static_cast<uint16_t*>(d_router_log.ptr), nullptr, rows, E, D,
-                                    stream),
+      if (!check(launch_linear(lw.router, static_cast<const uint16_t*>(d_mixed.ptr),
+                               static_cast<uint16_t*>(d_router_log.ptr), rows, E, D, prefill_mxf4),
                  "moe_router"))
         return false;
       if (!check(qwen4::launch_moe_route(static_cast<const uint16_t*>(d_router_log.ptr),
@@ -1617,15 +2540,27 @@ struct Qwen4Engine::Impl {
                                          stream),
                  "moe_route"))
         return false;
-      if (!check(qwen4::launch_moe_nvfp4_forward(
-                     static_cast<const uint16_t*>(d_mixed.ptr),
-                     static_cast<const int32_t*>(d_picks.ptr),
-                     static_cast<const uint16_t*>(d_weights.ptr), lw.experts, lw.shared_gate,
-                     lw.shared_up, lw.shared_down, lw.shared_expert_gate,
-                     static_cast<uint16_t*>(d_branch.ptr), d_moe_ws.ptr, rows, D, MI, SI, top_k,
-                     stream),
-                 "moe_forward"))
-        return false;
+      if (prefill_mxf4) {
+        if (!check(qwen4::launch_moe_nvfp4_prefill_mxf4(
+                       static_cast<const uint16_t*>(d_mixed.ptr),
+                       static_cast<const int32_t*>(d_picks.ptr),
+                       static_cast<const uint16_t*>(d_weights.ptr), lw.experts, lw.shared_gate,
+                       lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                       static_cast<uint16_t*>(d_branch.ptr), d_prefill_ws.ptr, rows, D, MI, SI,
+                       top_k, stream),
+                   "moe_prefill_mxf4"))
+          return false;
+      } else {
+        if (!check(qwen4::launch_moe_nvfp4_forward(
+                       static_cast<const uint16_t*>(d_mixed.ptr),
+                       static_cast<const int32_t*>(d_picks.ptr),
+                       static_cast<const uint16_t*>(d_weights.ptr), lw.experts, lw.shared_gate,
+                       lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                       static_cast<uint16_t*>(d_branch.ptr), d_prefill_ws.ptr, rows, D, MI, SI,
+                       top_k, stream),
+                   "moe_forward"))
+          return false;
+      }
       if (!check(qwen4::launch_hc_writeback(
                      static_cast<const uint16_t*>(d_h.ptr),
                      static_cast<const uint16_t*>(d_branch.ptr),
@@ -1658,38 +2593,15 @@ struct Qwen4Engine::Impl {
                       stream);
     }
     if (!run_hc(readout_hc, 1, err)) return false;
-    if (!check(qwen4::launch_gemv(lm_head, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_logits.ptr), nullptr, 1, V, D, stream),
-               "lm_head"))
-      return false;
-    if (!check(qwen4::launch_argmax_bf16(static_cast<const uint16_t*>(d_logits.ptr),
-                                         static_cast<int32_t*>(d_argmax_id.ptr), 1, V, stream),
-               "argmax"))
-      return false;
+    if (!enqueue_lm_head_readout(1, need_topm, err)) return false;
     return true;
   }
 
-  // Enqueues ONE complete DFlash2 speculative round (100% device-driven, CUDA Graph capturable!):
-  //   1. DFlash2 5-layer draft + 64K shortlist topk + bigram selector walk -> d_tokens[0..B-1]
-  //   2. Target 40-layer read-only verify (W=B, unique-expert grouped MoE) -> d_argmax_id[0..B-1]
-  //   3. Greedy exact accept -> d_spec_out[0]=accepted (1..B), d_spec_out[1..accepted]=tokens
-  //   4. Zero-snapshot GDN + PLE commit (accepted rows) + DFlash2 context KV append + d_pos += accepted
-  bool enqueue_spec_round(int B, std::string& err, cudaEvent_t* ev = nullptr,
-                          bool detail_prof = false) {
+  // Enqueues DFlash2 5-layer draft + 64K shortlist topk + bigram selector walk -> d_tokens[0..B-1].
+  bool enqueue_dflash2_draft(int B, std::string& err) {
     const int slots = B - 1;
     const int D = static_cast<int>(cfg.hidden_size);
-    const int S = static_cast<int>(cfg.hc_count);
     const int V = static_cast<int>(cfg.vocab_size);
-    const int L = static_cast<int>(cfg.num_hidden_layers);
-    const int NK = static_cast<int>(cfg.linear_num_key_heads);
-    const int NV = static_cast<int>(cfg.linear_num_value_heads);
-    const int C_gdn = 2 * NK * 128 + NV * 128;
-    const int E = static_cast<int>(cfg.num_experts);
-    const int MI = static_cast<int>(cfg.moe_intermediate_size);
-    const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
-    const float eps = static_cast<float>(cfg.rms_norm_eps);
-    const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
-
     const int df_qh = df_cfg.num_attention_heads;
     const int df_kvh = df_cfg.num_key_value_heads;
     const int df_hd = df_cfg.head_dim;
@@ -1707,7 +2619,6 @@ struct Qwen4Engine::Impl {
       return false;
     };
 
-    // --- 1. DFlash2 Draft (block_size = B) ---
     if (!check(dflash2::launch_prepare_draft_ids(static_cast<const int32_t*>(d_anchor.ptr),
                                                  static_cast<int32_t*>(d_df_in_ids.ptr), B,
                                                  df_cfg.mask_token_id, stream),
@@ -1872,6 +2783,42 @@ struct Qwen4Engine::Impl {
                    df_cfg.final_logit_softcapping, stream),
                "df_selector_walk"))
       return false;
+    return true;
+  }
+
+  // Enqueues Target 40-layer read-only verify + acceptance + zero-snapshot commit for `d_tokens[0..B-1]`.
+  // Shared by:
+  //   - DFlash2 greedy CUDA Graph (`sample_cfg == nullptr`)
+  //   - DFlash2 exact 0-TV sampled speculative rounds (`sample_cfg != nullptr`, Dirac q=1.0)
+  //   - Dual-SAM eager verify rounds (both greedy and exact 0-TV sampled with Dirac q=1.0)
+  //
+  // Proof of 0-TV exactness for Dirac point-mass q(d) = 1.0 (draft_probs == nullptr):
+  //   In Leviathan/Chen rejection sampling with q(d)=1, draft d is accepted w.p. min(1, p(d)/1) = p(d),
+  //   and on reject (prob 1 - p(d)) a token is drawn from residual r(x) = max(0, p(x) - 1_{x=d}) / (1 - p(d)),
+  //   so r(d) = 0 and r(x != d) = p(x) / (1 - p(d)). The marginal probability of every token x is
+  //   P(x=d) = p(d) + (1-p(d))*0 = p(d), and P(x!=d) = (1-p(d)) * p(x)/(1-p(d)) = p(x). TV distance == 0!
+  bool enqueue_target_verify_and_commit(int B, const qwen4::SamplingConfig* sample_cfg,
+                                        std::string& err, cudaEvent_t* ev = nullptr,
+                                        bool detail_prof = false) {
+    const int D = static_cast<int>(cfg.hidden_size);
+    const int S = static_cast<int>(cfg.hc_count);
+    const int V = static_cast<int>(cfg.vocab_size);
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const int NK = static_cast<int>(cfg.linear_num_key_heads);
+    const int NV = static_cast<int>(cfg.linear_num_value_heads);
+    const int C_gdn = 2 * NK * 128 + NV * 128;
+    const int E = static_cast<int>(cfg.num_experts);
+    const int MI = static_cast<int>(cfg.moe_intermediate_size);
+    const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
+    const float eps = static_cast<float>(cfg.rms_norm_eps);
+    const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
+    const bool capture_taps = dflash2_ready;
+
+    auto check = [&](int rc, const char* what) -> bool {
+      if (rc == 0) return true;
+      err = std::string(what) + " failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    };
 
     // --- 2. Target 40-Layer Read-Only Verify (rows = B, bit-exact to W=1!) ---
     if (ev) cudaEventRecord(ev[1], stream);
@@ -1946,7 +2893,7 @@ struct Qwen4Engine::Impl {
 
       if (!mark(t_hc, [&]() { return run_hc(lw.attn_hc, B, err); })) return false;
 
-      if (tap_mode != TapMode::MeanAfter && tap_layer_slot[i] >= 0) {
+      if (capture_taps && tap_mode != TapMode::MeanAfter && tap_layer_slot[i] >= 0) {
         if (!check(qwen4::launch_tap_copy_slot(static_cast<const uint16_t*>(d_mixed.ptr),
                                                static_cast<uint16_t*>(d_taps.ptr), B, D, num_taps,
                                                tap_layer_slot[i], stream),
@@ -1982,17 +2929,34 @@ struct Qwen4Engine::Impl {
           return true;
         })) return false;
         if (!mark(t_qsa_kern, [&]() {
+          if (use_fp8_kv) {
+            return check(qwen4::launch_qsa_verify_devpos_fp8(
+                             static_cast<const uint16_t*>(d_qkv.ptr),
+                             static_cast<const uint16_t*>(d_k_new.ptr),
+                             static_cast<const uint16_t*>(d_v_new.ptr),
+                             static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                             q.idx_q_norm, q.idx_k_norm, static_cast<uint8_t*>(qs.k_cache_fp8.ptr),
+                             static_cast<uint8_t*>(qs.v_cache_fp8.ptr),
+                             static_cast<float*>(qs.k_scale.ptr),
+                             static_cast<float*>(qs.v_scale.ptr),
+                             static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                             static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                             static_cast<const int32_t*>(d_pos.ptr), B, opts.max_ctx, qsa_cfg,
+                             stream, static_cast<const int32_t*>(d_rope_delta.ptr)),
+                         "qsa_verify_devpos_fp8");
+          }
           return check(qwen4::launch_qsa_verify_devpos(
-                         static_cast<const uint16_t*>(d_qkv.ptr),
-                         static_cast<const uint16_t*>(d_k_new.ptr),
-                         static_cast<const uint16_t*>(d_v_new.ptr),
-                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm, q.idx_q_norm,
-                         q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
-                         static_cast<uint16_t*>(qs.v_cache.ptr),
-                         static_cast<uint16_t*>(qs.idx_k_cache.ptr), static_cast<uint16_t*>(d_z.ptr),
-                         d_qsa_ws.ptr, static_cast<const int32_t*>(d_pos.ptr), B, opts.max_ctx,
-                         qsa_cfg, stream, static_cast<const int32_t*>(d_rope_delta.ptr)),
-                     "qsa_verify_devpos");
+                           static_cast<const uint16_t*>(d_qkv.ptr),
+                           static_cast<const uint16_t*>(d_k_new.ptr),
+                           static_cast<const uint16_t*>(d_v_new.ptr),
+                           static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                           q.idx_q_norm, q.idx_k_norm, static_cast<uint16_t*>(qs.k_cache.ptr),
+                           static_cast<uint16_t*>(qs.v_cache.ptr),
+                           static_cast<uint16_t*>(qs.idx_k_cache.ptr),
+                           static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                           static_cast<const int32_t*>(d_pos.ptr), B, opts.max_ctx, qsa_cfg, stream,
+                           static_cast<const int32_t*>(d_rope_delta.ptr)),
+                       "qsa_verify_devpos");
         })) return false;
         if (!mark(t_qsa_proj, [&]() {
           return check(qwen4::launch_gemv(q.o_proj, static_cast<const uint16_t*>(d_z.ptr),
@@ -2075,7 +3039,7 @@ struct Qwen4Engine::Impl {
                        static_cast<const int32_t*>(d_picks.ptr),
                        static_cast<const uint16_t*>(d_weights.ptr), lw.experts, lw.shared_gate,
                        lw.shared_up, lw.shared_down, lw.shared_expert_gate,
-                       static_cast<uint16_t*>(d_branch.ptr), d_moe_ws.ptr, B, D, MI, SI, top_k,
+                       static_cast<uint16_t*>(d_branch.ptr), d_prefill_ws.ptr, B, D, MI, SI, top_k,
                        stream),
                    "v_moe_forward");
       })) return false;
@@ -2088,7 +3052,7 @@ struct Qwen4Engine::Impl {
                    "v_mlp_wb");
       })) return false;
 
-      if (tap_mode == TapMode::MeanAfter && tap_layer_slot[i] >= 0) {
+      if (capture_taps && tap_mode == TapMode::MeanAfter && tap_layer_slot[i] >= 0) {
         if (!check(qwen4::launch_tap_mean_streams_slot(
                        static_cast<const uint16_t*>(d_h.ptr), static_cast<uint16_t*>(d_taps.ptr), B,
                        D, S, num_taps, tap_layer_slot[i], stream),
@@ -2104,30 +3068,38 @@ struct Qwen4Engine::Impl {
                    t_moe_fwd, t_wb);
     }
 
-    // Full-vocab target readout for ALL B rows (100% lossless!)
+    // Target readout for ALL B rows (2-pass sign-sketch or full GEMV + argmax/top-M)
     if (ev) cudaEventRecord(ev[2], stream);
     if (!run_hc(readout_hc, B, err)) return false;
-    if (!check(qwen4::launch_gemv(lm_head, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_logits.ptr), nullptr, B, V, D, stream),
-               "v_lm_head"))
-      return false;
-    if (!check(qwen4::launch_argmax_bf16(static_cast<const uint16_t*>(d_logits.ptr),
-                                         static_cast<int32_t*>(d_argmax_id.ptr), B, V, stream),
-               "v_argmax"))
-      return false;
+    if (!enqueue_lm_head_readout(B, /*need_topm=*/(sample_cfg != nullptr), err)) return false;
 
-    // --- 3. Exact Greedy Acceptance ---
+    // --- 3. Acceptance (Exact Greedy OR Exact 0-TV Leviathan/Chen Rejection Sampling) ---
     if (ev) cudaEventRecord(ev[3], stream);
     auto* d_acc_cnt = static_cast<int32_t*>(d_spec_out.ptr);
     auto* d_acc_toks = d_acc_cnt + 1;
-    if (!check(qwen4::launch_spec_accept_greedy(
-                   static_cast<const int32_t*>(d_tokens.ptr),
-                   static_cast<const int32_t*>(d_argmax_id.ptr), d_acc_cnt, d_acc_toks,
-                   static_cast<int32_t*>(d_next_anchor.ptr), B, stream),
-               "spec_accept"))
-      return false;
+    if (sample_cfg != nullptr) {
+      if (!check(qwen4::launch_spec_verify_sampled(
+                     static_cast<const int32_t*>(d_lm_top_ids.ptr),
+                     static_cast<const float*>(d_lm_top_logits.ptr), kSampleTopM,
+                     static_cast<const int32_t*>(d_tokens.ptr), /*draft_probs=*/nullptr, B,
+                     *sample_cfg, d_acc_cnt, stream, static_cast<int32_t*>(d_next_anchor.ptr),
+                     static_cast<const uint8_t*>(d_gen_seen.ptr), V),
+                 "spec_verify_sampled"))
+        return false;
+      if (!check(launch_mark_seen_tokens_dev(static_cast<uint8_t*>(d_gen_seen.ptr), d_acc_toks,
+                                             d_acc_cnt, B, V, stream),
+                 "mark_seen_tokens_dev"))
+        return false;
+    } else {
+      if (!check(qwen4::launch_spec_accept_greedy(
+                     static_cast<const int32_t*>(d_tokens.ptr),
+                     static_cast<const int32_t*>(d_argmax_id.ptr), d_acc_cnt, d_acc_toks,
+                     static_cast<int32_t*>(d_next_anchor.ptr), B, stream),
+                 "spec_accept"))
+        return false;
+    }
 
-    // --- 4. Zero-Snapshot Commit + DFlash2 Context KV Append + Advance Position ---
+    // --- 4. Zero-Snapshot Commit + Optional DFlash2 Context KV Append + Advance Position ---
     for (int i = 0; i < L; ++i) {
       if (!layers[i].is_qsa) {
         const auto& g = layers[i].gdn;
@@ -2156,8 +3128,10 @@ struct Qwen4Engine::Impl {
 
     // Append accepted target taps into DFlash2 context KV rings at positions [*d_pos .. *d_pos + acc - 1]
     if (ev) cudaEventRecord(ev[4], stream);
-    if (!enqueue_dflash2_ctx_append(static_cast<const int32_t*>(d_pos.ptr), 0, d_acc_cnt, B, err))
-      return false;
+    if (capture_taps) {
+      if (!enqueue_dflash2_ctx_append(static_cast<const int32_t*>(d_pos.ptr), 0, d_acc_cnt, B, err))
+        return false;
+    }
 
     // Advance *d_pos += accepted and copy next anchor for next round!
     if (!check(qwen4::launch_advance_pos_dev(static_cast<int32_t*>(d_pos.ptr), d_acc_cnt, stream),
@@ -2169,6 +3143,13 @@ struct Qwen4Engine::Impl {
       return false;
     if (ev) cudaEventRecord(ev[5], stream);
     return true;
+  }
+
+  // Enqueues ONE complete DFlash2 greedy speculative round (100% device-driven, CUDA Graph capturable!).
+  bool enqueue_spec_round(int B, std::string& err, cudaEvent_t* ev = nullptr,
+                          bool detail_prof = false) {
+    if (!enqueue_dflash2_draft(B, err)) return false;
+    return enqueue_target_verify_and_commit(B, /*sample_cfg=*/nullptr, err, ev, detail_prof);
   }
 
   bool capture_decode_graph(std::string& err) {
@@ -2239,10 +3220,23 @@ struct Qwen4Engine::Impl {
 
   bool prefill_chunk(const uint32_t* tokens, int rows, bool compute_next, uint32_t& next_token,
                      std::string& err, const int32_t* vis_slot_chunk = nullptr,
-                     const int32_t* mrope_chunk = nullptr) {
+                     const int32_t* mrope_chunk = nullptr, bool need_topm = false) {
+    if (!check_not_poisoned(err)) return false;
     if (rows <= 0 || rows > opts.max_batch_rows || pos + rows > opts.max_ctx) {
       err = "invalid chunk rows or max_ctx exceeded";
       return false;
+    }
+    // Synchronize host ple_state.hist from device d_ple_hist2 whenever a prior device-side
+    // decode/spec/SAM step may have updated d_ple_hist2 (zero extra sync between prefill chunks!).
+    if (ple_hist_dirty && pos > 0 && ple_layer >= 0) {
+      cudaError_t hce = cudaMemcpyAsync(ple_state.hist, d_ple_hist2.ptr, 2 * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream);
+      if (hce != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+        poisoned = true;
+        err = "failed to sync d_ple_hist2 to host before prefill_chunk";
+        return false;
+      }
+      ple_hist_dirty = false;
     }
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
     std::vector<int32_t> h_toks(rows);
@@ -2278,19 +3272,28 @@ struct Qwen4Engine::Impl {
     }
     if (!enqueue_forward(rows, /*devpos_decode=*/false, compute_next,
                          /*capture_taps=*/dflash2_ready, err, vis_slot_chunk != nullptr,
-                         mrope_chunk != nullptr))
+                         mrope_chunk != nullptr, need_topm)) {
+      poisoned = true;
       return false;
+    }
     if (dflash2_ready) {
-      if (!enqueue_dflash2_ctx_append(nullptr, chunk_pos0, nullptr, rows, err)) return false;
+      if (!enqueue_dflash2_ctx_append(nullptr, chunk_pos0, nullptr, rows, err)) {
+        poisoned = true;
+        return false;
+      }
     }
     pos += rows;
 
-    if (!compute_next) return true;
+    if (!compute_next) {
+      sync_dev_state_from_host();
+      return true;
+    }
 
     sync_dev_state_from_host();
     cudaMemcpyAsync(h_tok_out, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
+      poisoned = true;
       err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce);
       return false;
     }
@@ -2298,7 +3301,43 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
+  bool sample_from_last_topm(int32_t anchor_tok, const qwen4::SamplingConfig& scfg,
+                             uint32_t& sampled_token, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
+    const int V = static_cast<int>(cfg.vocab_size);
+    *h_tok_in = anchor_tok;
+    cudaMemcpyAsync(d_anchor.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    int rc = qwen4::launch_spec_verify_sampled(
+        static_cast<const int32_t*>(d_lm_top_ids.ptr),
+        static_cast<const float*>(d_lm_top_logits.ptr), kSampleTopM,
+        static_cast<const int32_t*>(d_anchor.ptr), /*draft_probs=*/nullptr, /*block_size=*/1, scfg,
+        static_cast<int32_t*>(d_spec_out.ptr), stream, static_cast<int32_t*>(d_next_anchor.ptr),
+        static_cast<const uint8_t*>(d_gen_seen.ptr), V);
+    if (rc != 0) {
+      poisoned = true;
+      err = "launch_spec_verify_sampled(prefill) failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    rc = launch_mark_seen_token_one(static_cast<uint8_t*>(d_gen_seen.ptr),
+                                    static_cast<const int32_t*>(d_next_anchor.ptr), V, stream);
+    if (rc != 0) {
+      poisoned = true;
+      err = "launch_mark_seen_token_one(prefill) failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    cudaMemcpyAsync(h_tok_out, d_next_anchor.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      poisoned = true;
+      err = std::string("cudaStreamSynchronize(sample_prefill) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    sampled_token = static_cast<uint32_t>(*h_tok_out);
+    return true;
+  }
+
   bool decode_one(uint32_t token_id, uint32_t& next_token, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
     if (pos + 1 > opts.max_ctx) {
       err = "max_ctx exceeded";
       return false;
@@ -2309,27 +3348,94 @@ struct Qwen4Engine::Impl {
     if (decode_graph_exec) {
       cudaError_t ce = cudaGraphLaunch(decode_graph_exec, stream);
       if (ce != cudaSuccess) {
+        poisoned = true;
         err = std::string("cudaGraphLaunch failed: ") + cudaGetErrorString(ce);
         return false;
       }
     } else {
       if (!enqueue_forward(1, /*devpos_decode=*/true, /*compute_next=*/true,
-                           /*capture_taps=*/false, err))
+                           /*capture_taps=*/false, err)) {
+        poisoned = true;
         return false;
+      }
     }
 
     cudaMemcpyAsync(h_tok_out, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
+      poisoned = true;
       err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce);
       return false;
     }
+    ple_state.hist[0] = ple_state.hist[1];
+    ple_state.hist[1] = static_cast<int32_t>(token_id);
+    ++pos;
+    next_token = static_cast<uint32_t>(*h_tok_out);
+    return true;
+  }
+
+  bool decode_one_sampled(uint32_t token_id, const qwen4::SamplingConfig& scfg,
+                          uint32_t& next_token, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
+    if (pos + 1 > opts.max_ctx) {
+      err = "max_ctx exceeded";
+      return false;
+    }
+    const int V = static_cast<int>(cfg.vocab_size);
+    *h_tok_in = static_cast<int32_t>(token_id);
+    cudaMemcpyAsync(d_tokens.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+    if (use_lm_2pass && decode_graph_exec) {
+      // Captured W=1 graph with 2-pass lm_head already populates d_lm_top_ids / d_lm_top_logits.
+      cudaError_t ce = cudaGraphLaunch(decode_graph_exec, stream);
+      if (ce != cudaSuccess) {
+        poisoned = true;
+        err = std::string("cudaGraphLaunch(sampled) failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+    } else {
+      if (!enqueue_forward(1, /*devpos_decode=*/true, /*compute_next=*/true,
+                           /*capture_taps=*/false, err, false, false, /*need_topm=*/true)) {
+        poisoned = true;
+        return false;
+      }
+    }
+
+    int rc = qwen4::launch_spec_verify_sampled(
+        static_cast<const int32_t*>(d_lm_top_ids.ptr),
+        static_cast<const float*>(d_lm_top_logits.ptr), kSampleTopM,
+        static_cast<const int32_t*>(d_tokens.ptr), /*draft_probs=*/nullptr, /*block_size=*/1, scfg,
+        static_cast<int32_t*>(d_spec_out.ptr), stream, static_cast<int32_t*>(d_next_anchor.ptr),
+        static_cast<const uint8_t*>(d_gen_seen.ptr), V);
+    if (rc != 0) {
+      poisoned = true;
+      err = "launch_spec_verify_sampled(decode) failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    rc = launch_mark_seen_token_one(static_cast<uint8_t*>(d_gen_seen.ptr),
+                                    static_cast<const int32_t*>(d_next_anchor.ptr), V, stream);
+    if (rc != 0) {
+      poisoned = true;
+      err = "launch_mark_seen_token_one(decode) failed (cuda rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+
+    cudaMemcpyAsync(h_tok_out, d_next_anchor.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      poisoned = true;
+      err = std::string("cudaStreamSynchronize(sampled) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    ple_state.hist[0] = ple_state.hist[1];
+    ple_state.hist[1] = static_cast<int32_t>(token_id);
     ++pos;
     next_token = static_cast<uint32_t>(*h_tok_out);
     return true;
   }
 
   bool run_spec_round_once(int cur_w, int& accepted_out, int32_t* out_tokens, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
     static const bool kProf = (std::getenv("BLACKFOLD_PROFILE_ROUND") != nullptr &&
                                std::getenv("BLACKFOLD_PROFILE_ROUND")[0] == '1');
     if (kProf && stats.spec_rounds == 1) {
@@ -2337,22 +3443,39 @@ struct Qwen4Engine::Impl {
       cudaEvent_t ev[6];
       for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]);
       cudaEventRecord(ev[0], stream);
-      if (!enqueue_spec_round(cur_w, err, ev, /*detail_prof=*/true)) return false;
+      if (!enqueue_spec_round(cur_w, err, ev, /*detail_prof=*/true)) {
+        for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+        poisoned = true;
+        return false;
+      }
       cudaMemcpyAsync(h_spec_out, d_spec_out.ptr,
                       static_cast<size_t>(1 + cur_w) * sizeof(int32_t),
                       cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
-      float ms[5];
-      for (int i = 0; i < 5; ++i) cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]);
+      cudaError_t pce = cudaStreamSynchronize(stream);
+      float ms[5] = {};
+      if (pce == cudaSuccess) {
+        for (int i = 0; i < 5; ++i) cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]);
+      }
       for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+      if (pce != cudaSuccess) {
+        poisoned = true;
+        err = std::string("cudaStreamSynchronize(spec_prof) failed: ") + cudaGetErrorString(pce);
+        return false;
+      }
       std::fprintf(stderr,
                    "ROUND_PROFILE_MS: draft=%.2f verify_layers=%.2f verify_head=%.2f "
                    "commit_gdn_ple=%.2f ctx_append=%.2f total=%.2f (W=%d acc=%d)\n",
                    ms[0], ms[1], ms[2], ms[3], ms[4], ms[0] + ms[1] + ms[2] + ms[3] + ms[4],
                    cur_w, h_spec_out[0]);
       int acc = h_spec_out[0];
+      if (acc < 1 || acc > cur_w) {
+        poisoned = true;
+        err = "invalid speculative accepted count: " + std::to_string(acc);
+        return false;
+      }
       accepted_out = acc;
       for (int i = 0; i < acc; ++i) out_tokens[i] = h_spec_out[1 + i];
+      ple_hist_dirty = true;
       pos += acc;
       stats.spec_rounds += 1;
       stats.spec_accepted_tokens += acc;
@@ -2365,31 +3488,428 @@ struct Qwen4Engine::Impl {
     if (exec) {
       cudaError_t ce = cudaGraphLaunch(exec, stream);
       if (ce != cudaSuccess) {
+        poisoned = true;
         err = std::string("cudaGraphLaunch(spec) failed: ") + cudaGetErrorString(ce);
         return false;
       }
     } else {
-      if (!enqueue_spec_round(cur_w, err, nullptr)) return false;
+      if (!enqueue_spec_round(cur_w, err, nullptr)) {
+        poisoned = true;
+        return false;
+      }
     }
     cudaMemcpyAsync(h_spec_out, d_spec_out.ptr, static_cast<size_t>(1 + cur_w) * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
+      poisoned = true;
       err = std::string("cudaStreamSynchronize(spec) failed: ") + cudaGetErrorString(ce);
       return false;
     }
     int acc = h_spec_out[0];
     if (acc < 1 || acc > cur_w) {
+      poisoned = true;
       err = "invalid speculative accepted count: " + std::to_string(acc);
       return false;
     }
     accepted_out = acc;
     for (int i = 0; i < acc; ++i) out_tokens[i] = h_spec_out[1 + i];
+    ple_hist_dirty = true;
     pos += acc;
     stats.spec_rounds += 1;
     stats.spec_accepted_tokens += acc;
     stats.spec_avg_accept =
         static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds);
+    return true;
+  }
+
+  // Exact 0-TV sampled DFlash2 speculative round (eager, Dirac q(d)=1.0 on greedy-walked drafts).
+  bool run_dflash2_sampled_round(int cur_w, const qwen4::SamplingConfig& scfg, int& accepted_out,
+                                 int32_t* out_tokens, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
+    if (!enqueue_dflash2_draft(cur_w, err)) {
+      poisoned = true;
+      return false;
+    }
+    if (!enqueue_target_verify_and_commit(cur_w, &scfg, err, nullptr, false)) {
+      poisoned = true;
+      return false;
+    }
+    cudaMemcpyAsync(h_spec_out, d_spec_out.ptr, static_cast<size_t>(1 + cur_w) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      poisoned = true;
+      err = std::string("cudaStreamSynchronize(spec_sampled) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    int acc = h_spec_out[0];
+    if (acc < 1 || acc > cur_w) {
+      poisoned = true;
+      err = "invalid sampled speculative accepted count: " + std::to_string(acc);
+      return false;
+    }
+    accepted_out = acc;
+    for (int i = 0; i < acc; ++i) out_tokens[i] = h_spec_out[1 + i];
+    ple_hist_dirty = true;
+    pos += acc;
+    stats.spec_rounds += 1;
+    stats.spec_accepted_tokens += acc;
+    stats.spec_avg_accept =
+        static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds);
+    return true;
+  }
+
+  // Eager Dual-SAM verification round for B = k + 1 tokens ([anchor, sam_draft[0..k-1]]).
+  // Reuses the exact zero-snapshot target verify + commit path (and updates DFlash2 rings if active).
+  bool run_sam_verify_round(uint32_t anchor_tok, const int32_t* sam_draft, int k,
+                            const qwen4::SamplingConfig* sample_cfg, int& accepted_out,
+                            int32_t* out_tokens, std::string& err) {
+    if (!check_not_poisoned(err)) return false;
+    const int B = k + 1;
+    if (B < 2 || B > max_verify_rows || pos + B > opts.max_ctx) {
+      err = "invalid Dual-SAM verify block size";
+      return false;
+    }
+    h_verify_in[0] = static_cast<int32_t>(anchor_tok);
+    for (int i = 0; i < k; ++i) h_verify_in[1 + i] = sam_draft[i];
+    cudaMemcpyAsync(d_tokens.ptr, h_verify_in, static_cast<size_t>(B) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream);
+    if (!enqueue_target_verify_and_commit(B, sample_cfg, err, nullptr, false)) {
+      poisoned = true;
+      return false;
+    }
+
+    cudaMemcpyAsync(h_spec_out, d_spec_out.ptr, static_cast<size_t>(1 + B) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      poisoned = true;
+      err = std::string("cudaStreamSynchronize(dual_sam) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    int acc = h_spec_out[0];
+    if (acc < 1 || acc > B) {
+      poisoned = true;
+      err = "invalid Dual-SAM accepted count: " + std::to_string(acc);
+      return false;
+    }
+    accepted_out = acc;
+    for (int i = 0; i < acc; ++i) out_tokens[i] = h_spec_out[1 + i];
+    // Keep host ple_state.hist synchronized with the committed input tokens h_verify_in[0..acc-1]
+    for (int i = 0; i < acc; ++i) {
+      ple_state.hist[0] = ple_state.hist[1];
+      ple_state.hist[1] = h_verify_in[i];
+    }
+    pos += acc;
+    stats.dual_sam_steps += 1;
+    stats.dual_sam_accepted_tokens += acc;
+    return true;
+  }
+
+  bool prefill_internal(const std::vector<uint32_t>& tokens, uint32_t& next_token, std::string& err,
+                        bool need_topm) {
+    if (!check_not_poisoned(err)) return false;
+    if (tokens.empty()) {
+      err = "empty prompt";
+      return false;
+    }
+    auto t0 = Clock::now();
+    stats.prefix_cache_hit_tokens = 0;
+    stats.prefix_restored_from_disk = false;
+    if (pos == 0 && d_gen_seen.ptr) {
+      cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+    }
+
+    const int n = static_cast<int>(tokens.size());
+    std::vector<int32_t> i32_tokens;
+    int matched_tokens = 0;
+
+    if (pos == 0 && snap_store && n > 1) {
+      i32_tokens.resize(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i)
+        i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[i]);
+      const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
+      PrefixSnapshotStore::RestoredView restored_view;
+      if (snap_store->find_longest_match(snap_compat_key, i32_tokens.data(), n, min_match,
+                                         restored_view, /*allow_exact_len=*/false)) {
+        if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
+          std::string snap_err;
+          if (restore_prefix_snapshot(restored_view, snap_err)) {
+            matched_tokens = restored_view.matched_tokens;
+            stats.prefix_cache_hit_tokens = matched_tokens;
+            stats.prefix_restored_from_disk = restored_view.from_disk;
+          } else {
+            reset();
+          }
+        }
+      }
+    }
+
+    // Pick snapshot checkpoint right after the trailing `<|im_end|>` turn boundary (if present
+    // within the last 48 tokens), before `<|im_start|>assistant\n<think>...`, so subsequent
+    // multi-turn requests (OpenAI / Anthropic) share a 99%+ exact prefix match!
+    int snap_target = -1;
+    if (snap_store && n >= opts.snap_min_tokens && n > matched_tokens + 256) {
+      int boundary = n;
+      const int scan_lo = std::max(matched_tokens + 1, n - 48);
+      for (int i = n - 1; i >= scan_lo; --i) {
+        const uint32_t tk = tokens[static_cast<size_t>(i)];
+        if (tk == 248046u ||
+            (cfg.eos_token_id >= 0 && tk == static_cast<uint32_t>(cfg.eos_token_id))) {
+          boundary = i + 1;
+          break;
+        }
+      }
+      if (boundary >= opts.snap_min_tokens && boundary > matched_tokens + 256) {
+        snap_target = boundary;
+      }
+    }
+
+    const int chunk = opts.max_batch_rows;
+    int off = matched_tokens;
+    while (off < n) {
+      int rows = std::min(chunk, n - off);
+      if (snap_target > off && off + rows > snap_target) {
+        rows = snap_target - off;
+      }
+      bool last = (off + rows == n);
+      if (!prefill_chunk(tokens.data() + off, rows, last, next_token, err, nullptr, nullptr,
+                         last && need_topm)) {
+        return false;
+      }
+      off += rows;
+      if (snap_target > 0 && off == snap_target && pos == snap_target) {
+        if (i32_tokens.empty()) {
+          i32_tokens.resize(static_cast<size_t>(n));
+          for (int i = 0; i < n; ++i)
+            i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[i]);
+        }
+        std::vector<int32_t> snap_prefix(i32_tokens.begin(), i32_tokens.begin() + snap_target);
+        capture_and_enqueue_snapshot(snap_prefix);
+      }
+    }
+
+    stats.prefill_ms = elapsed_ms(t0);
+    stats.prompt_tokens = n;
+    return true;
+  }
+
+  bool prefill_multimodal_internal(const std::vector<uint32_t>& tokens,
+                                   const std::vector<int32_t>& vis_slot_idx,
+                                   const std::vector<uint16_t>& vis_embeds_bf16,
+                                   const std::vector<int32_t>& mrope_pos_3d,
+                                   int32_t post_prefill_rope_delta, uint32_t& next_token,
+                                   std::string& err, bool need_topm) {
+    if (!check_not_poisoned(err)) return false;
+    if (tokens.empty()) {
+      err = "empty prompt";
+      return false;
+    }
+    const int n = static_cast<int>(tokens.size());
+    if (static_cast<int>(vis_slot_idx.size()) != n ||
+        static_cast<int>(mrope_pos_3d.size()) != n * 3) {
+      err = "multimodal metadata size mismatch";
+      return false;
+    }
+    stats.prefix_cache_hit_tokens = 0;
+    stats.prefix_restored_from_disk = false;
+    if (pos == 0 && d_gen_seen.ptr) {
+      cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+    }
+
+    const size_t vis_bytes = vis_embeds_bf16.size() * sizeof(uint16_t);
+    if (vis_bytes > 0) {
+      if (d_vis_embeds.bytes < vis_bytes) {
+        if (!d_vis_embeds.alloc(vis_bytes, err)) return false;
+      }
+      cudaError_t ce = cudaMemcpyAsync(d_vis_embeds.ptr, vis_embeds_bf16.data(), vis_bytes,
+                                       cudaMemcpyHostToDevice, stream);
+      if (ce != cudaSuccess) {
+        poisoned = true;
+        err = std::string("cudaMemcpyAsync(vis_embeds) failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+    }
+    auto t0 = Clock::now();
+    rope_delta = 0;
+    sync_dev_state_from_host();
+    const int chunk = opts.max_batch_rows;
+    for (int off = 0; off < n; off += chunk) {
+      int rows = std::min(chunk, n - off);
+      bool last = (off + rows == n);
+      if (!prefill_chunk(tokens.data() + off, rows, last, next_token, err,
+                         vis_bytes > 0 ? (vis_slot_idx.data() + off) : nullptr,
+                         mrope_pos_3d.data() + static_cast<size_t>(off) * 3, last && need_topm)) {
+        return false;
+      }
+    }
+    rope_delta = post_prefill_rope_delta;
+    sync_dev_state_from_host();
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      poisoned = true;
+      err = std::string("cudaStreamSynchronize(prefill_mm) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    stats.prefill_ms = elapsed_ms(t0);
+    stats.prompt_tokens = n;
+    return true;
+  }
+
+  bool run_decode_loop(const std::vector<uint32_t>& prompt_tokens, uint32_t first_tok,
+                       int max_new_tokens, const SamplingParams* sampling,
+                       const std::function<bool(uint32_t)>& on_token,
+                       std::vector<uint32_t>& generated, std::string& err) {
+    auto t0 = Clock::now();
+    const bool sampled = (sampling != nullptr && sampling->temperature > 0.0f);
+    qwen4::SamplingConfig scfg{};
+    if (sampled) {
+      scfg.temperature = sampling->temperature;
+      scfg.top_p = sampling->top_p;
+      scfg.top_k = sampling->top_k;
+      scfg.presence_penalty = sampling->presence_penalty;
+      scfg.seed = sampling->seed;
+      scfg.step_idx = 1;  // step 0 was used to sample first_tok after prefill
+    }
+
+    const uint32_t eos = static_cast<uint32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
+    auto is_stop = [&](uint32_t t) { return t == eos || t == 248046u /* <|im_end|> */; };
+
+    uint32_t tok = first_tok;
+    generated.push_back(tok);
+    bool keep_going = (!on_token || on_token(tok)) && !is_stop(tok) &&
+                      static_cast<int>(generated.size()) < max_new_tokens;
+
+    const int32_t prompt_len = static_cast<int32_t>(prompt_tokens.size());
+    std::vector<int32_t> history_tokens;
+    std::vector<int32_t> sam_draft_buf;
+    std::vector<int32_t> round_toks(static_cast<size_t>(std::max(max_verify_rows, 16)));
+    const int max_sam_verify_k = std::max(0, max_verify_rows - 1);
+
+    if (keep_going && opts.dual_sam && max_sam_verify_k >= 2) {
+      history_tokens.reserve(prompt_tokens.size() + static_cast<size_t>(max_new_tokens));
+      for (uint32_t pt : prompt_tokens) history_tokens.push_back(static_cast<int32_t>(pt));
+      // Index prompt tokens [0..prompt_len) once per request; decode steps run strictly O(1).
+      sam_drafter.index_prompt(0, history_tokens.data(), prompt_len);
+      history_tokens.push_back(static_cast<int32_t>(tok));
+      sam_draft_buf.resize(static_cast<size_t>(std::max(opts.dual_sam_max_k, 1)));
+    }
+
+    if (keep_going && dflash2_ready) {
+      *h_tok_in = static_cast<int32_t>(tok);
+      cudaMemcpyAsync(d_anchor.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    }
+
+    int cur_w = draft_block;
+    double ewma_acc = static_cast<double>(cur_w) * 0.5;
+    const bool can_adapt = opts.adaptive_w && draft_block > 4 &&
+                           (sampled || spec_graph_exec_w4 != nullptr);
+    int sam_cooldown = 0;
+
+    auto emit_batch = [&](const int32_t* toks, int count) {
+      for (int i = 0; i < count; ++i) {
+        uint32_t t = static_cast<uint32_t>(toks[i]);
+        tok = t;
+        generated.push_back(t);
+        if (!history_tokens.empty()) history_tokens.push_back(static_cast<int32_t>(t));
+        if (on_token && !on_token(t)) {
+          keep_going = false;
+          break;
+        }
+        if (is_stop(t) || static_cast<int>(generated.size()) >= max_new_tokens) {
+          keep_going = false;
+          break;
+        }
+      }
+    };
+
+    while (keep_going) {
+      const int rem_tokens = max_new_tokens - static_cast<int>(generated.size());
+      const int ctx_avail_k = opts.max_ctx - pos - 1;
+
+      // 1. Prompt-bounded Dual-SAM suffix bypass (exact greedy or Dirac q=1.0 0-TV sampled)
+      if (sam_cooldown > 0) {
+        --sam_cooldown;
+      } else if (opts.dual_sam && !history_tokens.empty() &&
+                 static_cast<int>(history_tokens.size()) >= 4) {
+        const int sam_res_cap = std::min(max_sam_verify_k, ctx_avail_k);
+        int req_k = std::min({sam_res_cap, opts.dual_sam_max_k, rem_tokens - 1});
+        if (sampled && sampling->temperature > 0.3f) {
+          req_k = std::min(req_k, 16);
+        }
+        if (req_k >= 2) {
+          DualSamQueryResult sam_res{};
+          const int32_t raw_k = sam_drafter.query_from_tail(
+              0, history_tokens.data(), static_cast<int32_t>(history_tokens.size()),
+              opts.dual_sam_min_match, 64, req_k, prompt_len, sam_draft_buf.data(), &sam_res);
+          // Truncate draft strictly before any EOS / stop token to avoid state overshoot.
+          int32_t k = 0;
+          while (k < raw_k && !is_stop(static_cast<uint32_t>(sam_draft_buf[k]))) {
+            ++k;
+          }
+          if (k >= 2) {
+            int acc = 0;
+            if (!run_sam_verify_round(tok, sam_draft_buf.data(), k, sampled ? &scfg : nullptr, acc,
+                                      round_toks.data(), err)) {
+              return false;
+            }
+            if (sampled) scfg.step_idx += 1;
+            if (acc < 2) {
+              sam_cooldown = 4;
+            }
+            emit_batch(round_toks.data(), acc);
+            continue;
+          }
+        }
+      }
+
+      // 2. DFlash2 speculative round (CUDA Graph when greedy, eager 0-TV Dirac q=1.0 when sampled).
+      // Cap block width to remaining tokens (drop to W=4 when 4 <= rem < cur_w, or serial W=1
+      // for the final 1-3 tokens) so engine KV/GDN/PLE state does not overshoot unnecessarily.
+      int step_w = 0;
+      if (dflash2_ready) {
+        if (rem_tokens >= cur_w) {
+          step_w = cur_w;
+        } else if (rem_tokens >= 4 && cur_w > 4) {
+          step_w = 4;
+        }
+      }
+      if (step_w >= 2 && pos + step_w <= opts.max_ctx) {
+        int acc = 0;
+        if (sampled) {
+          if (!run_dflash2_sampled_round(step_w, scfg, acc, round_toks.data(), err)) return false;
+          scfg.step_idx += 1;
+        } else {
+          if (!run_spec_round_once(step_w, acc, round_toks.data(), err)) return false;
+        }
+        if (can_adapt && step_w == cur_w) {
+          ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
+          if (cur_w == draft_block && ewma_acc < 2.6) {
+            cur_w = 4;
+          } else if (cur_w == 4 && acc == 4) {
+            cur_w = draft_block;
+            ewma_acc = 4.0;
+          }
+        }
+        emit_batch(round_toks.data(), acc);
+        continue;
+      }
+
+      // 3. Serial W=1 decode (drafter disabled, final 1-3 tokens, or final tail near max_ctx)
+      uint32_t next = 0;
+      if (sampled) {
+        if (!decode_one_sampled(tok, scfg, next, err)) return false;
+        scfg.step_idx += 1;
+      } else {
+        if (!decode_one(tok, next, err)) return false;
+      }
+      int32_t next_i32 = static_cast<int32_t>(next);
+      emit_batch(&next_i32, 1);
+    }
+
+    stats.decode_ms = elapsed_ms(t0);
+    stats.generated_tokens = static_cast<int>(generated.size());
     return true;
   }
 };
@@ -2406,21 +3926,7 @@ void Qwen4Engine::reset() { impl_->reset(); }
 
 bool Qwen4Engine::prefill(const std::vector<uint32_t>& tokens, uint32_t& next_token,
                           std::string& err) {
-  if (tokens.empty()) {
-    err = "empty prompt";
-    return false;
-  }
-  auto t0 = Clock::now();
-  const int n = static_cast<int>(tokens.size());
-  const int chunk = impl_->opts.max_batch_rows;
-  for (int off = 0; off < n; off += chunk) {
-    int rows = std::min(chunk, n - off);
-    bool last = (off + rows == n);
-    if (!impl_->prefill_chunk(tokens.data() + off, rows, last, next_token, err)) return false;
-  }
-  impl_->stats.prefill_ms = elapsed_ms(t0);
-  impl_->stats.prompt_tokens = n;
-  return true;
+  return impl_->prefill_internal(tokens, next_token, err, /*need_topm=*/false);
 }
 
 bool Qwen4Engine::decode_step(uint32_t token_id, uint32_t& next_token, std::string& err) {
@@ -2435,68 +3941,37 @@ bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, in
 
   uint32_t tok = 0;
   if (!prefill(prompt_tokens, tok, err)) return false;
+  return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, /*sampling=*/nullptr, on_token,
+                                generated, err);
+}
 
-  auto t0 = Clock::now();
-  const uint32_t eos = static_cast<uint32_t>(eos_token_id());
-  auto is_stop = [&](uint32_t t) { return t == eos || t == 248046u /* <|im_end|> */; };
-
-  // Emit first token produced by prefill
-  generated.push_back(tok);
-  bool keep_going = (!on_token || on_token(tok)) && !is_stop(tok) &&
-                    static_cast<int>(generated.size()) < max_new_tokens;
-
-  if (keep_going && impl_->dflash2_ready) {
-    // Seed device anchor for Round 1
-    *impl_->h_tok_in = static_cast<int32_t>(tok);
-    cudaMemcpyAsync(impl_->d_anchor.ptr, impl_->h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice,
-                    impl_->stream);
-
-    int32_t round_toks[16];
-    int cur_w = impl_->draft_block;
-    double ewma_acc = static_cast<double>(cur_w) * 0.5;
-    const bool can_adapt = impl_->opts.adaptive_w && impl_->draft_block > 4 &&
-                           impl_->spec_graph_exec_w4 != nullptr;
-    while (keep_going && impl_->pos + cur_w <= impl_->opts.max_ctx) {
-      int acc = 0;
-      if (!impl_->run_spec_round_once(cur_w, acc, round_toks, err)) return false;
-      if (can_adapt) {
-        ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
-        if (cur_w == impl_->draft_block && ewma_acc < 2.6) {
-          cur_w = 4;
-        } else if (cur_w == 4 && acc == 4) {
-          cur_w = impl_->draft_block;
-          ewma_acc = 4.0;
-        }
-      }
-      for (int i = 0; i < acc; ++i) {
-        uint32_t t = static_cast<uint32_t>(round_toks[i]);
-        tok = t;
-        generated.push_back(t);
-        if (on_token && !on_token(t)) {
-          keep_going = false;
-          break;
-        }
-        if (is_stop(t) || static_cast<int>(generated.size()) >= max_new_tokens) {
-          keep_going = false;
-          break;
-        }
-      }
-    }
+bool Qwen4Engine::generate_sampled(const std::vector<uint32_t>& prompt_tokens, int max_new_tokens,
+                                   const SamplingParams& sampling,
+                                   const std::function<bool(uint32_t)>& on_token,
+                                   std::vector<uint32_t>& generated, std::string& err) {
+  if (sampling.temperature <= 0.0f) {
+    return generate_greedy(prompt_tokens, max_new_tokens, on_token, generated, err);
   }
+  generated.clear();
+  if (max_new_tokens <= 0) return true;
 
-  // Serial W=1 decode (either drafter disabled, or final tail near max_ctx)
-  while (keep_going) {
-    uint32_t next = 0;
-    if (!decode_step(tok, next, err)) return false;
-    tok = next;
-    generated.push_back(tok);
-    if (on_token && !on_token(tok)) break;
-    if (is_stop(tok) || static_cast<int>(generated.size()) >= max_new_tokens) break;
+  uint32_t greedy_tok = 0;
+  if (!impl_->prefill_internal(prompt_tokens, greedy_tok, err, /*need_topm=*/true)) return false;
+
+  qwen4::SamplingConfig scfg{};
+  scfg.temperature = sampling.temperature;
+  scfg.top_p = sampling.top_p;
+  scfg.top_k = sampling.top_k;
+  scfg.presence_penalty = sampling.presence_penalty;
+  scfg.seed = sampling.seed;
+  scfg.step_idx = 0;
+
+  uint32_t tok = greedy_tok;
+  if (!impl_->sample_from_last_topm(static_cast<int32_t>(prompt_tokens.back()), scfg, tok, err)) {
+    return false;
   }
-
-  impl_->stats.decode_ms = elapsed_ms(t0);
-  impl_->stats.generated_tokens = static_cast<int>(generated.size());
-  return true;
+  return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, &sampling, on_token, generated,
+                                err);
 }
 
 bool Qwen4Engine::has_vision() const { return impl_->vision.is_loaded(); }
@@ -2516,47 +3991,9 @@ bool Qwen4Engine::prefill_multimodal(const std::vector<uint32_t>& tokens,
                                      const std::vector<int32_t>& mrope_pos_3d,
                                      int32_t post_prefill_rope_delta, uint32_t& next_token,
                                      std::string& err) {
-  if (tokens.empty()) {
-    err = "empty prompt";
-    return false;
-  }
-  const int n = static_cast<int>(tokens.size());
-  if (static_cast<int>(vis_slot_idx.size()) != n ||
-      static_cast<int>(mrope_pos_3d.size()) != n * 3) {
-    err = "multimodal metadata size mismatch";
-    return false;
-  }
-  const size_t vis_bytes = vis_embeds_bf16.size() * sizeof(uint16_t);
-  if (vis_bytes > 0) {
-    if (impl_->d_vis_embeds.bytes < vis_bytes) {
-      if (!impl_->d_vis_embeds.alloc(vis_bytes, err)) return false;
-    }
-    cudaError_t ce = cudaMemcpyAsync(impl_->d_vis_embeds.ptr, vis_embeds_bf16.data(), vis_bytes,
-                                     cudaMemcpyHostToDevice, impl_->stream);
-    if (ce != cudaSuccess) {
-      err = std::string("cudaMemcpyAsync(vis_embeds) failed: ") + cudaGetErrorString(ce);
-      return false;
-    }
-  }
-  auto t0 = Clock::now();
-  impl_->rope_delta = 0;
-  impl_->sync_dev_state_from_host();
-  const int chunk = impl_->opts.max_batch_rows;
-  for (int off = 0; off < n; off += chunk) {
-    int rows = std::min(chunk, n - off);
-    bool last = (off + rows == n);
-    if (!impl_->prefill_chunk(tokens.data() + off, rows, last, next_token, err,
-                              vis_bytes > 0 ? (vis_slot_idx.data() + off) : nullptr,
-                              mrope_pos_3d.data() + static_cast<size_t>(off) * 3)) {
-      return false;
-    }
-  }
-  impl_->rope_delta = post_prefill_rope_delta;
-  impl_->sync_dev_state_from_host();
-  cudaStreamSynchronize(impl_->stream);
-  impl_->stats.prefill_ms = elapsed_ms(t0);
-  impl_->stats.prompt_tokens = n;
-  return true;
+  return impl_->prefill_multimodal_internal(tokens, vis_slot_idx, vis_embeds_bf16, mrope_pos_3d,
+                                            post_prefill_rope_delta, next_token, err,
+                                            /*need_topm=*/false);
 }
 
 bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt_tokens,
@@ -2574,65 +4011,47 @@ bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt
                           post_prefill_rope_delta, tok, err)) {
     return false;
   }
+  return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, /*sampling=*/nullptr, on_token,
+                                generated, err);
+}
 
-  auto t0 = Clock::now();
-  const uint32_t eos = static_cast<uint32_t>(eos_token_id());
-  auto is_stop = [&](uint32_t t) { return t == eos || t == 248046u /* <|im_end|> */; };
+bool Qwen4Engine::generate_sampled_multimodal(const std::vector<uint32_t>& prompt_tokens,
+                                              const std::vector<int32_t>& vis_slot_idx,
+                                              const std::vector<uint16_t>& vis_embeds_bf16,
+                                              const std::vector<int32_t>& mrope_pos_3d,
+                                              int32_t post_prefill_rope_delta, int max_new_tokens,
+                                              const SamplingParams& sampling,
+                                              const std::function<bool(uint32_t)>& on_token,
+                                              std::vector<uint32_t>& generated, std::string& err) {
+  if (sampling.temperature <= 0.0f) {
+    return generate_greedy_multimodal(prompt_tokens, vis_slot_idx, vis_embeds_bf16, mrope_pos_3d,
+                                      post_prefill_rope_delta, max_new_tokens, on_token, generated,
+                                      err);
+  }
+  generated.clear();
+  if (max_new_tokens <= 0) return true;
 
-  generated.push_back(tok);
-  bool keep_going = (!on_token || on_token(tok)) && !is_stop(tok) &&
-                    static_cast<int>(generated.size()) < max_new_tokens;
-
-  if (keep_going && impl_->dflash2_ready) {
-    *impl_->h_tok_in = static_cast<int32_t>(tok);
-    cudaMemcpyAsync(impl_->d_anchor.ptr, impl_->h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice,
-                    impl_->stream);
-
-    int32_t round_toks[16];
-    int cur_w = impl_->draft_block;
-    double ewma_acc = static_cast<double>(cur_w) * 0.5;
-    const bool can_adapt = impl_->opts.adaptive_w && impl_->draft_block > 4 &&
-                           impl_->spec_graph_exec_w4 != nullptr;
-    while (keep_going && impl_->pos + cur_w <= impl_->opts.max_ctx) {
-      int acc = 0;
-      if (!impl_->run_spec_round_once(cur_w, acc, round_toks, err)) return false;
-      if (can_adapt) {
-        ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
-        if (cur_w == impl_->draft_block && ewma_acc < 2.6) {
-          cur_w = 4;
-        } else if (cur_w == 4 && acc == 4) {
-          cur_w = impl_->draft_block;
-          ewma_acc = 4.0;
-        }
-      }
-      for (int i = 0; i < acc; ++i) {
-        uint32_t t = static_cast<uint32_t>(round_toks[i]);
-        tok = t;
-        generated.push_back(t);
-        if (on_token && !on_token(t)) {
-          keep_going = false;
-          break;
-        }
-        if (is_stop(t) || static_cast<int>(generated.size()) >= max_new_tokens) {
-          keep_going = false;
-          break;
-        }
-      }
-    }
+  uint32_t greedy_tok = 0;
+  if (!impl_->prefill_multimodal_internal(prompt_tokens, vis_slot_idx, vis_embeds_bf16,
+                                          mrope_pos_3d, post_prefill_rope_delta, greedy_tok, err,
+                                          /*need_topm=*/true)) {
+    return false;
   }
 
-  while (keep_going) {
-    uint32_t next = 0;
-    if (!decode_step(tok, next, err)) return false;
-    tok = next;
-    generated.push_back(tok);
-    if (on_token && !on_token(tok)) break;
-    if (is_stop(tok) || static_cast<int>(generated.size()) >= max_new_tokens) break;
-  }
+  qwen4::SamplingConfig scfg{};
+  scfg.temperature = sampling.temperature;
+  scfg.top_p = sampling.top_p;
+  scfg.top_k = sampling.top_k;
+  scfg.presence_penalty = sampling.presence_penalty;
+  scfg.seed = sampling.seed;
+  scfg.step_idx = 0;
 
-  impl_->stats.decode_ms = elapsed_ms(t0);
-  impl_->stats.generated_tokens = static_cast<int>(generated.size());
-  return true;
+  uint32_t tok = greedy_tok;
+  if (!impl_->sample_from_last_topm(static_cast<int32_t>(prompt_tokens.back()), scfg, tok, err)) {
+    return false;
+  }
+  return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, &sampling, on_token, generated,
+                                err);
 }
 
 const Qwen4Stats& Qwen4Engine::stats() const { return impl_->stats; }

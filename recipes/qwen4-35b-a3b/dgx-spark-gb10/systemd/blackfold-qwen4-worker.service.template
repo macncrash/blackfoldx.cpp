@@ -14,7 +14,14 @@ ExecStart={{REPO_DIR}}/build/blackfold-worker \
   --drafter {{DRAFTER_DIR}} \
   --draft-block 8 \
   --w4a16-dense \
-  --max-ctx 32768
+  --max-ctx 32768 \
+  --prefill-chunk 2048 \
+  --snap-dir {{SNAP_DIR}} \
+  --snap-min-tokens 1024
+# Optional flags:
+#   --fp8-kv                  (halves KV cache RAM; auto-enabled when --max-ctx > 65536 for up to 1M ctx)
+#   --lm-2pass                (opt-in 1-bit sign-sketch Pass-1 + exact Top-512 refine lm_head)
+#   --no-dual-sam             (disable prompt-bounded Dual-SAM v2 suffix drafter)
 Restart=on-failure
 RestartSec=5
 LimitMEMLOCK=infinity

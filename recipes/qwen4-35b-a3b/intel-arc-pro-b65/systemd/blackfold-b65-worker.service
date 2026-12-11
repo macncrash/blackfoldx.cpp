@@ -1,0 +1,26 @@
+[Unit]
+Description=Blackfold XPU Worker (Qwen4-35B-A3B on Intel Arc Pro B65)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=BLACKFOLD_XPU_KERNELS=/opt/blackfold/kernels
+Environment=BLACKFOLD_XPU_PLE=auto
+Environment=BLACKFOLD_XPU_UPLOAD_THREADS=1
+Environment=MODEL_DIR=/mnt/models/Qwen4-35B-A3B-BLACKFOLDX
+Environment=WORKER_BIND=127.0.0.1
+Environment=WORKER_PORT=9130
+Environment=MAX_CTX=32768
+EnvironmentFile=-/etc/default/blackfold-b65
+ExecStart=/opt/blackfold/bin/blackfold-worker \
+  --bind ${WORKER_BIND} \
+  --port ${WORKER_PORT} \
+  --model ${MODEL_DIR} \
+  --max-ctx ${MAX_CTX}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

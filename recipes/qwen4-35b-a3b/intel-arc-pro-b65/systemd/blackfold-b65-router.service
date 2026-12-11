@@ -1,0 +1,24 @@
+[Unit]
+Description=Blackfold OpenAI/Anthropic Router (Qwen4-35B-A3B on Intel Arc Pro B65)
+After=network-online.target blackfold-b65-worker.service
+Wants=blackfold-b65-worker.service
+
+[Service]
+Type=simple
+Environment=ROUTER_BIND=0.0.0.0
+Environment=ROUTER_PORT=8890
+Environment=MODEL_NAME=Qwen4-35B-A3B-BLACKFOLDX
+Environment=WORKER_ADDR=127.0.0.1:9130
+EnvironmentFile=-/etc/default/blackfold-b65
+ExecStart=/opt/blackfold/bin/blackfold-router \
+  --bind ${ROUTER_BIND} \
+  --port ${ROUTER_PORT} \
+  --model-name ${MODEL_NAME} \
+  --worker ${WORKER_ADDR} \
+  --routing sticky
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

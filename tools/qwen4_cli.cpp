@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
   bool use_adaptive_w = true;
   bool use_graph = true;
   bool zero_copy_ple = false;
+  bool bench_4cat = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -51,6 +52,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-graph") use_graph = false;
     else if (a == "--zero-copy-ple") zero_copy_ple = true;
     else if (a == "--no-zero-copy-ple") zero_copy_ple = false;
+    else if (a == "--bench-4cat") bench_4cat = true;
     else if (a == "-h" || a == "--help") {
       std::fprintf(stderr,
                    "usage: blackfold-qwen4-cli --model DIR [--drafter DIR] [--draft-block 8] "
@@ -105,43 +107,72 @@ int main(int argc, char** argv) {
                static_cast<double>(st0.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(st0.device_kv_bytes) / (1024.0 * 1024.0 * 1024.0));
 
-  std::string chat = tok.format_qwen4_chat(system_prompt, prompt, thinking);
-  std::vector<uint32_t> ids = tok.encode(chat, true);
-  std::fprintf(stderr, "prompt tokens: %zu\n", ids.size());
+  struct BenchCase {
+    std::string label;
+    std::string prompt;
+  };
+  std::vector<BenchCase> cases;
+  if (bench_4cat) {
+    cases = {
+        {"code", "Write a concise Python function implementing iterative binary search with docstring and edge-case handling."},
+        {"math", "Prove by mathematical induction that the sum of the first n odd positive integers equals n^2."},
+        {"struct", "Return a JSON object with keys 'language', 'paradigm', 'year', and 'features' (a list of 4 strings) describing Rust."},
+        {"prose", "Write a vivid two-paragraph description of a coastal lighthouse during an autumn storm."},
+    };
+  } else {
+    cases = {{"single", prompt}};
+  }
 
-  std::vector<uint32_t> out_ids;
-  if (!engine.generate_greedy(
-          ids, max_tokens,
-          [&](uint32_t tid) {
-            std::string piece = tok.decode_token(tid);
-            std::fwrite(piece.data(), 1, piece.size(), stdout);
-            std::fflush(stdout);
-            return true;
-          },
-          out_ids, err)) {
-    std::fprintf(stderr, "\ngeneration failed: %s\n", err.c_str());
-    return 1;
-  }
-  std::printf("\n");
+  double sum_decode_tps = 0.0;
+  int n_decode = 0;
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    if (ci > 0) engine.reset();
+    std::string chat = tok.format_qwen4_chat(system_prompt, cases[ci].prompt, thinking);
+    std::vector<uint32_t> ids = tok.encode(chat, true);
+    std::fprintf(stderr, "\n=== [%s] prompt tokens: %zu ===\n", cases[ci].label.c_str(), ids.size());
 
-  const auto& st = engine.stats();
-  double prefill_tps = st.prefill_ms > 0 ? (st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
-  double decode_tps =
-      (st.generated_tokens > 1 && st.decode_ms > 0)
-          ? ((st.generated_tokens - 1) * 1000.0 / st.decode_ms)
-          : 0.0;
-  std::fprintf(stderr,
-               "prefill: %d tok in %.1f ms (%.1f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s)\n",
-               st.prompt_tokens, st.prefill_ms, prefill_tps, st.generated_tokens, st.decode_ms,
-               decode_tps);
-  if (st.dflash2_active && st.spec_rounds > 0) {
-    std::fprintf(stderr, "speculative: rounds=%d accepted=%d avg_accept=%.3f\n",
-                 st.spec_rounds, st.spec_accepted_tokens, st.spec_avg_accept);
+    std::vector<uint32_t> out_ids;
+    if (!engine.generate_greedy(
+            ids, max_tokens,
+            [&](uint32_t tid) {
+              std::string piece = tok.decode_token(tid);
+              std::fwrite(piece.data(), 1, piece.size(), stdout);
+              std::fflush(stdout);
+              return true;
+            },
+            out_ids, err)) {
+      std::fprintf(stderr, "\ngeneration failed: %s\n", err.c_str());
+      return 1;
+    }
+    std::printf("\n");
+
+    const auto& st = engine.stats();
+    double prefill_tps = st.prefill_ms > 0 ? (st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
+    double decode_tps =
+        (st.generated_tokens > 1 && st.decode_ms > 0)
+            ? ((st.generated_tokens - 1) * 1000.0 / st.decode_ms)
+            : 0.0;
+    if (decode_tps > 0.0) {
+      sum_decode_tps += decode_tps;
+      ++n_decode;
+    }
+    std::fprintf(stderr,
+                 "[%s] prefill: %d tok in %.1f ms (%.1f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s)\n",
+                 cases[ci].label.c_str(), st.prompt_tokens, st.prefill_ms, prefill_tps,
+                 st.generated_tokens, st.decode_ms, decode_tps);
+    if (st.dflash2_active && st.spec_rounds > 0) {
+      std::fprintf(stderr, "[%s] speculative: rounds=%d accepted=%d avg_accept=%.3f\n",
+                   cases[ci].label.c_str(), st.spec_rounds, st.spec_accepted_tokens, st.spec_avg_accept);
+    }
+    std::fprintf(stderr, "[%s] out_ids=", cases[ci].label.c_str());
+    for (size_t i = 0; i < out_ids.size(); ++i) {
+      std::fprintf(stderr, "%s%u", i ? "," : "", out_ids[i]);
+    }
+    std::fprintf(stderr, "\n");
   }
-  std::fprintf(stderr, "out_ids=");
-  for (size_t i = 0; i < out_ids.size(); ++i) {
-    std::fprintf(stderr, "%s%u", i ? "," : "", out_ids[i]);
+  if (cases.size() > 1 && n_decode > 0) {
+    std::fprintf(stderr, "\n=== 4-CAT MEAN decode: %.2f tok/s (%d categories) ===\n",
+                 sum_decode_tps / n_decode, n_decode);
   }
-  std::fprintf(stderr, "\n");
   return 0;
 }

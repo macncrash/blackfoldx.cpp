@@ -100,9 +100,10 @@ bool bench_copy(Probe& c, Results& r, std::string& err) {
   if (c.mod.valid()) {
     Kernel rd;
     CHECK(c.mod.kernel("q4_bw_read", rd, err));
-    Buffer sink = c.dev.alloc_device(1u << 22, err);
     const uint64_t n16 = bytes / 16;
     const uint32_t groups = 8192;
+    Buffer sink = c.dev.alloc_device(static_cast<size_t>(groups) * geom::kBwWg * sizeof(uint32_t), err);
+    if (!sink) return false;
     CHECK(time_batched(c.dev, 2, c.iters,
                        [&](int) { return rd.launch(D1(groups), D1(geom::kBwWg), err, a.ptr(), sink.ptr(), n16); }, us, err));
     r.read_gbs = static_cast<double>(bytes) / (us * 1e3);

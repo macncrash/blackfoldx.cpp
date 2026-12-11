@@ -304,6 +304,108 @@ Q4_SG16 Q4_WG(128) __kernel void q4_quantize_w8a16(__global const ushort* w, __g
   if (lane == 0) row_scale[row] = scale;
 }
 
+// FP32 -> OCP E4M3 (fn), round-to-nearest-even, saturating at +-448.
+static inline uint f_to_e4m3(float x) {
+  if (x != x) return 0x7fu;
+  const uint sign = x < 0.0f ? 0x80u : 0u;
+  float ax = fabs(x);
+  if (ax >= 448.0f) return sign | 0x7eu;
+  if (ax < 0x1p-10f) return sign;
+  if (ax < 0x1p-6f) {
+    // subnormal: m * 2^-9, m in 0..8 (m==8 rounds up to min normal 1.0 * 2^-6 = e=1, m=0)
+    const uint m = (uint)rint(ax * 512.0f);
+    if (m >= 8u) return sign | (1u << 3);
+    return sign | m;
+  }
+  const uint bits = as_uint(ax);
+  int e = (int)((bits >> 23) & 0xffu) - 120;
+  const uint mant = bits & 0x7fffffu;
+  // round mantissa top 3 bits with round-to-nearest-even
+  const uint top = mant >> 20;
+  const uint rem = mant & 0xfffffu;
+  uint m = top + ((rem > 0x80000u || (rem == 0x80000u && (top & 1u))) ? 1u : 0u);
+  if (m >= 8u) { m = 0u; ++e; }
+  if (e >= 15 && m >= 7u) return sign | 0x7eu;
+  if (e > 15) return sign | 0x7eu;
+  return sign | ((uint)e << 3) | m;
+}
+
+static inline uint e2m1_mag_code(float y) {
+  uint c = 0u;
+  c += y > 0.25f ? 1u : 0u;
+  c += y >= 0.75f ? 1u : 0u;
+  c += y > 1.25f ? 1u : 0u;
+  c += y >= 1.75f ? 1u : 0u;
+  c += y > 2.5f ? 1u : 0u;
+  c += y >= 3.5f ? 1u : 0u;
+  c += y > 5.0f ? 1u : 0u;
+  return c;
+}
+
+static inline void nvfp4_encode16(const float v[16], float gs, uint* w0, uint* w1, uchar* scode) {
+  float bm = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float a = fabs(v[i]);
+    if (a == a && a > bm) bm = a;
+  }
+  const uint code = f_to_e4m3(bm / (6.0f * gs));
+  *scode = (uchar)code;
+  const float denom = e4m3_to_f(code) * gs;
+  uint p0 = 0u, p1 = 0u;
+  if (denom > 0.0f && denom == denom) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint mag = e2m1_mag_code(fabs(v[i]) / denom);
+      const uint nib = mag | ((mag != 0u && v[i] < 0.0f) ? 8u : 0u);
+      p0 |= nib << (4 * i);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint mag = e2m1_mag_code(fabs(v[8 + i]) / denom);
+      const uint nib = mag | ((mag != 0u && v[8 + i] < 0.0f) ? 8u : 0u);
+      p1 |= nib << (4 * i);
+    }
+  }
+  *w0 = p0;
+  *w1 = p1;
+}
+
+// q4_quantize_nvfp4_bf16(w_bf16, q_u8, scale_e4m3, global_scale, nblocks)  1-D over nblocks = n*(k/16)
+__kernel void q4_quantize_nvfp4_bf16(__global const ushort* w, __global uchar* q, __global uchar* scale,
+                                     float gs, long nblocks) {
+  const long b = (long)get_global_id(0);
+  if (b >= nblocks) return;
+  __global const ushort* src = w + b * 16;
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] = bf2f(src[i]);
+  uint w0, w1;
+  uchar sc;
+  nvfp4_encode16(v, gs, &w0, &w1, &sc);
+  ((__global uint*)q)[b * 2 + 0] = w0;
+  ((__global uint*)q)[b * 2 + 1] = w1;
+  scale[b] = sc;
+}
+
+// q4_quantize_nvfp4_mxfp8(w_e4m3, s_ue8m0, q_u8, scale_e4m3, global_scale, nblocks)  1-D over nblocks = n*(k/16)
+__kernel void q4_quantize_nvfp4_mxfp8(__global const uchar* w, __global const uchar* s, __global uchar* q,
+                                      __global uchar* scale, float gs, long nblocks) {
+  const long b = (long)get_global_id(0);
+  if (b >= nblocks) return;
+  const float sx = ue8m0_to_f((uint)s[b >> 1]);
+  __global const uchar* src = w + b * 16;
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) v[i] = e4m3_to_f((uint)src[i]) * sx;
+  uint w0, w1;
+  uchar sc;
+  nvfp4_encode16(v, gs, &w0, &w1, &sc);
+  ((__global uint*)q)[b * 2 + 0] = w0;
+  ((__global uint*)q)[b * 2 + 1] = w1;
+  scale[b] = sc;
+}
+
 // ================================================================================================
 // Embedding + hyper-connections (4-stream residual)
 // ================================================================================================
@@ -864,6 +966,41 @@ Q4_SG16 Q4_WG(128) __kernel void q4_ple_gather(
     }
     const uint code = ((uint)w[d >> 1] >> ((d & 1) * 4)) & 15u;
     dst[d] = f2bf((fp4_to_f(code) * e4m3_to_f((uint)s[d >> 4])) * gs);
+  }
+}
+
+// q4_ple_gather_fp8(ngram, shard_weight, shard_gs, multipliers, offsets, vocab_sizes, head_order,
+//                   emb, heads, head_dim, max_n, n_shards, rows_per_shard)   groups = (heads, rows), local 128
+Q4_SG16 Q4_WG(128) __kernel void q4_ple_gather_fp8(
+    __global const int* ngram, __global const uchar* __global const* shard_weight,
+    __global const float* shard_gs, __global const long* multipliers, __global const long* offsets,
+    __global const long* vocab_sizes, __global const int* head_order, __global ushort* emb, int heads,
+    int head_dim, int max_n, int n_shards, long rows_per_shard) {
+  __local long s_index;
+  const int h = (int)get_group_id(0), r = (int)get_group_id(1), t = (int)get_local_id(0);
+  if (t == 0) {
+    int n = head_order[h];
+    n = n < 1 ? 1 : (n > max_n ? max_n : n);
+    ulong mix = 0ul;
+    for (int i = 0; i < n; ++i) mix ^= (ulong)((long)ngram[(long)r * max_n + i]) * (ulong)multipliers[i];
+    const long v = vocab_sizes[h];
+    long rem = (long)mix % v;
+    if (rem < 0) rem += v;
+    s_index = offsets[h] + rem;
+  }
+  BARRIER();
+  const long index = s_index;
+  const long shard = index / rows_per_shard, row = index - shard * rows_per_shard;
+  __global ushort* dst = emb + ((long)r * heads + h) * head_dim;
+  const int ok = index >= 0 && shard < n_shards;
+  __global const uchar* w = ok ? shard_weight[shard] + row * head_dim : 0;
+  const float gs = ok ? shard_gs[shard] : 0.0f;
+  for (int d = t; d < head_dim; d += 128) {
+    if (!ok) {
+      dst[d] = 0;
+      continue;
+    }
+    dst[d] = f2bf(e4m3_to_f((uint)w[d]) * gs);
   }
 }
 

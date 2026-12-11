@@ -15,6 +15,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
+#include <numeric>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +57,49 @@ float bf16_to_f32(uint16_t b) {
   return f;
 }
 
+uint16_t f32_to_bf16(float x) {
+  uint32_t bits;
+  std::memcpy(&bits, &x, 4);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((bits >> 16) | 0x40u);
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float e4m3_to_f32(uint8_t code) {
+  const uint32_t e = (code >> 3) & 15u, m = code & 7u;
+  if (e == 15u && m == 7u) return std::numeric_limits<float>::quiet_NaN();
+  float v = 0.0f;
+  if (e == 0u) {
+    v = static_cast<float>(m) * (1.0f / 512.0f);
+  } else {
+    const uint32_t bits = ((e + 120u) << 23) | (m << 20);
+    std::memcpy(&v, &bits, 4);
+  }
+  return (code & 128u) ? -v : v;
+}
+
+float fp4_to_f32(uint8_t code) {
+  static constexpr float kLut[16] = {
+      0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  return kLut[code & 15u];
+}
+
+float ue8m0_to_f32(uint8_t u) {
+  if (u == 255u) return 0.0f;
+  uint32_t bits = (u == 0u) ? 0x00400000u : (static_cast<uint32_t>(u) << 23);
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+int effective_upload_threads(int opt_threads) {
+  if (const char* env = std::getenv("BLACKFOLD_XPU_UPLOAD_THREADS")) {
+    const int n = std::atoi(env);
+    if (n >= 1) return n;
+  }
+  return std::max(1, opt_threads);
+}
+
 // One linear weight [n, k] in any of the four formats.
 struct XW {
   enum Fmt { BF16 = 0, MXFP8 = 1, NVFP4 = 2, W8A16 = 3 } fmt = BF16;
@@ -78,10 +125,19 @@ struct QsaW {
 };
 struct PleW {
   bool present = false;
+  bool fp8 = false;
+  bool cpu_gather = false;
   XW key, val;
   void *nk = nullptr, *nq = nullptr, *nc = nullptr, *conv = nullptr;
   void *shard_w = nullptr, *shard_s = nullptr, *shard_gs = nullptr;  // device arrays of (host or device) pointers
   void *mult = nullptr, *offs = nullptr, *vsz = nullptr, *order = nullptr;
+  float global_scale = 1.0f;
+  std::vector<int64_t> h_mult, h_offs, h_vsz;
+  std::vector<int32_t> h_order;
+  std::vector<std::vector<uint8_t>> cpu_shard_w, cpu_shard_s;
+  std::vector<const uint8_t*> cpu_shard_w_ptr, cpu_shard_s_ptr;
+  std::vector<size_t> cpu_shard_w_bytes, cpu_shard_s_bytes;
+  bool cpu_mmap = false;
   int heads = 16, head_dim = 128, max_n = 3, n_shards = 128;
   int64_t rows_per_shard = 0;
 };
@@ -101,9 +157,9 @@ struct LayerW {
 };
 
 struct Kernels {
-  Kernel gemv_bf16, gemv_w8a16, gemv_mxfp8, gemv_nvfp4, quantize, embed, hc_norm, hc_act, hc_mix, hc_wb, gdn, gdn_tail,
-      qsa_prep, qsa_score, qsa_select, qsa_step, ple_gather, ple_gate, ple_mix, ple_tail, route, moe_gu, moe_down,
-      dense_act, moe_mix, argmax;
+  Kernel gemv_bf16, gemv_w8a16, gemv_mxfp8, gemv_nvfp4, quantize, quantize_nvfp4_bf16, quantize_nvfp4_mxfp8, embed,
+      hc_norm, hc_act, hc_mix, hc_wb, gdn, gdn_tail, qsa_prep, qsa_score, qsa_select, qsa_step, ple_gather,
+      ple_gather_fp8, ple_gate, ple_mix, ple_tail, route, moe_gu, moe_down, dense_act, moe_mix, argmax;
 };
 
 void parallel_for(int threads, size_t n, const std::function<void(size_t)>& fn) {
@@ -159,7 +215,7 @@ struct Qwen4Engine::Impl {
   void *w_emb = nullptr, *w_keys = nullptr, *w_vals = nullptr, *w_gated = nullptr, *w_pss = nullptr, *w_nrow = nullptr;
   void *w_h = nullptr, *w_eo = nullptr, *w_sg = nullptr, *w_su = nullptr, *w_sa = nullptr, *w_so = nullptr,
        *w_sgate = nullptr;
-  Buffer h_tok_in, h_ngram, h_tok_out;  // pinned host staging for tokens
+  Buffer h_tok_in, h_ngram, h_tok_out, h_ple_emb;  // pinned host staging for tokens (+ CPU PLE gather)
 
   // geometry
   int D = 0, S = 0, W = 0, LR = 0, V = 0, NK = 0, NV = 0, C_gdn = 0, E = 0, MI = 0, SI = 0, QH = 0, QKV = 0, QD = 0,
@@ -233,6 +289,26 @@ struct Qwen4Engine::Impl {
     return k > 0 && k % need == 0;
   }
 
+  bool ensure_quant_scratch(size_t bytes, std::string& err) {
+    if (quant_scratch && bytes <= quant_scratch_bytes) return true;
+    if (!dev.synchronize(err)) return false;
+    quant_buf = dev.alloc_device(bytes, err);
+    if (!quant_buf) return false;
+    quant_scratch = quant_buf.ptr();
+    quant_scratch_bytes = bytes;
+    return true;
+  }
+
+  bool ensure_quant_scale_scratch(size_t bytes, std::string& err) {
+    if (quant_scale_scratch && bytes <= quant_scale_scratch_bytes) return true;
+    if (!dev.synchronize(err)) return false;
+    quant_scale_buf = dev.alloc_device(bytes, err);
+    if (!quant_scale_buf) return false;
+    quant_scale_scratch = quant_scale_buf.ptr();
+    quant_scale_scratch_bytes = bytes;
+    return true;
+  }
+
   bool stage_linear(const std::string& prefix, XW& out, bool allow_w8a16, std::string& err) {
     const TensorView* w = store.find(prefix + ".weight");
     if (!w) {
@@ -247,6 +323,34 @@ struct Qwen4Engine::Impl {
     out.n = static_cast<int>(w->shape[0]);
     if (w->dtype == DType::BF16) {
       out.k = static_cast<int>(w->shape[1]);
+      if (allow_w8a16 && opts.quantize_w4a16_dense && out.n >= 64 && out.k >= 256 && (out.k % 32) == 0) {
+        out.fmt = XW::NVFP4;
+        const size_t total = static_cast<size_t>(out.n) * out.k;
+        const auto* src16 = reinterpret_cast<const uint16_t*>(w->data);
+        float amax = 0.0f;
+        for (size_t i = 0; i < total; ++i) {
+          const float a = std::fabs(bf16_to_f32(src16[i]));
+          if (a == a && a > amax) amax = a;
+        }
+        out.gs = amax > 0.0f ? (amax / (6.0f * 448.0f)) : 1.0f;
+        out.w = dalloc(static_cast<size_t>(out.n) * (out.k / 2), err);
+        out.s = dalloc(static_cast<size_t>(out.n) * (out.k / 16), err);
+        if (!out.w || !out.s) return false;
+        const size_t row_bytes = static_cast<size_t>(out.k) * 2;
+        const int chunk_rows = static_cast<int>(std::max<size_t>(1, (256u << 20) / row_bytes));
+        const size_t scratch_bytes = static_cast<size_t>(std::min(out.n, chunk_rows)) * row_bytes;
+        if (!ensure_quant_scratch(scratch_bytes, err)) return false;
+        for (int r0 = 0; r0 < out.n; r0 += chunk_rows) {
+          const int rr = std::min(chunk_rows, out.n - r0);
+          if (!dev.upload(quant_scratch, w->data + static_cast<size_t>(r0) * row_bytes, rr * row_bytes, err)) return false;
+          const int64_t nb = static_cast<int64_t>(rr) * (out.k / 16);
+          if (!K.quantize_nvfp4_bf16.launch(D1(ceil_div(nb, geom::kElemWg)), D1(geom::kElemWg), err, quant_scratch,
+                                            off(out.w, static_cast<size_t>(r0) * (out.k / 2)),
+                                            off(out.s, static_cast<size_t>(r0) * (out.k / 16)), out.gs, L(nb)))
+            return false;
+        }
+        return true;
+      }
       if (allow_w8a16 && opts.quantize_w8a16 && out.n >= 64 && out.k >= 256) {
         out.fmt = XW::W8A16;
         if (!dims_ok(out.fmt, out.k)) return err = "bad K for W8A16: " + prefix, false;
@@ -257,13 +361,7 @@ struct Qwen4Engine::Impl {
         const size_t row_bytes = static_cast<size_t>(out.k) * 2;
         const int chunk_rows = static_cast<int>(std::max<size_t>(1, (256u << 20) / row_bytes));
         const size_t scratch_bytes = static_cast<size_t>(std::min(out.n, chunk_rows)) * row_bytes;
-        if (!quant_scratch || scratch_bytes > quant_scratch_bytes) {
-          if (!dev.synchronize(err)) return false;
-          quant_buf = dev.alloc_device(scratch_bytes, err);
-          if (!quant_buf) return false;
-          quant_scratch = quant_buf.ptr();
-          quant_scratch_bytes = scratch_bytes;
-        }
+        if (!ensure_quant_scratch(scratch_bytes, err)) return false;
         for (int r0 = 0; r0 < out.n; r0 += chunk_rows) {
           const int rr = std::min(chunk_rows, out.n - r0);
           if (!dev.upload(quant_scratch, w->data + static_cast<size_t>(r0) * row_bytes, rr * row_bytes, err)) return false;
@@ -282,8 +380,47 @@ struct Qwen4Engine::Impl {
     if (w->dtype == DType::F8_E4M3) {
       const TensorView* s = store.find(prefix + ".weight_scale");
       if (!s || s->dtype != DType::U8) return err = "missing MXFP8 U8 weight_scale for " + prefix, false;
-      out.fmt = XW::MXFP8;
       out.k = static_cast<int>(w->shape[1]);
+      if (allow_w8a16 && opts.quantize_w4a16_dense && out.n >= 64 && out.k >= 256 && (out.k % 32) == 0) {
+        out.fmt = XW::NVFP4;
+        const size_t nblk32 = static_cast<size_t>(out.n) * (out.k / 32);
+        const auto* wp = w->data;
+        const auto* sp = s->data;
+        float amax = 0.0f;
+        for (size_t b = 0; b < nblk32; ++b) {
+          const float sx = ue8m0_to_f32(sp[b]);
+          if (sx == 0.0f) continue;
+          float bm = 0.0f;
+          const uint8_t* p = wp + b * 32;
+          for (int i = 0; i < 32; ++i) {
+            const float a = std::fabs(e4m3_to_f32(p[i]));
+            if (a == a && a > bm) bm = a;
+          }
+          const float v = bm * sx;
+          if (v > amax) amax = v;
+        }
+        out.gs = amax > 0.0f ? (amax / (6.0f * 448.0f)) : 1.0f;
+        out.w = dalloc(static_cast<size_t>(out.n) * (out.k / 2), err);
+        out.s = dalloc(static_cast<size_t>(out.n) * (out.k / 16), err);
+        if (!out.w || !out.s) return false;
+        const size_t w_row = static_cast<size_t>(out.k);
+        const size_t s_row = static_cast<size_t>(out.k / 32);
+        const int chunk_rows = static_cast<int>(std::max<size_t>(1, (256u << 20) / w_row));
+        if (!ensure_quant_scratch(static_cast<size_t>(std::min(out.n, chunk_rows)) * w_row, err)) return false;
+        if (!ensure_quant_scale_scratch(static_cast<size_t>(std::min(out.n, chunk_rows)) * s_row, err)) return false;
+        for (int r0 = 0; r0 < out.n; r0 += chunk_rows) {
+          const int rr = std::min(chunk_rows, out.n - r0);
+          if (!dev.upload(quant_scratch, w->data + static_cast<size_t>(r0) * w_row, rr * w_row, err)) return false;
+          if (!dev.upload(quant_scale_scratch, s->data + static_cast<size_t>(r0) * s_row, rr * s_row, err)) return false;
+          const int64_t nb = static_cast<int64_t>(rr) * (out.k / 16);
+          if (!K.quantize_nvfp4_mxfp8.launch(D1(ceil_div(nb, geom::kElemWg)), D1(geom::kElemWg), err, quant_scratch,
+                                             quant_scale_scratch, off(out.w, static_cast<size_t>(r0) * (out.k / 2)),
+                                             off(out.s, static_cast<size_t>(r0) * (out.k / 16)), out.gs, L(nb)))
+            return false;
+        }
+        return true;
+      }
+      out.fmt = XW::MXFP8;
       if (!dims_ok(out.fmt, out.k)) return err = "bad K for MXFP8: " + prefix, false;
       out.w = put(w->data, w->nbytes, err);
       out.s = out.w ? put(s->data, s->nbytes, err) : nullptr;
@@ -305,9 +442,11 @@ struct Qwen4Engine::Impl {
     err = "unsupported weight dtype for " + prefix;
     return false;
   }
-  Buffer quant_buf;
+  Buffer quant_buf, quant_scale_buf;
   void* quant_scratch = nullptr;
+  void* quant_scale_scratch = nullptr;
   size_t quant_scratch_bytes = 0;
+  size_t quant_scale_scratch_bytes = 0;
 
   bool stage_hc(const std::string& prefix, bool has_inject, HcW& hc, std::string& err) {
     hc.norm = put_tensor(prefix + ".hc_norm.weight", err);
@@ -362,8 +501,18 @@ struct Qwen4Engine::Impl {
         wo += wt[e]->nbytes;
         so += st[e]->nbytes;
       }
-      parallel_for(std::max(1, opts.upload_threads), static_cast<size_t>(E), [&](size_t e) {
+      std::vector<size_t> order_w(E), order_s(E);
+      std::iota(order_w.begin(), order_w.end(), 0);
+      std::iota(order_s.begin(), order_s.end(), 0);
+      std::sort(order_w.begin(), order_w.end(), [&](size_t a, size_t b) { return wt[a]->data < wt[b]->data; });
+      std::sort(order_s.begin(), order_s.end(), [&](size_t a, size_t b) { return st[a]->data < st[b]->data; });
+      const int nth = effective_upload_threads(opts.upload_threads);
+      parallel_for(nth, static_cast<size_t>(E), [&](size_t idx) {
+        const size_t e = order_w[idx];
         std::memcpy(static_cast<char*>(host_w.ptr()) + wofs[e], wt[e]->data, wt[e]->nbytes);
+      });
+      parallel_for(nth, static_cast<size_t>(E), [&](size_t idx) {
+        const size_t e = order_s[idx];
         std::memcpy(static_cast<char*>(host_s.ptr()) + sofs[e], st[e]->data, st[e]->nbytes);
       });
       if (!dev.copy(dw, host_w.ptr(), total_w, err) || !dev.copy(ds, host_s.ptr(), total_s, err) ||
@@ -392,72 +541,200 @@ struct Qwen4Engine::Impl {
     const TensorView* offs = store.find(epre + ".ngram_heads_offsets");
     const TensorView* vszs = store.find(epre + ".ngram_heads_vocab_sizes");
     const TensorView* gs2 = store.find(epre + ".ngram_embedding.weight_scale_2");
-    if (!mult || !offs || !vszs || !gs2) return err = "missing PLE metadata tensors under " + epre, false;
+    const TensorView* gs_fp8 = store.find(epre + ".ngram_embedding.weight_scale");
+    if (!mult || !offs || !vszs || (!gs2 && !gs_fp8))
+      return err = "missing PLE metadata tensors under " + epre, false;
     const int n_shards = static_cast<int>(cfg.split_ngram_parts > 0 ? cfg.split_ngram_parts : 128);
     const int heads = static_cast<int>(offs->shape[0]);
     const int hpn = static_cast<int>(cfg.heads_per_ngram > 0 ? cfg.heads_per_ngram : 8);
+
+    std::vector<const TensorView*> tw(n_shards), ts(n_shards, nullptr);
+    size_t ple_bytes = 0;
+    const TensorView* tw0 = store.find(epre + ".ngram_embedding.shard_0.weight");
+    if (!tw0) return err = "missing PLE shard 0 under " + epre, false;
+    const bool is_fp8 = (tw0->dtype == DType::F8_E4M3);
+    ple.fp8 = is_fp8;
+
     float global_scale = 1.0f;
-    std::memcpy(&global_scale, gs2->data, 4);
+    if (is_fp8) {
+      const TensorView* gtv = gs_fp8 ? gs_fp8 : gs2;
+      if (gtv->dtype == DType::BF16) {
+        uint16_t raw = 0;
+        std::memcpy(&raw, gtv->data, 2);
+        global_scale = bf16_to_f32(raw);
+      } else if (gtv->dtype == DType::F32) {
+        std::memcpy(&global_scale, gtv->data, 4);
+      } else {
+        return err = "unsupported PLE FP8 weight_scale dtype", false;
+      }
+    } else {
+      if (!gs2 || gs2->dtype != DType::F32) return err = "missing NVFP4 PLE weight_scale_2", false;
+      std::memcpy(&global_scale, gs2->data, 4);
+    }
+    ple.global_scale = global_scale;
     std::vector<float> shard_gs(n_shards, global_scale);
     std::vector<int32_t> head_order(heads);
     for (int h = 0; h < heads; ++h) head_order[h] = 2 + (h / hpn);
 
-    std::vector<const TensorView*> tw(n_shards), ts(n_shards);
-    size_t ple_bytes = 0;
     for (int s = 0; s < n_shards; ++s) {
       const std::string sp = epre + ".ngram_embedding.shard_" + std::to_string(s);
       tw[s] = store.find(sp + ".weight");
-      ts[s] = store.find(sp + ".weight_scale");
-      if (!tw[s] || !ts[s]) return err = "missing PLE shard " + sp, false;
-      ple_bytes += tw[s]->nbytes + ts[s]->nbytes;
+      if (!tw[s]) return err = "missing PLE shard " + sp, false;
+      ple_bytes += tw[s]->nbytes;
+      if (!is_fp8) {
+        ts[s] = store.find(sp + ".weight_scale");
+        if (!ts[s]) return err = "missing PLE shard scale " + sp, false;
+        ple_bytes += ts[s]->nbytes;
+      }
     }
     ple.rows_per_shard = tw[0]->shape[0];
 
-    // Placement: BLACKFOLD_XPU_PLE=host|device|auto (auto: host USM when VRAM < 40 GiB).
+    // Placement: BLACKFOLD_XPU_PLE=device|host|cpu|mmap|auto
+    //   auto: device if VRAM >= 40 GiB; host USM if PLE <= 14 GB (NVFP4 11.5 GB);
+    //   mmap + post-load page-cache warm otherwise (e.g., 20.5 GB FP8 PLE on 32 GB VM).
+    enum class PleMode { Device, HostUsm, CpuRam, CpuMmap };
     const char* mode = std::getenv("BLACKFOLD_XPU_PLE");
     const uint64_t vram = dev.info().vram_bytes;
-    ple_host = vram == 0 || vram < kPleHostThreshold;
-    if (mode && std::strcmp(mode, "host") == 0) ple_host = true;
-    if (mode && std::strcmp(mode, "device") == 0) ple_host = false;
-    std::fprintf(stderr, "[xpu] PLE: %d shards, %.2f GB -> %s (VRAM %.1f GB)\n", n_shards,
-                 static_cast<double>(ple_bytes) / 1e9, ple_host ? "pinned host USM (zeMemAllocHost)" : "device VRAM",
-                 static_cast<double>(vram) / 1e9);
+    PleMode pm = PleMode::HostUsm;
+    if (vram >= kPleHostThreshold) pm = PleMode::Device;
+    else if (ple_bytes > 14ull * 1000 * 1000 * 1000) pm = PleMode::CpuMmap;
+    if (mode) {
+      if (std::strcmp(mode, "device") == 0) pm = PleMode::Device;
+      else if (std::strcmp(mode, "host") == 0) pm = PleMode::HostUsm;
+      else if (std::strcmp(mode, "cpu") == 0) pm = PleMode::CpuRam;
+      else if (std::strcmp(mode, "mmap") == 0) pm = PleMode::CpuMmap;
+    }
 
-    std::vector<uint64_t> pw(n_shards), ps(n_shards);
-    if (ple_host) {
-      std::vector<Buffer> bufs(2 * n_shards);
+    std::vector<size_t> shard_order(n_shards);
+    std::iota(shard_order.begin(), shard_order.end(), 0);
+    std::sort(shard_order.begin(), shard_order.end(), [&](size_t a, size_t b) { return tw[a]->data < tw[b]->data; });
+    const int nth = effective_upload_threads(opts.upload_threads);
+
+    std::vector<uint64_t> pw(n_shards, 0), ps(n_shards, 0);
+    if (pm == PleMode::HostUsm) {
+      std::vector<Buffer> bufs(is_fp8 ? n_shards : 2 * n_shards);
+      bool ok = true;
+      std::string host_err;
       for (int s = 0; s < n_shards; ++s) {
-        bufs[2 * s] = dev.alloc_host(tw[s]->nbytes, err);
-        bufs[2 * s + 1] = dev.alloc_host(ts[s]->nbytes, err);
-        if (!bufs[2 * s] || !bufs[2 * s + 1]) return false;
+        if (is_fp8) {
+          bufs[s] = dev.alloc_host(tw[s]->nbytes, host_err);
+          if (!bufs[s]) { ok = false; break; }
+        } else {
+          bufs[2 * s] = dev.alloc_host(tw[s]->nbytes, host_err);
+          bufs[2 * s + 1] = dev.alloc_host(ts[s]->nbytes, host_err);
+          if (!bufs[2 * s] || !bufs[2 * s + 1]) { ok = false; break; }
+        }
       }
-      parallel_for(std::max(1, opts.upload_threads), static_cast<size_t>(n_shards), [&](size_t s) {
-        std::memcpy(bufs[2 * s].ptr(), tw[s]->data, tw[s]->nbytes);
-        std::memcpy(bufs[2 * s + 1].ptr(), ts[s]->data, ts[s]->nbytes);
-      });
-      for (int s = 0; s < n_shards; ++s) {
-        pw[s] = reinterpret_cast<uint64_t>(bufs[2 * s].ptr());
-        ps[s] = reinterpret_cast<uint64_t>(bufs[2 * s + 1].ptr());
-        host_usm_bytes += bufs[2 * s].bytes() + bufs[2 * s + 1].bytes();
-      }
-      for (auto& b : bufs) pool.push_back(std::move(b));
-    } else {
-      for (int s = 0; s < n_shards; ++s) {
-        void* a = put(tw[s]->data, tw[s]->nbytes, err);
-        void* b = a ? put(ts[s]->data, ts[s]->nbytes, err) : nullptr;
-        if (!b) return false;
-        pw[s] = reinterpret_cast<uint64_t>(a);
-        ps[s] = reinterpret_cast<uint64_t>(b);
+      if (!ok) {
+        std::fprintf(stderr, "[xpu] note: PLE host USM alloc failed (%s); falling back to host RAM CPU gather\n",
+                     host_err.c_str());
+        bufs.clear();
+        pm = PleMode::CpuRam;
+      } else {
+        std::fprintf(stderr, "[xpu] PLE (%s): %d shards, %.2f GB -> pinned host USM (VRAM %.1f GB)\n",
+                     is_fp8 ? "FP8 E4M3" : "NVFP4", n_shards, static_cast<double>(ple_bytes) / 1e9,
+                     static_cast<double>(vram) / 1e9);
+        parallel_for(nth, static_cast<size_t>(n_shards), [&](size_t idx) {
+          const size_t s = shard_order[idx];
+          if (is_fp8) {
+            std::memcpy(bufs[s].ptr(), tw[s]->data, tw[s]->nbytes);
+          } else {
+            std::memcpy(bufs[2 * s].ptr(), tw[s]->data, tw[s]->nbytes);
+            std::memcpy(bufs[2 * s + 1].ptr(), ts[s]->data, ts[s]->nbytes);
+          }
+        });
+        for (int s = 0; s < n_shards; ++s) {
+          if (is_fp8) {
+            pw[s] = reinterpret_cast<uint64_t>(bufs[s].ptr());
+            host_usm_bytes += bufs[s].bytes();
+          } else {
+            pw[s] = reinterpret_cast<uint64_t>(bufs[2 * s].ptr());
+            ps[s] = reinterpret_cast<uint64_t>(bufs[2 * s + 1].ptr());
+            host_usm_bytes += bufs[2 * s].bytes() + bufs[2 * s + 1].bytes();
+          }
+        }
+        for (auto& b : bufs) pool.push_back(std::move(b));
       }
     }
-    ple.shard_w = put(pw.data(), n_shards * 8, err);
-    ple.shard_s = ple.shard_w ? put(ps.data(), n_shards * 8, err) : nullptr;
-    ple.shard_gs = ple.shard_s ? put(shard_gs.data(), n_shards * 4, err) : nullptr;
-    ple.mult = ple.shard_gs ? put(mult->data, mult->nbytes, err) : nullptr;
-    ple.offs = ple.mult ? put(offs->data, offs->nbytes, err) : nullptr;
-    ple.vsz = ple.offs ? put(vszs->data, vszs->nbytes, err) : nullptr;
-    ple.order = ple.vsz ? put(head_order.data(), heads * 4, err) : nullptr;
-    if (!ple.order) return false;
+
+    if (pm == PleMode::CpuRam || pm == PleMode::CpuMmap) {
+      ple.cpu_gather = true;
+      ple_host = true;
+      ple.cpu_shard_w_ptr.resize(n_shards, nullptr);
+      if (!is_fp8) ple.cpu_shard_s_ptr.resize(n_shards, nullptr);
+      if (pm == PleMode::CpuMmap) {
+        ple.cpu_mmap = true;
+        ple.cpu_shard_w_bytes.resize(n_shards, 0);
+        if (!is_fp8) ple.cpu_shard_s_bytes.resize(n_shards, 0);
+        std::fprintf(stderr, "[xpu] PLE (%s): %d shards, %.2f GB -> mmap CPU gather (post-load page-cache warm)\n",
+                     is_fp8 ? "FP8 E4M3" : "NVFP4", n_shards, static_cast<double>(ple_bytes) / 1e9);
+        for (int s = 0; s < n_shards; ++s) {
+          ple.cpu_shard_w_ptr[s] = tw[s]->data;
+          ple.cpu_shard_w_bytes[s] = tw[s]->nbytes;
+          if (!is_fp8) {
+            ple.cpu_shard_s_ptr[s] = ts[s]->data;
+            ple.cpu_shard_s_bytes[s] = ts[s]->nbytes;
+          }
+        }
+      } else {
+        std::fprintf(stderr, "[xpu] PLE (%s): %d shards, %.2f GB -> host RAM CPU gather (VRAM %.1f GB)\n",
+                     is_fp8 ? "FP8 E4M3" : "NVFP4", n_shards, static_cast<double>(ple_bytes) / 1e9,
+                     static_cast<double>(vram) / 1e9);
+        ple.cpu_shard_w.resize(n_shards);
+        if (!is_fp8) ple.cpu_shard_s.resize(n_shards);
+        for (size_t idx = 0; idx < static_cast<size_t>(n_shards); ++idx) {
+          const size_t s = shard_order[idx];
+          ple.cpu_shard_w[s].resize(tw[s]->nbytes);
+          std::memcpy(ple.cpu_shard_w[s].data(), tw[s]->data, tw[s]->nbytes);
+          ple.cpu_shard_w_ptr[s] = ple.cpu_shard_w[s].data();
+          if (!is_fp8) {
+            ple.cpu_shard_s[s].resize(ts[s]->nbytes);
+            std::memcpy(ple.cpu_shard_s[s].data(), ts[s]->data, ts[s]->nbytes);
+            ple.cpu_shard_s_ptr[s] = ple.cpu_shard_s[s].data();
+          }
+          host_usm_bytes += tw[s]->nbytes + (is_fp8 ? 0 : ts[s]->nbytes);
+          if ((idx + 1) % 32 == 0)
+            std::fprintf(stderr, "[xpu] PLE loaded %zu/%d shards (%.2f GB)\n", idx + 1, n_shards,
+                         static_cast<double>(host_usm_bytes) / 1e9);
+        }
+      }
+      ple.h_mult.resize(mult->shape[0]);
+      std::memcpy(ple.h_mult.data(), mult->data, mult->nbytes);
+      ple.h_offs.resize(heads);
+      std::memcpy(ple.h_offs.data(), offs->data, offs->nbytes);
+      ple.h_vsz.resize(heads);
+      std::memcpy(ple.h_vsz.data(), vszs->data, vszs->nbytes);
+      ple.h_order = head_order;
+    } else if (pm == PleMode::Device) {
+      ple_host = false;
+      std::fprintf(stderr, "[xpu] PLE (%s): %d shards, %.2f GB -> device VRAM (VRAM %.1f GB)\n",
+                   is_fp8 ? "FP8 E4M3" : "NVFP4", n_shards, static_cast<double>(ple_bytes) / 1e9,
+                   static_cast<double>(vram) / 1e9);
+      for (size_t idx = 0; idx < static_cast<size_t>(n_shards); ++idx) {
+        const size_t s = shard_order[idx];
+        void* a = put(tw[s]->data, tw[s]->nbytes, err);
+        if (!a) return false;
+        pw[s] = reinterpret_cast<uint64_t>(a);
+        if (!is_fp8) {
+          void* b = put(ts[s]->data, ts[s]->nbytes, err);
+          if (!b) return false;
+          ps[s] = reinterpret_cast<uint64_t>(b);
+        }
+      }
+    } else {
+      ple_host = true;
+    }
+
+    if (!ple.cpu_gather) {
+      ple.shard_w = put(pw.data(), n_shards * 8, err);
+      if (!is_fp8) ple.shard_s = ple.shard_w ? put(ps.data(), n_shards * 8, err) : nullptr;
+      ple.shard_gs = (ple.shard_w && (is_fp8 || ple.shard_s)) ? put(shard_gs.data(), n_shards * 4, err) : nullptr;
+      ple.mult = ple.shard_gs ? put(mult->data, mult->nbytes, err) : nullptr;
+      ple.offs = ple.mult ? put(offs->data, offs->nbytes, err) : nullptr;
+      ple.vsz = ple.offs ? put(vszs->data, vszs->nbytes, err) : nullptr;
+      ple.order = ple.vsz ? put(head_order.data(), heads * 4, err) : nullptr;
+      if (!ple.order) return false;
+    }
     ple.heads = heads;
     ple.head_dim = 128;
     ple.max_n = static_cast<int>(mult->shape[0]);
@@ -478,11 +755,14 @@ struct Qwen4Engine::Impl {
     if (!dev.load_module(src, xpu::kDefaultBuildOpts, mod, err)) return false;
     struct Item { Kernel* k; const char* name; };
     const Item items[] = {{&K.gemv_bf16, "q4_gemv_bf16"},     {&K.gemv_w8a16, "q4_gemv_w8a16"}, {&K.gemv_mxfp8, "q4_gemv_mxfp8"},
-                          {&K.gemv_nvfp4, "q4_gemv_nvfp4"},   {&K.quantize, "q4_quantize_w8a16"}, {&K.embed, "q4_embed_lookup"},
+                          {&K.gemv_nvfp4, "q4_gemv_nvfp4"},   {&K.quantize, "q4_quantize_w8a16"},
+                          {&K.quantize_nvfp4_bf16, "q4_quantize_nvfp4_bf16"},
+                          {&K.quantize_nvfp4_mxfp8, "q4_quantize_nvfp4_mxfp8"}, {&K.embed, "q4_embed_lookup"},
                           {&K.hc_norm, "q4_hc_norm_streams"}, {&K.hc_act, "q4_hc_act"},         {&K.hc_mix, "q4_hc_mix_gated"},
                           {&K.hc_wb, "q4_hc_writeback"},      {&K.gdn, "q4_gdn_step"},          {&K.gdn_tail, "q4_gdn_conv_tail"},
                           {&K.qsa_prep, "q4_qsa_prep"},       {&K.qsa_score, "q4_qsa_score"},   {&K.qsa_select, "q4_qsa_select"},
-                          {&K.qsa_step, "q4_qsa_step"},       {&K.ple_gather, "q4_ple_gather"}, {&K.ple_gate, "q4_ple_gate"},
+                          {&K.qsa_step, "q4_qsa_step"},       {&K.ple_gather, "q4_ple_gather"},
+                          {&K.ple_gather_fp8, "q4_ple_gather_fp8"}, {&K.ple_gate, "q4_ple_gate"},
                           {&K.ple_mix, "q4_ple_mix"},         {&K.ple_tail, "q4_ple_tail"},     {&K.route, "q4_moe_route"},
                           {&K.moe_gu, "q4_moe_nvfp4_gate_up"}, {&K.moe_down, "q4_moe_nvfp4_down"}, {&K.dense_act, "q4_dense_act"},
                           {&K.moe_mix, "q4_moe_mix"},         {&K.argmax, "q4_argmax_bf16"}};
@@ -535,7 +815,7 @@ struct Qwen4Engine::Impl {
     BUDGET = static_cast<int>(cfg.indexer_budget);
     CR = static_cast<int>(cfg.indexer_compress_ratio);
     eps = static_cast<float>(cfg.rms_norm_eps);
-    R = std::max(1, opts.max_batch_rows);
+    R = std::clamp(opts.max_batch_rows, 1, 256);
     if (QD > 512 || ID > 256 || QD % 8) return err = "QSA head dims exceed the XPU kernel limits (head_dim <= 512, index dim <= 256)", false;
     if (BUDGET > 0 && (CR <= 0 || BUDGET % CR)) return err = "indexer budget must be a multiple of the compress ratio", false;
     if (NK <= 0 || NV % NK) return err = "invalid GDN head counts", false;
@@ -553,7 +833,13 @@ struct Qwen4Engine::Impl {
     if (!stage_linear("lm_head", lm_head, true, err)) return false;
     if (!stage_hc(pre + "hyper_connection_mixer", false, readout_hc, err)) return false;
 
-    const int Ln = static_cast<int>(cfg.num_hidden_layers);
+    const int Ln_full = static_cast<int>(cfg.num_hidden_layers);
+    int Ln = Ln_full;
+    if (const char* env = std::getenv("BLACKFOLD_XPU_MAX_LAYERS")) {
+      const int cap = std::atoi(env);
+      if (cap > 0 && cap < Ln) Ln = cap;
+    }
+    const bool skip_ple = std::getenv("BLACKFOLD_XPU_SKIP_PLE") && std::atoi(std::getenv("BLACKFOLD_XPU_SKIP_PLE")) != 0;
     layers.assign(Ln, LayerW{});
     gdn_s.assign(Ln, GdnS{});
     qsa_s.assign(Ln, QsaS{});
@@ -605,7 +891,7 @@ struct Qwen4Engine::Impl {
         if (!gdn_s[i].state) return false;
         kv_bytes += gdn_s[i].conv_bytes + gdn_s[i].state_bytes;
       }
-      if (store.find(lpre + ".ple.key_proj.weight")) {
+      if (!skip_ple && store.find(lpre + ".ple.key_proj.weight")) {
         if (!stage_ple(lpre, lw.ple, err)) return false;
         ple_layer = i;
         const int taps = static_cast<int>(cfg.ple_conv_kernel_size > 0 ? cfg.ple_conv_kernel_size : 4);
@@ -628,11 +914,49 @@ struct Qwen4Engine::Impl {
     host_w.reset();
     host_s.reset();
     quant_buf.reset();
+    quant_scale_buf.reset();
     quant_scratch = nullptr;
+    quant_scale_scratch = nullptr;
     if (!dev.synchronize(err)) return false;
 
     if (!alloc_workspaces(err)) return false;
     if (!reset_state(err)) return false;
+
+    // Warm mmap PLE safetensors files into Linux page cache *after* all VRAM weights are uploaded
+    // using large 4 MiB sequential read()s (30x faster than 4 KiB mmap faults over virtio-9p).
+    if (ple_layer >= 0 && layers[ple_layer].ple.cpu_mmap &&
+        !(std::getenv("BLACKFOLD_XPU_PLE_NOWARM") && std::atoi(std::getenv("BLACKFOLD_XPU_PLE_NOWARM")) != 0)) {
+      std::set<std::string> ple_files;
+      std::ifstream idx_f(model_dir + "/model.safetensors.index.json");
+      if (idx_f) {
+        std::string line;
+        while (std::getline(idx_f, line)) {
+          if (line.find("ngram_embedding.shard_") == std::string::npos) continue;
+          const size_t colon = line.find(':');
+          if (colon == std::string::npos) continue;
+          const size_t q1 = line.find('"', colon + 1);
+          const size_t q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
+          if (q1 != std::string::npos && q2 != std::string::npos)
+            ple_files.insert(model_dir + "/" + line.substr(q1 + 1, q2 - q1 - 1));
+        }
+      }
+      const auto tw0 = Clock::now();
+      std::vector<char> rbuf(4u << 20);
+      uint64_t total_b = 0;
+      for (const std::string& fpath : ple_files) {
+        std::ifstream f(fpath, std::ios::binary);
+        if (!f) continue;
+        while (f) {
+          f.read(rbuf.data(), static_cast<std::streamsize>(rbuf.size()));
+          const std::streamsize got = f.gcount();
+          if (got <= 0) break;
+          total_b += static_cast<uint64_t>(got);
+        }
+        std::fprintf(stderr, "[xpu] PLE page-cache warmed %s (%.2f GB in %.1f s)\n",
+                     fpath.c_str(), static_cast<double>(total_b) / 1e9, elapsed_ms(tw0) / 1000.0);
+      }
+      host_usm_bytes = total_b;
+    }
 
     stats.device_weight_bytes = vram_weight_bytes - kv_bytes;  // VRAM weights only; state is device_kv_bytes
     stats.device_kv_bytes = kv_bytes;
@@ -664,7 +988,8 @@ struct Qwen4Engine::Impl {
     h_tok_in = dev.alloc_host(r * 4, err);
     h_ngram = h_tok_in ? dev.alloc_host(r * 3 * 4, err) : Buffer();
     h_tok_out = h_ngram ? dev.alloc_host(64, err) : Buffer();
-    if (!h_tok_out) return false;
+    h_ple_emb = h_tok_out ? dev.alloc_host(r * ple_emb * 2, err) : Buffer();
+    if (!h_ple_emb) return false;
     struct A { void** p; size_t bytes; };
     const A allocs[] = {{&d_tokens, r * 4},
                         {&d_ngram, r * 3 * 4},
@@ -773,19 +1098,74 @@ struct Qwen4Engine::Impl {
                           I(0));
   }
 
+  void cpu_ple_gather(const PleW& p, const int32_t* ngram, int rows) {
+    auto* out = h_ple_emb.as<uint16_t>();
+    const int heads = p.heads, hd = p.head_dim, max_n = p.max_n, n_shards = p.n_shards;
+    const int64_t rps = p.rows_per_shard;
+    const float gs = p.global_scale;
+    for (int r = 0; r < rows; ++r) {
+      for (int h = 0; h < heads; ++h) {
+        int n = std::clamp(p.h_order[h], 1, max_n);
+        uint64_t mix = 0;
+        for (int i = 0; i < n; ++i) {
+          mix ^= static_cast<uint64_t>(static_cast<int64_t>(ngram[r * max_n + i])) *
+                 static_cast<uint64_t>(p.h_mult[i]);
+        }
+        const int64_t v = p.h_vsz[h];
+        int64_t rem = static_cast<int64_t>(mix) % v;
+        if (rem < 0) rem += v;
+        const int64_t index = p.h_offs[h] + rem;
+        const int64_t shard = index / rps, row = index - shard * rps;
+        uint16_t* dst = out + (static_cast<size_t>(r) * heads + h) * hd;
+        if (index < 0 || shard >= n_shards) {
+          std::memset(dst, 0, static_cast<size_t>(hd) * 2);
+          continue;
+        }
+        if (p.fp8) {
+          const uint8_t* w = p.cpu_shard_w_ptr[shard] + static_cast<size_t>(row) * hd;
+          for (int d = 0; d < hd; ++d) dst[d] = f32_to_bf16(e4m3_to_f32(w[d]) * gs);
+        } else {
+          const uint8_t* w = p.cpu_shard_w_ptr[shard] + static_cast<size_t>(row) * (hd / 2);
+          const uint8_t* sc = p.cpu_shard_s_ptr[shard] + static_cast<size_t>(row) * (hd / 16);
+          for (int d = 0; d < hd; ++d) {
+            const uint8_t code = (w[d >> 1] >> ((d & 1) * 4)) & 15u;
+            dst[d] = f32_to_bf16((fp4_to_f32(code) * e4m3_to_f32(sc[d >> 4])) * gs);
+          }
+        }
+      }
+    }
+  }
+
   bool run_ple(const LayerW& lw, int rows, std::string& err) {
     const PleW& p = lw.ple;
     const int taps = static_cast<int>(cfg.ple_conv_kernel_size > 0 ? cfg.ple_conv_kernel_size : 4);
     const int dil = static_cast<int>(cfg.ngram_size > 0 ? cfg.ngram_size : 3);
     const int emb_dim = p.heads * p.head_dim;
-    if (!K.ple_gather.launch(D2(p.heads, rows), D1(geom::kPleGatherWg), err, d_ngram, p.shard_w, p.shard_s, p.shard_gs, p.mult,
-                             p.offs, p.vsz, p.order, w_emb, I(p.heads), I(p.head_dim), I(p.max_n), I(p.n_shards), L(p.rows_per_shard)))
-      return false;
+    if (!p.cpu_gather) {
+      if (p.fp8) {
+        if (!K.ple_gather_fp8.launch(D2(p.heads, rows), D1(geom::kPleGatherWg), err, d_ngram, p.shard_w, p.shard_gs,
+                                     p.mult, p.offs, p.vsz, p.order, w_emb, I(p.heads), I(p.head_dim), I(p.max_n),
+                                     I(p.n_shards), L(p.rows_per_shard)))
+          return false;
+      } else {
+        if (!K.ple_gather.launch(D2(p.heads, rows), D1(geom::kPleGatherWg), err, d_ngram, p.shard_w, p.shard_s,
+                                 p.shard_gs, p.mult, p.offs, p.vsz, p.order, w_emb, I(p.heads), I(p.head_dim),
+                                 I(p.max_n), I(p.n_shards), L(p.rows_per_shard)))
+          return false;
+      }
+    }
+    const bool dbg = std::getenv("BLACKFOLD_XPU_DEBUG") && std::atoi(std::getenv("BLACKFOLD_XPU_DEBUG")) != 0;
+    if (dbg) dbg_bf16("ple w_emb", w_emb, static_cast<size_t>(rows) * emb_dim);
     XW key = p.key, val = p.val;
     if (key.k != emb_dim || val.k != emb_dim) return err = "PLE projection K does not match heads * head_dim", false;
     if (!gemv(key, w_emb, w_keys, rows, err) || !gemv(val, w_emb, w_vals, rows, err)) return false;
+    if (dbg) {
+      dbg_bf16("ple w_keys", w_keys, static_cast<size_t>(rows) * S * D);
+      dbg_bf16("ple w_vals", w_vals, static_cast<size_t>(rows) * D);
+    }
     if (!K.ple_gate.launch(D1(rows), D1(geom::kPleGateWg), err, w_keys, w_vals, d_h, p.nk, p.nq, w_gated, w_pss, eps, I(D), I(S)))
       return false;
+    if (dbg) dbg_bf16("ple w_gated", w_gated, static_cast<size_t>(rows) * S * D);
     if (!K.ple_mix.launch(D2(ceil_div(S * D, geom::kElemWg), rows), D1(geom::kElemWg), err, w_gated, w_pss, p.nc, ple_tail_buf,
                           p.conv, d_h, d_h, w_nrow, eps, I(D), I(S), I(taps), I(dil)))
       return false;
@@ -851,24 +1231,78 @@ struct Qwen4Engine::Impl {
     return K.moe_mix.launch(D2(ceil_div(D, 128), rows), D1(128), err, w_eo, d_rw, w_so, w_sgate, d_branch, I(D), I(top_k), I(rows), I(1));
   }
 
+  void dbg_bf16(const char* tag, void* dptr, size_t n) {
+    std::string e;
+    if (!dev.synchronize(e)) {
+      std::fprintf(stderr, "[dbg] %s sync err: %s\n", tag, e.c_str());
+      return;
+    }
+    Buffer h = dev.alloc_host(n * 2, e);
+    if (!h || !dev.copy(h.ptr(), dptr, n * 2, e) || !dev.synchronize(e)) {
+      std::fprintf(stderr, "[dbg] %s readback err: %s\n", tag, e.c_str());
+      return;
+    }
+    const auto* p = h.as<uint16_t>();
+    int nans = 0, infs = 0, zeros = 0;
+    float mn = 1e30f, mx = -1e30f;
+    for (size_t i = 0; i < n; ++i) {
+      float v = bf16_to_f32(p[i]);
+      if (std::isnan(v)) ++nans;
+      else if (std::isinf(v)) ++infs;
+      else {
+        if (v == 0.0f) ++zeros;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+    }
+    std::fprintf(stderr, "[dbg] %-18s n=%zu min=%.4g max=%.4g zeros=%d inf=%d nan=%d [%.4g,%.4g,%.4g]\n",
+                 tag, n, mn, mx, zeros, infs, nans, bf16_to_f32(p[0]), bf16_to_f32(p[n > 1 ? 1 : 0]),
+                 bf16_to_f32(p[n > 2 ? 2 : 0]));
+  }
+
   // Enqueues the full 40-layer pass over `rows` tokens already staged in d_tokens / d_ngram.
   bool forward(int rows, bool compute_next, std::string& err) {
+    const bool dbg = std::getenv("BLACKFOLD_XPU_DEBUG") && std::atoi(std::getenv("BLACKFOLD_XPU_DEBUG")) != 0;
     if (!K.embed.launch(D2(ceil_div(D, geom::kElemWg), rows), D1(geom::kElemWg), err, d_tokens, embed_w, d_h, I(rows), I(D), I(S), I(V)))
       return false;
+    if (dbg) dbg_bf16("embed d_h", d_h, static_cast<size_t>(rows) * W);
     for (size_t i = 0; i < layers.size(); ++i) {
       const LayerW& lw = layers[i];
       if (lw.ple.present && !run_ple(lw, rows, err)) return false;
+      if (dbg && lw.ple.present) dbg_bf16("ple d_h", d_h, static_cast<size_t>(rows) * W);
       if (!run_hc(lw.attn_hc, rows, err)) return false;
+      if (dbg && i < 4) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "L%zu attn_hc mix", i);
+        dbg_bf16(buf, d_mixed, static_cast<size_t>(rows) * D);
+      }
       if (!(lw.is_qsa ? run_qsa(static_cast<int>(i), lw, rows, err) : run_gdn(static_cast<int>(i), lw, rows, err))) return false;
+      if (dbg && i < 4) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "L%zu %s br", i, lw.is_qsa ? "qsa" : "gdn");
+        dbg_bf16(buf, d_branch, static_cast<size_t>(rows) * D);
+      }
       if (!writeback(rows, err)) return false;
       if (!run_hc(lw.mlp_hc, rows, err)) return false;
       if (!run_moe(lw, rows, err)) return false;
+      if (dbg && i < 4) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "L%zu moe br", i);
+        dbg_bf16(buf, d_branch, static_cast<size_t>(rows) * D);
+      }
       if (!writeback(rows, err)) return false;
+      if (dbg && (i < 4 || i + 1 == layers.size())) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "L%zu out d_h", i);
+        dbg_bf16(buf, d_h, static_cast<size_t>(rows) * W);
+      }
     }
     if (!compute_next) return true;
     if (rows > 1 && !dev.copy(d_h, off(d_h, static_cast<size_t>(rows - 1) * W * 2), static_cast<size_t>(W) * 2, err)) return false;
     if (!run_hc(readout_hc, 1, err)) return false;
+    if (dbg) dbg_bf16("readout mix", d_mixed, static_cast<size_t>(D));
     if (!gemv(lm_head, d_mixed, d_logits, 1, err)) return false;
+    if (dbg) dbg_bf16("lm_head logits", d_logits, static_cast<size_t>(V));
     return K.argmax.launch(D1(1), D1(geom::kArgmaxWg), err, d_logits, d_argmax, I(V));
   }
 
@@ -892,7 +1326,15 @@ struct Qwen4Engine::Impl {
       ple_hist[1] = tok;
     }
     if (!dev.copy(d_tokens, ht, static_cast<size_t>(rows) * 4, err)) return false;
-    if (ple_layer >= 0 && !dev.copy(d_ngram, hn, static_cast<size_t>(rows) * 12, err)) return false;
+    if (ple_layer >= 0) {
+      const PleW& p = layers[ple_layer].ple;
+      if (p.cpu_gather) {
+        cpu_ple_gather(p, hn, rows);
+        if (!dev.copy(w_emb, h_ple_emb.ptr(), static_cast<size_t>(rows) * p.heads * p.head_dim * 2, err)) return false;
+      } else {
+        if (!dev.copy(d_ngram, hn, static_cast<size_t>(rows) * 12, err)) return false;
+      }
+    }
     if (!forward(rows, compute_next, err)) return false;
     pos += rows;
     if (compute_next && !dev.copy(h_tok_out.ptr(), d_argmax, 4, err)) return false;
@@ -966,5 +1408,40 @@ int Qwen4Engine::eos_token_id() const {
   return static_cast<int>(impl_->cfg.eos_token_id >= 0 ? impl_->cfg.eos_token_id : 248044);
 }
 int Qwen4Engine::top_k() const { return impl_->top_k; }
+
+bool Qwen4Engine::has_vision() const { return false; }
+
+bool Qwen4Engine::encode_image(const uint8_t* /*data*/, size_t /*len*/, EncodedImage& /*out*/, std::string& err) {
+  err = "vision encoding is not yet supported on the XPU backend";
+  return false;
+}
+
+bool Qwen4Engine::prefill_multimodal(const std::vector<uint32_t>& tokens,
+                                     const std::vector<int32_t>& vis_slot_idx,
+                                     const std::vector<uint16_t>& /*vis_embeds_bf16*/,
+                                     const std::vector<int32_t>& /*mrope_pos_3d*/,
+                                     int32_t /*post_prefill_rope_delta*/,
+                                     uint32_t& next_token, std::string& err) {
+  if (!vis_slot_idx.empty()) {
+    err = "multimodal vision prefill is not yet supported on the XPU backend";
+    return false;
+  }
+  return prefill(tokens, next_token, err);
+}
+
+bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt_tokens,
+                                             const std::vector<int32_t>& vis_slot_idx,
+                                             const std::vector<uint16_t>& /*vis_embeds_bf16*/,
+                                             const std::vector<int32_t>& /*mrope_pos_3d*/,
+                                             int32_t /*post_prefill_rope_delta*/,
+                                             int max_new_tokens,
+                                             const std::function<bool(uint32_t)>& on_token,
+                                             std::vector<uint32_t>& generated, std::string& err) {
+  if (!vis_slot_idx.empty()) {
+    err = "multimodal vision generation is not yet supported on the XPU backend";
+    return false;
+  }
+  return generate_greedy(prompt_tokens, max_new_tokens, on_token, generated, err);
+}
 
 }  // namespace bf

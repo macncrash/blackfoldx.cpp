@@ -570,16 +570,24 @@ struct Qwen4Engine::Impl {
   std::vector<SessionSlot> slot_pool;
   DevAlloc d_bat_gdn_state;  // [num_gdn_layers * allocated_slots] float*
   DevAlloc d_bat_gdn_conv;   // [num_gdn_layers * allocated_slots] uint16_t*
-  DevAlloc d_bat_qsa_k;      // [num_qsa_layers * allocated_slots] uint16_t*
-  DevAlloc d_bat_qsa_v;      // [num_qsa_layers * allocated_slots] uint16_t*
-  DevAlloc d_bat_qsa_ik;     // [num_qsa_layers * allocated_slots] uint16_t*
-  DevAlloc d_bat_qsa_pos;    // [allocated_slots] int32_t
-  DevAlloc d_bat_ple_tail;   // [allocated_slots] uint16_t*
+  DevAlloc d_bat_qsa_k;       // [num_qsa_layers * allocated_slots] uint16_t* (BF16 KV)
+  DevAlloc d_bat_qsa_v;       // [num_qsa_layers * allocated_slots] uint16_t* (BF16 KV)
+  DevAlloc d_bat_qsa_k_fp8;   // [num_qsa_layers * allocated_slots] uint8_t*  (FP8 KV)
+  DevAlloc d_bat_qsa_v_fp8;   // [num_qsa_layers * allocated_slots] uint8_t*  (FP8 KV)
+  DevAlloc d_bat_qsa_ks;      // [num_qsa_layers * allocated_slots] float*    (FP8 KV)
+  DevAlloc d_bat_qsa_vs;      // [num_qsa_layers * allocated_slots] float*    (FP8 KV)
+  DevAlloc d_bat_qsa_ik;      // [num_qsa_layers * allocated_slots] uint16_t*
+  DevAlloc d_bat_qsa_pos;     // [allocated_slots] int32_t
+  DevAlloc d_bat_ple_tail;    // [allocated_slots] uint16_t*
 
   float** h_bat_gdn_state = nullptr;
   uint16_t** h_bat_gdn_conv = nullptr;
   uint16_t** h_bat_qsa_k = nullptr;
   uint16_t** h_bat_qsa_v = nullptr;
+  uint8_t** h_bat_qsa_k_fp8 = nullptr;
+  uint8_t** h_bat_qsa_v_fp8 = nullptr;
+  float** h_bat_qsa_ks = nullptr;
+  float** h_bat_qsa_vs = nullptr;
   uint16_t** h_bat_qsa_ik = nullptr;
   int32_t* h_bat_qsa_pos = nullptr;
   uint16_t** h_bat_ple_tail = nullptr;
@@ -685,6 +693,10 @@ struct Qwen4Engine::Impl {
     if (h_bat_gdn_conv) cudaFreeHost(h_bat_gdn_conv);
     if (h_bat_qsa_k) cudaFreeHost(h_bat_qsa_k);
     if (h_bat_qsa_v) cudaFreeHost(h_bat_qsa_v);
+    if (h_bat_qsa_k_fp8) cudaFreeHost(h_bat_qsa_k_fp8);
+    if (h_bat_qsa_v_fp8) cudaFreeHost(h_bat_qsa_v_fp8);
+    if (h_bat_qsa_ks) cudaFreeHost(h_bat_qsa_ks);
+    if (h_bat_qsa_vs) cudaFreeHost(h_bat_qsa_vs);
     if (h_bat_qsa_ik) cudaFreeHost(h_bat_qsa_ik);
     if (h_bat_qsa_pos) cudaFreeHost(h_bat_qsa_pos);
     if (h_bat_ple_tail) cudaFreeHost(h_bat_ple_tail);
@@ -1747,19 +1759,11 @@ struct Qwen4Engine::Impl {
     allocated_slots = clamped_slots;
     stats.allocated_slots = allocated_slots;
 
-    if (allocated_slots > 1) {
-      if (opts.fp8_kv || opts.max_ctx > 65536) {
-        std::fprintf(stderr, "blackfold: multi-slot batched decode uses BF16 KV per slot\n");
-      }
-      opts.fp8_kv = false;
-      use_fp8_kv = false;
-    } else {
-      const bool auto_fp8_kv = (!opts.fp8_kv && opts.max_ctx > 65536);
-      use_fp8_kv = opts.fp8_kv || auto_fp8_kv;
-      if (auto_fp8_kv) {
-        std::fprintf(stderr, "blackfold: auto-enabled FP8 E4M3 KV cache (max_ctx=%d > 65536)\n",
-                     opts.max_ctx);
-      }
+    const bool auto_fp8_kv = (!opts.fp8_kv && opts.max_ctx > 65536);
+    use_fp8_kv = opts.fp8_kv || auto_fp8_kv;
+    if (auto_fp8_kv) {
+      std::fprintf(stderr, "blackfold: auto-enabled FP8 E4M3 KV cache (max_ctx=%d > 65536, slots=%d)\n",
+                   opts.max_ctx, allocated_slots);
     }
     stats.fp8_kv_active = use_fp8_kv;
 
@@ -2140,6 +2144,10 @@ struct Qwen4Engine::Impl {
           static_cast<size_t>(opts.max_ctx) * qsa_cfg.index_head_dim * sizeof(uint16_t);
       const size_t kv_bytes = static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx *
                               qsa_cfg.head_dim * sizeof(uint16_t);
+      const size_t kv_fp8_bytes =
+          static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx * qsa_cfg.head_dim * sizeof(uint8_t);
+      const size_t kv_sc_bytes =
+          static_cast<size_t>(qsa_cfg.kv_heads) * opts.max_ctx * sizeof(float);
       const size_t ct_bytes = static_cast<size_t>(3) * C_gdn * sizeof(uint16_t);
       const size_t st_bytes = static_cast<size_t>(NV) * 128 * 128 * sizeof(float);
       const int ple_taps =
@@ -2156,12 +2164,22 @@ struct Qwen4Engine::Impl {
         sl.qsa_states.resize(L);
         for (int i = 0; i < L; ++i) {
           if (layers[i].is_qsa) {
-            if (!sl.qsa_states[i].idx_k_cache.alloc(ik_bytes, err) ||
-                !sl.qsa_states[i].k_cache.alloc(kv_bytes, err) ||
-                !sl.qsa_states[i].v_cache.alloc(kv_bytes, err)) {
-              return false;
+            if (!sl.qsa_states[i].idx_k_cache.alloc(ik_bytes, err)) return false;
+            if (use_fp8_kv) {
+              if (!sl.qsa_states[i].k_cache_fp8.alloc(kv_fp8_bytes, err) ||
+                  !sl.qsa_states[i].v_cache_fp8.alloc(kv_fp8_bytes, err) ||
+                  !sl.qsa_states[i].k_scale.alloc(kv_sc_bytes, err) ||
+                  !sl.qsa_states[i].v_scale.alloc(kv_sc_bytes, err)) {
+                return false;
+              }
+              stats.device_kv_bytes += 2 * (kv_fp8_bytes + kv_sc_bytes) + ik_bytes;
+            } else {
+              if (!sl.qsa_states[i].k_cache.alloc(kv_bytes, err) ||
+                  !sl.qsa_states[i].v_cache.alloc(kv_bytes, err)) {
+                return false;
+              }
+              stats.device_kv_bytes += 2 * kv_bytes + ik_bytes;
             }
-            stats.device_kv_bytes += 2 * kv_bytes + ik_bytes;
           } else {
             if (!sl.gdn_states[i].conv_tail.alloc(ct_bytes, err) ||
                 !sl.gdn_states[i].state.alloc(st_bytes, err)) {
@@ -2185,23 +2203,39 @@ struct Qwen4Engine::Impl {
 
       if (!d_bat_gdn_state.alloc(gdn_tab_elems * sizeof(float*), err) ||
           !d_bat_gdn_conv.alloc(gdn_tab_elems * sizeof(uint16_t*), err) ||
-          !d_bat_qsa_k.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
-          !d_bat_qsa_v.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
           !d_bat_qsa_ik.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
           !d_bat_qsa_pos.alloc(slot_elems * sizeof(int32_t), err) ||
           !d_bat_ple_tail.alloc(slot_elems * sizeof(uint16_t*), err)) {
         return false;
       }
+      if (use_fp8_kv) {
+        if (!d_bat_qsa_k_fp8.alloc(qsa_tab_elems * sizeof(uint8_t*), err) ||
+            !d_bat_qsa_v_fp8.alloc(qsa_tab_elems * sizeof(uint8_t*), err) ||
+            !d_bat_qsa_ks.alloc(qsa_tab_elems * sizeof(float*), err) ||
+            !d_bat_qsa_vs.alloc(qsa_tab_elems * sizeof(float*), err)) {
+          return false;
+        }
+      } else {
+        if (!d_bat_qsa_k.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
+            !d_bat_qsa_v.alloc(qsa_tab_elems * sizeof(uint16_t*), err)) {
+          return false;
+        }
+      }
       if (cudaMallocHost(&h_bat_gdn_state, gdn_tab_elems * sizeof(float*)) != cudaSuccess ||
           cudaMallocHost(&h_bat_gdn_conv, gdn_tab_elems * sizeof(uint16_t*)) != cudaSuccess ||
-          cudaMallocHost(&h_bat_qsa_k, qsa_tab_elems * sizeof(uint16_t*)) != cudaSuccess ||
-          cudaMallocHost(&h_bat_qsa_v, qsa_tab_elems * sizeof(uint16_t*)) != cudaSuccess ||
           cudaMallocHost(&h_bat_qsa_ik, qsa_tab_elems * sizeof(uint16_t*)) != cudaSuccess ||
           cudaMallocHost(&h_bat_qsa_pos, slot_elems * sizeof(int32_t)) != cudaSuccess ||
           cudaMallocHost(&h_bat_ple_tail, slot_elems * sizeof(uint16_t*)) != cudaSuccess ||
           cudaMallocHost(&h_bat_tok_in, slot_elems * sizeof(int32_t)) != cudaSuccess ||
           cudaMallocHost(&h_bat_tok_out, slot_elems * sizeof(int32_t)) != cudaSuccess ||
-          cudaMallocHost(&h_bat_ngrams, slot_elems * 3 * sizeof(int32_t)) != cudaSuccess) {
+          cudaMallocHost(&h_bat_ngrams, slot_elems * 3 * sizeof(int32_t)) != cudaSuccess ||
+          (use_fp8_kv
+               ? (cudaMallocHost(&h_bat_qsa_k_fp8, qsa_tab_elems * sizeof(uint8_t*)) != cudaSuccess ||
+                  cudaMallocHost(&h_bat_qsa_v_fp8, qsa_tab_elems * sizeof(uint8_t*)) != cudaSuccess ||
+                  cudaMallocHost(&h_bat_qsa_ks, qsa_tab_elems * sizeof(float*)) != cudaSuccess ||
+                  cudaMallocHost(&h_bat_qsa_vs, qsa_tab_elems * sizeof(float*)) != cudaSuccess)
+               : (cudaMallocHost(&h_bat_qsa_k, qsa_tab_elems * sizeof(uint16_t*)) != cudaSuccess ||
+                  cudaMallocHost(&h_bat_qsa_v, qsa_tab_elems * sizeof(uint16_t*)) != cudaSuccess))) {
         err = "cudaMallocHost failed for multi-slot batched decode staging buffers";
         return false;
       }
@@ -4388,7 +4422,6 @@ struct Qwen4Engine::Impl {
     int32_t saved_ple_hist[2] = {0, 0};
 
     SlotBindGuard(Impl* self, int sid) : impl(self), slot_id(sid) {
-      assert(!impl->use_fp8_kv && "multi-slot batched mode requires BF16 KV cache");
       auto& sl = impl->slot_pool[slot_id];
       if (slot_id > 0) {
         saved_pos = impl->pos;
@@ -4429,6 +4462,10 @@ struct Qwen4Engine::Impl {
         if (impl->layers[i].is_qsa) {
           impl->qsa_states[i].k_cache.swap(sl.qsa_states[i].k_cache);
           impl->qsa_states[i].v_cache.swap(sl.qsa_states[i].v_cache);
+          impl->qsa_states[i].k_cache_fp8.swap(sl.qsa_states[i].k_cache_fp8);
+          impl->qsa_states[i].v_cache_fp8.swap(sl.qsa_states[i].v_cache_fp8);
+          impl->qsa_states[i].k_scale.swap(sl.qsa_states[i].k_scale);
+          impl->qsa_states[i].v_scale.swap(sl.qsa_states[i].v_scale);
           impl->qsa_states[i].idx_k_cache.swap(sl.qsa_states[i].idx_k_cache);
         } else {
           impl->gdn_states[i].conv_tail.swap(sl.gdn_states[i].conv_tail);
@@ -4448,10 +4485,6 @@ struct Qwen4Engine::Impl {
   bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
                     const SamplingParams& sampling, uint32_t& first_token, std::string& err) {
     if (!check_not_poisoned(err)) return false;
-    if (use_fp8_kv) {
-      err = "multi-slot prefill_slot does not support FP8 KV cache";
-      return false;
-    }
     if (slot_pool.empty() || slot_id < 0 || slot_id >= allocated_slots) {
       err = "invalid slot_id for prefill_slot";
       return false;
@@ -4501,10 +4534,6 @@ struct Qwen4Engine::Impl {
                     const std::vector<SamplingParams>& samplings,
                     std::vector<uint32_t>& out_tokens, std::string& err) {
     if (!check_not_poisoned(err)) return false;
-    if (use_fp8_kv) {
-      err = "multi-slot decode_batch does not support FP8 KV cache";
-      return false;
-    }
     if (slot_pool.empty()) {
       err = "batched decode not initialized (max_slots <= 1)";
       return false;
@@ -4567,11 +4596,14 @@ struct Qwen4Engine::Impl {
 
     // Pack per-slot input tokens, PLE n-grams, QSA positions, and per-layer state pointer tables.
     bool any_sampled = false;
+    int active_max_pos = 0;
     for (int r = 0; r < B; ++r) {
       const int sid = slot_ids[r];
       const int32_t tok = static_cast<int32_t>(input_tokens[r]);
       h_bat_tok_in[r] = tok;
-      h_bat_qsa_pos[r] = static_cast<int32_t>(slot_pool[sid].pos);
+      const int32_t spos = static_cast<int32_t>(slot_pool[sid].pos);
+      h_bat_qsa_pos[r] = spos;
+      if (spos > active_max_pos) active_max_pos = spos;
       if (samplings[r].temperature > 0.0f) any_sampled = true;
       if (ple_layer >= 0) {
         h_bat_ngrams[r * 3 + 0] = tok;
@@ -4590,8 +4622,15 @@ struct Qwen4Engine::Impl {
         const size_t base = static_cast<size_t>(qi) * B;
         for (int r = 0; r < B; ++r) {
           auto& qs = slot_qsa(slot_ids[r], i);
-          h_bat_qsa_k[base + r] = static_cast<uint16_t*>(qs.k_cache.ptr);
-          h_bat_qsa_v[base + r] = static_cast<uint16_t*>(qs.v_cache.ptr);
+          if (use_fp8_kv) {
+            h_bat_qsa_k_fp8[base + r] = static_cast<uint8_t*>(qs.k_cache_fp8.ptr);
+            h_bat_qsa_v_fp8[base + r] = static_cast<uint8_t*>(qs.v_cache_fp8.ptr);
+            h_bat_qsa_ks[base + r] = static_cast<float*>(qs.k_scale.ptr);
+            h_bat_qsa_vs[base + r] = static_cast<float*>(qs.v_scale.ptr);
+          } else {
+            h_bat_qsa_k[base + r] = static_cast<uint16_t*>(qs.k_cache.ptr);
+            h_bat_qsa_v[base + r] = static_cast<uint16_t*>(qs.v_cache.ptr);
+          }
           h_bat_qsa_ik[base + r] = static_cast<uint16_t*>(qs.idx_k_cache.ptr);
         }
       } else {
@@ -4624,21 +4663,38 @@ struct Qwen4Engine::Impl {
     }
     if (num_qsa_layers > 0) {
       const size_t qsa_ptrs_bytes =
-          static_cast<size_t>(num_qsa_layers) * B * sizeof(uint16_t*);
+          static_cast<size_t>(num_qsa_layers) * B * sizeof(void*);
       if (!check_ce(cudaMemcpyAsync(d_bat_qsa_pos.ptr, h_bat_qsa_pos,
                                     static_cast<size_t>(B) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, stream),
                     "bat_h2d_qsa_pos") ||
-          !check_ce(cudaMemcpyAsync(d_bat_qsa_k.ptr, h_bat_qsa_k, qsa_ptrs_bytes,
-                                    cudaMemcpyHostToDevice, stream),
-                    "bat_h2d_qsa_k") ||
-          !check_ce(cudaMemcpyAsync(d_bat_qsa_v.ptr, h_bat_qsa_v, qsa_ptrs_bytes,
-                                    cudaMemcpyHostToDevice, stream),
-                    "bat_h2d_qsa_v") ||
           !check_ce(cudaMemcpyAsync(d_bat_qsa_ik.ptr, h_bat_qsa_ik, qsa_ptrs_bytes,
                                     cudaMemcpyHostToDevice, stream),
                     "bat_h2d_qsa_ik"))
         return false;
+      if (use_fp8_kv) {
+        if (!check_ce(cudaMemcpyAsync(d_bat_qsa_k_fp8.ptr, h_bat_qsa_k_fp8, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_k_fp8") ||
+            !check_ce(cudaMemcpyAsync(d_bat_qsa_v_fp8.ptr, h_bat_qsa_v_fp8, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_v_fp8") ||
+            !check_ce(cudaMemcpyAsync(d_bat_qsa_ks.ptr, h_bat_qsa_ks, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_ks") ||
+            !check_ce(cudaMemcpyAsync(d_bat_qsa_vs.ptr, h_bat_qsa_vs, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_vs"))
+          return false;
+      } else {
+        if (!check_ce(cudaMemcpyAsync(d_bat_qsa_k.ptr, h_bat_qsa_k, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_k") ||
+            !check_ce(cudaMemcpyAsync(d_bat_qsa_v.ptr, h_bat_qsa_v, qsa_ptrs_bytes,
+                                      cudaMemcpyHostToDevice, stream),
+                      "bat_h2d_qsa_v"))
+          return false;
+      }
     }
     if (num_gdn_layers > 0) {
       const size_t gdn_st_bytes = static_cast<size_t>(num_gdn_layers) * B * sizeof(float*);
@@ -4706,19 +4762,39 @@ struct Qwen4Engine::Impl {
                                  static_cast<uint16_t*>(d_idx_qk.ptr), B, (IH + 1) * ID, D, false),
                    "bat_qsa_idx"))
           return false;
-        if (!check(qwen4::launch_qsa_decode_batched(
-                       static_cast<const uint16_t*>(d_qkv.ptr),
-                       static_cast<const uint16_t*>(d_k_new.ptr),
-                       static_cast<const uint16_t*>(d_v_new.ptr),
-                       static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm, q.idx_q_norm,
-                       q.idx_k_norm, static_cast<uint16_t* const*>(d_bat_qsa_k.ptr) + off,
-                       static_cast<uint16_t* const*>(d_bat_qsa_v.ptr) + off,
-                       static_cast<uint16_t* const*>(d_bat_qsa_ik.ptr) + off,
-                       static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
-                       static_cast<const int32_t*>(d_bat_qsa_pos.ptr), B, opts.max_ctx, qsa_cfg,
-                       stream),
-                   "bat_qsa_decode"))
-          return false;
+        if (use_fp8_kv) {
+          if (!check(qwen4::launch_qsa_decode_batched_fp8(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_k_new.ptr),
+                         static_cast<const uint16_t*>(d_v_new.ptr),
+                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                         q.idx_q_norm, q.idx_k_norm,
+                         static_cast<uint8_t* const*>(d_bat_qsa_k_fp8.ptr) + off,
+                         static_cast<uint8_t* const*>(d_bat_qsa_v_fp8.ptr) + off,
+                         static_cast<float* const*>(d_bat_qsa_ks.ptr) + off,
+                         static_cast<float* const*>(d_bat_qsa_vs.ptr) + off,
+                         static_cast<uint16_t* const*>(d_bat_qsa_ik.ptr) + off,
+                         static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                         static_cast<const int32_t*>(d_bat_qsa_pos.ptr), B, opts.max_ctx, qsa_cfg,
+                         stream, active_max_pos),
+                     "bat_qsa_decode_fp8"))
+            return false;
+        } else {
+          if (!check(qwen4::launch_qsa_decode_batched(
+                         static_cast<const uint16_t*>(d_qkv.ptr),
+                         static_cast<const uint16_t*>(d_k_new.ptr),
+                         static_cast<const uint16_t*>(d_v_new.ptr),
+                         static_cast<const uint16_t*>(d_idx_qk.ptr), q.q_norm, q.k_norm,
+                         q.idx_q_norm, q.idx_k_norm,
+                         static_cast<uint16_t* const*>(d_bat_qsa_k.ptr) + off,
+                         static_cast<uint16_t* const*>(d_bat_qsa_v.ptr) + off,
+                         static_cast<uint16_t* const*>(d_bat_qsa_ik.ptr) + off,
+                         static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
+                         static_cast<const int32_t*>(d_bat_qsa_pos.ptr), B, opts.max_ctx, qsa_cfg,
+                         stream, active_max_pos),
+                     "bat_qsa_decode"))
+            return false;
+        }
         if (!check(launch_linear(q.o_proj, static_cast<const uint16_t*>(d_z.ptr),
                                  static_cast<uint16_t*>(d_branch.ptr), B, D, H * HD, false),
                    "bat_qsa_o"))

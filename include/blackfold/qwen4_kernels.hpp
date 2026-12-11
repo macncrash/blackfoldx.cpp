@@ -452,7 +452,7 @@ int launch_qsa_decode_batched(const uint16_t* q_gate, const uint16_t* k_new, con
                               const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w,
                               uint16_t* const* k_caches, uint16_t* const* v_caches, uint16_t* const* idx_k_caches,
                               uint16_t* out, void* workspace, const int32_t* d_positions, int batch, int max_ctx,
-                              const QsaConfig& cfg, Stream stream);
+                              const QsaConfig& cfg, Stream stream, int active_max_pos = -1);
 
 // Slot r reads and advances its own PLE tail tails[r] ([(taps-1)*dilation, S*D] BF16) by one
 // token.  ngram_tokens [batch, max_n], h / h_out [batch, S, D].  Workspace:

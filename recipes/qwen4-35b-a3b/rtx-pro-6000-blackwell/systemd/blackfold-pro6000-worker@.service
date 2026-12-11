@@ -10,7 +10,7 @@ Environment=MODEL_DIR=/data/models/Qwen4-35B-A3B-BLACKFOLDX
 Environment=DRAFTER_DIR=/data/models/RadixArk--Qwen4-35B-A3B-Dflash2
 Environment=WORKER_BIND=127.0.0.1
 Environment=BASE_PORT=9120
-Environment=MAX_CTX=32768
+Environment=MAX_CTX=262144
 Environment=MAX_SLOTS=16
 Environment=DRAFT_BLOCK=8
 EnvironmentFile=-/etc/default/blackfold-pro6000

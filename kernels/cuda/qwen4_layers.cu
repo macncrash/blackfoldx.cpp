@@ -2222,7 +2222,8 @@ int qsa_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_
                int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace, int rows, int pos0, const int32_t* dpos,
                int max_ctx, const QsaConfig& c, Stream stream, uint16_t* const* kc_tab = nullptr,
                uint16_t* const* vc_tab = nullptr, uint16_t* const* ikc_tab = nullptr,
-               const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr) {
+               const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr,
+               int active_max_pos = -1) {
   const bool batched = kc_tab != nullptr;
   if (batched && (!vc_tab || !dpos)) return kInvalid;
   if (!q_gate || !k_new || !v_new || !out || !workspace) return kInvalid;
@@ -2277,11 +2278,15 @@ int qsa_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_
   const int slots = c.heads + 2 * c.kv_heads + (sparse ? c.index_heads + 1 : 0);
   qsa_prep_kernel<<<dim3(slots, rows), 256, 0, stream>>>(pa);
 
-  // Every grid below is sized from max_ctx, never from the position, so one captured graph
-  // serves every decode step.
+  // Graph-captured devpos launches size from max_ctx; batched/host-pos launches trim to active blocks.
   const int max_blocks = qsa_max_blocks(max_ctx, c);
-  if (sparse) {
-    qsa_score_kernel<<<dim3(blocks_for(max_blocks, 8), rows), 256, 0, stream>>>(
+  if (sparse && !(active_max_pos >= 0 && active_max_pos + 1 <= c.budget)) {
+    const int score_blocks =
+        (active_max_pos >= 0)
+            ? std::max(1, std::min(max_blocks, active_max_pos / c.compress_ratio + 1))
+            : (dpos ? max_blocks
+                    : std::max(1, std::min(max_blocks, (pos0 + rows + c.compress_ratio - 1) / c.compress_ratio)));
+    qsa_score_kernel<<<dim3(blocks_for(score_blocks, 8), rows), 256, 0, stream>>>(
         ws.iq, idx_k_cache, ws.scores, max_blocks, dpos, pos0, max_ctx, c.budget, c.compress_ratio, c.index_heads,
         c.index_head_dim, ikc_tab);
   }
@@ -2424,11 +2429,11 @@ int launch_qsa_decode_batched(const uint16_t* q_gate, const uint16_t* k_new, con
                               const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w,
                               uint16_t* const* k_caches, uint16_t* const* v_caches, uint16_t* const* idx_k_caches,
                               uint16_t* out, void* workspace, const int32_t* d_positions, int batch, int max_ctx,
-                              const QsaConfig& c, Stream stream) {
+                              const QsaConfig& c, Stream stream, int active_max_pos) {
   if (!d_positions || !k_caches || !v_caches || batch <= 0 || batch > 65535) return kInvalid;
   return qsa_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, nullptr, nullptr,
                     nullptr, out, nullptr, nullptr, workspace, batch, 0, d_positions, max_ctx, c, stream, k_caches,
-                    v_caches, idx_k_caches);
+                    v_caches, idx_k_caches, nullptr, nullptr, active_max_pos);
 }
 
 int launch_ple_verify_prep(const int32_t* d_tokens, const int32_t* d_ple_hist2, int32_t* d_ngram_out, int rows,

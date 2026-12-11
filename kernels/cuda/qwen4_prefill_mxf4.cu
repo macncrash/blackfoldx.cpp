@@ -3196,6 +3196,11 @@ struct QsaFp8PrepArgs {
   const int32_t* dpos;
   const int32_t* mrope_pos;
   const int32_t* d_rope_delta;
+  uint8_t* const* kc_tab;
+  uint8_t* const* vc_tab;
+  float* const* ks_tab;
+  float* const* vs_tab;
+  uint16_t* const* ikc_tab;
   int pos0, max_ctx;
   int H, KV, D, rot, IH, ID;
   float theta, eps;
@@ -3203,6 +3208,9 @@ struct QsaFp8PrepArgs {
 };
 
 __device__ __forceinline__ int qsa_fp8_pos(const int32_t* dpos, int pos0, int r) { return (dpos ? *dpos : pos0) + r; }
+__device__ __forceinline__ int qsa_fp8_row_pos(const int32_t* dpos, int pos0, int r, int batched) {
+  return batched ? dpos[r] : qsa_fp8_pos(dpos, pos0, r);
+}
 __device__ __forceinline__ bool qsa_fp8_dense(int pos, int budget) { return budget <= 0 || pos + 1 <= budget; }
 
 __device__ __forceinline__ float qsa_fp8_norm_apply(float x, float rinv, const uint16_t* w, int d, int centered) {
@@ -3216,8 +3224,15 @@ __global__ void __launch_bounds__(256) qsa_fp8_prep_kernel(QsaFp8PrepArgs a) {
   __shared__ float sm[kQsaFp8MaxHeadDim];
   __shared__ float scratch[32];
   const int slot = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
-  const int pos = qsa_fp8_pos(a.dpos, a.pos0, r);
+  const bool batched = a.kc_tab != nullptr;
+  const int pos = qsa_fp8_row_pos(a.dpos, a.pos0, r, batched);
   if (pos < 0 || pos >= a.max_ctx) return;
+
+  uint8_t* const k_cache = batched ? a.kc_tab[r] : a.k_cache;
+  uint8_t* const v_cache = batched ? a.vc_tab[r] : a.v_cache;
+  float* const k_scale = batched ? a.ks_tab[r] : a.k_scale;
+  float* const v_scale = batched ? a.vs_tab[r] : a.v_scale;
+  uint16_t* const ik_cache = batched ? (a.ikc_tab ? a.ikc_tab[r] : nullptr) : a.ik_cache;
 
   const uint16_t* src = nullptr;
   const uint16_t* nw = nullptr;
@@ -3236,15 +3251,15 @@ __global__ void __launch_bounds__(256) qsa_fp8_prep_kernel(QsaFp8PrepArgs a) {
     const int kvh = slot - a.H;
     src = a.k_new + (static_cast<long long>(r) * a.KV + kvh) * a.D;
     nw = a.k_norm_w;
-    dst_fp8 = a.k_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
-    dst_sc = a.k_scale + static_cast<long long>(kvh) * a.max_ctx + pos;
+    dst_fp8 = k_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
+    dst_sc = k_scale + static_cast<long long>(kvh) * a.max_ctx + pos;
     rope = true;
     to_fp8 = true;
   } else if (slot < a.H + 2 * a.KV) {
     const int kvh = slot - a.H - a.KV;
     src = a.v_new + (static_cast<long long>(r) * a.KV + kvh) * a.D;
-    dst_fp8 = a.v_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
-    dst_sc = a.v_scale + static_cast<long long>(kvh) * a.max_ctx + pos;
+    dst_fp8 = v_cache + (static_cast<long long>(kvh) * a.max_ctx + pos) * a.D;
+    dst_sc = v_scale + static_cast<long long>(kvh) * a.max_ctx + pos;
     norm = false;
     to_fp8 = true;
   } else if (slot < a.H + 2 * a.KV + a.IH) {
@@ -3256,7 +3271,7 @@ __global__ void __launch_bounds__(256) qsa_fp8_prep_kernel(QsaFp8PrepArgs a) {
   } else {
     src = a.index_qk + (static_cast<long long>(r) * (a.IH + 1) + a.IH) * a.ID;
     nw = a.ik_norm_w;
-    dst_bf16 = a.ik_cache + static_cast<long long>(pos) * a.ID;
+    dst_bf16 = ik_cache + static_cast<long long>(pos) * a.ID;
     width = a.ID;
   }
 
@@ -3341,9 +3356,11 @@ __global__ void __launch_bounds__(256) qsa_fp8_score_kernel(const uint16_t* __re
                                                             const uint16_t* __restrict__ ikc,
                                                             float* __restrict__ scores, int max_blocks,
                                                             const int32_t* __restrict__ dpos, int pos0, int max_ctx,
-                                                            int budget, int C, int IH, int ID) {
+                                                            int budget, int C, int IH, int ID,
+                                                            const uint16_t* const* ikc_tab) {
   const int r = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int pos = qsa_fp8_pos(dpos, pos0, r);
+  const int pos = qsa_fp8_row_pos(dpos, pos0, r, ikc_tab != nullptr);
+  if (ikc_tab) ikc = ikc_tab[r];
   if (pos < 0 || pos >= max_ctx || qsa_fp8_dense(pos, budget)) return;
   const int nb = pos / C + 1;
   const int b = blockIdx.x * 8 + warp;
@@ -3378,13 +3395,13 @@ __global__ void __launch_bounds__(256) qsa_fp8_score_kernel(const uint16_t* __re
 __global__ void __launch_bounds__(1024) qsa_fp8_select_kernel(const float* __restrict__ scores, int max_blocks,
                                                               int32_t* __restrict__ sel, int32_t* __restrict__ cnt,
                                                               const int32_t* __restrict__ dpos, int pos0, int max_ctx,
-                                                              int budget, int C) {
+                                                              int budget, int C, int batched) {
   __shared__ unsigned hist[256];
   __shared__ int wsum[32];
   __shared__ unsigned s_prefix, s_mask;
   __shared__ int s_need;
   const int r = blockIdx.x, tid = threadIdx.x;
-  const int pos = qsa_fp8_pos(dpos, pos0, r);
+  const int pos = qsa_fp8_row_pos(dpos, pos0, r, batched);
   if (pos < 0 || pos >= max_ctx) {
     if (tid == 0) cnt[r] = 0;
     return;
@@ -3482,12 +3499,20 @@ __global__ void __launch_bounds__(256) qsa_fp8_attn_kernel(const uint16_t* __res
                                                            const int32_t* __restrict__ cnt, float* probs,
                                                            uint16_t* __restrict__ out, const int32_t* __restrict__ dpos,
                                                            int pos0, int max_ctx, int budget, int max_attend, int H,
-                                                           int KV, int D) {
+                                                           int KV, int D, uint8_t* const* kc_tab,
+                                                           uint8_t* const* vc_tab, float* const* ks_tab,
+                                                           float* const* vs_tab) {
   __shared__ float qs[kQsaFp8MaxHeadDim];
   __shared__ float scratch[32];
   const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int warps = blockDim.x >> 5;
-  const int pos = qsa_fp8_pos(dpos, pos0, r);
+  const int pos = qsa_fp8_row_pos(dpos, pos0, r, kc_tab != nullptr);
+  if (kc_tab) {
+    kc = kc_tab[r];
+    vc = vc_tab[r];
+    k_scale = ks_tab[r];
+    v_scale = vs_tab[r];
+  }
   if (pos < 0 || pos >= max_ctx) {
     for (int d = t; d < D; d += blockDim.x) out[(static_cast<long long>(r) * H + h) * D + d] = 0;
     return;
@@ -3557,9 +3582,14 @@ int qsa_fp8_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t
                    const uint16_t* idx_k_norm_w, uint8_t* k_cache, uint8_t* v_cache, float* k_scale, float* v_scale,
                    uint16_t* idx_k_cache, uint16_t* out, int32_t* sel_tok_out, int32_t* sel_cnt_out, void* workspace,
                    int rows, int pos0, const int32_t* dpos, int max_ctx, const QsaConfig& c, Stream stream,
-                   const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr) {
-  if (!q_gate || !k_new || !v_new || !k_cache || !v_cache || !k_scale || !v_scale || !out || !workspace)
-    return kInvalid;
+                   const int32_t* mrope_pos = nullptr, const int32_t* d_rope_delta = nullptr,
+                   uint8_t* const* kc_tab = nullptr, uint8_t* const* vc_tab = nullptr,
+                   float* const* ks_tab = nullptr, float* const* vs_tab = nullptr,
+                   uint16_t* const* ikc_tab = nullptr, int active_max_pos = -1) {
+  const bool batched = kc_tab != nullptr;
+  if (batched && (!vc_tab || !ks_tab || !vs_tab || !dpos)) return kInvalid;
+  if (!q_gate || !k_new || !v_new || !out || !workspace) return kInvalid;
+  if (!batched && (!k_cache || !v_cache || !k_scale || !v_scale)) return kInvalid;
   if (rows <= 0 || max_ctx <= 0) return kInvalid;
   if (!dpos && (pos0 < 0 || pos0 + rows > max_ctx)) return kInvalid;
   if (c.heads <= 0 || c.kv_heads <= 0 || (c.heads % c.kv_heads) != 0) return kInvalid;
@@ -3567,7 +3597,7 @@ int qsa_fp8_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t
   if (c.rotary_dim < 0 || c.rotary_dim > c.head_dim || (c.rotary_dim % 2) != 0) return kInvalid;
   const bool sparse = c.budget > 0;
   if (sparse) {
-    if (!index_qk || !idx_k_cache || c.index_heads <= 0 || c.index_head_dim <= 0 ||
+    if (!index_qk || (batched ? !ikc_tab : !idx_k_cache) || c.index_heads <= 0 || c.index_head_dim <= 0 ||
         c.index_head_dim > kQsaFp8MaxIndexDim || c.compress_ratio <= 0 || (c.budget % c.compress_ratio) != 0 ||
         c.budget < c.compress_ratio)
       return kInvalid;
@@ -3596,6 +3626,11 @@ int qsa_fp8_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t
   pa.dpos = dpos;
   pa.mrope_pos = mrope_pos;
   pa.d_rope_delta = d_rope_delta;
+  pa.kc_tab = kc_tab;
+  pa.vc_tab = vc_tab;
+  pa.ks_tab = ks_tab;
+  pa.vs_tab = vs_tab;
+  pa.ikc_tab = ikc_tab;
   pa.pos0 = pos0;
   pa.max_ctx = max_ctx;
   pa.H = c.heads;
@@ -3612,21 +3647,23 @@ int qsa_fp8_launch(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t
   qsa_fp8_prep_kernel<<<dim3(slots, rows), 256, 0, stream>>>(pa);
 
   const int max_blocks = qsa_fp8_max_blocks(max_ctx, c);
-  if (sparse) {
-    // Non-devpos prefill only scores blocks up to the last active token (pos0 + rows - 1),
-    // avoiding tens of thousands of empty CTAs when max_ctx is large (e.g., 1M).
+  if (sparse && !(active_max_pos >= 0 && active_max_pos + 1 <= c.budget)) {
+    // Non-graph launches only score blocks up to the last active token, avoiding tens of thousands
+    // of empty CTAs when max_ctx is large (e.g., 1M).
     const int score_blocks =
-        dpos ? max_blocks
-             : std::max(1, std::min(max_blocks, (pos0 + rows + c.compress_ratio - 1) / c.compress_ratio));
+        (active_max_pos >= 0)
+            ? std::max(1, std::min(max_blocks, active_max_pos / c.compress_ratio + 1))
+            : (dpos ? max_blocks
+                    : std::max(1, std::min(max_blocks, (pos0 + rows + c.compress_ratio - 1) / c.compress_ratio)));
     qsa_fp8_score_kernel<<<dim3(blocks_for(score_blocks, 8), rows), 256, 0, stream>>>(
         ws.iq, idx_k_cache, ws.scores, max_blocks, dpos, pos0, max_ctx, c.budget, c.compress_ratio, c.index_heads,
-        c.index_head_dim);
+        c.index_head_dim, ikc_tab);
   }
   qsa_fp8_select_kernel<<<rows, 1024, 0, stream>>>(ws.scores, max_blocks, sel, cnt, dpos, pos0, max_ctx, c.budget,
-                                                   sparse ? c.compress_ratio : 1);
+                                                   sparse ? c.compress_ratio : 1, batched ? 1 : 0);
   qsa_fp8_attn_kernel<<<dim3(c.heads, rows), 256, 0, stream>>>(
       ws.qn, q_gate, k_cache, v_cache, k_scale, v_scale, sel, cnt, ws.probs, out, dpos, pos0, max_ctx, c.budget,
-      qsa_fp8_max_attend(max_ctx, c), c.heads, c.kv_heads, c.head_dim);
+      qsa_fp8_max_attend(max_ctx, c), c.heads, c.kv_heads, c.head_dim, kc_tab, vc_tab, ks_tab, vs_tab);
   return last_error();
 }
 
@@ -4058,6 +4095,20 @@ int launch_qsa_verify_devpos_fp8(const uint16_t* q_gate, const uint16_t* k_new, 
   return qsa_fp8_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, k_cache,
                         v_cache, k_scale, v_scale, idx_k_cache, out, nullptr, nullptr, workspace, rows, 0, d_pos,
                         max_ctx, cfg, stream, nullptr, d_rope_delta);
+}
+
+int launch_qsa_decode_batched_fp8(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                                  const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                                  const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w,
+                                  uint8_t* const* k_caches, uint8_t* const* v_caches, float* const* k_scales,
+                                  float* const* v_scales, uint16_t* const* idx_k_caches, uint16_t* out,
+                                  void* workspace, const int32_t* d_positions, int batch, int max_ctx,
+                                  const QsaConfig& cfg, Stream stream, int active_max_pos) {
+  if (!d_positions || !k_caches || !v_caches || !k_scales || !v_scales || batch <= 0 || batch > 65535) return kInvalid;
+  return qsa_fp8_launch(q_gate, k_new, v_new, index_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, out, nullptr, nullptr, workspace, batch, 0, d_positions,
+                        max_ctx, cfg, stream, nullptr, nullptr, k_caches, v_caches, k_scales, v_scales, idx_k_caches,
+                        active_max_pos);
 }
 
 }  // namespace bf::qwen4

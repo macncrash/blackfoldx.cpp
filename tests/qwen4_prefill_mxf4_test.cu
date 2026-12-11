@@ -1488,6 +1488,117 @@ static void test_qsa_fp8() {
     BF_REQUIRE(st.non_finite == 0 && st.cosine > 0.995 && st.rel_rmse < 0.08,
                "QSA FP8 verify_devpos non_finite=%d cos=%.6f rel_rmse=%.5f", st.non_finite, st.cosine, st.rel_rmse);
   }
+
+  // 5D. Multi-slot batched FP8 KV decode (mixed dense pos=5 + sparse pos=29,34, bit-identical to single-slot!)
+  {
+    constexpr int B = 3;
+    const int slot_pos[B] = {5, 29, 34};  // slot 0 dense (<=16), slots 1&2 sparse (>16)
+    const size_t kv_n = size_t(cfg.kv_heads) * max_ctx * cfg.head_dim;
+    const size_t sc_n = size_t(cfg.kv_heads) * max_ctx;
+    const size_t ik_n = size_t(max_ctx) * cfg.index_head_dim;
+
+    std::vector<std::unique_ptr<DevBuf<uint8_t>>> skc, svc, rkc, rvc;
+    std::vector<std::unique_ptr<DevBuf<float>>> sks, svs, rks, rvs;
+    std::vector<std::unique_ptr<DevBuf<uint16_t>>> sik, rik;
+    for (int b = 0; b < B; ++b) {
+      skc.emplace_back(std::make_unique<DevBuf<uint8_t>>(kv_n));
+      svc.emplace_back(std::make_unique<DevBuf<uint8_t>>(kv_n));
+      sks.emplace_back(std::make_unique<DevBuf<float>>(sc_n));
+      svs.emplace_back(std::make_unique<DevBuf<float>>(sc_n));
+      sik.emplace_back(std::make_unique<DevBuf<uint16_t>>(ik_n));
+      rkc.emplace_back(std::make_unique<DevBuf<uint8_t>>(kv_n));
+      rvc.emplace_back(std::make_unique<DevBuf<uint8_t>>(kv_n));
+      rks.emplace_back(std::make_unique<DevBuf<float>>(sc_n));
+      rvs.emplace_back(std::make_unique<DevBuf<float>>(sc_n));
+      rik.emplace_back(std::make_unique<DevBuf<uint16_t>>(ik_n));
+      skc.back()->zero();
+      svc.back()->zero();
+      sks.back()->zero();
+      svs.back()->zero();
+      sik.back()->zero();
+      rkc.back()->zero();
+      rvc.back()->zero();
+      rks.back()->zero();
+      rvs.back()->zero();
+      rik.back()->zero();
+
+      // Prefill each slot independently to slot_pos[b] tokens with identical random inputs
+      const int plen = slot_pos[b];
+      auto pqg = rand_bf16(rng, size_t(plen) * cfg.heads * 2 * cfg.head_dim, -1.0, 1.0);
+      auto pk = rand_bf16(rng, size_t(plen) * cfg.kv_heads * cfg.head_dim, -1.0, 1.0);
+      auto pv = rand_bf16(rng, size_t(plen) * cfg.kv_heads * cfg.head_dim, -1.0, 1.0);
+      auto piqk = rand_bf16(rng, size_t(plen) * (cfg.index_heads + 1) * cfg.index_head_dim, -1.0, 1.0);
+      DevBuf<uint16_t> d_pqg(pqg.size()), d_pk(pk.size()), d_pv(pv.size()), d_piqk(piqk.size());
+      DevBuf<uint16_t> d_pout(size_t(plen) * cfg.heads * cfg.head_dim);
+      d_pqg.upload(pqg);
+      d_pk.upload(pk);
+      d_pv.upload(pv);
+      d_piqk.upload(piqk);
+      DevBuf<uint8_t> pws(qsa_workspace_bytes(plen, max_ctx, cfg));
+      LAUNCH_OK(launch_qsa_step_fp8(d_pqg.ptr, d_pk.ptr, d_pv.ptr, d_piqk.ptr, d_qnw.ptr, d_knw.ptr, d_iqnw.ptr,
+                                    d_iknw.ptr, skc[b]->ptr, svc[b]->ptr, sks[b]->ptr, svs[b]->ptr, sik[b]->ptr,
+                                    d_pout.ptr, nullptr, nullptr, pws.ptr, plen, 0, max_ctx, cfg, nullptr));
+      LAUNCH_OK(launch_qsa_step_fp8(d_pqg.ptr, d_pk.ptr, d_pv.ptr, d_piqk.ptr, d_qnw.ptr, d_knw.ptr, d_iqnw.ptr,
+                                    d_iknw.ptr, rkc[b]->ptr, rvc[b]->ptr, rks[b]->ptr, rvs[b]->ptr, rik[b]->ptr,
+                                    d_pout.ptr, nullptr, nullptr, pws.ptr, plen, 0, max_ctx, cfg, nullptr));
+    }
+
+    // Batched decode inputs for all B slots simultaneously
+    auto b_qg = rand_bf16(rng, size_t(B) * cfg.heads * 2 * cfg.head_dim, -1.0, 1.0);
+    auto b_k = rand_bf16(rng, size_t(B) * cfg.kv_heads * cfg.head_dim, -1.0, 1.0);
+    auto b_v = rand_bf16(rng, size_t(B) * cfg.kv_heads * cfg.head_dim, -1.0, 1.0);
+    auto b_iqk = rand_bf16(rng, size_t(B) * (cfg.index_heads + 1) * cfg.index_head_dim, -1.0, 1.0);
+    DevBuf<uint16_t> d_bqg(b_qg.size()), d_bk(b_k.size()), d_bv(b_v.size()), d_biqk(b_iqk.size());
+    d_bqg.upload(b_qg);
+    d_bk.upload(b_k);
+    d_bv.upload(b_v);
+    d_biqk.upload(b_iqk);
+
+    std::vector<uint8_t*> h_kc(B), h_vc(B);
+    std::vector<float*> h_ks(B), h_vs(B);
+    std::vector<uint16_t*> h_ik(B);
+    std::vector<int32_t> h_pos(B);
+    for (int b = 0; b < B; ++b) {
+      h_kc[b] = skc[b]->ptr;
+      h_vc[b] = svc[b]->ptr;
+      h_ks[b] = sks[b]->ptr;
+      h_vs[b] = svs[b]->ptr;
+      h_ik[b] = sik[b]->ptr;
+      h_pos[b] = slot_pos[b];
+    }
+    DevBuf<uint8_t*> d_kc_tab(B), d_vc_tab(B);
+    DevBuf<float*> d_ks_tab(B), d_vs_tab(B);
+    DevBuf<uint16_t*> d_ik_tab(B);
+    DevBuf<int32_t> d_pos_tab(B);
+    d_kc_tab.upload(h_kc);
+    d_vc_tab.upload(h_vc);
+    d_ks_tab.upload(h_ks);
+    d_vs_tab.upload(h_vs);
+    d_ik_tab.upload(h_ik);
+    d_pos_tab.upload(h_pos);
+
+    const size_t row_out = size_t(cfg.heads) * cfg.head_dim;
+    DevBuf<uint16_t> out_bat(size_t(B) * row_out), out_ref(size_t(B) * row_out);
+    LAUNCH_OK(launch_qsa_decode_batched_fp8(d_bqg.ptr, d_bk.ptr, d_bv.ptr, d_biqk.ptr, d_qnw.ptr, d_knw.ptr, d_iqnw.ptr,
+                                            d_iknw.ptr, d_kc_tab.ptr, d_vc_tab.ptr, d_ks_tab.ptr, d_vs_tab.ptr,
+                                            d_ik_tab.ptr, out_bat.ptr, ws.ptr, d_pos_tab.ptr, B, max_ctx, cfg, nullptr,
+                                            /*active_max_pos=*/34));
+
+    const size_t row_qg = size_t(cfg.heads) * 2 * cfg.head_dim;
+    const size_t row_kv = size_t(cfg.kv_heads) * cfg.head_dim;
+    const size_t row_iqk = size_t(cfg.index_heads + 1) * cfg.index_head_dim;
+    for (int b = 0; b < B; ++b) {
+      LAUNCH_OK(launch_qsa_step_fp8(d_bqg.ptr + size_t(b) * row_qg, d_bk.ptr + size_t(b) * row_kv,
+                                    d_bv.ptr + size_t(b) * row_kv, d_biqk.ptr + size_t(b) * row_iqk, d_qnw.ptr,
+                                    d_knw.ptr, d_iqnw.ptr, d_iknw.ptr, rkc[b]->ptr, rvc[b]->ptr, rks[b]->ptr,
+                                    rvs[b]->ptr, rik[b]->ptr, out_ref.ptr + size_t(b) * row_out, nullptr, nullptr,
+                                    ws.ptr, 1, slot_pos[b], max_ctx, cfg, nullptr));
+    }
+    SYNC_OK();
+
+    auto hb = out_bat.download(), hr = out_ref.download();
+    BF_REQUIRE(hb == hr, "QSA FP8 decode_batched must be bit-identical to single-slot launch_qsa_step_fp8");
+  }
 }
 
 // =============================================================================================

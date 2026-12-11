@@ -201,4 +201,16 @@ int launch_qsa_verify_devpos_fp8(const uint16_t* q_gate, const uint16_t* k_new, 
                                  uint16_t* out, void* workspace, const int32_t* d_pos, int rows, int max_ctx,
                                  const QsaConfig& cfg, Stream stream, const int32_t* d_rope_delta = nullptr);
 
+// Multi-slot batched FP8 E4M3 KV decode: slot r attends to its own FP8 KV caches + scales +
+// idx_k_caches at position d_positions[r].  When active_max_pos >= 0, trims the sparse indexer
+// score grid to [0..active_max_pos] (and skips scoring completely when active_max_pos + 1 <= budget),
+// eliminating empty-CTA overhead for short/medium sequences inside a 1M-context engine.
+int launch_qsa_decode_batched_fp8(const uint16_t* q_gate, const uint16_t* k_new, const uint16_t* v_new,
+                                  const uint16_t* index_qk, const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+                                  const uint16_t* idx_q_norm_w, const uint16_t* idx_k_norm_w,
+                                  uint8_t* const* k_caches, uint8_t* const* v_caches, float* const* k_scales,
+                                  float* const* v_scales, uint16_t* const* idx_k_caches, uint16_t* out,
+                                  void* workspace, const int32_t* d_positions, int batch, int max_ctx,
+                                  const QsaConfig& cfg, Stream stream, int active_max_pos = -1);
+
 }  // namespace bf::qwen4

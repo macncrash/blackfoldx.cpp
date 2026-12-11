@@ -14,7 +14,7 @@ Served OpenAI model IDs produced by these recipes use the **`-BLACKFOLDX`** suff
 |---|---|---|---|---|---|
 | `DeepSeek-V4.1-Flash-1017` | NVIDIA DGX Spark (GB10, `sm_121a`, dual-rail 200G RoCEv2) | `TP=2`, `DP=N × TP=2` | `DeepSeek-V4.1-Flash-1017-BLACKFOLDX` | **Verified** | [deepseek-v4.1-flash-1017/dgx-spark-gb10-tp2](deepseek-v4.1-flash-1017/dgx-spark-gb10-tp2/README.md) |
 | `Qwen4-35B-A3B` | NVIDIA DGX Spark (GB10, `sm_121a`) | `DP=1`, `DP=2`, `DP=N` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** (`mxf4nvf4` prefill, Dual-SAM, `.bfsnap`, FP8 1M KV, OpenAI + Anthropic `/v1/messages`) | [qwen4-35b-a3b/dgx-spark-gb10](qwen4-35b-a3b/dgx-spark-gb10/README.md) |
-| `Qwen4-35B-A3B` | NVIDIA RTX PRO 6000 Blackwell (`sm_120a`) | `DP=1` / `DP=2` / `DP=3` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** (`464 tok/s` code / `333` mean @ `DP=1`; **`2,072 agg tok/s` @ `C=300`** & **`27.8K` prefill agg @ `C=200`** with `SessionPool` `DP=3`) | [qwen4-35b-a3b/rtx-pro-6000-blackwell](qwen4-35b-a3b/rtx-pro-6000-blackwell/README.md) |
+| `Qwen4-35B-A3B` | NVIDIA RTX PRO 6000 Blackwell (`sm_120a`) | `DP=1` / `DP=2` / `DP=3` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** (`12.6M` live FP8-KV pool: **`12 × 1M`** @ `17.2K` pf / `56.9` dec @ `1.03M` HIT; **`48 × 256K`** @ **`2,030 agg tok/s`** @ `C=300`; `464 tok/s` code @ `DP=1`) | [qwen4-35b-a3b/rtx-pro-6000-blackwell](qwen4-35b-a3b/rtx-pro-6000-blackwell/README.md) |
 | `Qwen4-35B-A3B` | Intel Arc Pro B65 (Battlemage XPU) | `DP=1` | `Qwen4-35B-A3B-BLACKFOLDX` | **Verified** (`40.4 tok/s` SSE / `38.5 tok/s` e2e with NVFP4 PLE; `34.7 tok/s` FP8 PLE, `3.5–5×` vs `llama.cpp` Vulkan, `22.4 GB` VRAM) | [qwen4-35b-a3b/intel-arc-pro-b65](qwen4-35b-a3b/intel-arc-pro-b65/README.md) |
 
 ## Platform Checklists & Host Tuning

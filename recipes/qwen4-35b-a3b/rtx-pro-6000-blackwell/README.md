@@ -2,11 +2,13 @@
 
 Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment recipe for **Qwen4-35B-A3B** on **NVIDIA RTX PRO 6000 Blackwell (`96 GB` GDDR7, `sm_120a`)** powered by `blackfold.cpp` — pure C++20 + CUDA 13 Blackwell kernels:
 
-- **Native Blackwell `mxf4nvf4` (`BK=128` coalesced `m16n8k64` W4A4) Prefill + Flash-QSA BF16 Tensor-Core + TC Chunk-64 WY GDN** (`27,769 prefill agg tok/s` across 200 concurrent 2K coding agents on DP=3)
-- **Continuous Batching (`--max-slots 16`, `SessionPool`)** — **`2,072 agg tok/s`** at `C=300` (`47.9 tok/s` per agent, `0` failures, `45.8 GiB / 97.9 GiB` VRAM per GPU with `52 GiB` headroom)
-- **Peak Single-Stream DFlash2 + `Dual-SAM v2` (`--max-slots 1`)** — **`464.1 tok/s` code**, **`450.8 tok/s` math**, **`333.16 tok/s` 4-cat mean** (`19–36 ms` TTFT, `33.6 GiB` VRAM)
+- **Native Blackwell `mxf4nvf4` (`BK=128` coalesced `m16n8k64` W4A4) Prefill + Flash-QSA BF16 Tensor-Core + TC Chunk-64 WY GDN** (`21,865 tok/s` single-GPU cold prefill @ 152K, `17,229 tok/s` @ **1.03M tokens**, `27,769 prefill agg tok/s` across 200 concurrent 2K coding agents on DP=3)
+- **Multi-Slot FP8 E4M3 KV + `SessionPool` Continuous Batching (`12.6M` live VRAM tokens across DP=3):**
+  - **`48 × 256K` Swarm Profile (`--max-ctx 262144 --max-slots 16 --fp8-kv`):** **`2,030 agg tok/s`** at `C=300` (`47.5 tok/s`/agent, `26.9K` prefill agg, `86.1 GiB / 97.9 GiB` VRAM/GPU)
+  - **`12 × 1M` Mega-Context Profile (`--max-ctx 1048576 --max-slots 4 --fp8-kv`):** **4/4 exact needle recall up to `1,027,945` (1.03M) tokens** (`59.7 s` TTFT = `17,229 pf tok/s`, **`56.9 tok/s` decode at 1.03M depth**), plus **`966 agg tok/s` @ `C=48`** (`85.5 GiB / 97.9 GiB` VRAM/GPU)
+- **Peak Single-Stream DFlash2 + `Dual-SAM v2` (`--max-slots 1 --max-ctx 1048576 --fp8-kv`):** **`464.1 tok/s` code**, **`450.8 tok/s` math**, **`333.16 tok/s` 4-cat mean** (`19–36 ms` TTFT, `44 GiB` VRAM @ 1M ctx)
 - **Native 27-layer BF16 `qwen4_moe_vision` ViT + 3D mRoPE** and **Dual OpenAI + Anthropic `/v1/messages` API**
-- **3.6 s warm load** across all 3 GPUs simultaneously
+- **3.4–4.0 s warm load** across all 3 GPUs simultaneously
 
 ## Why `DP=3` (Not `TP=3`) for `Qwen4-35B-A3B` on 96 GB RTX PRO 6000s
 
@@ -14,12 +16,14 @@ Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment 
 
 ---
 
-## Choosing `--max-slots` (Latency vs Swarm Throughput)
+## Choosing Context × Slots (`12.6M` Live Tokens Across 3× 96 GB GPUs)
 
-| Profile | Worker Flag | Router Routing | VRAM / GPU (`32K` ctx) | Single-Stream Code / 4-Cat | Peak `DP=3` Aggregate (`C=48..300`) | Best For |
-|---|---|---|---|---:|---:|---|
-| **Agent Swarm (Default)** | `--max-slots 16` | `--routing least-loaded` | `45.8 GiB / 97.9 GiB` | `160.5 tok/s` (`20–39 ms` TTFT) | **`1,972–2,072 tok/s`** (`27.8K` prefill) | Multi-agent coding (`C=6..300`), parallel CI/tool loops |
-| **Ultra-Low-Latency Single Stream** | `--max-slots 1` | `--routing sticky --spillover-slots 1` | `33.6 GiB / 97.9 GiB` | **`464.1` / `333.2 tok/s`** (`19–36 ms` TTFT) | `515–533 tok/s` (DFlash2 spec decode) | 1–3 interactive human sessions |
+| Profile | Worker Flags | Router Routing | VRAM / GPU | Live Context Pool (`DP=3`) | Peak `DP=3` Aggregate / Speed | Best For |
+|---|---|---|---:|---:|---:|---|
+| **`48 × 256K` Agent Swarm (Default)** | `--max-ctx 262144 --max-slots 16 --fp8-kv` | `--routing least-loaded` | `86.1 GiB` | **`12.6M` tokens** (48 × 256K) | **`2,030 agg tok/s`** @ `C=300` (`26.9K` pref) | Massive coding-agent swarms + huge repos |
+| **`12 × 1M` Full-1M Multi-Slot** | `--max-ctx 1048576 --max-slots 4 --fp8-kv` | `--routing least-loaded` | `85.5 GiB` | **`12.6M` tokens** (12 × 1M) | **`966 agg tok/s`** @ `C=48` · **`56.9 t/s` @ 1.03M** | Multi-user 1M-context repo/doc analysis |
+| **`48 × 32K` Fast BF16 Swarm** | `--max-ctx 32768 --max-slots 16` | `--routing least-loaded` | `45.8 GiB` | `1.57M` tokens (48 × 32K) | **`2,072 agg tok/s`** @ `C=300` (`27.8K` pref) | Max headroom (`52 GiB`/GPU free) |
+| **`3 × 1M` DFlash2 Peak Latency** | `--max-ctx 1048576 --max-slots 1 --fp8-kv` | `--routing sticky --spillover-slots 1` | `~44 GiB` | `3.1M` tokens (3 × 1M) | **`464.1` code / `333.2` 4-cat** (`533` agg) | 1–3 interactive human sessions at 1M ctx |
 
 ---
 
@@ -47,18 +51,31 @@ Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment 
 | `llama-server-cuda` TP=2 (`sm=layer` / `tensor`) | 16 | — | `117.0` / `130.6` | `157.4` / `121.2` | — | — | `676 tok/s` |
 | `llama-server-cuda` TP=3 (`sm=layer` / `tensor`) | 16 | — | `90.9` / `113.8` | `116.1` / `126.7` | — | — | `536 tok/s` |
 | Blackfold `DP=3` (`--max-slots 1`, DFlash2) | 3 | `460.6` | `486.7` (`178 ms`) | `~500` | `533.0` | `512.0` (`19.9 s`) / `515.6` (`31.1 s`) | `2,611 tok/s` |
-| **Blackfold `DP=3` (`--max-slots 16`, `SessionPool`)** | **48** | `385.4` | **`680.0`** (`53 ms`) | **`1,377.0`** (`232 ms`) | **`1,972.3`** (`465 ms`) | **`2,024.9`** (`4.01 s`) / **`2,072.0`** (`6.84 s`) | **`10,149 tok/s`** |
+| **Blackfold `DP=3` (`48 × 32K` BF16 KV)** | **48** | `385.4` | **`680.0`** (`53 ms`) | **`1,377.0`** (`232 ms`) | **`1,972.3`** (`465 ms`) | **`2,024.9`** (`4.01 s`) / **`2,072.0`** (`6.84 s`) | **`10,149 tok/s`** |
+| **Blackfold `DP=3` (`48 × 256K` FP8 KV)** | **48** | — | — | — | **`1,941.3`** (`479 ms`) | **`1,918.4`** (`4.00 s`) / **`2,030.1`** (`6.72 s`) | **`10,296 tok/s`** |
+| **Blackfold `DP=3` (`12 × 1M` FP8 KV)** | **12** | — | — | `954.9` (`C=12`, `121 ms`) | **`966.2`** (`1.63 s`) | — | `4,925 tok/s` |
 
-- **`C=24` Batched Coherence Audit (`24` distinct concurrent math + QA prompts):** **`24/24 PASSED`** in `0.42 s` (`980.4 agg tok/s`), zero cross-slot bleed.
-- **`C=300` Reliability:** `300/300` completed in `16.88 s`, `47.94 tok/s` per agent, exact `195 / 195 / 195` balance across GPUs 0–2, `0` failures.
+- **`C=24` BF16 & `C=12` FP8-KV (1M engine) Batched Coherence Audits:** **`24/24`** & **`12/12 PASSED`** (`0` cross-slot bleed, `44,624/44,624` CUDA kernel checks passing including bit-identical multi-slot FP8 KV decode).
+- **`C=300` Reliability (`48 × 256K` FP8 KV):** `1,148/1,148` router-completed, **`0` failed**, balanced `384 / 380 / 384`, `2,030 agg tok/s` in `16.41 s` (`47.5 tok/s` per agent).
 
-### 3. Multi-Turn Agentic Coding Sweep (`2,048`-token prompt, `64` max tokens, 2 turns, `2 s` tool pause)
+### 3. Live Long-Context Needle-in-a-Haystack Sweep (`12 × 1M` FP8 KV Cluster, `85.5 GiB` VRAM/GPU)
 
-| Concurrency (`DP=3`) | Blackfold `slots=1` | **Blackfold `slots=16` (`SessionPool` + Flash-QSA TC)** | Wall Time | `p50` / `p99` TTFT | Prefill Agg | Speedup |
+Verified live through `blackfold-router` with a unique override passcode buried at 50% context depth:
+
+| Context Depth | Exact Prompt Tokens | Prefill Wall (TTFT) | **Prefill Speed (1 GPU)** | **Decode Speed @ Depth** | 50%-Depth Needle Recall |
+|---|---:|---:|---:|---:|---|
+| **152K** | `152,608` | `6.98 s` | **`21,865 tok/s`** | **`78.9 tok/s`** | **PASS (`ORBIT-7429`)** |
+| **397K** | `396,608` | `19.38 s` | **`20,460 tok/s`** | **`71.9 tok/s`** | **PASS (`QUASAR-9183`)** |
+| **793K** | `793,108` | `42.66 s` | **`18,593 tok/s`** | **`61.6 tok/s`** | **PASS (`NEBULA-3851`)** |
+| **1.03M** | **`1,027,945`** | **`59.66 s`** | **`17,229 tok/s`** | **`56.9 tok/s`** | **PASS (`TITAN-6047`)** |
+
+### 4. Multi-Turn Agentic Coding Sweep (`2,048`-token prompt, `64` max tokens, 2 turns, `2 s` tool pause)
+
+| Concurrency (`DP=3`) | Blackfold `slots=1` | **`48 × 32K` BF16 KV** | **`48 × 256K` FP8 KV** | Wall Time | `p50` / `p99` TTFT | Prefill Agg |
 |---:|---:|---:|---:|---:|---:|---:|
-| **`C=30`** (60 turns) | `157.3 agg` (`7.97 s` TTFT) | **`510.5 agg`** (`40.9`/agent) | `7.06 s` (vs `21.79 s`) | **`780 ms`** / `1.61 s` | **`17,980 tok/s`** | **`3.24×`** (`10.2×` TTFT) |
-| **`C=100`** (200 turns) | `160.6 agg` (`33.85 s` TTFT) | **`784.8 agg`** (`19.8`/agent) | `15.67 s` (vs `74.57 s`) | **`2.15 s`** / `6.92 s` | **`27,473 tok/s`** | **`4.89×`** (`15.7×` TTFT) |
-| **`C=200`** (400 turns) | `159.3 agg` (`71.47 s` TTFT) | **`791.1 agg`** (`18.6`/agent) | `30.92 s` (vs `152.82 s`) | **`9.64 s`** / `14.75 s` | **`27,769 tok/s`** | **`4.97×`** (`7.4×` TTFT, `0` fails) |
+| **`C=30`** (60 turns) | `157.3 agg` (`7.97 s`) | **`510.5 agg`** (`40.9`/ag) | — | `7.06 s` (vs `21.79 s`) | `780 ms` / `1.61 s` | `17,980 tok/s` |
+| **`C=100`** (200 turns) | `160.6 agg` (`33.85 s`) | **`784.8 agg`** (`19.8`/ag) | **`766.5 agg`** (`19.4`/ag) | `15.7–16.0 s` (vs `74.6 s`) | `2.15–2.23 s` / `7.06 s` | **`26,896–27,473 tok/s`** |
+| **`C=200`** (400 turns) | `159.3 agg` (`71.47 s`) | **`791.1 agg`** (`18.6`/ag) | **`779.2 agg`** (`18.5`/ag) | `30.9–32.1 s` (vs `152.8 s`) | `9.64–9.96 s` / `15.1 s` | **`26,750–27,769 tok/s`** |
 
 ---
 
@@ -68,16 +85,23 @@ Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment 
 # 1. Build CUDA 13 sm_120a binaries (add --skip-download if weights are already staged):
 ./recipes/qwen4-35b-a3b/rtx-pro-6000-blackwell/install.sh --models-dir /data/models
 
-# 2. Start DP=3 continuous-batching cluster (48 active slots across GPUs 0,1,2):
+# 2. Start DP=3 48 x 256K FP8-KV cluster (12.6M live tokens, 2,030 agg tok/s @ C=300):
 GPUS=0,1,2 \
+MAX_CTX=262144 \
 MAX_SLOTS=16 \
 MODEL_DIR=/data/models/Qwen4-35B-A3B-BLACKFOLDX \
 DRAFTER_DIR=/data/models/RadixArk--Qwen4-35B-A3B-Dflash2 \
 ROUTER_PORT=8210 \
 ./recipes/qwen4-35b-a3b/rtx-pro-6000-blackwell/start.sh
 
-# 3. Or start peak single-stream DFlash2 mode (464 tok/s code):
-GPUS=0,1,2 MAX_SLOTS=1 ROUTING=sticky SPILLOVER_SLOTS=1 \
+# 3. Or start DP=3 12 x 1M full-1M-context cluster (12.6M live tokens, 17.2K pf / 56.9 dec @ 1.03M):
+GPUS=0,1,2 MAX_CTX=1048576 MAX_SLOTS=4 \
+MODEL_DIR=/data/models/Qwen4-35B-A3B-BLACKFOLDX \
+DRAFTER_DIR=/data/models/RadixArk--Qwen4-35B-A3B-Dflash2 \
+./recipes/qwen4-35b-a3b/rtx-pro-6000-blackwell/start.sh
+
+# 4. Or start peak single-stream DFlash2 mode (464 tok/s code, 1M ctx):
+GPUS=0,1,2 MAX_CTX=1048576 MAX_SLOTS=1 ROUTING=sticky SPILLOVER_SLOTS=1 \
 MODEL_DIR=/data/models/Qwen4-35B-A3B-BLACKFOLDX \
 DRAFTER_DIR=/data/models/RadixArk--Qwen4-35B-A3B-Dflash2 \
 ./recipes/qwen4-35b-a3b/rtx-pro-6000-blackwell/start.sh

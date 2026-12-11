@@ -1848,7 +1848,8 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
-  bool fill_prompt(const int32_t* seq, size_t seq_len, std::string& err) {
+  bool fill_prompt(const int32_t* seq, size_t seq_len, std::string& err,
+                   const TickCallback& on_tick = nullptr) {
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "prompt length out of bounds";
       return false;
@@ -1856,10 +1857,18 @@ struct DeepSeekV41Engine::Impl {
     if (!clear_state_caches(false, err)) return false;
     dirty_pos = seq_len;
     const size_t replay = (seq_len > size_t(cfg.window)) ? (seq_len - cfg.window) : 0;
+    auto last_tick = std::chrono::steady_clock::now();
     for (size_t start = 0; start < seq_len; start += kChunkRows) {
       const size_t n = std::min(kChunkRows, seq_len - start);
       bool reached = false;
       if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err)) return false;
+      if (on_tick) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_tick >= std::chrono::seconds(2)) {
+          on_tick();
+          last_tick = now;
+        }
+      }
     }
     return true;
   }
@@ -2909,7 +2918,8 @@ struct DeepSeekV41Engine::Impl {
 
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
-                const TokenCallback& on_token, std::string& err) {
+                const TokenCallback& on_token, std::string& err,
+                const TickCallback& on_tick = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto t_start = Clock::now();
     out_tokens.clear();
@@ -2936,7 +2946,7 @@ struct DeepSeekV41Engine::Impl {
 
     // 1. Prefill prompt on both ranks in lockstep
     if (!send_fill_cmd(seq, err)) return false;
-    if (!fill_prompt(seq.data(), seq.size(), err)) return false;
+    if (!fill_prompt(seq.data(), seq.size(), err, on_tick)) return false;
 
     const bool greedy = (params.temperature <= 1e-5f);
     int32_t next_tok = 0;
@@ -3134,7 +3144,8 @@ struct DeepSeekV41Engine::Impl {
   }
   void unload() {}
   bool generate(const std::vector<int32_t>&, const Dsv41GenerateParams&, std::vector<int32_t>&,
-                Dsv41GenerateStats&, const TokenCallback&, std::string& err) {
+                Dsv41GenerateStats&, const TokenCallback&, std::string& err,
+                const TickCallback& = nullptr) {
     err = "DeepSeekV41Engine requires CUDA build";
     return false;
   }
@@ -3161,8 +3172,9 @@ bool DeepSeekV41Engine::is_loaded() const { return impl_->loaded; }
 bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                  const Dsv41GenerateParams& params,
                                  std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
-                                 const TokenCallback& on_token, std::string& err) {
-  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err);
+                                 const TokenCallback& on_token, std::string& err,
+                                 const TickCallback& on_tick) {
+  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err, on_tick);
 }
 bool DeepSeekV41Engine::run_follower_loop(std::string& err) {
   return impl_->run_follower_loop(err);

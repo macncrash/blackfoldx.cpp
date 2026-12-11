@@ -74,6 +74,7 @@ struct WorkerOptions {
   int snap_min_tokens = 1024;
   int max_slots = 1;
   int max_queued = 1024;
+  int device_id = 0;
   // DeepSeek-V4.1 TP=2 options
   uint32_t tp_rank = 0;
   uint32_t tp_world = 2;
@@ -778,11 +779,22 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
       return true;
     };
 
+    uint32_t tick_seq = 0;
+    auto on_tick = [&]() {
+      if (dropped || !conn.is_open()) return;
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) dropped = true;
+    };
+
     bf::dsv41::Dsv41GenerateParams gp;
     gp.max_tokens = max_tokens;
     gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
     gp.stop_token_ids = {static_cast<int32_t>(gpu().dsv41_engine.config().eos)};
-    gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err);
+    gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
     if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
       note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
     }
@@ -871,6 +883,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.snap_dir = opt.snap_dir;
   eopt.snap_min_tokens = opt.snap_min_tokens;
   eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
+  eopt.device_id = opt.device_id;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
     return false;
@@ -1010,6 +1023,8 @@ int main(int argc, char** argv) {
       opt.max_slots = std::atoi(argv[++i]);
     } else if (a == "--max-queued" && i + 1 < argc) {
       opt.max_queued = std::atoi(argv[++i]);
+    } else if (a == "--device" && i + 1 < argc) {
+      opt.device_id = std::atoi(argv[++i]);
     } else if (a == "--tp-rank" && i + 1 < argc) {
       opt.tp_rank = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--tp-world" && i + 1 < argc) {
@@ -1043,8 +1058,13 @@ int main(int argc, char** argv) {
                    "[--max-ctx 8192] [--prefill-chunk 2048] [--top-k 0] [--thinking] "
                    "[--fp8-kv] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
                    "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] "
-                   "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1] [--max-queued 1024]\n";
+                   "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1] [--max-queued 1024] [--device 0]\n";
       return 0;
+    }
+  }
+  if (opt.device_id == 0) {
+    if (const char* env_dev = std::getenv("BLACKFOLD_DEVICE"); env_dev && *env_dev) {
+      opt.device_id = std::atoi(env_dev);
     }
   }
 

@@ -49,6 +49,7 @@ struct Dsv41GenerateStats {
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;
+using TickCallback = std::function<void()>;
 
 class DeepSeekV41Engine {
  public:
@@ -69,7 +70,8 @@ class DeepSeekV41Engine {
   // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with Rank 1.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
-                const TokenCallback& on_token, std::string& err);
+                const TokenCallback& on_token, std::string& err,
+                const TickCallback& on_tick = nullptr);
 
   // Rank 1 only: blocks serving lockstep commands from Rank 0 until CMD_SHUTDOWN or disconnect.
   bool run_follower_loop(std::string& err);

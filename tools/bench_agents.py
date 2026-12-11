@@ -485,7 +485,7 @@ def run_level(
     )
     t0 = time.perf_counter()
     records: list[list[dict] | None] = [None] * concurrency
-    workers = min(concurrency, 512)
+    workers = min(concurrency, 2048)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {
             pool.submit(

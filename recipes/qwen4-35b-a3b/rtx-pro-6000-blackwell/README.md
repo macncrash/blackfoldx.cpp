@@ -21,6 +21,7 @@ Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment 
 | Profile | Worker Flags | Router Routing | VRAM / GPU | Live Context Pool (`DP=3`) | Peak `DP=3` Aggregate / Speed | Best For |
 |---|---|---|---:|---:|---:|---|
 | **`48 × 256K` Agent Swarm (Default)** | `--max-ctx 262144 --max-slots 16 --fp8-kv` | `--routing least-loaded` | `86.1 GiB` | **`12.6M` tokens** (48 × 256K) | **`2,030 agg tok/s`** @ `C=300` (`26.9K` pref) | Massive coding-agent swarms + huge repos |
+| **`6 × 2M` + Vision Ultra-Context** | `--max-ctx 2097152 --max-slots 2 --fp8-kv` | `--routing least-loaded` | `85.4 GiB` | **`12.6M` tokens** (6 × 2M) | `6/6` text + live ViT PNG (`3.5 s` load) | 2M-token codebases + multimodal Vision |
 | **`12 × 1M` Full-1M Multi-Slot** | `--max-ctx 1048576 --max-slots 4 --fp8-kv` | `--routing least-loaded` | `85.5 GiB` | **`12.6M` tokens** (12 × 1M) | **`966 agg tok/s`** @ `C=48` · **`56.9 t/s` @ 1.03M** | Multi-user 1M-context repo/doc analysis |
 | **`48 × 32K` Fast BF16 Swarm** | `--max-ctx 32768 --max-slots 16` | `--routing least-loaded` | `45.8 GiB` | `1.57M` tokens (48 × 32K) | **`2,072 agg tok/s`** @ `C=300` (`27.8K` pref) | Max headroom (`52 GiB`/GPU free) |
 | **`3 × 1M` DFlash2 Peak Latency** | `--max-ctx 1048576 --max-slots 1 --fp8-kv` | `--routing sticky --spillover-slots 1` | `~44 GiB` | `3.1M` tokens (3 × 1M) | **`464.1` code / `333.2` 4-cat** (`533` agg) | 1–3 interactive human sessions at 1M ctx |
@@ -57,6 +58,19 @@ Turnkey single-GPU (`DP=1`) and multi-GPU (`DP=2` / `DP=3` / `DP=N`) deployment 
 
 - **`C=24` BF16 & `C=12` FP8-KV (1M engine) Batched Coherence Audits:** **`24/24`** & **`12/12 PASSED`** (`0` cross-slot bleed, `44,624/44,624` CUDA kernel checks passing including bit-identical multi-slot FP8 KV decode).
 - **`C=300` Reliability (`48 × 256K` FP8 KV):** `1,148/1,148` router-completed, **`0` failed**, balanced `384 / 380 / 384`, `2,030 agg tok/s` in `16.41 s` (`47.5 tok/s` per agent).
+
+### 2b. Extreme Concurrency Stress Sweep (`C=500` → `C=2,000` Simultaneous Agents, `48 × 256K` FP8 KV, `--max-queued 2048`)
+
+| Concurrency (`DP=3`) | Workload (`64` max tok) | Router Completed / Failed | Wall Time | **Agg Decode** | Per-Agent | **Prefill Agg** | `p50` / `p99` TTFT |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **`C=500`** | Saturate (`500` reqs) | `500 / 0` | `18.18 s` | **`1,668.2 tok/s`** | `38.2 tok/s` | `15,543 tok/s` | `16.7 s` / `17.5 s` |
+| **`C=500`** | Agentic `2K` prompt (`500` reqs) | `500 / 0` | `38.46 s` | **`819.4 tok/s`** | `18.4 tok/s` | **`27,259 tok/s`** | `18.6 s` / `36.4 s` |
+| **`C=1,000`** | Saturate (`3,000` reqs, 3 turns) | **`3,000 / 0`** | `108.96 s` | **`1,668.4 tok/s`** | `36.3 tok/s` | `15,556 tok/s` | `34.2 s` / `35.2 s` |
+| **`C=1,000`** | Agentic `2K` prompt (`1,000` reqs) | **`1,000 / 0`** | `78.39 s` | **`792.8 tok/s`** | `18.3 tok/s` | **`26,140 tok/s`** | `37.8 s` / `75.6 s` |
+| **`C=2,000`** | Saturate (`6,000` reqs, 3 turns) | **`6,000 / 0`** | `223.25 s` | **`1,621.4 tok/s`** | `35.2 tok/s` | `15,176 tok/s` | `72.1 s` / `73.0 s` |
+
+- **10,000 consecutive requests across `C=1,000` + `C=2,000`:** **`10,000 / 10,000` router-completed (`0` failures)**, balanced `3,335 / 3,330 / 3,335` across GPUs 0, 1, 2.
+- **OS tuning for `C >= 500`:** pass `--max-queued 2048` to `blackfold-worker` (`MAX_QUEUED=2048` in `start.sh`). On Linux, raise `LimitNOFILE=65536` and `net.core.somaxconn=4096`. On FreeBSD Linuxulator, also set `kern.ipc.soacceptqueue=4096`, `compat.linux.default_openfiles=65536`, and `kern.threads.max_threads_per_proc=8192`.
 
 ### 3. Live Long-Context Needle-in-a-Haystack Sweep (`12 × 1M` FP8 KV Cluster, `85.5 GiB` VRAM/GPU)
 

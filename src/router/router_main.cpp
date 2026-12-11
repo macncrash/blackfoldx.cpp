@@ -87,7 +87,7 @@ struct WorkerEndpoint {
 
   static bf::TcpTuneOptions req_tcp_opts() {
     bf::TcpTuneOptions o{};
-    o.io_timeout_ms = 120000;
+    o.io_timeout_ms = 300000;
     return o;
   }
 
@@ -2609,8 +2609,8 @@ int main(int argc, char** argv) {
     std::perror("blackfold-router bind");
     return 1;
   }
-  // 1024 so a 300-client burst is queued instead of reset while threads start.
-  if (::listen(sfd, 1024) < 0) {
+  // 4096 so a 1000-2000 client burst is queued instead of reset while threads start.
+  if (::listen(sfd, 4096) < 0) {
     std::perror("blackfold-router listen");
     return 1;
   }

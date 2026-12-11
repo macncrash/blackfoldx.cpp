@@ -67,7 +67,7 @@ class TcpListener {
   TcpListener(const TcpListener&) = delete;
   TcpListener& operator=(const TcpListener&) = delete;
 
-  bool bind_and_listen(const std::string& bind_host, uint16_t port, int backlog = 64);
+  bool bind_and_listen(const std::string& bind_host, uint16_t port, int backlog = 2048);
   TcpTransport accept(TcpTuneOptions opts = {}) const;
   uint16_t bound_port() const { return bound_port_; }
   int fd() const { return fd_; }

@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #endif
 #include <signal.h>
+#include <sys/resource.h>
 
 #include "blackfold/pcore_pin.hpp"
 #include "blackfold/qwen4_config.hpp"
@@ -72,6 +73,7 @@ struct WorkerOptions {
   std::string snap_dir;
   int snap_min_tokens = 1024;
   int max_slots = 1;
+  int max_queued = 1024;
   // DeepSeek-V4.1 TP=2 options
   uint32_t tp_rank = 0;
   uint32_t tp_world = 2;
@@ -98,6 +100,16 @@ void install_signals() {
   sigaction(SIGINT, &sa, nullptr);
   sigaction(SIGTERM, &sa, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
+}
+
+void raise_nofile() {
+  rlimit rl{};
+  if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+  rlim_t want = 65536;
+  if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+  if (rl.rlim_cur >= want) return;
+  rl.rlim_cur = want;
+  (void)::setrlimit(RLIMIT_NOFILE, &rl);
 }
 
 bool send_err(bf::TcpTransport& conn, const bf::Frame& req, const std::string& msg) {
@@ -869,6 +881,7 @@ bool load_engine(const WorkerOptions& opt) {
       backend != nullptr && eopt.max_slots > 1) {
     bf::SessionPoolOptions popts;
     popts.max_active_slots = eopt.max_slots;
+    popts.max_queued_requests = std::clamp(opt.max_queued, 1, 16384);
     gpu().session_pool = std::make_unique<bf::SessionPool>(*backend, popts);
   }
   gpu().cli_thinking = opt.thinking;
@@ -901,6 +914,7 @@ bool load_engine(const WorkerOptions& opt) {
 
 void serve_router_conn(bf::TcpTransport conn) {
   bf::pin_to_gb10_pcores(true);
+  raise_nofile();
   bf::Frame req;
   while (!g_stop.load(std::memory_order_acquire) && conn.recv_frame(req)) {
     const auto op = req.header.opcode;
@@ -994,6 +1008,8 @@ int main(int argc, char** argv) {
       opt.snap_min_tokens = std::atoi(argv[++i]);
     } else if (a == "--max-slots" && i + 1 < argc) {
       opt.max_slots = std::atoi(argv[++i]);
+    } else if (a == "--max-queued" && i + 1 < argc) {
+      opt.max_queued = std::atoi(argv[++i]);
     } else if (a == "--tp-rank" && i + 1 < argc) {
       opt.tp_rank = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (a == "--tp-world" && i + 1 < argc) {
@@ -1027,12 +1043,13 @@ int main(int argc, char** argv) {
                    "[--max-ctx 8192] [--prefill-chunk 2048] [--top-k 0] [--thinking] "
                    "[--fp8-kv] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
                    "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] "
-                   "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1]\n";
+                   "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1] [--max-queued 1024]\n";
       return 0;
     }
   }
 
   bf::pin_to_gb10_pcores(true);
+  raise_nofile();
 
   bool engine_ready = false;
 #ifdef BLACKFOLD_HAS_ENGINE
@@ -1074,7 +1091,11 @@ int main(int argc, char** argv) {
       if (g_stop.load(std::memory_order_acquire)) break;
       continue;
     }
-    std::thread(serve_router_conn, std::move(conn)).detach();
+    try {
+      std::thread(serve_router_conn, std::move(conn)).detach();
+    } catch (const std::exception&) {
+      conn.close();
+    }
   }
 #ifdef BLACKFOLD_HAS_ENGINE
   if (gpu().session_pool) {

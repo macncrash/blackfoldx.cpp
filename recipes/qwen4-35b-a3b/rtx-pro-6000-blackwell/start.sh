@@ -16,6 +16,8 @@ ROUTER_BIND="${ROUTER_BIND:-127.0.0.1}"
 ROUTER_PORT="${ROUTER_PORT:-8210}"
 MAX_CTX="${MAX_CTX:-262144}"
 MAX_SLOTS="${MAX_SLOTS:-16}"
+MAX_QUEUED="${MAX_QUEUED:-2048}"
+FP8_KV="${FP8_KV:-1}"
 DRAFT_BLOCK="${DRAFT_BLOCK:-8}"
 ROUTING="${ROUTING:-least-loaded}"
 SPILLOVER_SLOTS="${SPILLOVER_SLOTS:-0}"
@@ -48,7 +50,11 @@ for idx in "${!GPU_LIST[@]}"; do
     --w4a16-dense
     --max-ctx "${MAX_CTX}"
     --max-slots "${MAX_SLOTS}"
+    --max-queued "${MAX_QUEUED}"
   )
+  if [[ "${FP8_KV}" != "0" ]]; then
+    cmd+=(--fp8-kv)
+  fi
   if [[ -n "${DRAFTER_DIR}" ]]; then
     cmd+=(--drafter "${DRAFTER_DIR}" --draft-block "${DRAFT_BLOCK}")
   fi

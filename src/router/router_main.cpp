@@ -1276,11 +1276,30 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
   return out;
 }
 
-std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool enable_thinking) {
+std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool enable_thinking,
+                                 const std::vector<bf::anthropic::ToolDefinition>& tools,
+                                 const std::string& tool_choice_type,
+                                 const std::string& tool_choice_name) {
+  const bool inject_tools = !tools.empty() && tool_choice_type != "none";
+  const std::string tools_block =
+      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
+                   : std::string();
   std::string out = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
-  for (const ChatMessage& m : messages) {
+  bool injected = false;
+  if (inject_tools && (messages.empty() || messages.front().role != "system")) {
+    out.append(tools_block);
+    out.append("\n\n");
+    injected = true;
+  }
+  for (size_t idx = 0; idx < messages.size(); ++idx) {
+    const ChatMessage& m = messages[idx];
     if (m.role == "system") {
       out.append(m.content);
+      if (inject_tools && !injected && idx == 0) {
+        if (!m.content.empty()) out.append("\n\n");
+        out.append(tools_block);
+        injected = true;
+      }
     } else if (m.role == "user") {
       out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
       out.append(m.content);
@@ -1322,7 +1341,10 @@ bool use_deepseek_template() {
 
 std::string prompt_from_request(const ChatRequest& req) {
   if (req.has_messages) {
-    if (use_deepseek_template()) return format_deepseek_chat(req.messages, req.enable_thinking);
+    if (use_deepseek_template()) {
+      return format_deepseek_chat(req.messages, req.enable_thinking, req.tools,
+                                  req.tool_choice_type, req.tool_choice_name);
+    }
     return format_qwen4_chatml(req.messages, req.enable_thinking, req.tools, req.tool_choice_type,
                                req.tool_choice_name);
   }

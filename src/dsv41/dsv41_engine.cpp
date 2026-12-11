@@ -2920,10 +2920,16 @@ struct DeepSeekV41Engine::Impl {
       err = "generate() must be called on rank 0";
       return false;
     }
-    if (prompt_ids.empty() || prompt_ids.size() + params.max_tokens + 8 > opts.pool_cap) {
-      err = "prompt + max_tokens exceeds pool_cap";
+    if (prompt_ids.empty()) {
+      err = "empty prompt";
       return false;
     }
+    if (prompt_ids.size() + 9 > opts.pool_cap) {
+      err = "prompt exceeds pool_cap";
+      return false;
+    }
+    const int avail_tokens = static_cast<int>(opts.pool_cap - prompt_ids.size() - 8);
+    const int eff_max_tokens = std::max(1, std::min(params.max_tokens, avail_tokens));
 
     std::mt19937_64 rng(params.seed);
     std::vector<int32_t> seq = prompt_ids;
@@ -2964,7 +2970,7 @@ struct DeepSeekV41Engine::Impl {
       out_tokens.push_back(tok);
       stats.generated_tokens = out_tokens.size();
       if (on_token && !on_token(tok)) return false;
-      return static_cast<int>(out_tokens.size()) < params.max_tokens;
+      return static_cast<int>(out_tokens.size()) < eff_max_tokens;
     };
 
     if (!emit(next_tok)) {
@@ -2976,11 +2982,11 @@ struct DeepSeekV41Engine::Impl {
     const bool use_spec = opts.use_dspark && w.dspark.present() && greedy;
     int64_t pending_tok = next_tok;
 
-    while (static_cast<int>(out_tokens.size()) < params.max_tokens) {
+    while (static_cast<int>(out_tokens.size()) < eff_max_tokens) {
       size_t k_draft = 0;
       int64_t drafts[kMaxDraftBlock]{};
       float confs[kMaxDraftBlock]{};
-      const size_t remaining = params.max_tokens - out_tokens.size();
+      const size_t remaining = static_cast<size_t>(eff_max_tokens) - out_tokens.size();
 
       if (use_spec && remaining > 1) {
         const size_t steps = std::min<size_t>(cfg.dspark_block, remaining);

@@ -16,6 +16,7 @@ MODEL_DIR="${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
 DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/RadixArk--Qwen4-35B-A3B-Dflash2}"
 DRAFT_BLOCK="${DRAFT_BLOCK:-8}"
 MAX_CTX="${MAX_CTX:-32768}"
+MAX_SLOTS="${MAX_SLOTS:-1}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-2048}"
 W4A16_DENSE="${W4A16_DENSE:-1}"
 MXF4_PREFILL="${MXF4_PREFILL:-1}"
@@ -47,6 +48,7 @@ Options:
   --drafter-dir DIR             Path to RadixArk Qwen4-35B-A3B-Dflash2 checkpoint
   --draft-block N               DFlash2 block size, 0 disables (default: 8)
   --max-ctx N                   Max context length per slot (default: 32768; >65536 auto-enables FP8 KV)
+  --max-slots N                 Concurrent continuous-batching slots per worker (default: 1 = DFlash2 graph; >1 = SessionPool)
   --prefill-chunk N             Tokens per prefill chunk (default: 2048; L2-optimal on GB10)
   --no-w4a16-dense              Disable W4A16 dense quantization (use W8A16)
   --no-mxf4-prefill             Disable Blackwell mxf4nvf4 W4A4 prefill + TC WY GDN
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --drafter-dir) DRAFTER_DIR="$2"; shift 2 ;;
     --draft-block) DRAFT_BLOCK="$2"; shift 2 ;;
     --max-ctx) MAX_CTX="$2"; shift 2 ;;
+    --max-slots) MAX_SLOTS="$2"; shift 2 ;;
     --prefill-chunk) PREFILL_CHUNK="$2"; shift 2 ;;
     --no-w4a16-dense) W4A16_DENSE=0; shift ;;
     --no-mxf4-prefill) MXF4_PREFILL=0; shift ;;
@@ -113,6 +116,7 @@ if [[ "$MODE" == "single" || "$MODE" == "worker" ]]; then
     --port "$WORKER_PORT"
     --model "$MODEL_DIR"
     --max-ctx "$MAX_CTX"
+    --max-slots "$MAX_SLOTS"
     --prefill-chunk "$PREFILL_CHUNK"
   )
   if [[ "$DRAFT_BLOCK" -gt 0 && -d "$DRAFTER_DIR" ]]; then

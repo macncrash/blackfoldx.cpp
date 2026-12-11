@@ -2,8 +2,9 @@
 
 Single-Spark (`DP=1`) and Multi-Spark (`DP=2` / `DP=N`) deployment recipe for **Qwen4-35B-A3B** powered by `blackfold.cpp` — pure C++20 + CUDA 13 Blackwell kernels:
 
-- **Native Blackwell `mxf4nvf4` (`m16n8k64` W4A4) Prefill + Tensor-Core Chunk-64 WY GDN** on existing ModelOpt NVFP4 weights (no duplicate weight sidecar required)
+- **Native Blackwell `mxf4nvf4` (`BK=128` coalesced `m16n8k64` W4A4) Prefill + Flash-QSA BF16 Tensor-Core + TC Chunk-64 WY GDN** (`~3,131 tok/s` cold 7.7K prefill, `4.05×` over baseline; no duplicate weight sidecar)
 - **W4A16-dense + NVFP4 routed experts + full-round CUDA Graphs + PDL**
+- **Single-Spark Continuous Batching (`--max-slots N`, `SessionPool` + `IBatchedModelBackend`)** serving up to 64 concurrent streams with lock-decoupled token delivery (`157.5 tok/s` E2E aggregate @ `C=8` on 1 Spark) and race-free `run_exclusive()` multimodal support
 - **DFlash2 block-diffusion + prompt-bounded O(1) `Dual-SAM v2` suffix drafter** (`405+ tok/s` live HTTP/SSE on verbatim file edits)
 - **Exact `0-TV` sampled speculative verification** (`temperature`, `top_p`, `top_k`, `presence_penalty` via global `d_gen_seen` bitmap, `seed`) alongside bit-exact greedy (`T=0.0`)
 - **Turn-boundary (`<|im_end|>`) RAM prefix cache + persistent NVMe `.bfsnap` cold-restart snapshots** (`93.5 ms` warm / `186.0 ms` cold-restart TTFT on 7.1K tokens — **55.2× / 27.7×** faster)
@@ -35,11 +36,12 @@ Single-Spark (`DP=1`) and Multi-Spark (`DP=2` / `DP=N`) deployment recipe for **
 
 ### 1. Live Serving, Prefill, Prefix Snapshots, Dual-SAM & Anthropic API (`blackfold-router` → `blackfold-worker`)
 
-Verified on **NVIDIA DGX Spark GB10** (`sm_121a`, `121 GiB` unified LPDDR5X-8533, `273 GB/s`), **10/10 CUDA 13 CTests PASS** (including **44,324 / 44,324** hardware kernel checks with exact `0.0f` error on the SM121 one-hot `mxf4nvf4` scale & nibble probe):
+Verified on **NVIDIA DGX Spark GB10** (`sm_121a`, `121 GiB` unified LPDDR5X-8533, `273 GB/s`), **12/12 CUDA 13 CTests PASS** (including **44,613 / 44,613** `mxf4nvf4` checks with exact `0.0f` error on the SM121 one-hot scale & nibble probe + **108 / 108** Flash-QSA TC checks at **`10.23×`** speedup and `15.5×` smaller workspace):
 
 | Benchmark | Tokens | Wall / TTFT | Throughput / Gain | Status |
 |---|---:|---:|---:|---|
-| **Cold 7.1K–8.4K Prefill (`mxf4nvf4` + TC WY GDN, `chunk=2048`)** | 7,104–8,358 | **5,158–6,076 ms** (vs `10,795 ms` baseline) | **~1,376 tok/s** (**1.78×** vs W4A16 `chunk=256`) | **PASS** |
+| **Cold 7.7K Prefill (Flash-QSA TC + `BK=128` `mxf4nvf4` + WY-TC)** | ~7,700 | **2,459.3 ms** (vs `10,795 ms` baseline) | **~3,131 tok/s** (**4.05×** vs W4A16 `chunk=256`, `115.9 TFLOP/s` dense) | **PASS** |
+| **Single-Spark Continuous Batching (`--max-slots 8`, `C=8`)** | 1,024 (`8×128`) | 6.50 s wall | **157.5 tok/s agg E2E** (`8/8` concurrent streams) | **8/8 PASS** |
 | **Multi-Turn 7.1K RAM Prefix Cache Hit** (`<\|im_end\|>` turn boundary) | 7,096 cached | **93.5 ms TTFT** | **~76,000 eff. tok/s** (**55.2×** faster TTFT) | **PASS** |
 | **Multi-Turn 7.1K Cold-Restart NVMe `.bfsnap` Restore** | 7,096 cached | **186.0 ms TTFT** (post worker restart) | **~38,200 eff. tok/s** (**27.7×** faster TTFT) | **PASS** |
 | **Verbatim C++ File Edit (Live HTTP/SSE, `Dual-SAM v2`)** | 256 | 631.9 ms decode | **405.1 tok/s** (**2.66×** vs baseline HTTP) | **PASS** |
@@ -143,7 +145,8 @@ curl -s http://127.0.0.1:8210/metrics
 
 | Flag / Env Var | Default | Description |
 |---|---|---|
-| `--max-ctx` / `MAX_CTX` | `32768` | Context capacity per slot (`>65536` auto-enables FP8 E4M3 KV) |
+| `--max-ctx` / `MAX_CTX` | `32768` | Context capacity per slot (`>65536` auto-enables FP8 E4M3 KV in single-slot mode) |
+| `--max-slots` / `MAX_SLOTS` | `1` | Concurrent continuous-batching slots (`1` = DFlash2 CUDA Graph; `>1` = `SessionPool` batched BF16 KV) |
 | `--prefill-chunk` / `PREFILL_CHUNK` | `2048` | Tokens per prefill chunk (`2048` keeps `mxf4nvf4` + TC WY GDN L2-hot on GB10) |
 | `--no-mxf4-prefill` / `MXF4_PREFILL=0` | enabled | Disable Blackwell `mxf4nvf4` W4A4 prefill + TC WY GDN (fall back to W4A16/FP32) |
 | `--fp8-kv` / `FP8_KV=1` | `0` (auto `>64K`) | Store QSA K/V in FP8 E4M3 with per-token-head FP32 scales (`~12.7 GiB` @ 1M ctx) |

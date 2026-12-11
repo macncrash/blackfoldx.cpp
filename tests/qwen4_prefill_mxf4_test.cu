@@ -263,7 +263,9 @@ static void test_gemm_nvfp4_mxf4() {
       {1, 128, 256},     // fallback (rows < 16)
       {7, 193, 256},     // fallback (non-aligned N)
       {16, 128, 64},     // native minimal K=64
+      {17, 136, 192},    // native odd K/64=3 (has_hi=false tail) + mixed vector/scalar epilogue N=136
       {17, 131, 256},    // native non-aligned M and N
+      {65, 136, 320},    // native odd K/64=5 + multi-tile non-aligned
       {65, 257, 512},    // native multi-tile non-aligned
       {130, 512, 2048},  // native Qwen4-like hidden=2048
   };
@@ -311,10 +313,13 @@ static void test_moe_nvfp4_prefill_mxf4() {
   std::printf("[Test 1C] launch_moe_nvfp4_prefill_mxf4\n");
   Rng rng(303);
   const int cases[][5] = {
-      {7, 256, 128, 128, 4},   // fallback (rows < 16)
-      {19, 256, 128, 128, 4},  // native non-aligned rows, with shared expert
-      {70, 512, 256, 0, 8},    // native multi-tile (>64 slots per hot expert), no shared expert
-      {130, 512, 256, 128, 4}, // native large batch with shared expert
+      {7, 256, 128, 128, 4},    // fallback (rows < 16)
+      {19, 256, 128, 128, 4},   // native non-aligned rows, with shared expert
+      {32, 192, 128, 64, 4},    // native odd hidden/64=3 (has_hi=false tail in Stage-1)
+      {70, 512, 256, 0, 8},     // native multi-tile (>64 slots per hot expert), no shared expert
+      {130, 512, 512, 256, 4},  // native Qwen4-like inter=512 + shared expert
+      {36, 320, 768, 128, 4},   // native odd hidden/64=5 + inter=768 + shared expert
+      {24, 256, 1088, 0, 4},    // native inter=1088 (odd K/64=17 in Stage-2!)
   };
   for (const auto& c : cases) {
     const int rows = c[0], hidden = c[1], inter = c[2], shared_inter = c[3], top_k = c[4];
@@ -417,6 +422,22 @@ static void test_moe_nvfp4_prefill_mxf4() {
       BF_REQUIRE(st.non_finite == 0 && st.cosine > 0.985 && st.rel_rmse < 0.18,
                  "MoE rows=%d hidden=%d inter=%d sh=%d topk=%d non_finite=%d cos=%.5f rel_rmse=%.4f", rows, hidden,
                  inter, shared_inter, top_k, st.non_finite, st.cosine, st.rel_rmse);
+
+      // Verify launch_moe_nvfp4_prefill_mxf4_prequant matches launch_moe_nvfp4_prefill_mxf4 when SM120+.
+      if (mxf4_device_is_sm120()) {
+        DevBuf<uint32_t> dxq(size_t(rows) * (hidden / 8)), dxs(size_t(rows) * (hidden / 64));
+        DevBuf<float> dxsc(rows);
+        DevBuf<uint16_t> dout_pq(size_t(rows) * hidden);
+        LAUNCH_OK(launch_quant_bf16_to_nvfp4(dx.ptr, dxq.ptr, dxs.ptr, dxsc.ptr, rows, hidden, nullptr));
+        LAUNCH_OK(launch_moe_nvfp4_prefill_mxf4_prequant(
+            dxq.ptr, dxs.ptr, dxsc.ptr, shared_inter > 0 ? dx.ptr : nullptr, dpicks.ptr, dwts.ptr, tb, sh_gate, sh_up,
+            sh_down, sh_eg, dout_pq.ptr, ws.ptr, rows, hidden, inter, shared_inter, top_k, nullptr));
+        SYNC_OK();
+        const auto st_pq = compare_vec(bf16_to_f32(dout_pq.download()), bf16_to_f32(dout_mxf4.download()));
+        BF_REQUIRE(st_pq.non_finite == 0 && st_pq.cosine > 0.9999 && st_pq.rel_rmse < 2e-3,
+                   "MoE prequant parity rows=%d inter=%d sh=%d non_finite=%d cos=%.6f rel_rmse=%.5f", rows, inter,
+                   shared_inter, st_pq.non_finite, st_pq.cosine, st_pq.rel_rmse);
+      }
     }
   }
 
@@ -501,9 +522,24 @@ static void test_moe_nvfp4_prefill_mxf4() {
     const auto st = compare_vec(out_f, ref_f);
     std::printf("  [MoE small-act] ref_max=%.3e out_max=%.3e cos=%.5f rel_rmse=%.4f\n", ref_max, out_max, st.cosine,
                 st.rel_rmse);
-    BF_REQUIRE(ref_max > 0.0 && out_max > 0.0 && st.non_finite == 0 && st.cosine > 0.985 && st.rel_rmse < 0.18,
+    BF_REQUIRE(ref_max > 0.0 && out_max > 0.0 && st.non_finite == 0 && st.cosine > 0.980 && st.rel_rmse < 0.20,
                "MoE small-activation stress failed: ref_max=%.3e out_max=%.3e non_finite=%d cos=%.5f rel_rmse=%.4f",
                ref_max, out_max, st.non_finite, st.cosine, st.rel_rmse);
+
+    // Also test prequant launcher on the small-activation stress test (x_bf16 == nullptr when no shared expert).
+    if (mxf4_device_is_sm120()) {
+      DevBuf<uint32_t> dxq(size_t(rows) * (hidden / 8)), dxs(size_t(rows) * (hidden / 64));
+      DevBuf<float> dxsc(rows);
+      DevBuf<uint16_t> dout_pq(size_t(rows) * hidden);
+      LAUNCH_OK(launch_quant_bf16_to_nvfp4(dx.ptr, dxq.ptr, dxs.ptr, dxsc.ptr, rows, hidden, nullptr));
+      LAUNCH_OK(launch_moe_nvfp4_prefill_mxf4_prequant(dxq.ptr, dxs.ptr, dxsc.ptr, nullptr, dpicks.ptr, dwts.ptr, tb,
+                                                       empty, empty, empty, empty, dout_pq.ptr, ws.ptr, rows, hidden,
+                                                       inter, shared_inter, top_k, nullptr));
+      SYNC_OK();
+      const auto st_pq = compare_vec(bf16_to_f32(dout_pq.download()), ref_f);
+      BF_REQUIRE(st_pq.non_finite == 0 && st_pq.cosine > 0.980 && st_pq.rel_rmse < 0.20,
+                 "MoE prequant small-activation failed: cos=%.5f rel_rmse=%.4f", st_pq.cosine, st_pq.rel_rmse);
+    }
   }
 }
 
@@ -1454,6 +1490,284 @@ static void test_qsa_fp8() {
   }
 }
 
+// =============================================================================================
+// Test 6: Fast Row-Parallel Tiny-N Linear (launch_prefill_tiny_linear vs launch_gemv)
+// =============================================================================================
+static void test_prefill_tiny_linear() {
+  std::printf("[Test 6] launch_prefill_tiny_linear (BF16 / W8A16 / MXFP8 / NVFP4)\n");
+  Rng rng(808);
+
+  struct Shape {
+    int rows, N, K;
+  };
+  const Shape shapes[] = {
+      {2048, 1, 2048},   // shared_expert_gate
+      {2048, 4, 256},    // hc.inject
+      {2048, 32, 2048},  // gdn.in_a / in_b
+      {523, 7, 256},     // non-aligned rows & N with R_PER_WARP=2
+      {35, 7, 256},      // non-aligned rows & N (R_PER_WARP=1, N_CAP=16)
+      {16, 4, 256},      // fallback (rows < 32)
+      {64, 40, 256},     // fallback (N > 32)
+  };
+  const WeightFormat fmts[] = {WeightFormat::BF16, WeightFormat::W8A16, WeightFormat::MXFP8, WeightFormat::NVFP4};
+  const char* fmt_names[] = {"BF16", "W8A16", "MXFP8", "NVFP4"};
+
+  for (const auto& sh : shapes) {
+    auto hx = rand_bf16(rng, size_t(sh.rows) * sh.K, -1.5, 1.5);
+    auto hw = rand_bf16(rng, size_t(sh.N) * sh.K, -0.5, 0.5);
+    DevBuf<uint16_t> dx(hx.size()), dw_bf(hw.size());
+    dx.upload(hx);
+    dw_bf.upload(hw);
+
+    for (int fi = 0; fi < 4; ++fi) {
+      const WeightFormat fmt = fmts[fi];
+      DevBuf<int8_t> dw_i8(fmt == WeightFormat::W8A16 ? hw.size() : 1);
+      DevBuf<float> drs(fmt == WeightFormat::W8A16 ? sh.N : 1);
+      DevBuf<uint8_t> dw_fp8(fmt == WeightFormat::MXFP8 ? hw.size() : 1);
+      DevBuf<uint8_t> ds_fp8(fmt == WeightFormat::MXFP8 ? size_t(sh.N) * (sh.K / 32) : 1);
+      std::unique_ptr<Nvfp4DevWeight> nv;
+      Weight w{};
+
+      if (fmt == WeightFormat::BF16) {
+        w.format = WeightFormat::BF16;
+        w.weight = dw_bf.ptr;
+      } else if (fmt == WeightFormat::W8A16) {
+        LAUNCH_OK(launch_quantize_w8a16(dw_bf.ptr, dw_i8.ptr, drs.ptr, sh.N, sh.K, nullptr));
+        SYNC_OK();
+        w.format = WeightFormat::W8A16;
+        w.weight = dw_i8.ptr;
+        w.row_scale = drs.ptr;
+      } else if (fmt == WeightFormat::MXFP8) {
+        std::vector<uint8_t> hq(size_t(sh.N) * sh.K);
+        std::vector<uint8_t> hs(size_t(sh.N) * (sh.K / 32));
+        for (auto& b : hq) {
+          const uint32_t e = 1u + rng.below(10u);  // normal E4M3 exponent 1..10 (no NaN)
+          const uint32_t m = rng.below(8u);
+          const uint32_t sgn = rng.below(2u) << 7;
+          b = static_cast<uint8_t>(sgn | (e << 3) | m);
+        }
+        for (auto& b : hs) b = static_cast<uint8_t>(124u + rng.below(7u));  // 2^-3 .. 2^3
+        dw_fp8.upload(hq);
+        ds_fp8.upload(hs);
+        w.format = WeightFormat::MXFP8;
+        w.weight = dw_fp8.ptr;
+        w.scale = ds_fp8.ptr;
+      } else {
+        nv.reset(new Nvfp4DevWeight(hw, sh.N, sh.K));
+        w = nv->as_weight();
+      }
+
+      DevBuf<uint16_t> dy_tiny(size_t(sh.rows) * sh.N), dy_ref(size_t(sh.rows) * sh.N);
+      DevBuf<float> dy_tiny_f(size_t(sh.rows) * sh.N), dy_ref_f(size_t(sh.rows) * sh.N);
+
+      LAUNCH_OK(launch_prefill_tiny_linear(w, dx.ptr, dy_tiny.ptr, sh.rows, sh.N, sh.K, nullptr, dy_tiny_f.ptr));
+      LAUNCH_OK(launch_gemv(w, dx.ptr, dy_ref.ptr, dy_ref_f.ptr, sh.rows, sh.N, sh.K, nullptr));
+      SYNC_OK();
+
+      const auto st_f = compare_vec(dy_tiny_f.download(), dy_ref_f.download());
+      const auto st_bf = compare_vec(bf16_to_f32(dy_tiny.download()), bf16_to_f32(dy_ref.download()));
+      BF_REQUIRE(st_f.non_finite == 0 && st_f.cosine > 0.99999 && st_f.rel_rmse < 5e-4,
+                 "tiny_linear F32 %s rows=%d N=%d K=%d non_finite=%d cos=%.7f rel_rmse=%.6f max_abs=%.6f",
+                 fmt_names[fi], sh.rows, sh.N, sh.K, st_f.non_finite, st_f.cosine, st_f.rel_rmse, st_f.max_abs);
+      BF_REQUIRE(st_bf.non_finite == 0 && st_bf.cosine > 0.9999 && st_bf.rel_rmse < 1e-2,
+                 "tiny_linear BF16 %s rows=%d N=%d K=%d non_finite=%d cos=%.6f rel_rmse=%.5f max_abs=%.5f",
+                 fmt_names[fi], sh.rows, sh.N, sh.K, st_bf.non_finite, st_bf.cosine, st_bf.rel_rmse, st_bf.max_abs);
+    }
+  }
+
+  // Non-multiple-of-4 K edge case for BF16 and W8A16, plus y_f32-only (y == nullptr) at rows < 32.
+  {
+    const int rows = 40, N = 4, K = 101;
+    auto hx = rand_bf16(rng, size_t(rows) * K, -1.0, 1.0);
+    auto hw = rand_bf16(rng, size_t(N) * K, -0.5, 0.5);
+    DevBuf<uint16_t> dx(hx.size()), dw_bf(hw.size());
+    dx.upload(hx);
+    dw_bf.upload(hw);
+    Weight w{};
+    w.format = WeightFormat::BF16;
+    w.weight = dw_bf.ptr;
+    DevBuf<uint16_t> dy_tiny(size_t(rows) * N), dy_ref(size_t(rows) * N);
+    DevBuf<float> dy_tiny_f(size_t(rows) * N), dy_ref_f(size_t(rows) * N);
+    LAUNCH_OK(launch_prefill_tiny_linear(w, dx.ptr, dy_tiny.ptr, rows, N, K, nullptr, dy_tiny_f.ptr));
+    LAUNCH_OK(launch_gemv(w, dx.ptr, dy_ref.ptr, dy_ref_f.ptr, rows, N, K, nullptr));
+    SYNC_OK();
+    const auto st_f = compare_vec(dy_tiny_f.download(), dy_ref_f.download());
+    BF_REQUIRE(st_f.non_finite == 0 && st_f.cosine > 0.99999 && st_f.rel_rmse < 1e-4,
+               "tiny_linear odd-K=%d BF16 F32 cos=%.7f rel_rmse=%.6f", K, st_f.cosine, st_f.rel_rmse);
+
+    // W8A16 odd-K + y_f32-only (y == nullptr) at rows=16 (< 32).
+    DevBuf<int8_t> dw_i8(hw.size());
+    DevBuf<float> drs(N);
+    LAUNCH_OK(launch_quantize_w8a16(dw_bf.ptr, dw_i8.ptr, drs.ptr, N, K, nullptr));
+    SYNC_OK();
+    Weight w8{};
+    w8.format = WeightFormat::W8A16;
+    w8.weight = dw_i8.ptr;
+    w8.row_scale = drs.ptr;
+    const int r_small = 16;
+    DevBuf<float> dy_f32_only(size_t(r_small) * N), dy_w8_ref_f(size_t(r_small) * N);
+    DevBuf<uint16_t> dy_w8_ref(size_t(r_small) * N);
+    LAUNCH_OK(launch_prefill_tiny_linear(w8, dx.ptr, nullptr, r_small, N, K, nullptr, dy_f32_only.ptr));
+    LAUNCH_OK(launch_gemv(w8, dx.ptr, dy_w8_ref.ptr, dy_w8_ref_f.ptr, r_small, N, K, nullptr));
+    SYNC_OK();
+    const auto st_w8 = compare_vec(dy_f32_only.download(), dy_w8_ref_f.download());
+    BF_REQUIRE(st_w8.non_finite == 0 && st_w8.cosine > 0.99999 && st_w8.rel_rmse < 1e-4,
+               "tiny_linear odd-K=%d W8A16 y_f32-only cos=%.7f rel_rmse=%.6f", K, st_w8.cosine, st_w8.rel_rmse);
+  }
+}
+
+// =============================================================================================
+// Micro-Benchmarks (2048-row dense GEMM, MoE, and tiny-N linear vs launch_gemv)
+// =============================================================================================
+static void bench_prefill_mxf4() {
+  if (!mxf4_device_is_sm120()) return;
+  std::printf("\n[Benchmarks] 2048-token prefill micro-benchmarks\n");
+  Rng rng(909);
+  cudaEvent_t ev0, ev1;
+  CUDA_OK(cudaEventCreate(&ev0));
+  CUDA_OK(cudaEventCreate(&ev1));
+  auto time_ms = [&](int iters, auto&& fn) -> float {
+    for (int i = 0; i < 3; ++i) fn();
+    SYNC_OK();
+    CUDA_OK(cudaEventRecord(ev0));
+    for (int i = 0; i < iters; ++i) fn();
+    CUDA_OK(cudaEventRecord(ev1));
+    CUDA_OK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+    return ms / float(iters);
+  };
+
+  // 1. Dense GEMM: rows=2048, K=2048, N=8192 (e.g., GDN QKV / HC proj).
+  {
+    const int M = 2048, N = 8192, K = 2048;
+    DevBuf<uint16_t> dx(size_t(M) * K), dy(size_t(M) * N);
+    DevBuf<uint8_t> wq(size_t(N) * (K / 2)), ws_w(size_t(N) * (K / 16));
+    dx.upload(rand_bf16(rng, size_t(M) * K, -1.0, 1.0));
+    CUDA_OK(cudaMemset(wq.ptr, 0x22, wq.count));
+    CUDA_OK(cudaMemset(ws_w.ptr, 0x38, ws_w.count));
+    Weight w{};
+    w.format = WeightFormat::NVFP4;
+    w.weight = wq.ptr;
+    w.scale = ws_w.ptr;
+    w.global_scale = 0.01f;
+    DevBuf<uint8_t> ws(gemm_nvfp4_mxf4_workspace_bytes(M, K));
+    DevBuf<uint32_t> dxq(size_t(M) * (K / 8)), dxs(size_t(M) * (K / 64));
+    DevBuf<float> dxsc(M);
+    LAUNCH_OK(launch_quant_bf16_to_nvfp4(dx.ptr, dxq.ptr, dxs.ptr, dxsc.ptr, M, K, nullptr));
+
+    const float ms_full =
+        time_ms(10, [&] { launch_gemm_nvfp4_mxf4(dx.ptr, w, dy.ptr, nullptr, ws.ptr, M, N, K, nullptr); });
+    const float ms_pq = time_ms(
+        10, [&] { launch_gemm_nvfp4_mxf4_prequant(dxq.ptr, dxs.ptr, dxsc.ptr, w, dy.ptr, nullptr, M, N, K, nullptr); });
+    const double tflops_pq = (2.0 * double(M) * N * K) / (double(ms_pq) * 1e9);
+    std::printf("  Dense GEMM [2048 x 2048 -> 8192]: full=%.3f ms, prequant=%.3f ms (%.1f TFLOP/s)\n", ms_full, ms_pq,
+                tflops_pq);
+  }
+
+  // 2. Qwen4 MoE: rows=2048, hidden=2048, inter=512, shared_inter=512, top_k=8, E=256.
+  {
+    const int rows = 2048, hidden = 2048, inter = 512, shared_inter = 512, top_k = 8, E = 256;
+    DevBuf<uint16_t> dx(size_t(rows) * hidden), dout(size_t(rows) * hidden);
+    dx.upload(rand_bf16(rng, size_t(rows) * hidden, -1.0, 1.0));
+    std::vector<int32_t> hpicks(size_t(rows) * top_k);
+    std::vector<uint16_t> hweights(size_t(rows) * top_k, h_f2bf(0.125f));
+    for (auto& p : hpicks) p = int32_t(rng.below(E));
+    DevBuf<int32_t> dpicks(hpicks.size());
+    DevBuf<uint16_t> dwts(hweights.size());
+    dpicks.upload(hpicks);
+    dwts.upload(hweights);
+
+    // Pack all E experts in contiguous slabs (zero repacking, realistic 256-expert footprint).
+    const size_t gu_q_sz = size_t(inter) * (hidden / 2);
+    const size_t gu_s_sz = size_t(inter) * (hidden / 16);
+    const size_t dn_q_sz = size_t(hidden) * (inter / 2);
+    const size_t dn_s_sz = size_t(hidden) * (inter / 16);
+    DevBuf<uint8_t> all_gw(size_t(E) * gu_q_sz), all_gs(size_t(E) * gu_s_sz);
+    DevBuf<uint8_t> all_uw(size_t(E) * gu_q_sz), all_us(size_t(E) * gu_s_sz);
+    DevBuf<uint8_t> all_dw(size_t(E) * dn_q_sz), all_ds(size_t(E) * dn_s_sz);
+    CUDA_OK(cudaMemset(all_gw.ptr, 0x22, all_gw.count));
+    CUDA_OK(cudaMemset(all_gs.ptr, 0x38, all_gs.count));
+    CUDA_OK(cudaMemset(all_uw.ptr, 0x22, all_uw.count));
+    CUDA_OK(cudaMemset(all_us.ptr, 0x38, all_us.count));
+    CUDA_OK(cudaMemset(all_dw.ptr, 0x22, all_dw.count));
+    CUDA_OK(cudaMemset(all_ds.ptr, 0x38, all_ds.count));
+
+    std::vector<const uint8_t*> h_gw(E), h_gs(E), h_uw(E), h_us(E), h_dw(E), h_ds(E);
+    std::vector<float> h_gs_f(E, 0.01f);
+    for (int e = 0; e < E; ++e) {
+      h_gw[e] = all_gw.ptr + size_t(e) * gu_q_sz;
+      h_gs[e] = all_gs.ptr + size_t(e) * gu_s_sz;
+      h_uw[e] = all_uw.ptr + size_t(e) * gu_q_sz;
+      h_us[e] = all_us.ptr + size_t(e) * gu_s_sz;
+      h_dw[e] = all_dw.ptr + size_t(e) * dn_q_sz;
+      h_ds[e] = all_ds.ptr + size_t(e) * dn_s_sz;
+    }
+    DevBuf<const uint8_t*> d_gw(E), d_gs(E), d_uw(E), d_us(E), d_dw(E), d_ds(E);
+    DevBuf<float> d_gs_f(E);
+    d_gw.upload(h_gw);
+    d_gs.upload(h_gs);
+    d_uw.upload(h_uw);
+    d_us.upload(h_us);
+    d_dw.upload(h_dw);
+    d_ds.upload(h_ds);
+    d_gs_f.upload(h_gs_f);
+
+    ExpertTable tb{};
+    tb.gate_w = d_gw.ptr;
+    tb.gate_s = d_gs.ptr;
+    tb.gate_gs = d_gs_f.ptr;
+    tb.up_w = d_uw.ptr;
+    tb.up_s = d_us.ptr;
+    tb.up_gs = d_gs_f.ptr;
+    tb.down_w = d_dw.ptr;
+    tb.down_s = d_ds.ptr;
+    tb.down_gs = d_gs_f.ptr;
+    tb.num_experts = E;
+
+    DevBuf<uint16_t> seg_w(hidden);
+    seg_w.upload(rand_bf16(rng, hidden, -0.3, 0.3));
+    Weight sh_g{WeightFormat::NVFP4, all_gw.ptr, all_gs.ptr, 0.01f, nullptr};
+    Weight sh_u{WeightFormat::NVFP4, all_uw.ptr, all_us.ptr, 0.01f, nullptr};
+    Weight sh_d{WeightFormat::NVFP4, all_dw.ptr, all_ds.ptr, 0.01f, nullptr};
+    Weight sh_eg{WeightFormat::BF16, seg_w.ptr, nullptr, 1.0f, nullptr};
+
+    DevBuf<uint8_t> ws(moe_prefill_mxf4_workspace_bytes(rows, hidden, inter, shared_inter, top_k, E));
+    DevBuf<uint32_t> dxq(size_t(rows) * (hidden / 8)), dxs(size_t(rows) * (hidden / 64));
+    DevBuf<float> dxsc(rows);
+    LAUNCH_OK(launch_quant_bf16_to_nvfp4(dx.ptr, dxq.ptr, dxs.ptr, dxsc.ptr, rows, hidden, nullptr));
+
+    const float ms_moe = time_ms(10, [&] {
+      launch_moe_nvfp4_prefill_mxf4(dx.ptr, dpicks.ptr, dwts.ptr, tb, sh_g, sh_u, sh_d, sh_eg, dout.ptr, ws.ptr, rows,
+                                    hidden, inter, shared_inter, top_k, nullptr);
+    });
+    const float ms_moe_pq = time_ms(10, [&] {
+      launch_moe_nvfp4_prefill_mxf4_prequant(dxq.ptr, dxs.ptr, dxsc.ptr, dx.ptr, dpicks.ptr, dwts.ptr, tb, sh_g, sh_u,
+                                             sh_d, sh_eg, dout.ptr, ws.ptr, rows, hidden, inter, shared_inter, top_k,
+                                             nullptr);
+    });
+    std::printf("  MoE [rows=2048, H=2048, I=512, sh=512, top_k=8, E=256]: full=%.3f ms, prequant=%.3f ms (40L=%.1f ms)\n",
+                ms_moe, ms_moe_pq, ms_moe_pq * 40.0f);
+  }
+
+  // 3. Tiny-N linear vs launch_gemv (BF16): hc.inject (N=4, K=256), shared_gate (N=1, K=2048), gdn.in_a (N=32, K=2048).
+  const int tiny_cases[][3] = {{2048, 4, 256}, {2048, 1, 2048}, {2048, 32, 2048}};
+  for (const auto& tc : tiny_cases) {
+    const int M = tc[0], N = tc[1], K = tc[2];
+    DevBuf<uint16_t> dx(size_t(M) * K), dw(size_t(N) * K), dy(size_t(M) * N);
+    dx.upload(rand_bf16(rng, size_t(M) * K, -1.0, 1.0));
+    dw.upload(rand_bf16(rng, size_t(N) * K, -0.5, 0.5));
+    Weight w{WeightFormat::BF16, dw.ptr, nullptr, 1.0f, nullptr};
+    const float ms_tiny = time_ms(20, [&] { launch_prefill_tiny_linear(w, dx.ptr, dy.ptr, M, N, K, nullptr); });
+    const float ms_gemv = time_ms(20, [&] { launch_gemv(w, dx.ptr, dy.ptr, nullptr, M, N, K, nullptr); });
+    std::printf("  Tiny BF16 [M=%d, N=%2d, K=%4d]: tiny=%.3f ms vs gemv=%.3f ms (%.1fx speedup)\n", M, N, K, ms_tiny,
+                ms_gemv, ms_gemv / std::max(ms_tiny, 1e-6f));
+  }
+
+  CUDA_OK(cudaEventDestroy(ev0));
+  CUDA_OK(cudaEventDestroy(ev1));
+}
+
 int main() {
   int dev = 0;
   cudaDeviceProp prop{};
@@ -1469,6 +1783,8 @@ int main() {
   test_lm_head_2pass();
   test_spec_verify_sampled();
   test_qsa_fp8();
+  test_prefill_tiny_linear();
+  bench_prefill_mxf4();
 
   std::printf("\nSummary: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

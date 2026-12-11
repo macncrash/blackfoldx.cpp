@@ -10,6 +10,8 @@
 
 namespace bf {
 
+class IBatchedModelBackend;
+
 struct SamplingParams {
   float temperature = 0.0f;       // <= 0.0f => exact deterministic greedy
   float top_p = 1.0f;
@@ -48,6 +50,8 @@ struct Qwen4EngineOptions {
   int draft_shortlist_size = 65536;  // 0 = full 248K vocab on draft head; 65536 = lossless 64K shortlist
   std::string draft_shortlist_file;  // Optional custom shortlist file
   std::string tap_mode = "hc_mix_next";  // "hc_mix_next" | "hc_mix_same" | "mean_after"
+
+  int max_slots = 1;  // 1 = single-slot DFlash2/CUDA-Graph mode; >1 = multi-slot continuous batching
 };
 
 struct Qwen4Stats {
@@ -75,6 +79,8 @@ struct Qwen4Stats {
   bool fp8_kv_active = false;
   bool lm_2pass_active = false;
   bool mxf4_prefill_active = false;
+  bool qsa_tc_prefill_active = false;
+  int allocated_slots = 1;
 };
 
 class Qwen4Engine {
@@ -135,6 +141,8 @@ class Qwen4Engine {
   int vocab_size() const;
   int eos_token_id() const;
   int top_k() const;
+  int max_slots() const;
+  IBatchedModelBackend* batched_backend();
 
  private:
   struct Impl;
@@ -166,6 +174,9 @@ inline bool Qwen4Engine::generate_sampled_multimodal(
                                     post_prefill_rope_delta, max_new_tokens, on_token,
                                     generated, err);
 }
+
+inline int Qwen4Engine::max_slots() const { return 1; }
+inline IBatchedModelBackend* Qwen4Engine::batched_backend() { return nullptr; }
 #endif
 
 }  // namespace bf

@@ -30,9 +30,11 @@
 #include "blackfold/wire.hpp"
 
 #ifdef BLACKFOLD_HAS_ENGINE
+#include <memory>
 #include <mutex>
 
 #include "blackfold/qwen4_engine.hpp"
+#include "blackfold/session_pool.hpp"
 #include "blackfold/tokenizer.hpp"
 #ifdef BLACKFOLD_HAS_CUDA
 #include "blackfold/dsv41_engine.hpp"
@@ -277,10 +279,12 @@ int clamp_max_tokens(uint32_t raw) {
 struct GpuRuntime {
   bf::BpeTokenizer tok;
   bf::Qwen4Engine engine;
+  std::unique_ptr<bf::SessionPool> session_pool;
 #ifdef BLACKFOLD_HAS_CUDA
   bf::dsv41::DeepSeekV41Engine dsv41_engine;
 #endif
   std::mutex mu;
+  uint32_t eos_token_id = 248044u;
   bool cli_thinking = false;
   bool is_dsv41 = false;
   bool ready = false;
@@ -388,20 +392,22 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     return conn.is_open();
   }
 
-  bool dropped = false;
-  std::string err;
-  std::vector<uint32_t> generated;
-  bool gen_ok = false;
-  {
-    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
-    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
-      return false;
-    }
+  if (gpu().session_pool != nullptr && !is_multimodal) {
     SlotGuard slot(g_active_slots);
-    gpu().engine.reset();
+    bf::BatchedPrefillRequest breq{};
+    breq.prompt_tokens = std::move(ids);
+    breq.max_new_tokens = max_tokens;
+    breq.sampling = sp;
+    breq.eos_token_id = gpu().eos_token_id;
+
     uint32_t seq = 0;
-    auto on_token = [&](uint32_t tid) {
-      if (consume_cancel(conn)) return false;
+    uint32_t tick_seq = 0;
+    bool dropped = false;
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t tid) -> bool {
+      if (g_stop.load(std::memory_order_acquire) || consume_cancel(conn)) {
+        return false;
+      }
       if (is_text) {
         if (gpu().tok.is_eos(tid)) return true;
         const std::string piece = gpu().tok.decode_token(tid);
@@ -432,112 +438,227 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
       }
       return true;
     };
+    cb.on_tick = [&]() -> bool {
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
+    };
+    cb.is_cancelled = [&]() -> bool {
+      return g_stop.load(std::memory_order_acquire) || consume_cancel(conn);
+    };
 
-    if (is_multimodal) {
-      if (!gpu().engine.has_vision()) {
-        err = "vision encoder not loaded on worker";
-        gen_ok = false;
-      } else {
-        constexpr uint32_t kVisionStart = 248053u;
-        constexpr uint32_t kVisionEnd = 248054u;
-        constexpr uint32_t kImagePad = 248056u;
-        constexpr std::string_view kMarker = "<|blackfold_image|>";
+    const bf::SessionResult res = gpu().session_pool->run(breq, cb);
+    if (res.ok && res.generated_tokens.size() > 1 && res.decode_ms > 0.0) {
+      const double tps =
+          (static_cast<double>(res.generated_tokens.size()) - 1.0) * 1000.0 / res.decode_ms;
+      note_ewma_tps(tps);
+    }
 
-        std::vector<bf::EncodedImage> encoded(text.images.size());
-        bool enc_ok = true;
-        for (size_t i = 0; i < text.images.size(); ++i) {
-          if (!gpu().engine.encode_image(text.images[i].data(), text.images[i].size(), encoded[i],
-                                         err)) {
-            enc_ok = false;
-            break;
-          }
-        }
-        if (enc_ok) {
-          std::vector<uint32_t> mm_ids;
-          std::vector<int32_t> vis_slot_idx;
-          std::vector<int32_t> mrope_pos_3d;
-          std::vector<uint16_t> all_vis_embeds;
-          int32_t cur_pos = 0;
-          int32_t vis_slot = 0;
+    if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (!res.ok && !res.cancelled) {
+      send_err(conn, req, res.err.empty() ? "generation failed" : res.err);
+      return conn.is_open();
+    }
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = static_cast<uint32_t>(res.generated_tokens.size());
+    return conn.send_frame(eos, nullptr, 0);
+  }
 
-          auto push_text_seg = [&](const std::string& seg) {
-            if (seg.empty()) return;
-            auto toks = gpu().tok.encode(seg, true);
-            for (uint32_t t : toks) {
-              mm_ids.push_back(t);
-              vis_slot_idx.push_back(-1);
-              mrope_pos_3d.push_back(cur_pos);
-              mrope_pos_3d.push_back(cur_pos);
-              mrope_pos_3d.push_back(cur_pos);
-              ++cur_pos;
-            }
-          };
+  bool dropped = false;
+  std::string err;
+  std::vector<uint32_t> generated;
+  bool gen_ok = false;
 
-          auto push_image = [&](const bf::EncodedImage& enc) {
-            mm_ids.push_back(kVisionStart);
-            vis_slot_idx.push_back(-1);
-            mrope_pos_3d.push_back(cur_pos);
-            mrope_pos_3d.push_back(cur_pos);
-            mrope_pos_3d.push_back(cur_pos);
-            ++cur_pos;
+  uint32_t seq = 0;
+  auto on_token = [&](uint32_t tid) {
+    if (g_stop.load(std::memory_order_acquire) || consume_cancel(conn)) return false;
+    if (is_text) {
+      if (gpu().tok.is_eos(tid)) return true;
+      const std::string piece = gpu().tok.decode_token(tid);
+      bf::FrameHeader tok{};
+      tok.opcode = bf::Opcode::Token;
+      tok.flags = bf::wire_flags::kText;
+      tok.req_id = req.header.req_id;
+      tok.session_hash = req.header.session_hash;
+      tok.seq = seq++;
+      if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()),
+                           piece.size())) {
+        dropped = true;
+        return false;
+      }
+    } else {
+      uint8_t body[12]{};
+      bf::write_u32_le(body + 0, tid);
+      bf::write_u64_le(body + 4, bf::steady_now_ns());
+      bf::FrameHeader tok{};
+      tok.opcode = bf::Opcode::Token;
+      tok.req_id = req.header.req_id;
+      tok.session_hash = req.header.session_hash;
+      tok.seq = seq++;
+      if (!conn.send_frame(tok, body, sizeof(body))) {
+        dropped = true;
+        return false;
+      }
+    }
+    return true;
+  };
 
-            all_vis_embeds.insert(all_vis_embeds.end(), enc.embeds_bf16.begin(),
-                                  enc.embeds_bf16.end());
-            const int32_t p0 = cur_pos;
-            for (int r = 0; r < enc.merged_h; ++r) {
-              for (int c = 0; c < enc.merged_w; ++c) {
-                mm_ids.push_back(kImagePad);
-                vis_slot_idx.push_back(vis_slot++);
-                mrope_pos_3d.push_back(p0);
-                mrope_pos_3d.push_back(p0 + r);
-                mrope_pos_3d.push_back(p0 + c);
-              }
-            }
-            cur_pos = p0 + std::max(enc.merged_h, enc.merged_w);
+  auto run_multimodal_on_engine = [&]() {
+    if (!gpu().engine.has_vision()) {
+      err = "vision encoder not loaded on worker";
+      gen_ok = false;
+      return;
+    }
+    constexpr uint32_t kVisionStart = 248053u;
+    constexpr uint32_t kVisionEnd = 248054u;
+    constexpr uint32_t kImagePad = 248056u;
+    constexpr std::string_view kMarker = "<|blackfold_image|>";
 
-            mm_ids.push_back(kVisionEnd);
-            vis_slot_idx.push_back(-1);
-            mrope_pos_3d.push_back(cur_pos);
-            mrope_pos_3d.push_back(cur_pos);
-            mrope_pos_3d.push_back(cur_pos);
-            ++cur_pos;
-          };
+    std::vector<bf::EncodedImage> encoded(text.images.size());
+    bool enc_ok = true;
+    for (size_t i = 0; i < text.images.size(); ++i) {
+      if (!gpu().engine.encode_image(text.images[i].data(), text.images[i].size(), encoded[i],
+                                     err)) {
+        enc_ok = false;
+        break;
+      }
+    }
+    if (!enc_ok) return;
 
-          size_t search_from = 0;
-          size_t img_idx = 0;
-          while (search_from < text.text.size()) {
-            const size_t hit = text.text.find(kMarker, search_from);
-            if (hit == std::string::npos) {
-              push_text_seg(text.text.substr(search_from));
-              break;
-            }
-            push_text_seg(text.text.substr(search_from, hit - search_from));
-            if (img_idx < encoded.size()) {
-              push_image(encoded[img_idx++]);
-            }
-            search_from = hit + kMarker.size();
-          }
-          while (img_idx < encoded.size()) {
-            push_image(encoded[img_idx++]);
-          }
+    std::vector<uint32_t> mm_ids;
+    std::vector<int32_t> vis_slot_idx;
+    std::vector<int32_t> mrope_pos_3d;
+    std::vector<uint16_t> all_vis_embeds;
+    int32_t cur_pos = 0;
+    int32_t vis_slot = 0;
 
-          if (mm_ids.empty()) {
-            err = "empty multimodal prompt";
-            gen_ok = false;
-          } else {
-            const int32_t rope_delta = cur_pos - static_cast<int32_t>(mm_ids.size());
-            if (use_sampling) {
-              gen_ok = gpu().engine.generate_sampled_multimodal(
-                  mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens, sp,
-                  on_token, generated, err);
-            } else {
-              gen_ok = gpu().engine.generate_greedy_multimodal(
-                  mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens,
-                  on_token, generated, err);
-            }
-          }
+    auto push_text_seg = [&](const std::string& seg) {
+      if (seg.empty()) return;
+      auto toks = gpu().tok.encode(seg, true);
+      for (uint32_t t : toks) {
+        mm_ids.push_back(t);
+        vis_slot_idx.push_back(-1);
+        mrope_pos_3d.push_back(cur_pos);
+        mrope_pos_3d.push_back(cur_pos);
+        mrope_pos_3d.push_back(cur_pos);
+        ++cur_pos;
+      }
+    };
+
+    auto push_image = [&](const bf::EncodedImage& enc) {
+      mm_ids.push_back(kVisionStart);
+      vis_slot_idx.push_back(-1);
+      mrope_pos_3d.push_back(cur_pos);
+      mrope_pos_3d.push_back(cur_pos);
+      mrope_pos_3d.push_back(cur_pos);
+      ++cur_pos;
+
+      all_vis_embeds.insert(all_vis_embeds.end(), enc.embeds_bf16.begin(),
+                            enc.embeds_bf16.end());
+      const int32_t p0 = cur_pos;
+      for (int r = 0; r < enc.merged_h; ++r) {
+        for (int c = 0; c < enc.merged_w; ++c) {
+          mm_ids.push_back(kImagePad);
+          vis_slot_idx.push_back(vis_slot++);
+          mrope_pos_3d.push_back(p0);
+          mrope_pos_3d.push_back(p0 + r);
+          mrope_pos_3d.push_back(p0 + c);
         }
       }
+      cur_pos = p0 + std::max(enc.merged_h, enc.merged_w);
+
+      mm_ids.push_back(kVisionEnd);
+      vis_slot_idx.push_back(-1);
+      mrope_pos_3d.push_back(cur_pos);
+      mrope_pos_3d.push_back(cur_pos);
+      mrope_pos_3d.push_back(cur_pos);
+      ++cur_pos;
+    };
+
+    size_t search_from = 0;
+    size_t img_idx = 0;
+    while (search_from < text.text.size()) {
+      const size_t hit = text.text.find(kMarker, search_from);
+      if (hit == std::string::npos) {
+        push_text_seg(text.text.substr(search_from));
+        break;
+      }
+      push_text_seg(text.text.substr(search_from, hit - search_from));
+      if (img_idx < encoded.size()) {
+        push_image(encoded[img_idx++]);
+      }
+      search_from = hit + kMarker.size();
+    }
+    while (img_idx < encoded.size()) {
+      push_image(encoded[img_idx++]);
+    }
+
+    if (mm_ids.empty()) {
+      err = "empty multimodal prompt";
+      gen_ok = false;
+      return;
+    }
+    const int32_t rope_delta = cur_pos - static_cast<int32_t>(mm_ids.size());
+    if (use_sampling) {
+      gen_ok = gpu().engine.generate_sampled_multimodal(
+          mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens, sp,
+          on_token, generated, err);
+    } else {
+      gen_ok = gpu().engine.generate_greedy_multimodal(
+          mm_ids, vis_slot_idx, all_vis_embeds, mrope_pos_3d, rope_delta, max_tokens,
+          on_token, generated, err);
+    }
+  };
+
+  if (gpu().session_pool != nullptr) {
+    // Multimodal request with active SessionPool: drain all active decoding slots to 0 and
+    // execute exclusively on the scheduler thread so gpu().engine is NEVER touched outside
+    // the pool.
+    const bool ran_exclusive = gpu().session_pool->run_exclusive([&]() {
+      SlotGuard slot(g_active_slots);
+      gpu().engine.reset();
+      run_multimodal_on_engine();
+      if (gen_ok) {
+        const bf::Qwen4Stats& st = gpu().engine.stats();
+        if (st.generated_tokens > 1 && st.decode_ms > 0.0) {
+          const double tps =
+              (static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms;
+          note_ewma_tps(tps);
+        }
+      }
+      if (!gen_ok) {
+        gpu().engine.reset();
+      } else if (auto* backend = gpu().engine.batched_backend()) {
+        backend->release_slot(0);
+      }
+    });
+    if (!ran_exclusive) {
+      gen_ok = false;
+      err = "session pool stopped";
+    }
+  } else {
+    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+      return false;
+    }
+    SlotGuard slot(g_active_slots);
+    gpu().engine.reset();
+
+    if (is_multimodal) {
+      run_multimodal_on_engine();
     } else {
       if (use_sampling) {
         gen_ok = gpu().engine.generate_sampled(ids, max_tokens, sp, on_token, generated, err);
@@ -554,7 +675,7 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     }
   }
 
-  if (dropped || !conn.is_open()) return false;
+  if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire)) return false;
   if (!gen_ok) {
     send_err(conn, req, err.empty() ? "generation failed" : err);
     return conn.is_open();
@@ -737,17 +858,29 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.prefix_cache = opt.prefix_cache;
   eopt.snap_dir = opt.snap_dir;
   eopt.snap_min_tokens = opt.snap_min_tokens;
+  eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
     return false;
+  }
+  const int eos_id = gpu().engine.eos_token_id();
+  gpu().eos_token_id = eos_id > 0 ? static_cast<uint32_t>(eos_id) : 248044u;
+  if (auto* backend = gpu().engine.batched_backend();
+      backend != nullptr && eopt.max_slots > 1) {
+    bf::SessionPoolOptions popts;
+    popts.max_active_slots = eopt.max_slots;
+    gpu().session_pool = std::make_unique<bf::SessionPool>(*backend, popts);
   }
   gpu().cli_thinking = opt.thinking;
   gpu().ready = true;
   const bf::Qwen4Stats& st = gpu().engine.stats();
   const double gib =
       static_cast<double>(st.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
+  const int active_max_slots = gpu().session_pool ? gpu().session_pool->max_active_slots()
+                                                  : gpu().engine.max_slots();
   std::cerr << "blackfold-worker ready | load " << (st.load_ms / 1000.0) << " s | weights " << gib
             << " GiB | top_k=" << gpu().engine.top_k() << " | max_ctx=" << eopt.max_ctx
+            << " | max_slots=" << active_max_slots
             << " | dflash2=" << (st.dflash2_active ? 1 : 0)
             << " | spec_graph=" << (st.spec_graph_active ? 1 : 0)
             << " | vision=" << (st.vision_active ? 1 : 0)
@@ -755,6 +888,7 @@ bool load_engine(const WorkerOptions& opt) {
             << " | fp8_kv=" << (st.fp8_kv_active ? 1 : 0)
             << " | lm_2pass=" << (st.lm_2pass_active ? 1 : 0)
             << " | mxf4_prefill=" << (st.mxf4_prefill_active ? 1 : 0)
+            << " | qsa_tc=" << (st.qsa_tc_prefill_active ? 1 : 0)
             << " | dual_sam=" << (eopt.dual_sam ? 1 : 0);
   if (!eopt.snap_dir.empty()) {
     std::cerr << " | snap_dir=" << eopt.snap_dir;
@@ -942,8 +1076,13 @@ int main(int argc, char** argv) {
     }
     std::thread(serve_router_conn, std::move(conn)).detach();
   }
-#if defined(BLACKFOLD_HAS_ENGINE) && defined(BLACKFOLD_HAS_CUDA)
+#ifdef BLACKFOLD_HAS_ENGINE
+  if (gpu().session_pool) {
+    gpu().session_pool->stop();
+  }
+#ifdef BLACKFOLD_HAS_CUDA
   if (gpu().is_dsv41) gpu().dsv41_engine.send_shutdown();
+#endif
 #endif
   return 0;
 }

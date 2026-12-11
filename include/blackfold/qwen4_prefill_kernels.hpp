@@ -44,26 +44,52 @@ int launch_gemm_nvfp4_mxf4_prequant(const uint32_t* x_q4, const uint32_t* x_s4, 
 // Dense L2-tiled W4A4 NVFP4 prefill GEMM: y[rows, N] = x_bf16[rows, K] · W[N, K]^T.
 // Uses native Blackwell mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 directly on ModelOpt
 // row-major NVFP4 weights (w.weight [N, K/2], w.scale [N, K/16], w.global_scale).
-// Falls back to launch_gemv for rows < 16, non-NVFP4 weights, K % 64 != 0, or pre-SM120 GPUs.
-// y_bf16 is required; y_f32 is optional (may be null).
+// Falls back to launch_gemv for rows < 16, non-NVFP4 weights, K % 64 != 0, unaligned workspace/weights,
+// or pre-SM120 GPUs.  y_bf16 is required on the launch_gemv fallback path (may be null when y_f32 is
+// provided on the native SM120 path); y_f32 is optional (may be null).
 size_t gemm_nvfp4_mxf4_workspace_bytes(int rows, int K);
 int launch_gemm_nvfp4_mxf4(const uint16_t* x_bf16, const Weight& w, uint16_t* y_bf16, float* y_f32, void* workspace,
                            int rows, int N, int K, Stream stream);
 
 // Grouped unique-expert W4A4 NVFP4 MoE prefill:
-//   Stage-1 Gate+Up -> SwiGLU (BF16) -> dynamic per-slot 2-level NVFP4 quantization ->
-//   Stage-2 Down -> FP32 weighted accumulate + optional shared expert.
-// Operates directly on ExpertTable (row-major ModelOpt NVFP4, zero repacking; expert weight
-// pointers must be 16-byte aligned and scale pointers 4-byte aligned).
-// Falls back to launch_moe_nvfp4_forward when rows < 16, hidden % 64 != 0, inter % 64 != 0, or
-// on pre-SM120 GPUs (workspace sizing covers both paths).
+//   Stage-1 Gate+Up -> SwiGLU (parallel BK=128 across inter/64 CTAs -> dynamic per-slot 2-level
+//   NVFP4 quantization, or fused single-CTA Stage-1 for inter <= 128 at large P >= 8192) ->
+//   Stage-2 Down -> coalesced FP32 weighted accumulate + optional shared expert.
+// Operates directly on ExpertTable (row-major ModelOpt NVFP4, zero repacking; workspace and expert
+// weight pointers must be 16-byte aligned and scale pointers 4-byte aligned).
+// Falls back to launch_moe_nvfp4_forward when rows < 16, hidden % 64 != 0, inter % 64 != 0,
+// unaligned workspace, or on pre-SM120 GPUs (workspace sizing covers both paths).
 size_t moe_prefill_mxf4_workspace_bytes(int rows, int hidden, int inter, int shared_inter, int top_k,
                                         int num_experts = 256);
+
+// Pre-quantized grouped unique-expert W4A4 NVFP4 MoE prefill: reuses caller-supplied
+// (x_q4, x_s4, x_tok_sc) for routed Stage-1 AND NVFP4 shared_gate / shared_up without redundant
+// activation quantization.  x_bf16 is required when a shared expert is present (for
+// shared_expert_gate and any non-NVFP4 shared weights), and may be nullptr otherwise.
+// Never falls back to W4A16; returns cudaErrorNotSupported on pre-SM120 GPUs.
+int launch_moe_nvfp4_prefill_mxf4_prequant(const uint32_t* x_q4, const uint32_t* x_s4, const float* x_tok_sc,
+                                           const uint16_t* x_bf16, const int32_t* picks, const uint16_t* weights,
+                                           const ExpertTable& experts, const Weight& shared_gate,
+                                           const Weight& shared_up, const Weight& shared_down,
+                                           const Weight& shared_expert_gate, uint16_t* out, void* workspace, int rows,
+                                           int hidden, int inter, int shared_inter, int top_k, Stream stream);
+
 int launch_moe_nvfp4_prefill_mxf4(const uint16_t* x, const int32_t* picks, const uint16_t* weights,
                                   const ExpertTable& experts, const Weight& shared_gate, const Weight& shared_up,
                                   const Weight& shared_down, const Weight& shared_expert_gate, uint16_t* out,
                                   void* workspace, int rows, int hidden, int inter, int shared_inter, int top_k,
                                   Stream stream);
+
+// Fast row-parallel prefill linear for tiny output width (n <= 32, rows >= 32), e.g.,
+// hc.inject (N=4, K=256), shared_expert_gate (N=1, K=2048), and gdn.in_a/in_b (N=32, K=2048).
+// Caches K-tiles of W in shared memory once per CTA across 8-16 rows with full SM saturation.
+// Supports BF16, W8A16, MXFP8 (k % 32 == 0), and NVFP4 (k % 16 == 0) weights using lane-strided
+// FP32 accumulation (high-accuracy approximation, not bit-identical to launch_gemv).
+// For n <= 32, y and y_f32 are independently optional (at least one must be non-null; y_f32-only
+// calls run the tiny-linear kernel directly for any rows >= 1).  Falls back to launch_gemv when
+// n > 32, or when rows < 32 and y is non-null (launch_gemv requires non-null y).
+int launch_prefill_tiny_linear(const Weight& w, const uint16_t* x, uint16_t* y, int rows, int n, int k, Stream stream,
+                               float* y_f32 = nullptr);
 
 // =============================================================================================
 // 2. Tensor-Core Chunk-64 WY GDN Prefill (L2-resident FP16 MMA with dynamic per-row FP32 scales)

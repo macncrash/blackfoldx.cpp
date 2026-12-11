@@ -34,8 +34,19 @@
 
 ---
 
-## Verification Status (Completed)
-- **All P0 (`P0-1` through `P0-8`) and high-impact P1 items remediated.**
-- **macOS CTest:** `7/7 PASS` (`0.62 s`, zero warnings).
-- **NVIDIA DGX Spark GB10 (`dgx9`, CUDA 13.0.88 `sm_121a`) CTest:** `10/10 PASS` (`4.72 s`, zero warnings), including **`44,324 / 44,324`** hardware kernel checks (`Test 1D` one-hot power-of-two `mxf4nvf4` scale & nibble probe verified **exact `0.0f` error** on SM 12.1 silicon; slow-decay `a_log=-6` TC WY GDN `out_cos=0.999998`, `state_cos=1.000000`).
-- **Live End-to-End GB10 Serving Verified:** cold 7.1K–8.4K prefill `10,795 ms → 5,158–6,076 ms` (`1.78×`), turn-boundary RAM prefix cache `93.5 ms` (`55.2×`), cold-restart NVMe `.bfsnap` restore `186.0 ms` (`27.7×`), Dual-SAM file edits `405.1 tok/s` HTTP/SSE (`2.66×`), and native Anthropic `POST /v1/messages` (`T=0.6` `0-TV` SSE) at `88.5 ms` TTFT. Live `qwen4-35b-a3b.service` untouched and confirmed `active`.
+## Pass-2 Adversarial Red-Team (Flash-QSA TC, Coalesced `BK=128` `mxf4nvf4` & `SessionPool`)
+
+Second independent 4-agent read-only audit (3× Claude Code + Grok) completed and fully remediated:
+
+| ID | Source | Area | Issue & Fix |
+|---|---|---|---|
+| **R2-P0-1** | Claude #3, Grok | `session_pool.cpp`, `worker_main.cpp` | Multimodal bypassed `SessionPool` and raced GPU / `engine.reset()`. Fixed with `SessionPool::run_exclusive()` draining active slots before exclusive GPU execution. |
+| **R2-P0-2** | Claude #3 | `session_pool.cpp`, `qwen4_engine.cu` | One slot hitting `max_ctx` failed the entire batch, and a poisoned engine stuck forever. Added `max_ctx()` admission reject/clamp, `recover()` after fatal batch errors, and `in_flight_callers_` drain in `stop()`. |
+| **R2-P0-3** | Grok | `qwen4_engine.cu` | Hardened `--fp8-kv` + `--max-slots > 1` guard before slot-0 allocation + `SlotBindGuard` assertion & runtime rejection (verified live on `dgx9`). |
+| **R2-P1-1** | Claude #1 | `qwen4_qsa_tc.cu` | Added `alignas(16)` on SMEM arrays, fixed straddling-`budget` early-out (`g_pos_end + 1 <= budget`), NaN propagation, BF16 `rbf(p)` softmax consistency, and honest Union-16 header docs. |
+| **R2-P1-2** | Claude #2 + GB10 profile | `qwen4_prefill_mxf4.cu`, `qwen4_engine.cu` | Restored parallel `BK=128` MoE Stage-1 across `inter/64` CTAs for SM saturation, kept `in_a`/`in_b` (`N=32`) on faster `launch_gemv`, added 16B workspace alignment guards, and skipped dead `!has_hi` stores. |
+
+### Final Pass-2 Hardware Verification (`dgx9`, NVIDIA GB10 SM 12.1, CUDA 13.0.88)
+- **macOS CTest:** `8/8 PASS` (`2.30 s`, zero warnings; `session_pool_test` 15/15 PASS under `-O2`, ASan+UBSan, and TSan).
+- **GB10 CUDA 13 CTest:** **`12/12 PASS`** (`7.66 s`, zero warnings), **`44,613 / 44,613`** `mxf4nvf4` checks + **`108 / 108`** Flash-QSA TC checks (`10.23×` speedup, `15.5×` smaller workspace).
+- **Live End-to-End GB10:** Unprofiled cold ~7.7K prefill **`2,459.3 ms` (`~3,131 tok/s`, `4.05×` vs baseline `774 tok/s`)**; single-Spark `C=8` continuous batching (`--max-slots 8 --fp8-kv` guarded) **`157.5 tok/s` aggregate E2E** (`8/8` concurrent streams); `qwen4-35b-a3b.service` untouched and `active`.

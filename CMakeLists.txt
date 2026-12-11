@@ -22,6 +22,7 @@ add_library(blackfold_core STATIC
     src/engine/image_decode.cpp
     src/engine/dual_sam.cpp
     src/engine/prefix_snapshot.cpp
+    src/engine/session_pool.cpp
     src/router/anthropic_api.cpp
     src/dsv41/dsv41_config.cpp
     src/dsv41/dsv41_engram.cpp
@@ -43,6 +44,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/qwen4_gemv.cu
         kernels/cuda/qwen4_layers.cu
         kernels/cuda/qwen4_prefill_mxf4.cu
+        kernels/cuda/qwen4_qsa_tc.cu
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
@@ -166,6 +168,11 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_anthropic_api_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME anthropic_api_test COMMAND blackfold_anthropic_api_test)
 
+    add_executable(blackfold_session_pool_test tests/session_pool_test.cpp)
+    target_link_libraries(blackfold_session_pool_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_session_pool_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME session_pool_test COMMAND blackfold_session_pool_test)
+
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)
         target_link_libraries(blackfold_qwen4_kernels_test PRIVATE blackfold_core)
@@ -178,5 +185,9 @@ if(BLACKFOLD_BUILD_TESTS)
         add_executable(blackfold_qwen4_prefill_mxf4_test tests/qwen4_prefill_mxf4_test.cu)
         target_link_libraries(blackfold_qwen4_prefill_mxf4_test PRIVATE blackfold_core)
         add_test(NAME qwen4_prefill_mxf4_test COMMAND blackfold_qwen4_prefill_mxf4_test)
+
+        add_executable(blackfold_qwen4_qsa_tc_test tests/qwen4_qsa_tc_test.cu)
+        target_link_libraries(blackfold_qwen4_qsa_tc_test PRIVATE blackfold_core)
+        add_test(NAME qwen4_qsa_tc_test COMMAND blackfold_qwen4_qsa_tc_test)
     endif()
 endif()

@@ -1,0 +1,1535 @@
+#include "blackfold/session_pool.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <mutex>
+#include <new>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+#define CHECK(cond)                                                                         \
+  do {                                                                                      \
+    if (!(cond)) {                                                                          \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+      std::exit(1);                                                                         \
+    }                                                                                       \
+  } while (0)
+
+constexpr uint32_t kEosToken = 248044;
+constexpr uint32_t kImEndToken = 248046;
+constexpr uint32_t kSentinelFailPrefill = 999001;
+constexpr uint32_t kSentinelImmediateEos = 999002;
+constexpr uint32_t kSentinelImmediateImEnd = 999003;
+
+// Deterministic token sequence generator shared by serial reference & mock backend.
+// Produces token at step k (0-based, k=0 is first_token) from request seed & prompt hash.
+uint32_t expected_token_at(const std::vector<uint32_t>& prompt, uint64_t seed, int step_idx,
+                           int stop_after_steps = -1, uint32_t stop_tok = kEosToken) {
+  if (!prompt.empty()) {
+    if (prompt[0] == kSentinelImmediateEos && step_idx == 0) return kEosToken;
+    if (prompt[0] == kSentinelImmediateImEnd && step_idx == 0) return kImEndToken;
+  }
+  if (stop_after_steps > 0 && step_idx == stop_after_steps - 1) {
+    return stop_tok;
+  }
+  uint64_t h = 1469598103934665603ULL ^ seed;
+  for (uint32_t t : prompt) {
+    h ^= static_cast<uint64_t>(t);
+    h *= 1099511628211ULL;
+  }
+  h ^= static_cast<uint64_t>(step_idx + 1) * 0x9e3779b97f4a7c15ULL;
+  h ^= (h >> 33);
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= (h >> 33);
+  // Keep normal tokens in [100, 200000) so they never collide with EOS/im_end/sentinels.
+  return 100u + static_cast<uint32_t>(h % 199900u);
+}
+
+std::vector<uint32_t> compute_serial_expected(const bf::BatchedPrefillRequest& req,
+                                              int stop_after_steps = -1,
+                                              uint32_t stop_tok = kEosToken) {
+  std::vector<uint32_t> out;
+  for (int i = 0; i < req.max_new_tokens; ++i) {
+    const uint32_t t = expected_token_at(req.prompt_tokens, req.sampling.seed, i,
+                                         stop_after_steps, stop_tok);
+    out.push_back(t);
+    if (t == req.eos_token_id || t == req.im_end_token_id) break;
+  }
+  return out;
+}
+
+struct MockSlotState {
+  bool allocated = false;
+  std::vector<uint32_t> prompt;
+  uint64_t seed = 0;
+  int step = 0;
+  int pos = 0;
+  int stop_after_steps = -1;
+  uint32_t stop_tok = kEosToken;
+  uint32_t last_emitted = 0;
+};
+
+class MockBatchedBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit MockBatchedBackend(int slots, int max_ctx_limit = 0)
+      : max_slots_(slots), max_ctx_(max_ctx_limit), slots_(static_cast<size_t>(slots)) {}
+
+  int max_slots() const noexcept override { return max_slots_; }
+  int max_ctx() const noexcept override { return max_ctx_; }
+
+  bool recover(std::string& err) override {
+    (void)err;
+    verify_scheduler_thread();
+    const int active_now = in_backend_call_.fetch_add(1, std::memory_order_acq_rel);
+    if (active_now != 0) violation_count_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (allocated_count_ != 0) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+      }
+      poisoned_.store(false, std::memory_order_release);
+      ++recover_calls_;
+    }
+    in_backend_call_.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
+  }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    verify_scheduler_thread();
+    CHECK(slot_id >= 0 && slot_id < max_slots_);
+
+    const int overlap = in_backend_call_.fetch_add(1, std::memory_order_acq_rel);
+    if (overlap != 0 || in_exclusive_.load(std::memory_order_acquire)) {
+      violation_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    struct ScopeExit {
+      std::atomic<int>& c;
+      ~ScopeExit() { c.fetch_sub(1, std::memory_order_acq_rel); }
+    } scope{in_backend_call_};
+
+    const int delay_us = prefill_delay_us.load(std::memory_order_acquire);
+    if (delay_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    }
+
+    wait_on_prefill_gate();
+
+    if (throw_on_prefill.exchange(false, std::memory_order_acq_rel)) {
+      throw std::bad_alloc();
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (poisoned_.load(std::memory_order_acquire)) {
+        err = "backend poisoned";
+        return false;
+      }
+      auto& s = slots_[static_cast<size_t>(slot_id)];
+      if (s.allocated) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "double allocation of slot";
+        return false;
+      }
+      if (max_ctx_ > 0 && static_cast<int>(prompt_tokens.size()) > max_ctx_) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "prompt exceeds max_ctx";
+        return false;
+      }
+      s.allocated = true;
+      ++allocated_count_;
+      ++total_prefills_;
+      if (allocated_count_ > max_allocated_slots_) {
+        max_allocated_slots_ = allocated_count_;
+      }
+
+      if (!prompt_tokens.empty() && prompt_tokens[0] == kSentinelFailPrefill) {
+        err = "simulated prefill OOM";
+        return false;
+      }
+
+      s.prompt = prompt_tokens;
+      s.seed = sampling.seed;
+      s.step = 0;
+      s.pos = static_cast<int>(prompt_tokens.size());
+      // Optional convention: if prompt has >= 2 tokens and prompt[0] == 777777,
+      // prompt[1] encodes stop_after_steps.
+      if (prompt_tokens.size() >= 2 && prompt_tokens[0] == 777777u) {
+        s.stop_after_steps = static_cast<int>(prompt_tokens[1]);
+        s.stop_tok = (prompt_tokens.size() >= 3) ? prompt_tokens[2] : kEosToken;
+      } else {
+        s.stop_after_steps = -1;
+        s.stop_tok = kEosToken;
+      }
+
+      first_token = expected_token_at(s.prompt, s.seed, 0, s.stop_after_steps, s.stop_tok);
+      s.last_emitted = first_token;
+      s.step = 1;
+    }
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens,
+                    std::string& err) override {
+    verify_scheduler_thread();
+    CHECK(!slot_ids.empty());
+    CHECK(slot_ids.size() == input_tokens.size());
+    CHECK(slot_ids.size() == samplings.size());
+
+    const int overlap = in_backend_call_.fetch_add(1, std::memory_order_acq_rel);
+    if (overlap != 0 || in_exclusive_.load(std::memory_order_acquire)) {
+      violation_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    struct ScopeExit {
+      std::atomic<int>& c;
+      ~ScopeExit() { c.fetch_sub(1, std::memory_order_acq_rel); }
+    } scope{in_backend_call_};
+
+    const int delay_us = decode_delay_us.load(std::memory_order_acquire);
+    if (delay_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    }
+
+    wait_on_decode_gate();
+
+    if (throw_on_decode.exchange(false, std::memory_order_acq_rel)) {
+      if (poison_on_decode_fail.load(std::memory_order_acquire)) {
+        poisoned_.store(true, std::memory_order_release);
+      }
+      throw std::runtime_error("simulated decode_batch std::runtime_error");
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    ++total_decode_batches_;
+
+    if (poisoned_.load(std::memory_order_acquire)) {
+      err = "backend poisoned";
+      return false;
+    }
+
+    // Verify all slot_ids in this batch are unique, in bounds, currently allocated,
+    // within max_ctx, and input_tokens[i] matches the exact last emitted token for slot_ids[i].
+    std::set<int> seen;
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      const int sid = slot_ids[i];
+      if (sid < 0 || sid >= max_slots_ || !seen.insert(sid).second) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "duplicate or invalid slot_id in decode_batch";
+        return false;
+      }
+      const auto& s = slots_[static_cast<size_t>(sid)];
+      if (!s.allocated) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "decode_batch on unallocated slot";
+        return false;
+      }
+      if (max_ctx_ > 0 && s.pos + 1 > max_ctx_) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "decode_batch max_ctx exceeded";
+        return false;
+      }
+      if (s.last_emitted != input_tokens[i]) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "input_token mismatch for slot";
+        return false;
+      }
+      if (s.seed != samplings[i].seed) {
+        violation_count_.fetch_add(1, std::memory_order_relaxed);
+        err = "sampling mismatch for slot";
+        return false;
+      }
+    }
+
+    const int bs = static_cast<int>(slot_ids.size());
+    if (bs > max_observed_batch_size_) {
+      max_observed_batch_size_ = bs;
+    }
+
+    const int fail_at = fail_decode_on_call.load(std::memory_order_acquire);
+    if (fail_at > 0 && static_cast<int>(total_decode_batches_) == fail_at) {
+      fail_decode_on_call.store(0, std::memory_order_release);
+      if (poison_on_decode_fail.load(std::memory_order_acquire)) {
+        poisoned_.store(true, std::memory_order_release);
+      }
+      err = "simulated CUDA fatal batch error";
+      return false;
+    }
+
+    out_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[i])];
+      const uint32_t next_tok =
+          expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+      out_tokens[i] = next_tok;
+      s.last_emitted = next_tok;
+      s.step += 1;
+      s.pos += 1;
+    }
+    return true;
+  }
+
+  void release_slot(int slot_id) override {
+    verify_scheduler_thread();
+    CHECK(slot_id >= 0 && slot_id < max_slots_);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (!s.allocated) {
+      // Allow release_slot after prefill_slot threw/poisoned before marking allocated.
+      return;
+    }
+    s.allocated = false;
+    s.prompt.clear();
+    s.pos = 0;
+    --allocated_count_;
+    ++total_releases_;
+    release_cv_.notify_all();
+  }
+
+  // Test controls
+  std::atomic<int> prefill_delay_us{0};
+  std::atomic<int> decode_delay_us{0};
+  std::atomic<int> fail_decode_on_call{0};
+  std::atomic<bool> poison_on_decode_fail{false};
+  std::atomic<bool> throw_on_prefill{false};
+  std::atomic<bool> throw_on_decode{false};
+  std::atomic<int> in_backend_call_{0};
+  std::atomic<bool> in_exclusive_{false};
+
+  void set_decode_gate(bool blocked) {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    decode_gate_blocked_ = blocked;
+    if (!blocked) gate_cv_.notify_all();
+  }
+
+  void set_prefill_gate(bool blocked) {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    prefill_gate_blocked_ = blocked;
+    if (!blocked) gate_cv_.notify_all();
+  }
+
+  int max_observed_batch_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_observed_batch_size_;
+  }
+  int allocated_slots_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return allocated_count_;
+  }
+  uint64_t total_decode_batches() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_decode_batches_;
+  }
+  uint64_t total_prefills() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_prefills_;
+  }
+  uint64_t total_releases() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_releases_;
+  }
+  uint64_t recover_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return recover_calls_;
+  }
+  bool is_poisoned() const { return poisoned_.load(std::memory_order_acquire); }
+  uint64_t violation_count() const {
+    return violation_count_.load(std::memory_order_relaxed);
+  }
+  bool is_on_scheduler_thread() {
+    std::lock_guard<std::mutex> lk(tid_mu_);
+    return has_tid_ && sched_tid_ == std::this_thread::get_id();
+  }
+
+  bool wait_for_releases(uint64_t min_releases, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return release_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                [&]() { return total_releases_ >= min_releases; });
+  }
+
+ private:
+  void verify_scheduler_thread() {
+    std::lock_guard<std::mutex> lk(tid_mu_);
+    const auto me = std::this_thread::get_id();
+    if (!has_tid_) {
+      sched_tid_ = me;
+      has_tid_ = true;
+    } else if (sched_tid_ != me) {
+      violation_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void wait_on_decode_gate() {
+    std::unique_lock<std::mutex> lk(gate_mu_);
+    gate_cv_.wait(lk, [&]() { return !decode_gate_blocked_; });
+  }
+
+  void wait_on_prefill_gate() {
+    std::unique_lock<std::mutex> lk(gate_mu_);
+    gate_cv_.wait(lk, [&]() { return !prefill_gate_blocked_; });
+  }
+
+  int max_slots_ = 0;
+  int max_ctx_ = 0;
+  mutable std::mutex mu_;
+  std::condition_variable release_cv_;
+  std::vector<MockSlotState> slots_;
+  int allocated_count_ = 0;
+  int max_allocated_slots_ = 0;
+  int max_observed_batch_size_ = 0;
+  uint64_t total_decode_batches_ = 0;
+  uint64_t total_prefills_ = 0;
+  uint64_t total_releases_ = 0;
+  uint64_t recover_calls_ = 0;
+  std::atomic<bool> poisoned_{false};
+  std::atomic<uint64_t> violation_count_{0};
+
+  std::mutex tid_mu_;
+  bool has_tid_ = false;
+  std::thread::id sched_tid_{};
+
+  std::mutex gate_mu_;
+  std::condition_variable gate_cv_;
+  bool decode_gate_blocked_ = false;
+  bool prefill_gate_blocked_ = false;
+};
+
+// Simple reusable start barrier for deterministic concurrent bursts.
+class StartLatch {
+ public:
+  explicit StartLatch(int count) : remaining_(count) {}
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (--remaining_ == 0) {
+      cv_.notify_all();
+    } else {
+      cv_.wait(lk, [&]() { return remaining_ == 0; });
+    }
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int remaining_ = 0;
+};
+
+void test_validation_and_edge_cases() {
+  std::printf("[test] validation_and_edge_cases...\n");
+  MockBatchedBackend backend(4);
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 16;  // Should clamp to backend.max_slots() == 4
+  bf::SessionPool pool(backend, opts);
+  CHECK(pool.max_active_slots() == 4);
+  CHECK(pool.is_running());
+
+  // Empty prompt
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {};
+    req.max_new_tokens = 10;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(!res.err.empty());
+  }
+
+  // Negative max_new_tokens
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2, 3};
+    req.max_new_tokens = -5;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(!res.err.empty());
+  }
+
+  // max_new_tokens == 0
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2, 3};
+    req.max_new_tokens = 0;
+    int token_calls = 0;
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t) {
+      ++token_calls;
+      return true;
+    };
+    auto res = pool.run(req, cb);
+    CHECK(res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.generated_tokens.empty());
+    CHECK(token_calls == 0);
+  }
+
+  // Already cancelled before submit
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2, 3};
+    req.max_new_tokens = 10;
+    bf::SessionCallbacks cb{};
+    cb.is_cancelled = []() { return true; };
+    auto res = pool.run(req, cb);
+    CHECK(!res.ok);
+    CHECK(res.cancelled);
+  }
+
+  CHECK(backend.total_prefills() == 0);
+  CHECK(backend.total_decode_batches() == 0);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+
+  auto st = pool.stats();
+  CHECK(st.completed_requests == 1);
+  CHECK(st.failed_requests == 2);
+  CHECK(st.cancelled_requests == 1);
+}
+
+void test_immediate_eos_and_single_token() {
+  std::printf("[test] immediate_eos_and_single_token...\n");
+  MockBatchedBackend backend(4);
+  bf::SessionPool pool(backend);
+
+  // 1. Immediate EOS on first_token -> emitted once, zero decode_batch steps!
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {kSentinelImmediateEos, 42};
+    req.max_new_tokens = 64;
+    std::vector<uint32_t> streamed;
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t t) {
+      streamed.push_back(t);
+      return true;
+    };
+    auto res = pool.run(req, cb);
+    CHECK(res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.generated_tokens.size() == 1);
+    CHECK(res.generated_tokens[0] == kEosToken);
+    CHECK(streamed == res.generated_tokens);
+  }
+
+  // 2. Immediate <|im_end|> on first_token -> emitted once, zero decode_batch steps!
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {kSentinelImmediateImEnd, 99};
+    req.max_new_tokens = 64;
+    std::vector<uint32_t> streamed;
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t t) {
+      streamed.push_back(t);
+      return true;
+    };
+    auto res = pool.run(req, cb);
+    CHECK(res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.generated_tokens.size() == 1);
+    CHECK(res.generated_tokens[0] == kImEndToken);
+    CHECK(streamed == res.generated_tokens);
+  }
+
+  // 3. max_new_tokens == 1 -> emitted once, zero decode_batch steps!
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {10, 20, 30};
+    req.max_new_tokens = 1;
+    req.sampling.seed = 12345;
+    auto expected = compute_serial_expected(req);
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+  }
+
+  CHECK(backend.total_prefills() == 3);
+  CHECK(backend.total_decode_batches() == 0);
+  CHECK(backend.total_releases() == 3);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_concurrent_batching_proof() {
+  std::printf("[test] concurrent_batching_proof...\n");
+  MockBatchedBackend backend(8);
+  backend.prefill_delay_us.store(300, std::memory_order_release);
+  backend.decode_delay_us.store(1500, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 8;
+  opts.max_prefills_per_step = 1;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kThreads = 8;
+  StartLatch latch(kThreads);
+  std::vector<std::thread> workers;
+  std::vector<bf::SessionResult> results(kThreads);
+  std::vector<std::vector<uint32_t>> expected(kThreads);
+  std::vector<std::vector<uint32_t>> streamed(kThreads);
+
+  for (int i = 0; i < kThreads; ++i) {
+    workers.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(1000 + i), static_cast<uint32_t>(2000 + i)};
+      req.max_new_tokens = 24;
+      req.sampling.seed = static_cast<uint64_t>(700 + i);
+      expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+
+      bf::SessionCallbacks cb{};
+      cb.on_token = [&, i](uint32_t tok) {
+        streamed[static_cast<size_t>(i)].push_back(tok);
+        return true;
+      };
+
+      latch.arrive_and_wait();
+      results[static_cast<size_t>(i)] = pool.run(req, cb);
+    });
+  }
+  for (auto& t : workers) t.join();
+
+  for (int i = 0; i < kThreads; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    CHECK(results[idx].ok);
+    CHECK(!results[idx].cancelled);
+    CHECK(results[idx].generated_tokens == expected[idx]);
+    CHECK(streamed[idx] == expected[idx]);
+    CHECK(results[idx].prefill_ms >= 0.0);
+    CHECK(results[idx].decode_ms >= 0.0);
+  }
+
+  const int max_bs = backend.max_observed_batch_size();
+  std::printf("  max_observed_batch_size=%d (decode_batches=%llu)\n", max_bs,
+              static_cast<unsigned long long>(backend.total_decode_batches()));
+  CHECK(max_bs >= 4);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+
+  auto st = pool.stats();
+  CHECK(st.completed_requests == kThreads);
+  CHECK(st.failed_requests == 0);
+  CHECK(st.cancelled_requests == 0);
+  CHECK(st.active_slots == 0);
+  CHECK(st.queued_requests == 0);
+  CHECK(st.batched_decode_steps == backend.total_decode_batches());
+  CHECK(st.batched_tokens_emitted == kThreads * 23u);
+}
+
+void test_stress_16_threads_64_requests_8_slots() {
+  std::printf("[test] stress_16_threads_64_requests_8_slots...\n");
+  MockBatchedBackend backend(8);
+  backend.prefill_delay_us.store(100, std::memory_order_release);
+  backend.decode_delay_us.store(200, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 8;
+  opts.max_queued_requests = 128;
+  opts.max_prefills_per_step = 1;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kThreads = 16;
+  constexpr int kReqsPerThread = 4;
+  constexpr int kTotalReqs = kThreads * kReqsPerThread;
+  StartLatch latch(kThreads);
+
+  std::atomic<int> verified_ok{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      latch.arrive_and_wait();
+      for (int r = 0; r < kReqsPerThread; ++r) {
+        const int req_idx = t * kReqsPerThread + r;
+        bf::BatchedPrefillRequest req{};
+        int stop_after = -1;
+        uint32_t stop_tok = kEosToken;
+        if (req_idx % 5 == 0) {
+          // Early stop via EOS or im_end before max_new_tokens
+          stop_after = 3 + (req_idx % 9);
+          stop_tok = (req_idx % 10 == 0) ? kEosToken : kImEndToken;
+          req.prompt_tokens = {777777u, static_cast<uint32_t>(stop_after), stop_tok,
+                               static_cast<uint32_t>(req_idx)};
+          req.max_new_tokens = 32;
+        } else {
+          req.prompt_tokens = {static_cast<uint32_t>(5000 + req_idx),
+                               static_cast<uint32_t>(req_idx * 17 + 3)};
+          req.max_new_tokens = 5 + (req_idx % 20);
+        }
+        req.sampling.seed = static_cast<uint64_t>(req_idx + 1);
+
+        const auto expected = compute_serial_expected(req, stop_after, stop_tok);
+        std::vector<uint32_t> streamed;
+        bf::SessionCallbacks cb{};
+        cb.on_token = [&](uint32_t tok) {
+          streamed.push_back(tok);
+          return true;
+        };
+
+        auto res = pool.run(req, cb);
+        CHECK(res.ok);
+        CHECK(!res.cancelled);
+        CHECK(res.generated_tokens == expected);
+        CHECK(streamed == expected);
+        verified_ok.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  CHECK(verified_ok.load() == kTotalReqs);
+  CHECK(backend.max_observed_batch_size() >= 4);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+
+  auto st = pool.stats();
+  std::printf("  64/64 exact match, max_bs=%d, steps=%llu, tokens=%llu\n",
+              backend.max_observed_batch_size(),
+              static_cast<unsigned long long>(st.batched_decode_steps),
+              static_cast<unsigned long long>(st.batched_tokens_emitted));
+  CHECK(st.completed_requests == kTotalReqs);
+  CHECK(st.failed_requests == 0);
+  CHECK(st.cancelled_requests == 0);
+  CHECK(st.active_slots == 0);
+  CHECK(st.queued_requests == 0);
+}
+
+void test_mid_stream_cancellation() {
+  std::printf("[test] mid_stream_cancellation...\n");
+  MockBatchedBackend backend(8);
+  backend.decode_delay_us.store(2000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 8;
+  opts.max_prefills_per_step = 4;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kStreams = 8;
+  StartLatch latch(kStreams);
+  std::vector<std::thread> threads;
+  std::vector<bf::SessionResult> results(kStreams);
+  std::vector<std::vector<uint32_t>> expected(kStreams);
+  std::vector<int> token_counts(kStreams, 0);
+
+  for (int i = 0; i < kStreams; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(300 + i), 99};
+      req.max_new_tokens = 30;
+      req.sampling.seed = static_cast<uint64_t>(400 + i);
+      expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+
+      std::atomic<bool> cancel_flag{false};
+      bf::SessionCallbacks cb{};
+      if (i == 0) {
+        // Cancel via on_token returning false after exactly 3 tokens
+        cb.on_token = [&, i](uint32_t) {
+          int c = ++token_counts[static_cast<size_t>(i)];
+          return c < 3;  // false on 3rd token
+        };
+      } else if (i == 1) {
+        // Cancel via is_cancelled() after 4 tokens
+        cb.on_token = [&, i](uint32_t) {
+          int c = ++token_counts[static_cast<size_t>(i)];
+          if (c >= 4) cancel_flag.store(true, std::memory_order_release);
+          return true;
+        };
+        cb.is_cancelled = [&]() { return cancel_flag.load(std::memory_order_acquire); };
+      } else {
+        cb.on_token = [&, i](uint32_t) {
+          ++token_counts[static_cast<size_t>(i)];
+          return true;
+        };
+      }
+
+      latch.arrive_and_wait();
+      results[static_cast<size_t>(i)] = pool.run(req, cb);
+    });
+  }
+  for (auto& t : threads) t.join();
+
+  // Stream 0 cancelled after exactly 3 tokens
+  CHECK(!results[0].ok);
+  CHECK(results[0].cancelled);
+  CHECK(token_counts[0] == 3);
+  CHECK(results[0].generated_tokens.size() == 3);
+  for (size_t k = 0; k < 3; ++k) {
+    CHECK(results[0].generated_tokens[k] == expected[0][k]);
+  }
+
+  // Stream 1 cancelled via is_cancelled() after 4 tokens
+  CHECK(!results[1].ok);
+  CHECK(results[1].cancelled);
+  CHECK(token_counts[1] == 4);
+  CHECK(results[1].generated_tokens.size() == 4);
+
+  // Streams 2..7 completely unaffected and exact
+  for (int i = 2; i < kStreams; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    CHECK(results[idx].ok);
+    CHECK(!results[idx].cancelled);
+    CHECK(results[idx].generated_tokens == expected[idx]);
+  }
+
+  auto st = pool.stats();
+  CHECK(st.cancelled_requests == 2);
+  CHECK(st.completed_requests == 6);
+  CHECK(st.failed_requests == 0);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_slow_client_does_not_stall_gpu() {
+  std::printf("[test] slow_client_does_not_stall_gpu...\n");
+  MockBatchedBackend backend(4);
+  backend.decode_delay_us.store(1000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  opts.max_prefills_per_step = 4;
+  bf::SessionPool pool(backend, opts);
+
+  bf::BatchedPrefillRequest slow_req{};
+  slow_req.prompt_tokens = {11, 22};
+  slow_req.max_new_tokens = 8;
+  slow_req.sampling.seed = 1;
+  const auto slow_expected = compute_serial_expected(slow_req);
+
+  bf::BatchedPrefillRequest fast_req{};
+  fast_req.prompt_tokens = {33, 44};
+  fast_req.max_new_tokens = 12;
+  fast_req.sampling.seed = 2;
+  const auto fast_expected = compute_serial_expected(fast_req);
+
+  std::atomic<bool> slow_first_token{false};
+  bf::SessionResult slow_res{};
+  auto t_start = std::chrono::steady_clock::now();
+
+  std::thread slow_thread([&]() {
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t) {
+      slow_first_token.store(true, std::memory_order_release);
+      // Simulate slow TCP socket taking 60ms per token (480ms total)
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      return true;
+    };
+    slow_res = pool.run(slow_req, cb);
+  });
+
+  // Wait until slow client is actively blocked inside on_token
+  while (!slow_first_token.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  // Launch fast client while slow client is sleeping inside on_token
+  auto t_fast = std::chrono::steady_clock::now();
+  auto fast_res = pool.run(fast_req);
+  const double fast_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fast).count();
+
+  CHECK(fast_res.ok);
+  CHECK(fast_res.generated_tokens == fast_expected);
+  // Fast client MUST finish far before slow client's ~480ms socket drain!
+  std::printf("  fast_client_ms=%.1f while slow_client sleeps ~480ms\n", fast_ms);
+  CHECK(fast_ms < 250.0);
+
+  slow_thread.join();
+  const double slow_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  CHECK(slow_res.ok);
+  CHECK(slow_res.generated_tokens == slow_expected);
+  CHECK(slow_ms >= 350.0);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_queued_cancellation_and_ticks() {
+  std::printf("[test] queued_cancellation_and_ticks...\n");
+  MockBatchedBackend backend(2);
+  backend.decode_delay_us.store(15000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 2;
+  opts.max_queued_requests = 16;
+  opts.tick_interval_ms = 25;
+  opts.max_prefills_per_step = 2;
+  bf::SessionPool pool(backend, opts);
+
+  // Occupy both slots with long requests (30 tokens * 15ms = ~450ms)
+  bf::BatchedPrefillRequest long_req{};
+  long_req.prompt_tokens = {10, 20};
+  long_req.max_new_tokens = 25;
+  long_req.sampling.seed = 77;
+  const auto long_expected = compute_serial_expected(long_req);
+
+  bf::SessionResult r0{}, r1{};
+  std::thread t0([&]() { r0 = pool.run(long_req); });
+  std::thread t1([&]() { r1 = pool.run(long_req); });
+
+  // Wait until both slots are active
+  for (int tries = 0; tries < 200; ++tries) {
+    if (pool.stats().active_slots == 2) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(pool.stats().active_slots == 2);
+
+  // Queued request C: cancels via on_tick returning false on 3rd tick
+  std::atomic<int> c_ticks{0};
+  bf::SessionResult rc{};
+  std::thread tc([&]() {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {55, 66};
+    req.max_new_tokens = 10;
+    bf::SessionCallbacks cb{};
+    cb.on_tick = [&]() {
+      const int n = c_ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+      return n < 3;  // cancel on 3rd tick
+    };
+    rc = pool.run(req, cb);
+  });
+
+  // Queued request D: cancels via is_cancelled() after 2 ticks
+  std::atomic<int> d_ticks{0};
+  std::atomic<bool> d_cancel{false};
+  bf::SessionResult rd{};
+  std::thread td([&]() {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {77, 88};
+    req.max_new_tokens = 10;
+    bf::SessionCallbacks cb{};
+    cb.on_tick = [&]() {
+      const int n = d_ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n >= 2) d_cancel.store(true, std::memory_order_release);
+      return true;
+    };
+    cb.is_cancelled = [&]() { return d_cancel.load(std::memory_order_acquire); };
+    rd = pool.run(req, cb);
+  });
+
+  tc.join();
+  td.join();
+
+  CHECK(!rc.ok);
+  CHECK(rc.cancelled);
+  CHECK(c_ticks.load() == 3);
+  CHECK(rc.generated_tokens.empty());
+
+  CHECK(!rd.ok);
+  CHECK(rd.cancelled);
+  CHECK(d_ticks.load() >= 2);
+  CHECK(rd.generated_tokens.empty());
+
+  t0.join();
+  t1.join();
+  CHECK(r0.ok && r0.generated_tokens == long_expected);
+  CHECK(r1.ok && r1.generated_tokens == long_expected);
+
+  auto st = pool.stats();
+  CHECK(st.completed_requests == 2);
+  CHECK(st.cancelled_requests == 2);
+  CHECK(st.failed_requests == 0);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_queue_backpressure_rejection() {
+  std::printf("[test] queue_backpressure_rejection...\n");
+  MockBatchedBackend backend(2);
+  backend.set_decode_gate(true);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 2;
+  opts.max_queued_requests = 2;
+  opts.max_prefills_per_step = 2;
+  bf::SessionPool pool(backend, opts);
+
+  bf::BatchedPrefillRequest req{};
+  req.prompt_tokens = {1, 2, 3};
+  req.max_new_tokens = 6;
+  req.sampling.seed = 9;
+  const auto expected = compute_serial_expected(req);
+
+  // Fill 2 active slots + 2 queued slots = 4 total accepted
+  std::vector<std::thread> accepted_threads;
+  std::vector<bf::SessionResult> accepted_results(4);
+  for (int i = 0; i < 4; ++i) {
+    accepted_threads.emplace_back([&, i]() {
+      accepted_results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+
+  // Wait until all 4 are admitted (2 active + 2 queued)
+  for (int tries = 0; tries < 400; ++tries) {
+    auto st = pool.stats();
+    if (st.active_slots + st.queued_requests == 4) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    auto st = pool.stats();
+    CHECK(st.active_slots + st.queued_requests == 4);
+  }
+
+  // Next 3 requests MUST be rejected immediately with backpressure error
+  for (int i = 0; i < 3; ++i) {
+    auto rej = pool.run(req);
+    CHECK(!rej.ok);
+    CHECK(!rej.cancelled);
+    CHECK(rej.err == "session pool queue full");
+  }
+
+  // Unblock decode gate -> all 4 accepted requests finish cleanly
+  backend.set_decode_gate(false);
+  for (auto& t : accepted_threads) t.join();
+  for (int i = 0; i < 4; ++i) {
+    CHECK(accepted_results[static_cast<size_t>(i)].ok);
+    CHECK(accepted_results[static_cast<size_t>(i)].generated_tokens == expected);
+  }
+
+  auto st = pool.stats();
+  CHECK(st.completed_requests == 4);
+  CHECK(st.failed_requests == 3);
+  CHECK(st.cancelled_requests == 0);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_isolated_prefill_failure() {
+  std::printf("[test] isolated_prefill_failure...\n");
+  MockBatchedBackend backend(8);
+  backend.decode_delay_us.store(1000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 8;
+  opts.max_prefills_per_step = 2;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kThreads = 8;
+  StartLatch latch(kThreads);
+  std::vector<std::thread> threads;
+  std::vector<bf::SessionResult> results(kThreads);
+  std::vector<std::vector<uint32_t>> expected(kThreads);
+
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      if (i == 3) {
+        req.prompt_tokens = {kSentinelFailPrefill, 1, 2};
+      } else {
+        req.prompt_tokens = {static_cast<uint32_t>(800 + i), 42};
+      }
+      req.max_new_tokens = 16;
+      req.sampling.seed = static_cast<uint64_t>(50 + i);
+      if (i != 3) {
+        expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+      }
+
+      latch.arrive_and_wait();
+      results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+  for (auto& t : threads) t.join();
+
+  for (int i = 0; i < kThreads; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    if (i == 3) {
+      CHECK(!results[idx].ok);
+      CHECK(!results[idx].cancelled);
+      CHECK(results[idx].err == "simulated prefill OOM");
+      CHECK(results[idx].generated_tokens.empty());
+    } else {
+      CHECK(results[idx].ok);
+      CHECK(!results[idx].cancelled);
+      CHECK(results[idx].generated_tokens == expected[idx]);
+    }
+  }
+
+  // Verify pool and all slots remain completely healthy after the failed prefill
+  bf::BatchedPrefillRequest followup{};
+  followup.prompt_tokens = {900, 901};
+  followup.max_new_tokens = 8;
+  followup.sampling.seed = 123;
+  auto res = pool.run(followup);
+  CHECK(res.ok);
+  CHECK(res.generated_tokens == compute_serial_expected(followup));
+
+  auto st = pool.stats();
+  CHECK(st.completed_requests == 8);
+  CHECK(st.failed_requests == 1);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_decode_batch_fatal_failure_and_recovery() {
+  std::printf("[test] decode_batch_fatal_failure_and_recovery...\n");
+  MockBatchedBackend backend(4);
+  backend.decode_delay_us.store(1000, std::memory_order_release);
+  backend.fail_decode_on_call.store(3, std::memory_order_release);
+  backend.poison_on_decode_fail.store(true, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  opts.max_prefills_per_step = 4;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kBatch = 4;
+  StartLatch latch(kBatch);
+  std::vector<std::thread> threads;
+  std::vector<bf::SessionResult> results(kBatch);
+  for (int i = 0; i < kBatch; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(600 + i), 7};
+      req.max_new_tokens = 12;
+      req.sampling.seed = static_cast<uint64_t>(i);
+      latch.arrive_and_wait();
+      results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+  for (auto& t : threads) t.join();
+
+  int failed_in_batch = 0;
+  for (int i = 0; i < kBatch; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    if (!results[idx].ok) {
+      CHECK(!results[idx].cancelled);
+      CHECK(results[idx].err == "simulated CUDA fatal batch error");
+      ++failed_in_batch;
+    }
+  }
+  CHECK(failed_in_batch >= 1);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.recover_calls() >= 1);
+  CHECK(!backend.is_poisoned());
+
+  // Verify pool stays 100% operational for subsequent concurrent requests!
+  StartLatch latch2(kBatch);
+  std::vector<std::thread> recovery_threads;
+  std::vector<bf::SessionResult> recovery_results(kBatch);
+  std::vector<std::vector<uint32_t>> recovery_expected(kBatch);
+  for (int i = 0; i < kBatch; ++i) {
+    recovery_threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(700 + i), 88};
+      req.max_new_tokens = 10;
+      req.sampling.seed = static_cast<uint64_t>(100 + i);
+      recovery_expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+      latch2.arrive_and_wait();
+      recovery_results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+  for (auto& t : recovery_threads) t.join();
+
+  for (int i = 0; i < kBatch; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    CHECK(recovery_results[idx].ok);
+    CHECK(recovery_results[idx].generated_tokens == recovery_expected[idx]);
+  }
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_clean_shutdown_while_in_flight() {
+  std::printf("[test] clean_shutdown_while_in_flight...\n");
+  MockBatchedBackend backend(2);
+  backend.decode_delay_us.store(15000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 2;
+  opts.max_queued_requests = 16;
+  opts.max_prefills_per_step = 2;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kTotal = 6;  // 2 active + 4 queued
+  std::vector<std::thread> threads;
+  std::vector<bf::SessionResult> results(kTotal);
+  for (int i = 0; i < kTotal; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(9000 + i), 1};
+      req.max_new_tokens = 100;
+      req.sampling.seed = static_cast<uint64_t>(i);
+      results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+
+  // Wait until 2 are active and 4 are queued
+  for (int tries = 0; tries < 400; ++tries) {
+    auto st = pool.stats();
+    if (st.active_slots == 2 && st.queued_requests == 4) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    auto st = pool.stats();
+    CHECK(st.active_slots == 2);
+    CHECK(st.queued_requests == 4);
+  }
+
+  // Stop pool while requests are actively decoding & queued
+  pool.stop();
+  pool.stop();  // Idempotent second stop
+  CHECK(!pool.is_running());
+
+  for (auto& t : threads) t.join();
+  for (int i = 0; i < kTotal; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    CHECK(!results[idx].ok);
+    CHECK(!results[idx].cancelled);
+    CHECK(results[idx].err == "session pool stopped");
+  }
+
+  // Submitting after stop must immediately fail with "session pool stopped"
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2};
+    req.max_new_tokens = 5;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.err == "session pool stopped");
+  }
+
+  // Even max_new_tokens == 0 after stop must return "session pool stopped"
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2};
+    req.max_new_tokens = 0;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(res.err == "session pool stopped");
+  }
+
+  auto st = pool.stats();
+  CHECK(st.active_slots == 0);
+  CHECK(st.queued_requests == 0);
+  CHECK(st.failed_requests == kTotal + 2);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_run_exclusive_drains_and_resumes() {
+  std::printf("[test] run_exclusive_drains_and_resumes...\n");
+  MockBatchedBackend backend(4);
+  backend.decode_delay_us.store(2000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  opts.max_queued_requests = 32;
+  opts.max_prefills_per_step = 4;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kInitial = 8;  // 4 active + 4 queued
+  std::vector<std::thread> req_threads;
+  std::vector<bf::SessionResult> results(kInitial);
+  std::vector<std::vector<uint32_t>> expected(kInitial);
+
+  for (int i = 0; i < kInitial; ++i) {
+    req_threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(4000 + i), 11, 22};
+      req.max_new_tokens = 12;
+      req.sampling.seed = static_cast<uint64_t>(200 + i);
+      expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+      results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+
+  // Wait until all 4 slots are active and requests are queued
+  for (int tries = 0; tries < 400; ++tries) {
+    auto st = pool.stats();
+    if (st.active_slots == 4 && st.queued_requests >= 2) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(pool.stats().active_slots > 0);
+
+  // Submit run_exclusive while slots are decoding and others are queued!
+  std::atomic<bool> excl_ran{false};
+  std::atomic<int> excl_active_slots_seen{-1};
+  std::atomic<int> excl_overlap_seen{-1};
+  std::atomic<bool> excl_on_sched{false};
+  std::atomic<uint64_t> queued_during_excl{0};
+
+  const bool excl_ok = pool.run_exclusive([&]() {
+    backend.in_exclusive_.store(true, std::memory_order_release);
+    excl_active_slots_seen.store(backend.allocated_slots_count(), std::memory_order_release);
+    excl_overlap_seen.store(backend.in_backend_call_.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    excl_on_sched.store(backend.is_on_scheduler_thread(), std::memory_order_release);
+    queued_during_excl.store(pool.stats().queued_requests, std::memory_order_release);
+    // Hold exclusive GPU ownership briefly to confirm no concurrent backend activity happens
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    CHECK(backend.allocated_slots_count() == 0);
+    CHECK(backend.in_backend_call_.load(std::memory_order_acquire) == 0);
+    excl_ran.store(true, std::memory_order_release);
+    backend.in_exclusive_.store(false, std::memory_order_release);
+  });
+
+  CHECK(excl_ok);
+  CHECK(excl_ran.load());
+  CHECK(excl_active_slots_seen.load() == 0);
+  CHECK(excl_overlap_seen.load() == 0);
+  CHECK(excl_on_sched.load());
+
+  for (auto& t : req_threads) t.join();
+  for (int i = 0; i < kInitial; ++i) {
+    const auto idx = static_cast<size_t>(i);
+    CHECK(results[idx].ok);
+    CHECK(!results[idx].cancelled);
+    CHECK(results[idx].generated_tokens == expected[idx]);
+  }
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+
+  // After stop(), run_exclusive must return false and never execute fn.
+  pool.stop();
+  bool ran_after_stop = false;
+  CHECK(!pool.run_exclusive([&]() { ran_after_stop = true; }));
+  CHECK(!ran_after_stop);
+}
+
+void test_max_ctx_reject_and_clamp() {
+  std::printf("[test] max_ctx_reject_and_clamp...\n");
+  constexpr int kMaxCtx = 16;
+  MockBatchedBackend backend(4, kMaxCtx);
+  backend.decode_delay_us.store(1500, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  opts.max_prefills_per_step = 4;
+  bf::SessionPool pool(backend, opts);
+
+  constexpr int kReqs = 6;
+  StartLatch latch(kReqs);
+  std::vector<std::thread> threads;
+  std::vector<bf::SessionResult> results(kReqs);
+  std::vector<std::vector<uint32_t>> expected(kReqs);
+
+  for (int i = 0; i < kReqs; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.sampling.seed = static_cast<uint64_t>(300 + i);
+      if (i == 0 || i == 1) {
+        // Normal requests (len=4, max_new_tokens=8 -> total 12 <= 16)
+        req.prompt_tokens = {10u + static_cast<uint32_t>(i), 20u, 30u, 40u};
+        req.max_new_tokens = 8;
+        expected[static_cast<size_t>(i)] = compute_serial_expected(req);
+      } else if (i == 2) {
+        // Prompt length == max_ctx -> rejected immediately, never hurts other slots
+        req.prompt_tokens.assign(kMaxCtx, 55u);
+        req.max_new_tokens = 10;
+      } else if (i == 3) {
+        // Prompt length > max_ctx -> rejected immediately, never hurts other slots
+        req.prompt_tokens.assign(kMaxCtx + 5, 66u);
+        req.max_new_tokens = 10;
+      } else if (i == 4) {
+        // Prompt len=12, max_new_tokens=100 -> clamped to 16 - 12 = 4 generated tokens
+        req.prompt_tokens.assign(12, 77u);
+        req.max_new_tokens = 100;
+        bf::BatchedPrefillRequest clamped_req = req;
+        clamped_req.max_new_tokens = 4;
+        expected[static_cast<size_t>(i)] = compute_serial_expected(clamped_req);
+      } else {
+        // Prompt len=15, max_new_tokens=50 -> clamped to 16 - 15 = 1 generated token (prefill only)
+        req.prompt_tokens.assign(15, 88u);
+        req.max_new_tokens = 50;
+        bf::BatchedPrefillRequest clamped_req = req;
+        clamped_req.max_new_tokens = 1;
+        expected[static_cast<size_t>(i)] = compute_serial_expected(clamped_req);
+      }
+
+      latch.arrive_and_wait();
+      results[static_cast<size_t>(i)] = pool.run(req);
+    });
+  }
+  for (auto& t : threads) t.join();
+
+  CHECK(results[0].ok && results[0].generated_tokens == expected[0]);
+  CHECK(results[1].ok && results[1].generated_tokens == expected[1]);
+
+  CHECK(!results[2].ok && !results[2].cancelled &&
+        results[2].err == "prompt length exceeds max_ctx");
+  CHECK(!results[3].ok && !results[3].cancelled &&
+        results[3].err == "prompt length exceeds max_ctx");
+
+  CHECK(results[4].ok && results[4].generated_tokens.size() == 4 &&
+        results[4].generated_tokens == expected[4]);
+  CHECK(results[5].ok && results[5].generated_tokens.size() == 1 &&
+        results[5].generated_tokens == expected[5]);
+
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_prefill_ticks_and_backend_exceptions() {
+  std::printf("[test] prefill_ticks_and_backend_exceptions...\n");
+  MockBatchedBackend backend(2);
+  backend.prefill_delay_us.store(90000, std::memory_order_release);  // 90ms prefill
+  backend.poison_on_decode_fail.store(true, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 2;
+  opts.tick_interval_ms = 20;
+  bf::SessionPool pool(backend, opts);
+
+  // 1. Solo request enters Phase::Prefilling immediately and must still receive on_tick keepalives!
+  {
+    std::atomic<int> prefill_ticks{0};
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {1, 2, 3};
+    req.max_new_tokens = 3;
+    req.sampling.seed = 901;
+    const auto expected = compute_serial_expected(req);
+
+    bf::SessionCallbacks cb{};
+    cb.on_tick = [&]() {
+      prefill_ticks.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    };
+    auto res = pool.run(req, cb);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+    CHECK(prefill_ticks.load() >= 2);
+  }
+
+  backend.prefill_delay_us.store(0, std::memory_order_release);
+
+  // 2. prefill_slot throwing std::bad_alloc fails only that request and keeps scheduler alive
+  {
+    backend.throw_on_prefill.store(true, std::memory_order_release);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {5, 6};
+    req.max_new_tokens = 4;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.err.find("prefill_slot exception") != std::string::npos);
+  }
+
+  // 3. decode_batch throwing std::runtime_error fails batch, calls recover(), and stays healthy
+  {
+    const uint64_t rec_before = backend.recover_calls();
+    backend.throw_on_decode.store(true, std::memory_order_release);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {7, 8};
+    req.max_new_tokens = 4;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.err.find("decode_batch exception") != std::string::npos);
+    CHECK(backend.recover_calls() > rec_before);
+    CHECK(!backend.is_poisoned());
+  }
+
+  // 4. Subsequent request succeeds cleanly
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {9, 10};
+    req.max_new_tokens = 5;
+    req.sampling.seed = 902;
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == compute_serial_expected(req));
+  }
+
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+void test_stop_waits_for_in_flight_callers() {
+  std::printf("[test] stop_waits_for_in_flight_callers...\n");
+  MockBatchedBackend backend(2);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 2;
+  opts.max_queued_requests = 16;
+  opts.tick_interval_ms = 15;
+  auto pool = std::make_unique<bf::SessionPool>(backend, opts);
+
+  std::atomic<bool> in_excl_fn{false};
+  std::atomic<bool> excl_done{false};
+  std::thread excl_thread([&]() {
+    (void)pool->run_exclusive([&]() {
+      in_excl_fn.store(true, std::memory_order_release);
+      // Hold scheduler thread briefly so main thread calls stop() while all callers are in-flight
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    });
+    excl_done.store(true, std::memory_order_release);
+  });
+
+  // Deterministically wait until run_exclusive is executing on scheduler thread
+  for (int tries = 0; tries < 400; ++tries) {
+    if (in_excl_fn.load(std::memory_order_acquire)) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(in_excl_fn.load(std::memory_order_acquire));
+
+  constexpr int kRunCallers = 5;
+  std::atomic<int> run_exited{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kRunCallers; ++i) {
+    threads.emplace_back([&, i]() {
+      bf::BatchedPrefillRequest req{};
+      req.prompt_tokens = {static_cast<uint32_t>(100 + i), 2};
+      req.max_new_tokens = 40;
+      bf::SessionCallbacks cb{};
+      cb.on_tick = [&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return true;
+      };
+      (void)pool->run(req, cb);
+      run_exited.fetch_add(1, std::memory_order_release);
+    });
+  }
+
+  // Deterministically wait until all 5 run() callers are queued inside pool->run()
+  for (int tries = 0; tries < 400; ++tries) {
+    if (pool->stats().queued_requests == kRunCallers) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(pool->stats().queued_requests == kRunCallers);
+
+  // stop() MUST wait until every in-flight run() / run_exclusive() caller has exited
+  // before destroying SessionPool (zero UAF even if caller threads are detached).
+  pool->stop();
+  pool.reset();
+
+  excl_thread.join();
+  for (auto& t : threads) t.join();
+  CHECK(excl_done.load(std::memory_order_acquire));
+  CHECK(run_exited.load(std::memory_order_acquire) == kRunCallers);
+  CHECK(backend.allocated_slots_count() == 0);
+  CHECK(backend.violation_count() == 0);
+}
+
+}  // namespace
+
+int main() {
+  test_validation_and_edge_cases();
+  test_immediate_eos_and_single_token();
+  test_concurrent_batching_proof();
+  test_stress_16_threads_64_requests_8_slots();
+  test_mid_stream_cancellation();
+  test_slow_client_does_not_stall_gpu();
+  test_queued_cancellation_and_ticks();
+  test_queue_backpressure_rejection();
+  test_isolated_prefill_failure();
+  test_decode_batch_fatal_failure_and_recovery();
+  test_clean_shutdown_while_in_flight();
+  test_run_exclusive_drains_and_resumes();
+  test_max_ctx_reject_and_clamp();
+  test_prefill_ticks_and_backend_exceptions();
+  test_stop_waits_for_in_flight_callers();
+
+  std::printf("ALL SessionPool TESTS PASSED!\n");
+  return 0;
+}

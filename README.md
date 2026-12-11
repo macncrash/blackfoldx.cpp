@@ -13,7 +13,8 @@ No Python, no multi-backend abstraction tax, no feature-parity bloat. Runs stock
 | **Cold Code (Greedy `T=0.0`)** | 92.3 tok/s | 129.5 tok/s | 186.3 tok/s | **227.1 tok/s CLI** (`avg_accept=6.33`) |
 | **Verbatim File Edits (`Dual-SAM v2`)** | — | — | — | **405.1 tok/s** (live HTTP/SSE, `2.66×` HTTP) |
 | **7.1K Multi-Turn Warm / Cold `.bfsnap` TTFT** | — | — | — | **93.5 ms RAM (`55.2×`) / 186.0 ms NVMe (`27.7×`)** |
-| **Cold 7.1K–8.4K Prefill (`mxf4nvf4` + WY-TC)** | 3.4–3.9K tok/s | 4.9–5.2K tok/s | 3.8–4.3K tok/s | **~1,376 tok/s** (`1.78×` over W4A16 `chunk=256`; coalesced tile packing next) |
+| **Cold 7.7K Prefill (Flash-QSA TC + `BK=128` `mxf4nvf4` + WY-TC)** | 3.4–3.9K tok/s | 4.9–5.2K tok/s | 3.8–4.3K tok/s | **~3,131 tok/s** (`4.05×` over baseline; `10.23×` Flash-QSA TC, `115.9 TFLOP/s` dense) |
+| **Single-Spark Concurrency (`--max-slots 8`)** | — | — | — | **157.5 tok/s agg** (`8/8` concurrent streams via `SessionPool`) |
 | **Long Context + Vision + APIs** | 262K, Vision, OpenAI | Vision, OpenAI | OpenAI + Tools | **1M FP8 KV (`~12.7 GiB`), 27L ViT, OpenAI + Tools + Anthropic `/v1/messages`** |
 
 ## Architecture at a Glance
@@ -57,7 +58,7 @@ No Python, no multi-backend abstraction tax, no feature-parity bloat. Runs stock
 
 ## Build & Test
 
-Builds on macOS (CPU-only router + transport + Dual-SAM + `.bfsnap` + Anthropic API + fixture worker; **7/7 CTests**) and Linux + CUDA 13 (`sm_120a`/`sm_121a`; **10/10 CTests**, including 44,324 Blackwell hardware kernel checks):
+Builds on macOS (CPU-only router + transport + Dual-SAM + `.bfsnap` + Anthropic API + `SessionPool` + fixture worker; **8/8 CTests**) and Linux + CUDA 13 (`sm_120a`/`sm_121a`; **12/12 CTests**, including 44,613 `mxf4nvf4` + 108 Flash-QSA TC Blackwell hardware kernel checks):
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

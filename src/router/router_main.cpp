@@ -2289,15 +2289,20 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\nConnection: close\r\n\r\n" +
         role_chunk;
-    if (!write_all(fd, sse_head.data(), sse_head.size())) {
-      send_cancel_frame(conn, rid);
-      ::close(fd);
-      return;
-    }
+    bool sse_started = false;
+    bool client_ok = true;
+    auto ensure_sse_started = [&]() -> bool {
+      if (sse_started) return true;
+      sse_started = true;
+      if (!write_all(fd, sse_head.data(), sse_head.size())) {
+        client_ok = false;
+        return false;
+      }
+      return true;
+    };
     unsigned long long chunks = 0;
     int tool_idx = 0;
     bool saw_tool_call = false;
-    bool client_ok = true;
     bool synced = false;
     bool saw_err = false;
     bool have_first = false;
@@ -2305,6 +2310,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
 
     auto emit_openai_raw_text = [&](const std::string& text) {
       if (text.empty()) return true;
+      if (!ensure_sse_started()) return false;
       const std::string chunk =
           "data: {\"id\":\"" + id +
           "\",\"object\":\"chat.completion.chunk\",\"created\":" + created_s + ",\"model\":\"" +
@@ -2331,6 +2337,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         } else {
           continue;
         }
+        if (!ensure_sse_started()) return false;
         const std::string chunk =
             "data: {\"id\":\"" + id +
             "\",\"object\":\"chat.completion.chunk\",\"created\":" + created_s + ",\"model\":\"" +
@@ -2347,6 +2354,10 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     bf::Frame frame;
     while (conn.recv_frame(frame)) {
       if (frame.header.opcode == bf::Opcode::Tick) {
+        if (!ensure_sse_started()) {
+          send_cancel_frame(conn, rid);
+          break;
+        }
         static constexpr char kPing[] = ": ping\n\n";
         if (!write_all(fd, kPing, sizeof(kPing) - 1)) {
           client_ok = false;
@@ -2359,6 +2370,10 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         if (!have_first) {
           t_first = std::chrono::steady_clock::now();
           have_first = true;
+        }
+        if (!ensure_sse_started()) {
+          send_cancel_frame(conn, rid);
+          break;
         }
         const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
                                      frame.payload.size());
@@ -2380,9 +2395,26 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         synced = true;
         const std::string msg(reinterpret_cast<const char*>(frame.payload.data()),
                               frame.payload.size());
-        const std::string chunk =
-            "data: {\"error\":\"" + json_escape(msg) + "\"}\n\n";
-        write_all(fd, chunk.data(), chunk.size());
+        std::cerr << "blackfold-router: worker error (prompt_bytes=" << prompt.size()
+                  << "): " << (msg.empty() ? "worker error" : msg) << "\n";
+        if (!sse_started) {
+          const bool is_ctx =
+              msg.find("pool_cap") != std::string::npos ||
+              msg.find("max_ctx") != std::string::npos ||
+              msg.find("context") != std::string::npos ||
+              msg.find("exceeds") != std::string::npos;
+          const int code = is_ctx ? 400 : 502;
+          const char* etype = is_ctx ? "invalid_request_error" : "server_error";
+          const char* ecode = is_ctx ? "context_length_exceeded" : "worker_error";
+          send_http(fd, code, "application/json",
+                    "{\"error\":{\"message\":\"" +
+                        json_escape(msg.empty() ? "worker error" : msg) + "\",\"type\":\"" +
+                        etype + "\",\"code\":\"" + ecode + "\"}}");
+        } else {
+          const std::string chunk =
+              "data: {\"error\":\"" + json_escape(msg) + "\"}\n\n";
+          write_all(fd, chunk.data(), chunk.size());
+        }
         break;
       } else {
         break;
@@ -2391,13 +2423,24 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     if (client_ok) {
       if (saw_err || !synced) {
         if (!saw_err) {
-          const std::string err_chunk =
-              "data: {\"error\":\"worker disconnected or timed out\"}\n\n";
-          write_all(fd, err_chunk.data(), err_chunk.size());
+          std::cerr << "blackfold-router: worker disconnected or timed out (prompt_bytes="
+                    << prompt.size() << ")\n";
+          if (!sse_started) {
+            send_http(fd, 504, "application/json",
+                      "{\"error\":{\"message\":\"worker disconnected or timed out\","
+                      "\"type\":\"server_error\",\"code\":\"worker_timeout\"}}");
+          } else {
+            const std::string err_chunk =
+                "data: {\"error\":\"worker disconnected or timed out\"}\n\n";
+            write_all(fd, err_chunk.data(), err_chunk.size());
+          }
         }
       } else {
+        if (!ensure_sse_started()) {
+          client_ok = false;
+        }
         const std::string utf8_tail = utf8_buf.finish();
-        if (!utf8_tail.empty()) {
+        if (client_ok && !utf8_tail.empty()) {
           if (use_tag_parser) {
             emit_openai_events(parser.feed(utf8_tail));
           } else {

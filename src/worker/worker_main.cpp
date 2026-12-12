@@ -39,6 +39,7 @@
 #include "blackfold/tokenizer.hpp"
 #ifdef BLACKFOLD_HAS_CUDA
 #include "blackfold/dsv41_engine.hpp"
+#include "blackfold/inkling2_engine.hpp"
 #endif
 #endif
 
@@ -75,9 +76,9 @@ struct WorkerOptions {
   int max_slots = 1;
   int max_queued = 1024;
   int device_id = 0;
-  // DeepSeek-V4.1 TP=2 options
+  // Multi-node TP/EP options (dsv41 defaults world=2, inkling2 defaults world=1)
   uint32_t tp_rank = 0;
-  uint32_t tp_world = 2;
+  uint32_t tp_world = 0;
   std::string tp_master = "127.0.0.1";
   uint16_t tp_port = 29620;
   std::string cache_dir;
@@ -295,11 +296,13 @@ struct GpuRuntime {
   std::unique_ptr<bf::SessionPool> session_pool;
 #ifdef BLACKFOLD_HAS_CUDA
   bf::dsv41::DeepSeekV41Engine dsv41_engine;
+  bf::inkling2::Inkling2Engine inkling2_engine;
 #endif
   std::mutex mu;
   uint32_t eos_token_id = 248044u;
   bool cli_thinking = false;
   bool is_dsv41 = false;
+  bool is_inkling2 = false;
   bool ready = false;
 };
 
@@ -812,6 +815,123 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   eos.seq = static_cast<uint32_t>(generated.size());
   return conn.send_frame(eos, nullptr, 0);
 }
+
+bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
+  const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  const int max_tokens = req.header.seq > 0 ? static_cast<int>(req.header.seq) : 256;
+  PayloadSlice slice;
+  if (!strip_sampling_prefix(req, slice)) {
+    send_err(conn, req, "malformed sampling payload");
+    return conn.is_open();
+  }
+  const std::string_view prompt_sv(reinterpret_cast<const char*>(slice.data), slice.size);
+  const auto u_ids = gpu().tok.encode(prompt_sv, true);
+  if (u_ids.empty()) {
+    send_err(conn, req, "empty prompt");
+    return conn.is_open();
+  }
+  std::vector<int32_t> p_ids;
+  p_ids.reserve(u_ids.size());
+  for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
+
+  bool dropped = false;
+  std::string err;
+  std::vector<int32_t> generated;
+  bf::inkling2::Inkling2GenerateStats st;
+  bool gen_ok = false;
+  {
+    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+      return false;
+    }
+    SlotGuard slot(g_active_slots);
+    uint32_t seq = 0;
+    bool in_thinking = false;
+    auto on_token = [&](int32_t tid32) -> bool {
+      if (consume_cancel(conn)) return false;
+      const uint32_t tid = static_cast<uint32_t>(tid32);
+      if (is_text) {
+        std::string piece;
+        if (tid == 200001u || tid == 200004u) {
+          // <|message_model|> or <|content_text|>: control wrappers, do not emit to user text.
+          return true;
+        } else if (tid == 200008u) {
+          in_thinking = true;
+          piece = "<think>";
+        } else if (tid == 200010u) {
+          if (in_thinking) {
+            in_thinking = false;
+            piece = "</think>";
+          } else {
+            return true;
+          }
+        } else {
+          piece = gpu().tok.decode_token(tid);
+        }
+        if (piece.empty()) return true;
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+          dropped = true;
+          return false;
+        }
+      } else {
+        uint8_t body[12]{};
+        bf::write_u32_le(body + 0, tid);
+        bf::write_u64_le(body + 4, bf::steady_now_ns());
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, body, sizeof(body))) {
+          dropped = true;
+          return false;
+        }
+      }
+      return true;
+    };
+
+    uint32_t tick_seq = 0;
+    auto on_tick = [&]() {
+      if (dropped || !conn.is_open()) return;
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) dropped = true;
+    };
+
+    bf::inkling2::Inkling2GenerateParams gp;
+    gp.max_tokens = max_tokens;
+    gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
+    gp.top_p = slice.has_sampling ? slice.sampling.top_p : 0.95f;
+    gp.top_k = slice.has_sampling ? slice.sampling.top_k : 0;
+    gp.seed = (slice.has_sampling && slice.sampling.seed != 0) ? slice.sampling.seed : 42ull;
+    gp.stop_token_ids = {static_cast<int32_t>(gpu().inkling2_engine.config().eos_token_id), 199999};
+    gen_ok = gpu().inkling2_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
+    if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
+      note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
+    }
+  }
+  if (dropped || !conn.is_open()) return false;
+  if (!gen_ok) {
+    send_err(conn, req, err.empty() ? "inkling2 generation failed" : err);
+    return conn.is_open();
+  }
+  bf::FrameHeader eos{};
+  eos.opcode = bf::Opcode::Eos;
+  eos.flags = bf::wire_flags::kEos;
+  eos.req_id = req.header.req_id;
+  eos.session_hash = req.header.session_hash;
+  eos.seq = static_cast<uint32_t>(generated.size());
+  return conn.send_frame(eos, nullptr, 0);
+}
 #endif
 
 bool load_engine(const WorkerOptions& opt) {
@@ -827,7 +947,7 @@ bool load_engine(const WorkerOptions& opt) {
     dopt.master_host = opt.tp_master;
     dopt.master_port = opt.tp_port;
     dopt.rank = opt.tp_rank;
-    dopt.world = opt.tp_world;
+    dopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
     dopt.pool_cap = opt.pool_cap;
     dopt.use_dspark = opt.use_dspark;
     dopt.use_graphs = opt.use_graphs;
@@ -853,6 +973,41 @@ bool load_engine(const WorkerOptions& opt) {
     }
     gpu().cli_thinking = opt.thinking;
     gpu().is_dsv41 = true;
+    gpu().ready = true;
+    return true;
+  }
+  if (opt.arch == "inkling2") {
+    bf::inkling2::Inkling2EngineOptions iopt;
+    iopt.model_dir = opt.model_dir;
+    iopt.max_ctx = opt.max_ctx > 0 ? static_cast<uint32_t>(opt.max_ctx) : 32768u;
+    iopt.max_prompt_rows = opt.prefill_chunk > 0 ? std::min<uint32_t>(static_cast<uint32_t>(opt.prefill_chunk), 2048u) : 512u;
+    iopt.tp_master = opt.tp_master;
+    iopt.tp_port = opt.tp_port;
+    iopt.rank = opt.tp_rank;
+    iopt.world = opt.tp_world > 0 ? opt.tp_world : 1u;
+    iopt.use_graphs = opt.use_graphs;
+    iopt.use_dspark = opt.use_dspark;
+    size_t pos = 0;
+    while (pos < opt.rdma_devices.size()) {
+      size_t c = opt.rdma_devices.find(',', pos);
+      std::string dev = (c == std::string::npos) ? opt.rdma_devices.substr(pos)
+                                                 : opt.rdma_devices.substr(pos, c - pos);
+      if (!dev.empty()) iopt.rdma_devices.push_back(dev);
+      if (c == std::string::npos) break;
+      pos = c + 1;
+    }
+    if (opt.tp_rank == 0) {
+      if (!gpu().tok.load(opt.model_dir, err)) {
+        std::cerr << "blackfold-worker: tokenizer: " << err << "\n";
+        return false;
+      }
+    }
+    if (!gpu().inkling2_engine.load(iopt, err)) {
+      std::cerr << "blackfold-worker: inkling2 engine: " << err << "\n";
+      return false;
+    }
+    gpu().cli_thinking = opt.thinking;
+    gpu().is_inkling2 = true;
     gpu().ready = true;
     return true;
   }
@@ -954,6 +1109,10 @@ void serve_router_conn(bf::TcpTransport conn) {
 #ifdef BLACKFOLD_HAS_CUDA
       if (gpu().is_dsv41) {
         if (!serve_dsv41(conn, req)) return;
+        continue;
+      }
+      if (gpu().is_inkling2) {
+        if (!serve_inkling2(conn, req)) return;
         continue;
       }
 #endif
@@ -1086,6 +1245,15 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
+    if (gpu().is_inkling2 && opt.tp_rank != 0) {
+      std::string err;
+      std::cerr << "blackfold-worker inkling2 rank " << opt.tp_rank << " entering follower loop\n";
+      if (!gpu().inkling2_engine.run_follower_loop(err)) {
+        std::cerr << "blackfold-worker inkling2 follower stopped: " << err << "\n";
+        return 1;
+      }
+      return 0;
+    }
 #endif
   }
 #else
@@ -1123,6 +1291,7 @@ int main(int argc, char** argv) {
   }
 #ifdef BLACKFOLD_HAS_CUDA
   if (gpu().is_dsv41) gpu().dsv41_engine.send_shutdown();
+  if (gpu().is_inkling2) gpu().inkling2_engine.send_shutdown();
 #endif
 #endif
   return 0;

@@ -47,7 +47,7 @@
 namespace {
 
 enum class Routing { Sticky, LeastLoaded };
-enum class ChatTemplate { Auto, Qwen4, DeepSeek };
+enum class ChatTemplate { Auto, Qwen4, DeepSeek, Inkling2 };
 
 struct RouterOptions {
   std::string model_name = "Qwen4-35B-A3B";
@@ -1332,15 +1332,63 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
   return out;
 }
 
+std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enable_thinking) {
+  std::string out;
+  bool effort_emitted = false;
+  auto emit_effort = [&]() {
+    out.append("<|message_system|><|content_text|>Thinking effort level: ");
+    out.append(enable_thinking ? "0.7" : "0");
+    out.append("<|end_message|>");
+    effort_emitted = true;
+  };
+  for (const ChatMessage& m : msgs) {
+    if (!effort_emitted && m.role != "system") emit_effort();
+    if (m.role == "system") {
+      out.append("<|message_system|><|content_text|>");
+      out.append(m.content);
+      out.append("<|end_message|>");
+    } else if (m.role == "assistant") {
+      out.append("<|message_model|><|content_text|>");
+      out.append(m.content);
+      out.append("<|end_message|>");
+    } else if (m.role == "tool") {
+      out.append("<|message_tool|>");
+      if (!m.name.empty()) out.append(m.name);
+      out.append("<|content_text|>");
+      out.append(m.content);
+      out.append("<|end_message|>");
+    } else {
+      out.append("<|message_user|><|content_text|>");
+      out.append(m.content);
+      out.append("<|end_message|>");
+    }
+  }
+  if (!effort_emitted) emit_effort();
+  if (!enable_thinking) {
+    out.append("<|message_model|><|content_text|>");
+  }
+  return out;
+}
+
+bool use_inkling2_template() {
+  if (g_opt.chat_template == ChatTemplate::Inkling2) return true;
+  if (g_opt.chat_template != ChatTemplate::Auto) return false;
+  const std::string low = lower_copy(g_opt.model_name);
+  return low.find("inkling") != std::string::npos;
+}
+
 bool use_deepseek_template() {
   if (g_opt.chat_template == ChatTemplate::DeepSeek) return true;
-  if (g_opt.chat_template == ChatTemplate::Qwen4) return false;
+  if (g_opt.chat_template != ChatTemplate::Auto) return false;
   const std::string low = lower_copy(g_opt.model_name);
   return low.find("deepseek") != std::string::npos || low.find("dsv4") != std::string::npos;
 }
 
 std::string prompt_from_request(const ChatRequest& req) {
   if (req.has_messages) {
+    if (use_inkling2_template()) {
+      return format_inkling2_chat(req.messages, req.enable_thinking);
+    }
     if (use_deepseek_template()) {
       return format_deepseek_chat(req.messages, req.enable_thinking, req.tools,
                                   req.tool_choice_type, req.tool_choice_name);
@@ -2609,9 +2657,10 @@ int main(int argc, char** argv) {
       const std::string ct = argv[++i];
       if (ct == "qwen4") g_opt.chat_template = ChatTemplate::Qwen4;
       else if (ct == "deepseek") g_opt.chat_template = ChatTemplate::DeepSeek;
+      else if (ct == "inkling2") g_opt.chat_template = ChatTemplate::Inkling2;
       else if (ct == "auto") g_opt.chat_template = ChatTemplate::Auto;
       else {
-        std::cerr << "blackfold-router: --chat-template must be auto|qwen4|deepseek\n";
+        std::cerr << "blackfold-router: --chat-template must be auto|qwen4|deepseek|inkling2\n";
         return 2;
       }
     } else if (a == "--worker" && i + 1 < argc) {

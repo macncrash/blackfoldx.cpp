@@ -1,0 +1,82 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "blackfold/inkling2_config.hpp"
+
+namespace bf::inkling2 {
+
+struct Inkling2EngineOptions {
+  std::string model_dir;
+  uint32_t max_ctx = 32768;
+  uint32_t max_prompt_rows = 512;  // chunk size for prefill (<= 2048)
+  uint32_t rank = 0;
+  uint32_t world = 1;
+  std::string tp_master = "127.0.0.1";
+  uint16_t tp_port = 29630;
+  std::vector<std::string> rdma_devices;
+  bool use_graphs = true;
+  bool use_dspark = false;
+};
+
+struct Inkling2GenerateParams {
+  int max_tokens = 256;
+  float temperature = 0.0f;
+  float top_p = 0.95f;
+  int top_k = 0;
+  uint64_t seed = 42;
+  std::vector<int32_t> stop_token_ids;
+};
+
+struct Inkling2GenerateStats {
+  size_t prompt_tokens = 0;
+  size_t generated_tokens = 0;
+  double prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  double total_ms = 0.0;
+  bool hit_eos = false;
+};
+
+using TokenCallback = std::function<bool(int32_t token_id)>;
+using TickCallback = std::function<void()>;
+
+class Inkling2Engine {
+ public:
+  Inkling2Engine();
+  ~Inkling2Engine();
+  Inkling2Engine(const Inkling2Engine&) = delete;
+  Inkling2Engine& operator=(const Inkling2Engine&) = delete;
+
+  bool load(const Inkling2EngineOptions& opts, std::string& err);
+  void unload();
+
+  const Inkling2Config& config() const;
+  uint32_t rank() const;
+  uint32_t world() const;
+  bool is_loaded() const;
+
+  // Format chat prompt using Inkling-2's official <|message_*|> template.
+  static std::string format_chat_prompt(const std::string& system_prompt,
+                                        const std::string& user_prompt,
+                                        double reasoning_effort = 0.0);
+
+  bool generate(const std::vector<int32_t>& prompt_ids, const Inkling2GenerateParams& params,
+                std::vector<int32_t>& out_tokens, Inkling2GenerateStats& stats,
+                const TokenCallback& on_token, std::string& err,
+                const TickCallback& on_tick = nullptr);
+
+  // Follower loop for world > 1 (ranks 1..world-1).
+  bool run_follower_loop(std::string& err);
+  void send_shutdown();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace bf::inkling2

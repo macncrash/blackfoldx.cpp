@@ -35,6 +35,35 @@ class Dsv41Link {
   int fd_ = -1;
 };
 
+// Star-topology TCP control plane for arbitrary world=2..8 (Rank 0 <-> Ranks 1..world-1).
+class Dsv41MeshLink {
+ public:
+  Dsv41MeshLink() = default;
+  ~Dsv41MeshLink();
+  Dsv41MeshLink(const Dsv41MeshLink&) = delete;
+  Dsv41MeshLink& operator=(const Dsv41MeshLink&) = delete;
+
+  bool open(const std::string& master_host, uint16_t port, uint32_t rank, uint32_t world,
+            std::string& err);
+  void close();
+  bool is_open() const { return open_; }
+  uint32_t rank() const { return rank_; }
+  uint32_t world() const { return world_; }
+
+  // Rank 0 broadcasts `len` bytes to all followers; followers receive `len` bytes from Rank 0.
+  bool broadcast(void* data, size_t len, std::string& err);
+  // All-gather fixed-size `elem_bytes` per rank into `all_out` ([world * elem_bytes]).
+  bool all_gather(const void* local_in, void* all_out, size_t elem_bytes, std::string& err);
+  bool barrier(std::string& err);
+
+ private:
+  uint32_t rank_ = 0;
+  uint32_t world_ = 1;
+  bool open_ = false;
+  int master_fd_ = -1;              // used by ranks 1..world-1
+  std::vector<int> follower_fds_;   // indexed by peer rank [0..world-1], used by rank 0
+};
+
 struct RdmaSettings {
   std::vector<std::string> devices;  // e.g. {"rocep1s0f1"} or {"rocep1s0f1", "roceP2p1s0f1"}
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
@@ -74,6 +103,8 @@ class Dsv41RdmaRing {
 
   bool init_and_connect(Dsv41Link& link, uint32_t rank, uint32_t world, const RdmaSettings& cfg,
                         std::string& err);
+  bool init_and_connect_mesh(Dsv41MeshLink& link, uint32_t rank, uint32_t world,
+                             const RdmaSettings& cfg, std::string& err);
   void shutdown();
   void abort(const std::string& reason);
   bool failed() const;

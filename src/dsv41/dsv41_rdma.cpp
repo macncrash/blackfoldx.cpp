@@ -183,6 +183,203 @@ bool Dsv41Link::recv_msg(std::vector<uint8_t>& out, std::string& err) {
   return true;
 }
 
+namespace {
+
+bool fd_send_all(int fd, const void* data, size_t len, std::string& err) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::send(fd, p + off, len - off, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      err = std::string("mesh send failed: ") + std::strerror(errno);
+      return false;
+    }
+    if (n == 0) {
+      err = "mesh peer closed during send";
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool fd_recv_all(int fd, void* data, size_t len, std::string& err) {
+  auto* p = static_cast<uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::recv(fd, p + off, len - off, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      err = std::string("mesh recv failed: ") + std::strerror(errno);
+      return false;
+    }
+    if (n == 0) {
+      err = "mesh peer closed during recv";
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+}  // namespace
+
+Dsv41MeshLink::~Dsv41MeshLink() { close(); }
+
+void Dsv41MeshLink::close() {
+  if (master_fd_ >= 0) {
+    ::close(master_fd_);
+    master_fd_ = -1;
+  }
+  for (int fd : follower_fds_) {
+    if (fd >= 0) ::close(fd);
+  }
+  follower_fds_.clear();
+  open_ = false;
+}
+
+bool Dsv41MeshLink::open(const std::string& master_host, uint16_t port, uint32_t rank,
+                         uint32_t world, std::string& err) {
+  close();
+  if (world < 2 || world > 8 || rank >= world) {
+    err = "Dsv41MeshLink requires 2 <= world <= 8 and rank < world";
+    return false;
+  }
+  rank_ = rank;
+  world_ = world;
+
+  if (rank == 0) {
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+      err = std::string("mesh socket failed: ") + std::strerror(errno);
+      return false;
+    }
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (master_host.empty() || master_host == "0.0.0.0") {
+      addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (::inet_pton(AF_INET, master_host.c_str(), &addr.sin_addr) != 1) {
+      ::close(lfd);
+      err = "invalid mesh master bind host: " + master_host;
+      return false;
+    }
+    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+      err = std::string("mesh bind failed: ") + std::strerror(errno);
+      ::close(lfd);
+      return false;
+    }
+    if (::listen(lfd, 16) < 0) {
+      err = std::string("mesh listen failed: ") + std::strerror(errno);
+      ::close(lfd);
+      return false;
+    }
+    follower_fds_.assign(world, -1);
+    uint32_t connected = 0;
+    while (connected < world - 1u) {
+      sockaddr_in peer{};
+      socklen_t plen = sizeof(peer);
+      int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
+      if (cfd < 0) {
+        if (errno == EINTR) continue;
+        ::close(lfd);
+        close();
+        err = std::string("mesh accept failed: ") + std::strerror(errno);
+        return false;
+      }
+      set_tcp_opts(cfd);
+      uint32_t peer_rank = 0;
+      if (!fd_recv_all(cfd, &peer_rank, sizeof(peer_rank), err) || peer_rank == 0 ||
+          peer_rank >= world || follower_fds_[peer_rank] >= 0) {
+        ::close(cfd);
+        ::close(lfd);
+        close();
+        if (err.empty()) err = "invalid or duplicate follower rank";
+        return false;
+      }
+      follower_fds_[peer_rank] = cfd;
+      ++connected;
+    }
+    ::close(lfd);
+    open_ = true;
+    return true;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  if (::inet_pton(AF_INET, master_host.c_str(), &addr.sin_addr) != 1) {
+    err = "invalid mesh master host: " + master_host;
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (cfd < 0) {
+      err = std::string("mesh socket failed: ") + std::strerror(errno);
+      return false;
+    }
+    if (::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      set_tcp_opts(cfd);
+      if (!fd_send_all(cfd, &rank, sizeof(rank), err)) {
+        ::close(cfd);
+        return false;
+      }
+      master_fd_ = cfd;
+      open_ = true;
+      return true;
+    }
+    ::close(cfd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  err = "timed out connecting to mesh master " + master_host + ":" + std::to_string(port);
+  return false;
+}
+
+bool Dsv41MeshLink::broadcast(void* data, size_t len, std::string& err) {
+  if (!open_) {
+    err = "mesh link not open";
+    return false;
+  }
+  if (rank_ == 0) {
+    for (uint32_t p = 1; p < world_; ++p) {
+      if (!fd_send_all(follower_fds_[p], data, len, err)) return false;
+    }
+    return true;
+  }
+  return fd_recv_all(master_fd_, data, len, err);
+}
+
+bool Dsv41MeshLink::all_gather(const void* local_in, void* all_out, size_t elem_bytes,
+                               std::string& err) {
+  if (!open_) {
+    err = "mesh link not open";
+    return false;
+  }
+  auto* dst = static_cast<uint8_t*>(all_out);
+  if (rank_ == 0) {
+    std::memcpy(dst, local_in, elem_bytes);
+    for (uint32_t p = 1; p < world_; ++p) {
+      if (!fd_recv_all(follower_fds_[p], dst + p * elem_bytes, elem_bytes, err)) return false;
+    }
+    for (uint32_t p = 1; p < world_; ++p) {
+      if (!fd_send_all(follower_fds_[p], dst, world_ * elem_bytes, err)) return false;
+    }
+    return true;
+  }
+  if (!fd_send_all(master_fd_, local_in, elem_bytes, err)) return false;
+  return fd_recv_all(master_fd_, dst, world_ * elem_bytes, err);
+}
+
+bool Dsv41MeshLink::barrier(std::string& err) {
+  uint32_t tok = 0xBF420000u + rank_;
+  uint32_t all[8]{};
+  return all_gather(&tok, all, sizeof(tok), err);
+}
+
 #if defined(__linux__) && defined(BLACKFOLD_HAS_IBVERBS) && defined(BLACKFOLD_HAS_CUDA)
 
 namespace {
@@ -674,6 +871,122 @@ struct Dsv41RdmaRing::Impl {
     return true;
   }
 
+  bool init_and_connect_mesh(Dsv41MeshLink& link, uint32_t r, uint32_t w, const RdmaSettings& s,
+                             std::string& err) {
+    if (w < 2 || w > kMaxRanks || r >= w || s.devices.empty() || s.devices.size() > kMaxRails) {
+      err = "invalid mesh RDMA configuration";
+      return false;
+    }
+    cfg = s;
+    rank = r;
+    world = w;
+    nd = static_cast<uint32_t>(s.devices.size());
+
+    if (!send_buf.alloc(cfg.slots * cfg.max_bytes, err)) return false;
+    if (!recv_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
+    const size_t meta_words = static_cast<size_t>(cfg.slots) * world + 1 + 2 * cfg.slots + 1;
+    if (!meta_buf.alloc(meta_words * sizeof(uint64_t), err)) return false;
+
+    cudaError_t ce = cudaMalloc(&d_scalars, 80);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaMalloc(d_scalars) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    cudaMemset(d_scalars, 0, 80);
+
+    for (uint32_t d = 0; d < nd; ++d) {
+      if (!open_nic(cfg.devices[d], nics[d], err)) return false;
+    }
+
+    // Exchange full [world][world] peer QP info so every pair (r, p) gets its exact QPN/PSN/GID/rkey.
+    struct MeshRankInfo {
+      uint32_t devices = 0;
+      uint64_t recv_addr = 0;
+      uint32_t rkey[kMaxRails]{};
+      uint8_t gid[kMaxRails][16]{};
+      int32_t active_mtu[kMaxRails]{};
+      uint32_t qpn[kMaxRanks][kMaxRails]{};
+      uint32_t psn[kMaxRanks][kMaxRails]{};
+    };
+
+    MeshRankInfo local{};
+    local.devices = nd;
+    local.recv_addr = reinterpret_cast<uint64_t>(recv_buf.host);
+    for (uint32_t d = 0; d < nd; ++d) {
+      local.rkey[d] = nics[d].mr_recv->rkey;
+      std::memcpy(local.gid[d], nics[d].gid.raw, 16);
+      local.active_mtu[d] = static_cast<int32_t>(nics[d].active_mtu);
+      for (uint32_t p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        local.qpn[p][d] = nics[d].qps[p]->qp_num;
+        local.psn[p][d] = nics[d].psns[p];
+      }
+    }
+
+    std::vector<MeshRankInfo> all(world);
+    if (!link.all_gather(&local, all.data(), sizeof(MeshRankInfo), err)) return false;
+
+    for (uint32_t p = 0; p < world; ++p) {
+      if (p == rank) continue;
+      if (all[p].devices != nd) {
+        err = "RDMA rail count mismatch with rank " + std::to_string(p);
+        return false;
+      }
+      PeerExchangeInfo& pi = peers[p];
+      pi.devices = all[p].devices;
+      pi.recv_addr = all[p].recv_addr;
+      for (uint32_t d = 0; d < nd; ++d) {
+        pi.qpn[d] = all[p].qpn[rank][d];
+        pi.psn[d] = all[p].psn[rank][d];
+        pi.rkey[d] = all[p].rkey[d];
+        std::memcpy(pi.gid[d], all[p].gid[d], 16);
+        pi.active_mtu[d] = all[p].active_mtu[d];
+
+        ibv_mtu mtu = static_cast<ibv_mtu>(
+            std::min<int32_t>(static_cast<int32_t>(nics[d].active_mtu), pi.active_mtu[d]));
+        ibv_qp_attr rtr{};
+        rtr.qp_state = IBV_QPS_RTR;
+        rtr.path_mtu = mtu;
+        rtr.dest_qp_num = pi.qpn[d];
+        rtr.rq_psn = pi.psn[d];
+        rtr.max_dest_rd_atomic = 1;
+        rtr.min_rnr_timer = 12;
+        rtr.ah_attr.is_global = 1;
+        rtr.ah_attr.port_num = 1;
+        rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(nics[d].gid_index);
+        rtr.ah_attr.grh.hop_limit = 64;
+        std::memcpy(rtr.ah_attr.grh.dgid.raw, pi.gid[d], 16);
+        if (ibv_modify_qp(nics[d].qps[p], &rtr,
+                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                              IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
+            0) {
+          err = "ibv_modify_qp(RTR) failed on " + nics[d].name + " peer=" + std::to_string(p);
+          return false;
+        }
+        ibv_qp_attr rts{};
+        rts.qp_state = IBV_QPS_RTS;
+        rts.timeout = 14;
+        rts.retry_cnt = 7;
+        rts.rnr_retry = 7;
+        rts.sq_psn = nics[d].psns[p];
+        rts.max_rd_atomic = 1;
+        if (ibv_modify_qp(nics[d].qps[p], &rts,
+                          IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                              IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+          err = "ibv_modify_qp(RTS) failed on " + nics[d].name + " peer=" + std::to_string(p);
+          return false;
+        }
+      }
+      std::fprintf(stderr, "blackfold-rdma-mesh: rank=%u/%u connected peer=%u (%u rails)\n",
+                   rank, world, p, nd);
+    }
+
+    if (!link.barrier(err)) return false;
+    running.store(true, std::memory_order_release);
+    proxy_thread = std::thread(&Impl::proxy_loop, this);
+    return true;
+  }
+
   void shutdown() {
     if (running.exchange(false, std::memory_order_acq_rel)) {
       if (proxy_thread.joinable()) proxy_thread.join();
@@ -778,6 +1091,11 @@ struct Dsv41RdmaRing::Impl {
     err = "Dsv41RdmaRing requires Linux + CUDA + libibverbs";
     return false;
   }
+  bool init_and_connect_mesh(Dsv41MeshLink&, uint32_t, uint32_t, const RdmaSettings&,
+                             std::string& err) {
+    err = "Dsv41RdmaRing requires Linux + CUDA + libibverbs";
+    return false;
+  }
   void shutdown() {}
   void set_fail(const std::string&) {}
   bool all_gather_f32(uint64_t, uint64_t, size_t, Stream, std::string& err) {
@@ -797,6 +1115,11 @@ Dsv41RdmaRing::~Dsv41RdmaRing() { shutdown(); }
 bool Dsv41RdmaRing::init_and_connect(Dsv41Link& link, uint32_t rank, uint32_t world,
                                      const RdmaSettings& cfg, std::string& err) {
   return impl_->init_and_connect(link, rank, world, cfg, err);
+}
+
+bool Dsv41RdmaRing::init_and_connect_mesh(Dsv41MeshLink& link, uint32_t rank, uint32_t world,
+                                          const RdmaSettings& cfg, std::string& err) {
+  return impl_->init_and_connect_mesh(link, rank, world, cfg, err);
 }
 
 void Dsv41RdmaRing::shutdown() { impl_->shutdown(); }

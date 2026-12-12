@@ -26,6 +26,7 @@ add_library(blackfold_core STATIC
     src/router/anthropic_api.cpp
     src/dsv41/dsv41_config.cpp
     src/dsv41/dsv41_engram.cpp
+    src/inkling2/inkling2_config.cpp
 )
 target_include_directories(blackfold_core PUBLIC include)
 target_include_directories(blackfold_core SYSTEM PRIVATE third_party)
@@ -48,8 +49,14 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
+        kernels/cuda/inkling2/ops.cu
+        kernels/cuda/inkling2/rows.cu
+        kernels/cuda/inkling2/attention.cu
+        kernels/cuda/inkling2/prompt_attention.cu
+        kernels/cuda/inkling2/modelopt.cu
+        kernels/cuda/inkling2/loop_math.cu
     )
-    target_include_directories(blackfold_cuda PUBLIC include kernels/cuda)
+    target_include_directories(blackfold_cuda PUBLIC include kernels/cuda kernels/cuda/inkling2)
     target_compile_options(blackfold_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
@@ -65,6 +72,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         src/dsv41/dsv41_aot.cpp
         src/dsv41/dsv41_exl3.cpp
         src/dsv41/dsv41_engine.cpp
+        src/inkling2/inkling2_engine.cpp
     )
     target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver)
     if(IBVERBS_LIB)
@@ -79,6 +87,10 @@ if(BLACKFOLD_ENABLE_CUDA)
     add_executable(blackfold-dsv41-cli tools/dsv41_cli.cpp)
     target_link_libraries(blackfold-dsv41-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-dsv41-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold-inkling2-cli tools/inkling2_cli.cpp)
+    target_link_libraries(blackfold-inkling2-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-inkling2-cli PRIVATE -Wall -Wextra -Wpedantic)
 
     add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
     target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)
@@ -124,6 +136,13 @@ add_executable(blackfold-router
 )
 target_link_libraries(blackfold-router PRIVATE blackfold_core)
 target_compile_options(blackfold-router PRIVATE -Wall -Wextra -Wpedantic)
+
+find_package(Threads REQUIRED)
+add_executable(blackfold-convert-ple
+    tools/convert_ple_nvfp4.cpp
+)
+target_link_libraries(blackfold-convert-ple PRIVATE Threads::Threads)
+target_compile_options(blackfold-convert-ple PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BLACKFOLD_BUILD_TESTS)
     enable_testing()

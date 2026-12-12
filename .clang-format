@@ -1,0 +1,9 @@
+# clang-format: matches the existing tree (Google base, 2-space indent).
+# Not applied repo-wide yet — run `clang-format -i <file>` on files you touch.
+BasedOnStyle: Google
+IndentWidth: 2
+ColumnLimit: 100
+DerivePointerAlignment: false
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: Empty
+SortIncludes: CaseSensitive

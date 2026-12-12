@@ -987,6 +987,9 @@ bool load_engine(const WorkerOptions& opt) {
     iopt.world = opt.tp_world > 0 ? opt.tp_world : 1u;
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
+    if (opt.draft_block > 0 && opt.draft_block <= 7) {
+      iopt.draft_depth = static_cast<uint32_t>(opt.draft_block);
+    }
     size_t pos = 0;
     while (pos < opt.rdma_devices.size()) {
       size_t c = opt.rdma_devices.find(',', pos);

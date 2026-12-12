@@ -55,6 +55,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/inkling2/prompt_attention.cu
         kernels/cuda/inkling2/modelopt.cu
         kernels/cuda/inkling2/loop_math.cu
+        kernels/cuda/inkling2/dspark.cu
     )
     target_include_directories(blackfold_cuda PUBLIC include kernels/cuda kernels/cuda/inkling2)
     target_compile_options(blackfold_cuda PRIVATE

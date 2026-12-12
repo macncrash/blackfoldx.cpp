@@ -43,6 +43,8 @@ int main(int argc, char** argv) {
     else if (a == "--system" && i + 1 < argc) system_prompt = argv[++i];
     else if (a == "--raw") raw_prompt = true;
     else if (a == "--no-graphs") opts.use_graphs = false;
+    else if (a == "--no-dspark") opts.use_dspark = false;
+    else if (a == "--draft-depth" && i + 1 < argc) opts.draft_depth = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--tp-rank" && i + 1 < argc) opts.rank = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--tp-world" && i + 1 < argc) opts.world = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--tp-master" && i + 1 < argc) opts.tp_master = argv[++i];
@@ -109,7 +111,13 @@ int main(int argc, char** argv) {
           : 0.0;
   std::cerr << "[stats] prompt=" << stats.prompt_tokens << " (" << stats.prefill_ms << " ms, "
             << pf_tps << " tok/s) | gen=" << stats.generated_tokens << " (" << stats.decode_ms
-            << " ms, " << dec_tps << " tok/s) | eos=" << (stats.hit_eos ? 1 : 0) << "\n";
+            << " ms, " << dec_tps << " tok/s) | eos=" << (stats.hit_eos ? 1 : 0);
+  if (stats.draft_rounds > 0) {
+    const double avg_acc = static_cast<double>(stats.draft_accepted) / static_cast<double>(stats.draft_rounds);
+    std::cerr << " | dspark=" << stats.draft_accepted << "/" << stats.draft_rounds
+              << " (+" << avg_acc << " draft/round, " << (avg_acc + 1.0) << " tok/round)";
+  }
+  std::cerr << "\n";
   engine.send_shutdown();
   return 0;
 }

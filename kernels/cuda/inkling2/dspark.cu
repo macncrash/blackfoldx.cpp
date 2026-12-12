@@ -359,3 +359,221 @@ extern "C" __global__ void tf_ink2_mini_hidden(const uint16_t* y, long long ystr
 }
 
 #include "inkling2/dspark_many.cuh"
+#include "blackfold/inkling2_kernels.hpp"
+#include <cuda_fp16.h>
+
+static __global__ void __launch_bounds__(256)
+bf_ink2_quantize_q4_g32(const uint16_t* __restrict__ src, uint8_t* __restrict__ dst_q4,
+                        __half* __restrict__ dst_sc, int rows, int cols) {
+    const int n_groups = cols >> 5;
+    const int g_idx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (g_idx >= rows * n_groups) return;
+    const int row = g_idx / n_groups;
+    const int g = g_idx % n_groups;
+    const size_t base = static_cast<size_t>(row) * cols + (g << 5);
+    const float v = ink2d::bf(src[base + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float scale = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    int q = __float2int_rn(v * inv);
+    q = max(-7, min(7, q)) + 8;  // stored in [1..15], centered at 8
+    const int partner = __shfl_xor_sync(0xffffffffu, q, 1);
+    if ((lane & 1) == 0) {
+        dst_q4[(base >> 1) + (lane >> 1)] = static_cast<uint8_t>((q & 0xF) | ((partner & 0xF) << 4));
+    }
+    if (lane == 0) {
+        dst_sc[static_cast<size_t>(row) * n_groups + g] = __float2half(scale);
+    }
+}
+
+// Fast 1-row Q4 group-32 GEMV for DSpark draft unembed: 8 warps/block = 8 vocab rows/block.
+static __global__ void __launch_bounds__(256)
+bf_ink2_dsp_unembed_q4(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w_q4,
+                       const __half* __restrict__ w_sc, float* __restrict__ out,
+                       int vocab, int cols) {
+    __shared__ float sx[2304];
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) sx[c] = ink2d::bf(x[c]);
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * 8 + warp;
+    if (v >= vocab) return;
+
+    const int n_groups = cols >> 5;
+    const uint8_t* wrow = w_q4 + static_cast<size_t>(v) * (cols >> 1);
+    const __half* srow = w_sc + static_cast<size_t>(v) * n_groups;
+
+    float acc = 0.0f;
+    // Each lane processes 2 elements (1 packed byte) across 2 groups per step? Even simpler:
+    // lane 0..15 handles even group g, lane 16..31 handles group g+1 (2 groups = 64 elems per iter)!
+    const int half_lane = lane & 15;
+    const int g_off = lane >> 4;  // 0 or 1
+    for (int g = 0; g < n_groups; g += 2) {
+        const int gg = g + g_off;
+        if (gg < n_groups) {
+            const float sc = __half2float(srow[gg]);
+            const uint8_t b = wrow[(gg << 4) + half_lane];
+            const float q0 = static_cast<float>(static_cast<int>(b & 0xF) - 8);
+            const float q1 = static_cast<float>(static_cast<int>(b >> 4) - 8);
+            const int c0 = (gg << 5) + (half_lane << 1);
+            acc += sc * (q0 * sx[c0] + q1 * sx[c0 + 1]);
+        }
+    }
+    acc = tf_common::warp_sum(acc);
+    if (lane == 0) out[v] = acc;
+}
+
+static __global__ void __launch_bounds__(256)
+bf_ink2_dsp_silu(const uint16_t* __restrict__ gu, uint16_t* __restrict__ out,
+                 int rows, int inter) {
+    const int row = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows || c >= inter) return;
+    const size_t base = static_cast<size_t>(row) * (2 * inter);
+    const float g = ink2d::bf(gu[base + c]);
+    const float u = ink2d::bf(gu[base + inter + c]);
+    const float s = g / (1.0f + expf(-g));
+    out[static_cast<size_t>(row) * inter + c] = ink2d::tobf(s * u);
+}
+
+namespace bf::inkling2 {
+
+void launch_mini_tap(uint64_t src_bf16, uint64_t taps_bf16, uint32_t rows, uint32_t channel,
+                     uint32_t width, Stream s) {
+    if (rows == 0 || width == 0) return;
+    tf_ink2_mini_tap<<<dim3((width + 255u) / 256u, rows), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(src_bf16), reinterpret_cast<uint16_t*>(taps_bf16),
+        static_cast<int>(rows), static_cast<int>(channel), static_cast<int>(width));
+}
+
+void launch_dsp_mix(uint64_t taps_bf16, uint64_t alpha_f32, uint64_t w_bf16, uint64_t out_bf16,
+                    uint32_t rows, uint32_t taps_n, uint32_t c, float eps, Stream s) {
+    if (rows == 0) return;
+    tf_ink2_dsp_mix<<<dim3(rows), dim3(512), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(taps_bf16), reinterpret_cast<const float*>(alpha_f32),
+        reinterpret_cast<const uint16_t*>(w_bf16), reinterpret_cast<uint16_t*>(out_bf16),
+        static_cast<int>(taps_n), static_cast<int>(c), eps);
+}
+
+void launch_dsp_addnorm(uint64_t resid_bf16, uint64_t parts_f32, int32_t nparts,
+                        int64_t part_stride, uint64_t w_bf16, uint64_t out_bf16,
+                        uint32_t rows, uint32_t c, float eps, Stream s) {
+    if (rows == 0) return;
+    tf_ink2_dsp_addnorm<<<dim3(rows), dim3(512), 0, s>>>(
+        reinterpret_cast<uint16_t*>(resid_bf16), reinterpret_cast<const float*>(parts_f32),
+        nparts, static_cast<long long>(part_stride),
+        reinterpret_cast<const uint16_t*>(w_bf16), reinterpret_cast<uint16_t*>(out_bf16),
+        static_cast<int>(c), eps);
+}
+
+void launch_dsp_qk(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t q_bf16,
+                   uint64_t kc_bf16, uint64_t vc_bf16, int64_t ld, uint32_t rows,
+                   int32_t hq, int32_t hk, int32_t ring, int32_t pos0, float eps,
+                   float theta, Stream s) {
+    if (rows == 0) return;
+    QkArgs a{};
+    a.x = reinterpret_cast<const uint16_t*>(x_bf16);
+    a.qw = reinterpret_cast<const uint16_t*>(qw_bf16);
+    a.kw = reinterpret_cast<const uint16_t*>(kw_bf16);
+    a.q = reinterpret_cast<uint16_t*>(q_bf16);
+    a.kc = reinterpret_cast<uint16_t*>(kc_bf16);
+    a.vc = reinterpret_cast<uint16_t*>(vc_bf16);
+    a.ld = static_cast<long long>(ld);
+    a.hq = hq;
+    a.hk = hk;
+    a.ring = ring;
+    a.pos0 = pos0;
+    a.eps = eps;
+    a.theta = theta;
+    tf_ink2_dsp_qk<<<dim3(rows, static_cast<uint32_t>(hq + hk)), dim3(64), 0, s>>>(a);
+}
+
+void launch_dsp_attend(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
+                       uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
+                       int32_t T, int32_t hq, int32_t hk, int32_t ring,
+                       int32_t lo, int32_t hi, float scale, Stream s) {
+    const int32_t c0 = lo / ink2d::kChunk;
+    const int32_t n_chunks = hi / ink2d::kChunk - c0 + 1;
+    AttnArgs a{};
+    a.q = reinterpret_cast<const uint16_t*>(q_bf16);
+    a.kc = reinterpret_cast<const uint16_t*>(kc_bf16);
+    a.vc = reinterpret_cast<const uint16_t*>(vc_bf16);
+    a.po = reinterpret_cast<float*>(po_f32);
+    a.pml = reinterpret_cast<float*>(pml_f32);
+    a.T = T;
+    a.hq = hq;
+    a.hk = hk;
+    a.ring = ring;
+    a.lo = lo;
+    a.hi = hi;
+    a.c0 = c0;
+    a.scale = scale;
+    tf_ink2_dsp_attn<<<dim3(static_cast<uint32_t>(n_chunks), static_cast<uint32_t>(hk)), dim3(256), 0, s>>>(a);
+    tf_ink2_dsp_merge<<<dim3(static_cast<uint32_t>(T * hq)), dim3(128), 0, s>>>(
+        reinterpret_cast<const float*>(po_f32), reinterpret_cast<const float*>(pml_f32),
+        n_chunks, T * hq, reinterpret_cast<uint16_t*>(out_bf16));
+}
+
+void launch_dsp_silu(uint64_t gu_bf16, uint64_t out_bf16, uint32_t rows, uint32_t inter,
+                     Stream s) {
+    if (rows == 0 || inter == 0) return;
+    bf_ink2_dsp_silu<<<dim3((inter + 255u) / 256u, rows), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(gu_bf16), reinterpret_cast<uint16_t*>(out_bf16),
+        static_cast<int>(rows), static_cast<int>(inter));
+}
+
+void launch_dsp_ctx(uint64_t hidden_bf16, uint64_t frnn_bf16, uint64_t w_bf16,
+                    uint64_t bias_bf16, uint64_t out_f32, uint32_t rows, uint32_t c,
+                    uint32_t r, Stream s) {
+    tf_ink2_dsp_ctx<<<dim3((3u * r + 7u) / 8u), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(hidden_bf16),
+        reinterpret_cast<const uint16_t*>(frnn_bf16),
+        reinterpret_cast<const uint16_t*>(w_bf16),
+        reinterpret_cast<const uint16_t*>(bias_bf16),
+        reinterpret_cast<float*>(out_f32),
+        static_cast<int>(rows), static_cast<int>(c), static_cast<int>(r));
+}
+
+void launch_dsp_rnn(uint64_t ctx_f32, uint64_t w_bf16, uint64_t w1_bf16, uint64_t walk_i32,
+                    int32_t step_j, uint64_t state_bf16, uint64_t latent_bf16,
+                    uint32_t r, uint32_t c, Stream s) {
+    tf_ink2_dsp_rnn<<<dim3(1), dim3(r), 0, s>>>(
+        reinterpret_cast<const float*>(ctx_f32), reinterpret_cast<const uint16_t*>(w_bf16),
+        reinterpret_cast<const uint16_t*>(w1_bf16), reinterpret_cast<const int*>(walk_i32),
+        step_j, reinterpret_cast<uint16_t*>(state_bf16),
+        reinterpret_cast<uint16_t*>(latent_bf16), static_cast<int>(r), static_cast<int>(c));
+}
+
+void launch_mini_hidden(uint64_t y_bf16, int64_t y_stride, uint64_t latent_bf16,
+                        uint64_t w_bf16, uint64_t bias_bf16, uint64_t out_bf16,
+                        uint32_t width, uint32_t rank, Stream s) {
+    tf_ink2_mini_hidden<<<dim3((width + 255u) / 256u, 1), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(y_bf16), static_cast<long long>(y_stride),
+        reinterpret_cast<const uint16_t*>(latent_bf16),
+        reinterpret_cast<const uint16_t*>(w_bf16),
+        reinterpret_cast<const uint16_t*>(bias_bf16),
+        reinterpret_cast<uint16_t*>(out_bf16),
+        static_cast<int>(width), static_cast<int>(rank));
+}
+
+void launch_quantize_q4_g32(uint64_t src_bf16, uint64_t dst_q4, uint64_t dst_scales_f16,
+                            uint32_t rows, uint32_t cols, Stream s) {
+    const uint32_t n_groups = rows * (cols / 32u);
+    bf_ink2_quantize_q4_g32<<<dim3((n_groups + 7u) / 8u), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(src_bf16), reinterpret_cast<uint8_t*>(dst_q4),
+        reinterpret_cast<__half*>(dst_scales_f16), static_cast<int>(rows), static_cast<int>(cols));
+}
+
+void launch_dsp_unembed_q4(uint64_t x_bf16, uint64_t w_q4, uint64_t w_scales_f16,
+                           uint64_t out_f32, uint32_t vocab, uint32_t cols, Stream s) {
+    bf_ink2_dsp_unembed_q4<<<dim3((vocab + 7u) / 8u), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(x_bf16), reinterpret_cast<const uint8_t*>(w_q4),
+        reinterpret_cast<const __half*>(w_scales_f16), reinterpret_cast<float*>(out_f32),
+        static_cast<int>(vocab), static_cast<int>(cols));
+}
+
+}  // namespace bf::inkling2

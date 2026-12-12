@@ -108,6 +108,14 @@ struct ModeloptWeightPod {
   int32_t row_step = 1;
 };
 
+struct RewindSitePod {
+  uint64_t state = 0;
+  int64_t hist = 0;
+  int64_t backup = 0;
+  int32_t c = 0;
+  int32_t pad = 0;
+};
+
 // ops.cu & rows.cu launchers
 void launch_embed(uint64_t ids, uint64_t table, uint64_t norm, uint64_t out,
                   uint32_t rows, uint32_t c, float eps, Stream s);
@@ -118,9 +126,46 @@ void launch_rowdot(uint64_t x, uint64_t w, uint64_t out, uint32_t rows, uint32_t
 void launch_topk(uint64_t scores, uint64_t bias, uint64_t pick, uint64_t wts,
                  uint32_t rows, uint32_t experts, uint32_t topk, float scale, Stream s);
 void launch_conv(const ConvArgsPod& a, uint32_t streams, Stream s);
+void launch_conv_backup(uint64_t sites_dev, uint64_t backup_dev, uint32_t n_sites,
+                        uint32_t max_c, Stream s);
+void launch_conv_rewind(uint64_t sites_dev, uint64_t backup_dev, uint64_t hist_dev,
+                        uint32_t n_sites, uint32_t max_c, int32_t slot, int32_t row0,
+                        int32_t n_keep, Stream s);
 void launch_softcap(uint64_t x, size_t n, float cap, Stream s);
 void launch_top1(uint64_t x, uint32_t rows, size_t stride, uint32_t n, uint32_t base,
                  uint64_t out_val, uint64_t out_id, Stream s);
+
+// dspark.cu launchers (Inkling-2 Mini & Small DSpark MTP drafter)
+void launch_mini_tap(uint64_t src_bf16, uint64_t taps_bf16, uint32_t rows, uint32_t channel,
+                     uint32_t width, Stream s);
+void launch_dsp_mix(uint64_t taps_bf16, uint64_t alpha_f32, uint64_t w_bf16, uint64_t out_bf16,
+                    uint32_t rows, uint32_t taps_n, uint32_t c, float eps, Stream s);
+void launch_dsp_addnorm(uint64_t resid_bf16, uint64_t parts_f32, int32_t nparts,
+                        int64_t part_stride, uint64_t w_bf16, uint64_t out_bf16,
+                        uint32_t rows, uint32_t c, float eps, Stream s);
+void launch_dsp_qk(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t q_bf16,
+                   uint64_t kc_bf16, uint64_t vc_bf16, int64_t ld, uint32_t rows,
+                   int32_t hq, int32_t hk, int32_t ring, int32_t pos0, float eps,
+                   float theta, Stream s);
+void launch_dsp_attend(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
+                       uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
+                       int32_t T, int32_t hq, int32_t hk, int32_t ring,
+                       int32_t lo, int32_t hi, float scale, Stream s);
+void launch_dsp_silu(uint64_t gu_bf16, uint64_t out_bf16, uint32_t rows, uint32_t inter,
+                     Stream s);
+void launch_dsp_ctx(uint64_t hidden_bf16, uint64_t frnn_bf16, uint64_t w_bf16,
+                    uint64_t bias_bf16, uint64_t out_f32, uint32_t rows, uint32_t c,
+                    uint32_t r, Stream s);
+void launch_dsp_rnn(uint64_t ctx_f32, uint64_t w_bf16, uint64_t w1_bf16, uint64_t walk_i32,
+                    int32_t step_j, uint64_t state_bf16, uint64_t latent_bf16,
+                    uint32_t r, uint32_t c, Stream s);
+void launch_mini_hidden(uint64_t y_bf16, int64_t y_stride, uint64_t latent_bf16,
+                        uint64_t w_bf16, uint64_t bias_bf16, uint64_t out_bf16,
+                        uint32_t width, uint32_t rank, Stream s);
+void launch_quantize_q4_g32(uint64_t src_bf16, uint64_t dst_q4, uint64_t dst_scales_f16,
+                            uint32_t rows, uint32_t cols, Stream s);
+void launch_dsp_unembed_q4(uint64_t x_bf16, uint64_t w_q4, uint64_t w_scales_f16,
+                           uint64_t out_f32, uint32_t vocab, uint32_t cols, Stream s);
 
 // Multi-rank EP/TP & utility kernels (in ops.cu)
 void launch_filter_local_picks(uint64_t pick_i32, size_t count, int32_t e_start,

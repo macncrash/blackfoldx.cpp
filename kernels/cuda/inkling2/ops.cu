@@ -476,6 +476,7 @@ void launch_rowdot_tiles_bf16(uint64_t x, uint64_t w, uint64_t out, uint32_t row
 
 static_assert(sizeof(MixArgsPod) == sizeof(MixArgs), "MixArgsPod size mismatch");
 static_assert(sizeof(ConvArgsPod) == sizeof(ConvArgs), "ConvArgsPod size mismatch");
+static_assert(sizeof(RewindSitePod) == sizeof(RewindSite), "RewindSitePod size mismatch");
 
 void launch_embed(uint64_t ids, uint64_t table, uint64_t norm, uint64_t out,
                   uint32_t rows, uint32_t c, float eps, Stream s) {
@@ -512,7 +513,7 @@ void launch_mix_roles(const MixArgsPod roles[3], uint32_t n_roles, Stream s) {
 void launch_rowdot(uint64_t x, uint64_t w, uint64_t out, uint32_t rows, uint32_t j,
                    uint32_t c, bool out_bf16, bool sigmoid, Stream s) {
     const bool aligned = (c % 128u == 0u) && ((x & 15ull) == 0ull) && ((w & 15ull) == 0ull);
-    const bool use_tiled = aligned && (out_bf16 ? (rows >= 129u && j >= 32u) : (rows >= 32u));
+    const bool use_tiled = aligned && (rows >= 2u && j >= 16u);
     if (use_tiled) {
         if (out_bf16) {
             launch_rowdot_tiles_bf16(x, w, out, rows, j, c, sigmoid, s);
@@ -541,6 +542,36 @@ void launch_conv(const ConvArgsPod& a, uint32_t streams, Stream s) {
     const uint32_t gx = (static_cast<uint32_t>(a.c) + 127u) / 128u;
     const uint32_t gz = (static_cast<uint32_t>(a.rows) + 31u) / 32u;
     tf_ink2_conv<<<dim3(gx, streams, gz), dim3(128), 0, s>>>(ca);
+}
+
+static __global__ void __launch_bounds__(128)
+bf_ink2_conv_backup(const RewindSite* __restrict__ sites, char* __restrict__ backup) {
+    const RewindSite s = sites[blockIdx.y];
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= s.C) return;
+    const int C = s.C;
+    float* b = reinterpret_cast<float*>(backup + s.backup);
+    const float* st = s.state;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        b[k * C + c] = st[k * C + c];
+    }
+}
+
+void launch_conv_backup(uint64_t sites_dev, uint64_t backup_dev, uint32_t n_sites,
+                        uint32_t max_c, Stream s) {
+    if (n_sites == 0 || max_c == 0) return;
+    bf_ink2_conv_backup<<<dim3((max_c + 127u) / 128u, n_sites), dim3(128), 0, s>>>(
+        reinterpret_cast<const RewindSite*>(sites_dev), reinterpret_cast<char*>(backup_dev));
+}
+
+void launch_conv_rewind(uint64_t sites_dev, uint64_t backup_dev, uint64_t hist_dev,
+                        uint32_t n_sites, uint32_t max_c, int32_t slot, int32_t row0,
+                        int32_t n_keep, Stream s) {
+    if (n_sites == 0 || max_c == 0) return;
+    tf_ink2_conv_rewind<<<dim3((max_c + 127u) / 128u, n_sites), dim3(128), 0, s>>>(
+        reinterpret_cast<const RewindSite*>(sites_dev), reinterpret_cast<const char*>(backup_dev),
+        reinterpret_cast<const char*>(hist_dev), slot, row0, n_keep);
 }
 
 void launch_softcap(uint64_t x, size_t n, float cap, Stream s) {

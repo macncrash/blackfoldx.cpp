@@ -21,7 +21,8 @@ struct Inkling2EngineOptions {
   uint16_t tp_port = 29630;
   std::vector<std::string> rdma_devices;
   bool use_graphs = true;
-  bool use_dspark = false;
+  bool use_dspark = true;
+  uint32_t draft_depth = 4;  // DSpark speculative lookahead (1..7)
 };
 
 struct Inkling2GenerateParams {
@@ -40,6 +41,8 @@ struct Inkling2GenerateStats {
   double decode_ms = 0.0;
   double total_ms = 0.0;
   bool hit_eos = false;
+  size_t draft_rounds = 0;
+  size_t draft_accepted = 0;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;

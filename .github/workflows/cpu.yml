@@ -1,0 +1,60 @@
+name: cpu
+
+# CPU-only gate: builds and tests the router, transport, wire format,
+# Dual-SAM, .bfsnap snapshots, Anthropic API, and SessionPool on any runner.
+# The CUDA kernel suite needs a Blackwell host and is not covered here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: cpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: release (gcc)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  asan:
+    name: asan+ubsan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  tsan:
+    name: tsan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      # TSan needs ASLR disabled on recent kernels or it dies with
+      # "unexpected memory mapping" before main() runs.
+      - name: Test
+        run: setarch "$(uname -m)" -R ctest --test-dir build --output-on-failure

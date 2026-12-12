@@ -133,6 +133,16 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_wire_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME wire_test COMMAND blackfold_wire_test)
 
+    add_executable(blackfold_wire_fuzz_test tests/wire_fuzz_test.cpp)
+    target_link_libraries(blackfold_wire_fuzz_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_wire_fuzz_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME wire_fuzz_test COMMAND blackfold_wire_fuzz_test)
+
+    add_executable(blackfold_transport_robustness_test tests/transport_robustness_test.cpp)
+    target_link_libraries(blackfold_transport_robustness_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_transport_robustness_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME transport_robustness_test COMMAND blackfold_transport_robustness_test)
+
     add_executable(blackfold_loader_tokenizer_test tests/loader_tokenizer_test.cpp)
     target_link_libraries(blackfold_loader_tokenizer_test PRIVATE blackfold_core)
     target_compile_options(blackfold_loader_tokenizer_test PRIVATE -Wall -Wextra -Wpedantic)

@@ -29,9 +29,28 @@ constexpr int kMaxEngramLayers = 2;
 constexpr int kMaxNgram = 4;
 constexpr int kMaxCols = 24;
 
+// GCC/Clang extension; -Wpedantic flags the type name, so suppress it here.
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef unsigned __int128 u128;
 uint64_t mul_mod(uint64_t a, uint64_t b, uint64_t m) {
-  return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % m);
+  return static_cast<uint64_t>((static_cast<u128>(a) * b) % m);
 }
+#else
+// Portable fallback: shift-and-add modular multiply (no 128-bit type needed).
+// Doubling is done as a conditional subtract so a << 1 cannot overflow.
+uint64_t mul_mod(uint64_t a, uint64_t b, uint64_t m) {
+  uint64_t r = 0;
+  a %= m;
+  while (b > 0) {
+    if (b & 1u) {
+      r = (r >= m - a) ? (r - (m - a)) : (r + a);
+    }
+    a = (a >= m - a) ? (a - (m - a)) : (a + a);
+    b >>= 1;
+  }
+  return r;
+}
+#endif
 
 uint64_t pow_mod(uint64_t base, uint64_t e, uint64_t m) {
   uint64_t r = 1;

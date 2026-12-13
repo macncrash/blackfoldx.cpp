@@ -1,0 +1,5 @@
+/target/
+**/*.rs.bk
+*.bfpart
+*.torrent
+.DS_Store

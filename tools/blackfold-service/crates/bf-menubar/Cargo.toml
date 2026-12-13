@@ -1,0 +1,20 @@
+[package]
+name = "bf-menubar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blackfold-menubar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bf-common.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+cc = "1.1"

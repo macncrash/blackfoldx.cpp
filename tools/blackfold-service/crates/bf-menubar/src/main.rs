@@ -8,9 +8,21 @@ mod macos {
     use std::os::raw::c_char;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Mutex, Notify};
+
+    const POLL_ACTIVE_SECS: u64 = 3;
+    const POLL_IDLE_SECS: u64 = 10;
+
+    #[derive(Default)]
+    struct TrayCache {
+        models: Vec<ModelEntry>,
+        models_loaded: bool,
+        last_installed_count: Option<usize>,
+        last_json: Option<String>,
+        has_loaded_models: bool,
+    }
 
     type ActionCb = extern "C" fn(*const c_char, *const c_char);
 
@@ -51,16 +63,24 @@ mod macos {
                 .expect("tokio runtime");
 
             rt.block_on(async move {
-                ensure_daemon_started().await;
-                push_state().await;
+                let cache = Arc::new(Mutex::new(TrayCache::default()));
+                let wake = Arc::new(Notify::new());
 
-                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                ensure_daemon_started().await;
+                let mut active = push_state(&cache, true).await;
+
                 loop {
+                    let delay = Duration::from_secs(if active {
+                        POLL_ACTIVE_SECS
+                    } else {
+                        POLL_IDLE_SECS
+                    });
                     tokio::select! {
-                        _ = ticker.tick() => {
-                            // Auto-restart blackfoldd if it unexpectedly died
-                            ensure_daemon_started().await;
-                            push_state().await;
+                        _ = tokio::time::sleep(delay) => {
+                            active = push_state(&cache, false).await;
+                        }
+                        _ = wake.notified() => {
+                            active = cache.lock().await.has_loaded_models;
                         }
                         Some((act, arg)) = rx.recv() => {
                             if act == "quit" {
@@ -74,9 +94,12 @@ mod macos {
                                 break;
                             }
                             // Spawn slow actions asynchronously so Quit & refresh NEVER block!
+                            let cache_bg = cache.clone();
+                            let wake_bg = wake.clone();
                             tokio::spawn(async move {
                                 handle_action(&act, &arg).await;
-                                push_state().await;
+                                push_state(&cache_bg, true).await;
+                                wake_bg.notify_one();
                             });
                         }
                     }
@@ -214,25 +237,54 @@ mod macos {
         }
     }
 
-    async fn push_state() {
+    async fn fetch_status(sock: &PathBuf) -> Option<ServiceStatus> {
+        match send_ipc_request_timeout(sock, &IpcRequest::Status, Duration::from_secs(3)).await {
+            Ok(IpcResponse::Ok { data: Some(v), .. }) => serde_json::from_value(v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Poll daemon status and update the macOS menu bar only when state changes.
+    /// Returns `true` if at least one model is currently loaded.
+    async fn push_state(cache: &Arc<Mutex<TrayCache>>, force_models: bool) -> bool {
         let sock = Config::socket_path();
-        let status: Option<ServiceStatus> =
-            match send_ipc_request_timeout(&sock, &IpcRequest::Status, Duration::from_secs(3)).await
-            {
-                Ok(IpcResponse::Ok { data: Some(v), .. }) => serde_json::from_value(v).ok(),
-                _ => None,
-            };
-        let models: Vec<ModelEntry> =
-            match send_ipc_request_timeout(&sock, &IpcRequest::ListModels, Duration::from_secs(3))
-                .await
-            {
-                Ok(IpcResponse::Ok { data: Some(v), .. }) => {
-                    serde_json::from_value(v).unwrap_or_default()
-                }
-                _ => Vec::new(),
+        let mut status = fetch_status(&sock).await;
+        if status.is_none() {
+            // Auto-restart blackfoldd only when Status actually fails (saves a Health IPC every tick)
+            ensure_daemon_started().await;
+            status = fetch_status(&sock).await;
+        }
+
+        let (payload, has_loaded) = if let Some(st) = status {
+            let need_models = {
+                let c = cache.lock().await;
+                force_models
+                    || !c.models_loaded
+                    || c.last_installed_count != Some(st.installed_count)
             };
 
-        let payload = if let Some(st) = status {
+            let models: Vec<ModelEntry> = if need_models {
+                let fetched = match send_ipc_request_timeout(
+                    &sock,
+                    &IpcRequest::ListModels,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok { data: Some(v), .. }) => {
+                        serde_json::from_value(v).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let mut c = cache.lock().await;
+                c.models = fetched.clone();
+                c.models_loaded = true;
+                c.last_installed_count = Some(st.installed_count);
+                fetched
+            } else {
+                cache.lock().await.models.clone()
+            };
+
             let total_rss: u64 = st.loaded_models.iter().map(|m| m.rss_bytes).sum();
             let loaded_json: Vec<serde_json::Value> = st
                 .loaded_models
@@ -272,7 +324,8 @@ mod macos {
                 "P2P Seeding (PirateFace/OpenFace): OFF".to_string()
             };
 
-            serde_json::json!({
+            let has_loaded = !st.loaded_models.is_empty();
+            let payload = serde_json::json!({
                 "online": true,
                 "header": format!("Blackfold Service v{} — {} loaded ({})", st.version, st.loaded_models.len(), format_bytes(total_rss)),
                 "hardware": format!("{} · {} RAM", st.hardware.cpu_brand, format_bytes(st.hardware.total_ram_bytes)),
@@ -280,22 +333,37 @@ mod macos {
                 "installed": installed_json,
                 "seeding_enabled": st.p2p.seeding_enabled,
                 "p2p_summary": p2p_summary,
-            })
+            });
+            (payload, has_loaded)
         } else {
-            serde_json::json!({
+            let payload = serde_json::json!({
                 "online": false,
                 "header": "Blackfold Service (Offline)",
                 "loaded": [],
                 "installed": [],
                 "seeding_enabled": false,
-            })
+            });
+            (payload, false)
         };
 
         if let Ok(json_str) = serde_json::to_string(&payload) {
-            if let Ok(c) = CString::new(json_str) {
-                unsafe { bf_tray_update_json(c.as_ptr()) };
+            let changed = {
+                let mut c = cache.lock().await;
+                c.has_loaded_models = has_loaded;
+                if c.last_json.as_deref() == Some(json_str.as_str()) {
+                    false
+                } else {
+                    c.last_json = Some(json_str.clone());
+                    true
+                }
+            };
+            if changed {
+                if let Ok(c) = CString::new(json_str) {
+                    unsafe { bf_tray_update_json(c.as_ptr()) };
+                }
             }
         }
+        has_loaded
     }
 }
 

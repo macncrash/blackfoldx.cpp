@@ -1,7 +1,7 @@
 use crate::hardware::{format_bytes, HardwareInfo};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,7 +426,7 @@ struct GgufMeta {
 /// Lightweight, bounded GGUF v2/v3 header reader (reads only metadata keys, never tensors).
 fn parse_gguf_header(path: &Path) -> Option<GgufMeta> {
     let f = File::open(path).ok()?;
-    let mut r = BufReader::new(f);
+    let mut r = BufReader::with_capacity(64 * 1024, f);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" {
@@ -446,9 +446,10 @@ fn parse_gguf_header(path: &Path) -> Option<GgufMeta> {
         match val_type {
             8 => {
                 // STRING
-                let val = read_gguf_string(&mut r)?;
                 if key == "general.architecture" {
-                    meta.architecture = Some(val);
+                    meta.architecture = Some(read_gguf_string(&mut r)?);
+                } else if !skip_gguf_value(&mut r, 8, 0) {
+                    break;
                 }
             }
             4 => {
@@ -472,6 +473,13 @@ fn parse_gguf_header(path: &Path) -> Option<GgufMeta> {
                     break;
                 }
             }
+        }
+        // Stop immediately once all desired fields are found (avoids walking huge tokenizer arrays).
+        if meta.architecture.is_some()
+            && meta.quantization.is_some()
+            && meta.context_length.is_some()
+        {
+            break;
         }
     }
     Some(meta)
@@ -499,14 +507,16 @@ fn read_gguf_string<R: Read>(r: &mut R) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn skip_bytes<R: Read + Seek>(r: &mut R, n: u64) -> bool {
+/// Skip `n` bytes using `BufReader::seek_relative` so in-buffer skips never discard the buffer
+/// or trigger `lseek` + `read` syscall pairs (critical when skipping 150k+ tokenizer strings).
+fn skip_bytes<R: Read + Seek>(r: &mut BufReader<R>, n: u64) -> bool {
     let Ok(delta) = i64::try_from(n) else {
         return false;
     };
-    r.seek(SeekFrom::Current(delta)).is_ok()
+    r.seek_relative(delta).is_ok()
 }
 
-fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32, depth: usize) -> bool {
+fn skip_gguf_value<R: Read + Seek>(r: &mut BufReader<R>, val_type: u32, depth: usize) -> bool {
     if depth > 4 {
         return false;
     }
@@ -635,6 +645,52 @@ mod tests {
         assert_eq!(insp.architecture.as_deref(), Some("qwen2"));
         assert_eq!(insp.quantization.as_deref(), Some("Q4_K_M"));
         assert_eq!(insp.context_length, Some(32768));
+    }
+
+    #[test]
+    fn skips_large_string_array_fast_with_seek_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big_vocab.gguf");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+        f.write_all(&4u64.to_le_bytes()).unwrap(); // 4 KV pairs
+
+        let write_str = |f: &mut File, s: &str| {
+            f.write_all(&(s.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(s.as_bytes()).unwrap();
+        };
+
+        // 1) Large string array BEFORE the desired keys to exercise skip_gguf_value
+        write_str(&mut f, "tokenizer.ggml.tokens");
+        f.write_all(&9u32.to_le_bytes()).unwrap(); // ARRAY
+        f.write_all(&8u32.to_le_bytes()).unwrap(); // STRING elem
+        let count = 20_000u64;
+        f.write_all(&count.to_le_bytes()).unwrap();
+        for i in 0..count {
+            let tok = format!("tok_{i}");
+            write_str(&mut f, &tok);
+        }
+
+        // 2..4) Metadata keys after the giant array
+        write_str(&mut f, "general.architecture");
+        f.write_all(&8u32.to_le_bytes()).unwrap();
+        write_str(&mut f, "llama");
+
+        write_str(&mut f, "general.file_type");
+        f.write_all(&4u32.to_le_bytes()).unwrap();
+        f.write_all(&7u32.to_le_bytes()).unwrap(); // Q8_0
+
+        write_str(&mut f, "llama.context_length");
+        f.write_all(&4u32.to_le_bytes()).unwrap();
+        f.write_all(&16384u32.to_le_bytes()).unwrap();
+        drop(f);
+
+        let meta = parse_gguf_header(&path).expect("should parse header");
+        assert_eq!(meta.architecture.as_deref(), Some("llama"));
+        assert_eq!(meta.quantization.as_deref(), Some("Q8_0"));
+        assert_eq!(meta.context_length, Some(16384));
     }
 
     #[test]

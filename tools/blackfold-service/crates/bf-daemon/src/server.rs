@@ -4,16 +4,145 @@ use bf_common::config::Config;
 use bf_common::ipc::{
     read_bounded_line, IpcRequest, IpcResponse, ServiceStatus, MAX_IPC_LINE_BYTES,
 };
+use bf_common::store::{ModelEntry, ModelStore};
 use bf_p2p::SeederEngine;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
+
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, PartialEq, Eq)]
+struct PathStamp {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Default)]
+pub struct ModelListCache {
+    stamps: Vec<PathStamp>,
+    entries: Vec<ModelEntry>,
+    populated_at: Option<Instant>,
+}
+
+impl ModelListCache {
+    pub fn invalidate(&mut self) {
+        self.populated_at = None;
+        self.stamps.clear();
+    }
+}
+
+fn stamp_path(path: &Path) -> PathStamp {
+    match std::fs::metadata(path) {
+        Ok(m) => PathStamp {
+            path: path.to_path_buf(),
+            mtime: m.modified().ok(),
+            len: m.len(),
+        },
+        Err(_) => PathStamp {
+            path: path.to_path_buf(),
+            mtime: None,
+            len: 0,
+        },
+    }
+}
+
+/// Compute a lightweight metadata fingerprint of `config.toml` and top-level model roots
+/// without opening any model weights or GGUF headers.
+fn compute_store_stamps(cfg: &Config) -> Vec<PathStamp> {
+    let mut stamps = Vec::new();
+    stamps.push(stamp_path(&Config::config_path()));
+
+    let mut roots: Vec<&Path> = vec![cfg.models_dir.as_path()];
+    for r in &cfg.extra_roots {
+        if r != &cfg.models_dir {
+            roots.push(r.as_path());
+        }
+    }
+
+    for (idx, root) in roots.into_iter().enumerate() {
+        let is_managed = idx == 0;
+        stamps.push(stamp_path(root));
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    return None;
+                }
+                Some((name, e.path()))
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in children {
+            stamps.push(stamp_path(&path));
+            if is_managed {
+                let profile = path.join("profile.toml");
+                if profile.exists() {
+                    stamps.push(stamp_path(&profile));
+                }
+            } else if name.starts_with("models--") {
+                let refs_main = path.join("refs/main");
+                if refs_main.exists() {
+                    stamps.push(stamp_path(&refs_main));
+                }
+                let snapshots = path.join("snapshots");
+                if snapshots.exists() {
+                    stamps.push(stamp_path(&snapshots));
+                }
+            }
+        }
+    }
+    stamps
+}
+
+/// Return cached `ModelStore::list()` results when roots/config mtimes are unchanged and within TTL;
+/// serializes concurrent cache refreshes so back-to-back `Status` + `ListModels` never double-scan.
+async fn cached_model_list(
+    cache: &Arc<Mutex<ModelListCache>>,
+    cfg: Config,
+    store: ModelStore,
+) -> Result<Vec<ModelEntry>> {
+    let mut guard = cache.lock().await;
+    let prev_stamps = guard.stamps.clone();
+    let prev_fresh = guard
+        .populated_at
+        .map(|t| t.elapsed() < MODEL_CACHE_TTL)
+        .unwrap_or(false);
+
+    let (stamps, rescan) = tokio::task::spawn_blocking(move || {
+        let stamps = compute_store_stamps(&cfg);
+        if prev_fresh && stamps == prev_stamps {
+            return (stamps, None);
+        }
+        (stamps, Some(store.list()))
+    })
+    .await?;
+
+    match rescan {
+        None => Ok(guard.entries.clone()),
+        Some(Ok(entries)) => {
+            guard.stamps = stamps;
+            guard.entries = entries.clone();
+            guard.populated_at = Some(Instant::now());
+            Ok(entries)
+        }
+        Some(Err(e)) => Err(e),
+    }
+}
 
 pub struct DaemonState {
     pub supervisor: SharedSupervisor,
     pub seeder: Arc<SeederEngine>,
+    pub model_cache: Arc<Mutex<ModelListCache>>,
     pub started_at: Instant,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -53,25 +182,25 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
         IpcRequest::Health => IpcResponse::ok_msg("ok"),
 
         IpcRequest::Status => {
-            let (models_dir, hw, loaded_raw, store) = {
+            let (cfg, models_dir, hw, loaded_raw, store) = {
                 let mut sup = state.supervisor.lock().await;
                 sup.reload_config();
                 sup.reap_and_evict_idle().await;
                 let loaded = sup.ps_snapshot();
                 (
+                    sup.config.clone(),
                     sup.config.models_dir.display().to_string(),
                     sup.hw.clone(),
                     loaded,
                     sup.store(),
                 )
             };
-            // Disk scan + ps RSS sampling happen OUTSIDE the supervisor mutex!
+            // Disk scan (cached by directory mtime) + ps RSS sampling happen OUTSIDE supervisor mutex!
             let loaded = enrich_ps_rss(loaded_raw).await;
-            let installed_count = tokio::task::spawn_blocking(move || {
-                store.list().map(|v| v.len()).unwrap_or(0)
-            })
-            .await
-            .unwrap_or(0);
+            let installed_count = cached_model_list(&state.model_cache, cfg, store)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
             let p2p = state.seeder.status().await;
             let status = ServiceStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -88,15 +217,14 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
         }
 
         IpcRequest::ListModels => {
-            let store = {
+            let (cfg, store) = {
                 let mut sup = state.supervisor.lock().await;
                 sup.reload_config();
-                sup.store()
+                (sup.config.clone(), sup.store())
             };
-            match tokio::task::spawn_blocking(move || store.list()).await {
-                Ok(Ok(models)) => IpcResponse::ok_data(&models)
+            match cached_model_list(&state.model_cache, cfg, store).await {
+                Ok(models) => IpcResponse::ok_data(&models)
                     .unwrap_or_else(|e| IpcResponse::err("encode", e.to_string())),
-                Ok(Err(e)) => IpcResponse::err("store_error", e.to_string()),
                 Err(e) => IpcResponse::err("store_error", e.to_string()),
             }
         }
@@ -218,6 +346,8 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
             }
             match sup.store().remove_managed(&name) {
                 Ok(freed) => {
+                    drop(sup);
+                    state.model_cache.lock().await.invalidate();
                     let _ = state.seeder.unregister_model(&resolved_name).await;
                     IpcResponse::ok_msg(format!(
                         "removed '{}' (freed {})",
@@ -238,6 +368,8 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
                     if let Err(e) = sup.config.save() {
                         return IpcResponse::err("save_failed", e.to_string());
                     }
+                    drop(sup);
+                    state.model_cache.lock().await.invalidate();
                     IpcResponse::ok_msg(format!("aliased '{alias}' -> '{}'", entry.name))
                 }
                 Err(e) => IpcResponse::err("not_found", e.to_string()),

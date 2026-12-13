@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use bf_common::config::{ensure_private_dir, Config};
 use bf_common::hardware::HardwareInfo;
 use bf_p2p::SeederEngine;
-use server::{handle_client, DaemonState};
+use server::{handle_client, DaemonState, ModelListCache};
 use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(DaemonState {
         supervisor: sup.clone(),
         seeder: seeder.clone(),
+        model_cache: Arc::new(Mutex::new(ModelListCache::default())),
         started_at: Instant::now(),
         shutdown_tx: shutdown_tx.clone(),
     });

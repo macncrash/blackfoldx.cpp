@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #ifdef __linux__
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -86,11 +87,14 @@ struct ControllerW {
 
 struct AttnW {
   uint64_t wq = 0;
+  uint64_t wq_sc = 0;
   uint64_t wk = 0;
   uint64_t wv = 0;
   uint64_t wr = 0;
   uint64_t wo = 0;
+  uint64_t wo_sc = 0;
   uint64_t gate = 0;
+  uint64_t gate_sc = 0;
   uint64_t sink = 0;
   uint64_t q_scale = 0;
   uint64_t rel_scale = 0;
@@ -125,6 +129,7 @@ enum class MeshCmdType : uint32_t {
   Reset = 1,
   ForwardChunk = 2,
   Shutdown = 3,
+  SetVisionEmbeds = 4,
 };
 
 struct MeshCmdHeader {
@@ -133,6 +138,154 @@ struct MeshCmdHeader {
   uint32_t p0 = 0;
   uint32_t compute_logits = 0;
 };
+
+struct VisSplice {
+  uint32_t local_row = 0;
+  uint32_t vis_row = 0;
+  uint32_t len = 0;
+};
+
+// Dynamic NCCL 2.x wrapper loaded via dlopen("libnccl.so.2") for single-host PCIe P2P EP.
+struct DynamicNccl {
+  struct UniqueId {
+    char internal[128];
+  };
+  using Comm = void*;
+  using FnGetUniqueId = int (*)(UniqueId*);
+  using FnCommInitRank = int (*)(Comm*, int, UniqueId, int);
+  using FnCommDestroy = int (*)(Comm);
+  using FnAllReduce = int (*)(const void*, void*, size_t, int, int, Comm, cudaStream_t);
+  using FnGetErrorString = const char* (*)(int);
+
+  void* handle = nullptr;
+  Comm comm = nullptr;
+  FnGetUniqueId get_uid = nullptr;
+  FnCommInitRank init_rank = nullptr;
+  FnCommDestroy destroy = nullptr;
+  FnAllReduce all_reduce = nullptr;
+  FnGetErrorString err_str = nullptr;
+
+  bool active() const { return comm != nullptr; }
+
+  bool init(bf::dsv41::Dsv41MeshLink& mesh, uint32_t rank, uint32_t world, std::string& err) {
+    shutdown();
+#ifdef __linux__
+    const char* env_path = std::getenv("BF_NCCL_LIB");
+    const char* candidates[4] = {env_path, "libnccl.so.2", "/data/opt/libnccl.so.2",
+                                 "/usr/lib/x86_64-linux-gnu/libnccl.so.2"};
+    for (const char* p : candidates) {
+      if (!p || !*p) continue;
+      handle = ::dlopen(p, RTLD_NOW | RTLD_LOCAL);
+      if (handle) break;
+    }
+    if (!handle) {
+      err = std::string("dlopen(libnccl.so.2) failed: ") + (::dlerror() ? ::dlerror() : "unknown");
+      return false;
+    }
+    get_uid = reinterpret_cast<FnGetUniqueId>(::dlsym(handle, "ncclGetUniqueId"));
+    init_rank = reinterpret_cast<FnCommInitRank>(::dlsym(handle, "ncclCommInitRank"));
+    destroy = reinterpret_cast<FnCommDestroy>(::dlsym(handle, "ncclCommDestroy"));
+    all_reduce = reinterpret_cast<FnAllReduce>(::dlsym(handle, "ncclAllReduce"));
+    err_str = reinterpret_cast<FnGetErrorString>(::dlsym(handle, "ncclGetErrorString"));
+    if (!get_uid || !init_rank || !destroy || !all_reduce || !err_str) {
+      err = "libnccl.so.2 missing required NCCL symbols";
+      shutdown();
+      return false;
+    }
+    UniqueId uid{};
+    if (rank == 0u) {
+      const int rc = get_uid(&uid);
+      if (rc != 0) {
+        err = std::string("ncclGetUniqueId failed: ") + err_str(rc);
+        shutdown();
+        return false;
+      }
+    }
+    if (!mesh.broadcast(&uid, sizeof(uid), err)) {
+      shutdown();
+      return false;
+    }
+    const int rc = init_rank(&comm, static_cast<int>(world), uid, static_cast<int>(rank));
+    if (rc != 0) {
+      err = std::string("ncclCommInitRank failed: ") + err_str(rc);
+      shutdown();
+      return false;
+    }
+    return true;
+#else
+    (void)mesh;
+    (void)rank;
+    (void)world;
+    err = "NCCL transport requires Linux/Linuxulator";
+    return false;
+#endif
+  }
+
+  bool allreduce_bf16_inplace(uint64_t buf, size_t count, cudaStream_t s, std::string& err) const {
+    if (!comm) {
+      err = "NCCL comm not initialized";
+      return false;
+    }
+    // ncclBfloat16 = 9, ncclSum = 0 (NCCL 2.10+ public C ABI)
+    const int rc = all_reduce(reinterpret_cast<const void*>(buf), reinterpret_cast<void*>(buf),
+                              count, /*ncclBfloat16=*/9, /*ncclSum=*/0, comm, s);
+    if (rc != 0) {
+      err = std::string("ncclAllReduce failed: ") + (err_str ? err_str(rc) : std::to_string(rc));
+      return false;
+    }
+    return true;
+  }
+
+  void shutdown() {
+#ifdef __linux__
+    if (comm && destroy) {
+      destroy(comm);
+      comm = nullptr;
+    }
+    if (handle) {
+      ::dlclose(handle);
+      handle = nullptr;
+    }
+#endif
+    get_uid = nullptr;
+    init_rank = nullptr;
+    destroy = nullptr;
+    all_reduce = nullptr;
+    err_str = nullptr;
+  }
+};
+
+// Host-side symmetric per-row INT8 quantization of a BF16 [rows, cols] matrix.
+void quantize_bf16_to_q8_row_host(const uint8_t* src_bf16, size_t rows, size_t cols,
+                                  std::vector<uint8_t>& out_q8, std::vector<uint8_t>& out_sc) {
+  out_q8.resize(rows * cols);
+  out_sc.resize(rows * sizeof(float));
+  const auto* src = reinterpret_cast<const uint16_t*>(src_bf16);
+  auto* dst_q = reinterpret_cast<int8_t*>(out_q8.data());
+  auto* dst_s = reinterpret_cast<float*>(out_sc.data());
+  auto bf_to_f = [](uint16_t u) -> float {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  for (size_t r = 0; r < rows; ++r) {
+    const uint16_t* sr = src + r * cols;
+    float amax = 0.0f;
+    for (size_t c = 0; c < cols; ++c) {
+      const float v = std::fabs(bf_to_f(sr[c]));
+      if (v > amax) amax = v;
+    }
+    const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    dst_s[r] = sc;
+    int8_t* dr = dst_q + r * cols;
+    for (size_t c = 0; c < cols; ++c) {
+      const int q = static_cast<int>(std::lrintf(bf_to_f(sr[c]) * inv));
+      dr[c] = static_cast<int8_t>(std::clamp(q, -127, 127));
+    }
+  }
+}
 
 uint32_t attn_slots_for(bool is_global, uint32_t window, uint32_t max_ctx) {
   if (!is_global) return (window - 1u) / kAttnSlidingChunk + 2u;
@@ -192,11 +345,32 @@ struct Inkling2Engine::Impl {
                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
   }
 
-  // Multi-node RoCEv2 mesh (world > 1).
+  // Multi-node RoCEv2 mesh or single-host NCCL P2P (world > 1).
   bf::dsv41::Dsv41MeshLink mesh_link;
   bf::dsv41::Dsv41RdmaRing rdma_ring;
+  DynamicNccl nccl;
+  bool use_nccl_active = false;
   DevBuf rdma_src_f32_buf;
   DevBuf rdma_dst_f32_buf;
+
+  // Optional online Q8_ROW attention staging buffer (54 MiB, reused across layers during prefill).
+  DevBuf attn_dequant_buf;
+
+  // Optional Inkling-2 BF16 vision tower (loaded on rank 0 only) + active request vision embeds.
+  Inkling2VisionEncoder vision_enc;
+  DevBuf vis_embeds_buf;
+  uint32_t vis_embeds_count = 0;
+  uint32_t vis_cursor = 0;
+
+  void proj_attn_q8(uint64_t x, uint64_t w_q8, uint64_t w_sc, uint64_t out,
+                    uint32_t rows, uint32_t n, uint32_t k) const {
+    if (rows <= 1u || !cublas) {
+      launch_rowdot_q8_row(x, w_q8, w_sc, out, rows, n, k, stream);
+      return;
+    }
+    launch_dequant_q8_row_to_bf16(w_q8, w_sc, attn_dequant_buf.addr(), n, k, stream);
+    gemm_bf16(x, attn_dequant_buf.addr(), out, rows, n, k, true);
+  }
 
   // Single contiguous GPU weight arena uploaded in parallel across CPU threads.
   DevBuf weight_arena;
@@ -362,7 +536,12 @@ struct Inkling2Engine::Impl {
         return false;
       }
       if (tv->dtype == DType::U8) {
-        precs[i] = ExpertPrecision::Nvfp4;
+        const int64_t k_nf3_cols = static_cast<int64_t>((cfg.hidden_size * 3u) / 8u);
+        if (tv->shape.size() == 3 && tv->shape[2] == k_nf3_cols) {
+          precs[i] = ExpertPrecision::Nf3G32;
+        } else {
+          precs[i] = ExpertPrecision::Nvfp4;
+        }
       } else if (tv->dtype == DType::F8_E4M3) {
         precs[i] = ExpertPrecision::Mxfp8;
       } else {
@@ -467,10 +646,26 @@ struct Inkling2Engine::Impl {
       return true;
     };
 
+    auto q_q8_tensor = [&](const std::string& name, uint64_t& out_q, uint64_t& out_sc) -> bool {
+      const TensorView* tv = st.find(name);
+      if (!tv || tv->dtype != DType::BF16 || tv->shape.size() != 2) {
+        err = "expected 2D BF16 for q8_attn: " + name;
+        return false;
+      }
+      std::vector<uint8_t> q8, sc;
+      quantize_bf16_to_q8_row_host(tv->data, static_cast<size_t>(tv->shape[0]),
+                                   static_cast<size_t>(tv->shape[1]), q8, sc);
+      queue_owned(std::move(q8), out_q);
+      queue_owned(std::move(sc), out_sc);
+      return true;
+    };
+
     if (!q_tensor("model.llm.embed.weight", DType::BF16, embed)) return false;
     if (!q_tensor("model.llm.embed_norm.weight", DType::BF16, embed_norm)) return false;
     if (!q_tensor("model.llm.norm.weight", DType::BF16, norm)) return false;
-    if (!q_tensor("model.llm.unembed.weight", DType::BF16, unembed)) return false;
+    if (opts.rank == 0u) {
+      if (!q_tensor("model.llm.unembed.weight", DType::BF16, unembed)) return false;
+    }
     if (!q_tensor("model.llm.attn_res.output_query", DType::F32, output_query)) return false;
 
     if (cfg.is_loop()) {
@@ -510,12 +705,18 @@ struct Inkling2Engine::Impl {
         if (!q_slice0(lpfx + "attn.q_l2_clip.scale", DType::BF16, q_head_start, q_heads_local, lw.attn.q_scale)) return false;
         if (!q_slice0(lpfx + "attn.rel_l2_clip.scale", DType::BF16, q_head_start, q_heads_local, lw.attn.rel_scale)) return false;
       } else {
-        if (!q_tensor(lpfx + "attn.wq_du.weight", DType::BF16, lw.attn.wq)) return false;
+        if (opts.q8_attn) {
+          if (!q_q8_tensor(lpfx + "attn.wq_du.weight", lw.attn.wq, lw.attn.wq_sc)) return false;
+          if (!q_q8_tensor(lpfx + "attn.wo_ud.weight", lw.attn.wo, lw.attn.wo_sc)) return false;
+          if (!q_q8_tensor(lpfx + "attn.gate_attn.weight", lw.attn.gate, lw.attn.gate_sc)) return false;
+        } else {
+          if (!q_tensor(lpfx + "attn.wq_du.weight", DType::BF16, lw.attn.wq)) return false;
+          if (!q_tensor(lpfx + "attn.wo_ud.weight", DType::BF16, lw.attn.wo)) return false;
+          if (!q_tensor(lpfx + "attn.gate_attn.weight", DType::BF16, lw.attn.gate)) return false;
+        }
         if (!q_tensor(lpfx + "attn.wk_dv.weight", DType::BF16, lw.attn.wk)) return false;
         if (!q_tensor(lpfx + "attn.wv_dv.weight", DType::BF16, lw.attn.wv)) return false;
         if (!q_tensor(lpfx + "attn.wr_du.weight", DType::BF16, lw.attn.wr)) return false;
-        if (!q_tensor(lpfx + "attn.wo_ud.weight", DType::BF16, lw.attn.wo)) return false;
-        if (!q_tensor(lpfx + "attn.gate_attn.weight", DType::BF16, lw.attn.gate)) return false;
         if (!q_tensor(lpfx + "attn.attn_sink_proj.weight", DType::BF16, lw.attn.sink)) return false;
         if (!q_tensor(lpfx + "attn.q_l2_clip.scale", DType::BF16, lw.attn.q_scale)) return false;
         if (!q_tensor(lpfx + "attn.rel_l2_clip.scale", DType::BF16, lw.attn.rel_scale)) return false;
@@ -556,6 +757,7 @@ struct Inkling2Engine::Impl {
 
       const std::string epfx = lpfx + "mlp.experts.";
       const bool is_mxfp8 = (lp.precision == ExpertPrecision::Mxfp8);
+      const bool is_nf3 = (lp.precision == ExpertPrecision::Nf3G32);
       const DType w_dt = is_mxfp8 ? DType::F8_E4M3 : DType::U8;
       const DType s_dt = is_mxfp8 ? DType::U8 : DType::F8_E4M3;
 
@@ -564,8 +766,8 @@ struct Inkling2Engine::Impl {
         out.experts = static_cast<int64_t>(experts_local);
         out.n = static_cast<int64_t>(n_dim);
         out.k = static_cast<int64_t>(k_dim);
-        out.group = is_mxfp8 ? 32 : 16;
-        out.format = is_mxfp8 ? 1 : 0;
+        out.group = (is_mxfp8 || is_nf3) ? 32 : 16;
+        out.format = is_mxfp8 ? 1 : (is_nf3 ? 2 : 0);
         out.row0 = 0;
         out.row_step = 1;
         const std::string base = epfx + pname;
@@ -790,9 +992,12 @@ struct Inkling2Engine::Impl {
     if (!top1_val_buf.alloc(16u * 4u, err)) return false;
     if (!top1_id_buf.alloc(16u * 4u, err)) return false;
 
-    if (opts.world > 1u) {
+    if (opts.world > 1u && !use_nccl_active) {
       if (!rdma_src_f32_buf.alloc(rows * h * sizeof(float), err)) return false;
       if (!rdma_dst_f32_buf.alloc(static_cast<size_t>(opts.world) * rows * h * sizeof(float), err)) return false;
+    }
+    if (opts.q8_attn) {
+      if (!attn_dequant_buf.alloc(static_cast<size_t>(q_w) * h * 2u, err)) return false;
     }
     return true;
   }
@@ -1102,10 +1307,32 @@ struct Inkling2Engine::Impl {
     cudaMemsetAsync(reinterpret_cast<void*>(cache_buf.addr() + cache_layout.conv_base_offset),
                     0, conv_bytes, stream);
     dsp_end = 0;
+    vis_embeds_count = 0;
+    vis_cursor = 0;
+  }
+
+  bool set_vision_embeds(const uint16_t* data, uint32_t n_tokens, std::string& err) {
+    vis_embeds_count = n_tokens;
+    vis_cursor = 0;
+    if (n_tokens == 0) return true;
+    const size_t bytes = static_cast<size_t>(n_tokens) * cfg.hidden_size * sizeof(uint16_t);
+    if (vis_embeds_buf.bytes < bytes) {
+      if (!vis_embeds_buf.alloc(bytes, err)) return false;
+    }
+    const cudaError_t ce =
+        cudaMemcpyAsync(vis_embeds_buf.ptr, data, bytes, cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) {
+      err = std::string("vis_embeds H2D failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    return true;
   }
 
   bool allreduce_bf16(uint64_t buf_bf16, size_t count, std::string& err) {
     if (opts.world <= 1u) return true;
+    if (use_nccl_active) {
+      return nccl.allreduce_bf16_inplace(buf_bf16, count, stream, err);
+    }
     launch_bf16_to_f32(buf_bf16, rdma_src_f32_buf.addr(), count, stream);
     if (!rdma_ring.all_gather_f32(rdma_src_f32_buf.addr(), rdma_dst_f32_buf.addr(), count, stream, err)) {
       return false;
@@ -1118,7 +1345,8 @@ struct Inkling2Engine::Impl {
   // (ids_buf, pos_buf, seg_of_buf, segs_buf, tiles_buf). 100% CUDA-Graph capturable!
   bool launch_forward_kernels(uint32_t rows, uint32_t n_tiles, uint32_t global_stride,
                               bool compute_last_logits, bool compute_all_logits,
-                              bool capture_taps, bool record_hist, std::string& err) {
+                              bool capture_taps, bool record_hist,
+                              const std::vector<VisSplice>* vis_splices, std::string& err) {
     const uint32_t h = cfg.hidden_size;
     const uint32_t q_w = q_heads_local * kHeadDim;
     const uint32_t kv_w = kv_heads_local * kHeadDim;
@@ -1127,6 +1355,14 @@ struct Inkling2Engine::Impl {
     const uint32_t sliding_stride = attn_slots_for(false, cfg.sliding_window_size, opts.max_ctx);
 
     launch_embed(ids_buf.addr(), embed, embed_norm, partial_a_buf.addr(), rows, h, cfg.rms_norm_eps, stream);
+    if (vis_splices && !vis_splices->empty()) {
+      const size_t row_bytes = static_cast<size_t>(h) * 2u;
+      for (const auto& sp : *vis_splices) {
+        cudaMemcpyAsync(reinterpret_cast<void*>(partial_a_buf.addr() + sp.local_row * row_bytes),
+                        reinterpret_cast<const void*>(vis_embeds_buf.addr() + sp.vis_row * row_bytes),
+                        sp.len * row_bytes, cudaMemcpyDeviceToDevice, stream);
+      }
+    }
 
     uint64_t partial = partial_a_buf.addr();
     uint64_t next = partial_b_buf.addr();
@@ -1234,7 +1470,11 @@ struct Inkling2Engine::Impl {
       const uint64_t u_k = (lp.is_global || messages) ? (normalized_buf.addr() + norm_stride) : u_q;
       const uint64_t u_v = (lp.is_global || messages) ? (normalized_buf.addr() + 2u * norm_stride) : u_q;
 
-      if (rows >= 2u && cublas) {
+      if (lw.attn.wq_sc != 0) {
+        proj_attn_q8(u_q, lw.attn.wq, lw.attn.wq_sc, q_raw_buf.addr(), rows, q_w, h);
+        gemm_bf16(u_k, lw.attn.wk, k_raw_buf.addr(), rows, kv_w, h, true);
+        gemm_bf16(u_v, lw.attn.wv, v_raw_buf.addr(), rows, kv_w, h, true);
+      } else if (rows >= 2u && cublas) {
         gemm_bf16(u_q, lw.attn.wq, q_raw_buf.addr(), rows, q_w, h, true);
         gemm_bf16(u_k, lw.attn.wk, k_raw_buf.addr(), rows, kv_w, h, true);
         gemm_bf16(u_v, lw.attn.wv, v_raw_buf.addr(), rows, kv_w, h, true);
@@ -1244,7 +1484,11 @@ struct Inkling2Engine::Impl {
                                 rows, h, q_w, kv_w, stream);
       }
       gemm_bf16(u_q, lw.attn.wr, rel_raw_buf.addr(), rows, rel_w, h, true);
-      gemm_bf16(u_q, lw.attn.gate, gate_buf.addr(), rows, q_w, h, true);
+      if (lw.attn.gate_sc != 0) {
+        proj_attn_q8(u_q, lw.attn.gate, lw.attn.gate_sc, gate_buf.addr(), rows, q_w, h);
+      } else {
+        gemm_bf16(u_q, lw.attn.gate, gate_buf.addr(), rows, q_w, h, true);
+      }
       gemm_bf16(u_q, lw.attn.sink, sink_buf.addr(), rows, q_heads_local, h, true);
 
       if (lp.is_global) {
@@ -1291,7 +1535,11 @@ struct Inkling2Engine::Impl {
                     gate_buf.addr(), pos_buf.addr(), attn_heads_buf.addr(), rows, q_heads_local,
                     kv_heads_local, cslot.ring, window, chunk, stride, part_slots, n_tiles, 1u, stream);
 
-      gemm_bf16(attn_heads_buf.addr(), lw.attn.wo, attn_out_buf.addr(), rows, h, q_w, true);
+      if (lw.attn.wo_sc != 0) {
+        proj_attn_q8(attn_heads_buf.addr(), lw.attn.wo, lw.attn.wo_sc, attn_out_buf.addr(), rows, h, q_w);
+      } else {
+        gemm_bf16(attn_heads_buf.addr(), lw.attn.wo, attn_out_buf.addr(), rows, h, q_w, true);
+      }
 
       if (tp_attn && opts.world > 1u) {
         if (!allreduce_bf16(attn_out_buf.addr(), static_cast<size_t>(rows) * h, err)) return false;
@@ -1439,11 +1687,32 @@ struct Inkling2Engine::Impl {
     cudaMemcpyAsync(segs_buf.ptr, &seg, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(tiles_buf.ptr, tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice, stream);
 
+    // Collect any image placeholder runs in this chunk for BF16 vision embedding splice.
+    std::vector<VisSplice> vis_splices;
+    if (vis_embeds_count > 0 && vis_cursor < vis_embeds_count) {
+      uint32_t i = 0;
+      while (i < rows) {
+        if (tokens[i] != kImageTokenId) {
+          ++i;
+          continue;
+        }
+        const uint32_t start = i;
+        while (i < rows && tokens[i] == kImageTokenId) ++i;
+        const uint32_t len = i - start;
+        if (vis_cursor + len > vis_embeds_count) {
+          err = "image placeholder count exceeds encoded vision embeddings";
+          return false;
+        }
+        vis_splices.push_back(VisSplice{start, vis_cursor, len});
+        vis_cursor += len;
+      }
+    }
+
     const uint32_t last_pos = p0 + rows - 1u;
     const uint32_t global_stride = attn_slots_for(true, cfg.sliding_window_size, last_pos + 1u);
 
     // CUDA Graph path for 1-token decode AND small speculative verify blocks (rows <= 8)!
-    if (opts.use_graphs && rows <= kDspRows) {
+    if (opts.use_graphs && (rows == 1u || (!use_nccl_active && rows <= kDspRows)) && vis_splices.empty()) {
       const uint64_t flags = (compute_last_logits ? 1ull : 0ull) |
                              (compute_all_logits ? 2ull : 0ull) |
                              (capture_taps ? 4ull : 0ull) |
@@ -1460,7 +1729,8 @@ struct Inkling2Engine::Impl {
           return false;
         }
         const bool ok = launch_forward_kernels(rows, n_tiles, global_stride, compute_last_logits,
-                                               compute_all_logits, capture_taps, record_hist, err);
+                                               compute_all_logits, capture_taps, record_hist,
+                                               nullptr, err);
         const cudaError_t ce1 = cudaStreamEndCapture(stream, &graph);
         if (!ok || ce1 != cudaSuccess || !graph) {
           if (graph) cudaGraphDestroy(graph);
@@ -1485,7 +1755,8 @@ struct Inkling2Engine::Impl {
     }
 
     return launch_forward_kernels(rows, n_tiles, global_stride, compute_last_logits,
-                                  compute_all_logits, capture_taps, record_hist, err);
+                                  compute_all_logits, capture_taps, record_hist,
+                                  vis_splices.empty() ? nullptr : &vis_splices, err);
   }
 
   int32_t sample_next_token(const Inkling2GenerateParams& params, std::mt19937_64& rng) {
@@ -1609,6 +1880,14 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
     impl_->kv_head_start = 0;
   }
 
+  if (opts.device_id >= 0) {
+    const cudaError_t se = cudaSetDevice(opts.device_id);
+    if (se != cudaSuccess) {
+      err = std::string("cudaSetDevice(") + std::to_string(opts.device_id) +
+            ") failed: " + cudaGetErrorString(se);
+      return false;
+    }
+  }
   int dev = 0;
   cudaGetDevice(&dev);
   int sms = 1;
@@ -1631,17 +1910,32 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
   }
   cublasSetWorkspace(impl_->cublas, impl_->cublas_ws.ptr, impl_->cublas_ws.bytes);
 
-  // Open mesh TCP + RoCEv2 RDMA ring before/after weight load so all ranks sync cleanly.
+  // Open mesh TCP + NCCL (single-host PCIe P2P) or RoCEv2 RDMA ring so all ranks sync cleanly.
+  bool want_nccl = opts.use_nccl;
+  if (!want_nccl && !opts.rdma_devices.empty()) {
+    for (const auto& d : opts.rdma_devices) {
+      if (d == "nccl" || d == "local" || d == "p2p") want_nccl = true;
+    }
+  }
+  impl_->use_nccl_active = false;
   if (opts.world > 1u) {
     if (!impl_->mesh_link.open(opts.tp_master, opts.tp_port, opts.rank, opts.world, err)) {
       unload();
       return false;
     }
-    bf::dsv41::RdmaSettings rcfg{};
-    rcfg.devices = opts.rdma_devices.empty() ? std::vector<std::string>{"rocep1s0f1"} : opts.rdma_devices;
-    if (!impl_->rdma_ring.init_and_connect_mesh(impl_->mesh_link, opts.rank, opts.world, rcfg, err)) {
-      unload();
-      return false;
+    if (want_nccl) {
+      if (!impl_->nccl.init(impl_->mesh_link, opts.rank, opts.world, err)) {
+        unload();
+        return false;
+      }
+      impl_->use_nccl_active = true;
+    } else {
+      bf::dsv41::RdmaSettings rcfg{};
+      rcfg.devices = opts.rdma_devices.empty() ? std::vector<std::string>{"rocep1s0f1"} : opts.rdma_devices;
+      if (!impl_->rdma_ring.init_and_connect_mesh(impl_->mesh_link, opts.rank, opts.world, rcfg, err)) {
+        unload();
+        return false;
+      }
     }
   }
 
@@ -1657,6 +1951,12 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
   if (!impl_->alloc_runtime_buffers(err)) {
     unload();
     return false;
+  }
+  if (opts.use_vision && opts.rank == 0u) {
+    if (!impl_->vision_enc.load(st, cfg, opts.vision_max_tokens, err)) {
+      unload();
+      return false;
+    }
   }
   if (!impl_->try_load_dspark(err)) {
     unload();
@@ -1681,7 +1981,10 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
   std::cerr << "blackfold-inkling2: loaded " << cfg.model_type
             << " (layers=" << cfg.num_hidden_layers << ", visits=" << impl_->plan.visits.size()
             << ", rank=" << opts.rank << "/" << opts.world
+            << ", transport=" << (opts.world <= 1u ? "single" : (impl_->use_nccl_active ? "nccl" : "rdma"))
             << ", tp_attn=" << (impl_->tp_attn ? 1 : 0)
+            << ", q8_attn=" << (opts.q8_attn ? 1 : 0)
+            << ", vision=" << (impl_->vision_enc.is_loaded() ? 1 : 0)
             << ", graphs=" << (opts.use_graphs ? 1 : 0)
             << ", dspark=" << (impl_->has_dspark ? 1 : 0)
             << ", weights=" << (impl_->total_weight_bytes / (1024.0 * 1024.0 * 1024.0)) << " GiB"
@@ -1693,6 +1996,13 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
 void Inkling2Engine::unload() {
   if (!impl_) return;
   impl_->clear_graphs();
+  impl_->vision_enc.unload();
+  impl_->vis_embeds_buf.free();
+  impl_->vis_embeds_count = 0;
+  impl_->vis_cursor = 0;
+  impl_->attn_dequant_buf.free();
+  impl_->nccl.shutdown();
+  impl_->use_nccl_active = false;
   impl_->rdma_ring.shutdown();
   impl_->mesh_link.close();
   if (impl_->cublas) {
@@ -1726,6 +2036,16 @@ const Inkling2Config& Inkling2Engine::config() const { return impl_->cfg; }
 uint32_t Inkling2Engine::rank() const { return impl_->opts.rank; }
 uint32_t Inkling2Engine::world() const { return impl_->opts.world; }
 bool Inkling2Engine::is_loaded() const { return impl_->loaded; }
+bool Inkling2Engine::has_vision() const { return impl_ && impl_->vision_enc.is_loaded(); }
+
+bool Inkling2Engine::encode_image(const uint8_t* data, size_t len, EncodedInkling2Image& out,
+                                  std::string& err) {
+  if (!impl_ || !impl_->loaded) {
+    err = "engine not loaded";
+    return false;
+  }
+  return impl_->vision_enc.encode_image_bytes(data, len, out, err);
+}
 
 bool Inkling2Engine::generate(const std::vector<int32_t>& prompt_ids,
                               const Inkling2GenerateParams& params,
@@ -1734,6 +2054,19 @@ bool Inkling2Engine::generate(const std::vector<int32_t>& prompt_ids,
                               const TokenCallback& on_token,
                               std::string& err,
                               const TickCallback& on_tick) {
+  static const std::vector<uint16_t> kEmptyVis;
+  return generate_multimodal(prompt_ids, kEmptyVis, params, out_tokens, stats, on_token, err,
+                             on_tick);
+}
+
+bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
+                                         const std::vector<uint16_t>& vis_embeds_bf16,
+                                         const Inkling2GenerateParams& params,
+                                         std::vector<int32_t>& out_tokens,
+                                         Inkling2GenerateStats& stats,
+                                         const TokenCallback& on_token,
+                                         std::string& err,
+                                         const TickCallback& on_tick) {
   out_tokens.clear();
   stats = Inkling2GenerateStats{};
   if (!impl_->loaded) {
@@ -1753,9 +2086,42 @@ bool Inkling2Engine::generate(const std::vector<int32_t>& prompt_ids,
     return false;
   }
 
+  const uint32_t h = impl_->cfg.hidden_size;
+  uint32_t n_vis_toks = 0;
+  if (!vis_embeds_bf16.empty()) {
+    if (vis_embeds_bf16.size() % h != 0) {
+      err = "vis_embeds_bf16 size is not a multiple of hidden_size";
+      return false;
+    }
+    n_vis_toks = static_cast<uint32_t>(vis_embeds_bf16.size() / h);
+    uint32_t placeholders = 0;
+    for (int32_t id : prompt_ids) {
+      if (id == kImageTokenId) ++placeholders;
+    }
+    if (placeholders != n_vis_toks) {
+      err = "image placeholder count (" + std::to_string(placeholders) +
+            ") != encoded vision tokens (" + std::to_string(n_vis_toks) + ")";
+      return false;
+    }
+  }
+
   const auto t_start = std::chrono::steady_clock::now();
   if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
   impl_->reset_state();
+
+  if (n_vis_toks > 0) {
+    if (impl_->opts.world > 1u) {
+      MeshCmdHeader hdr{};
+      hdr.type = static_cast<uint32_t>(MeshCmdType::SetVisionEmbeds);
+      hdr.rows = n_vis_toks;
+      if (!impl_->mesh_link.broadcast(&hdr, sizeof(hdr), err)) return false;
+      if (!impl_->mesh_link.broadcast(const_cast<uint16_t*>(vis_embeds_bf16.data()),
+                                      vis_embeds_bf16.size() * sizeof(uint16_t), err)) {
+        return false;
+      }
+    }
+    if (!impl_->set_vision_embeds(vis_embeds_bf16.data(), n_vis_toks, err)) return false;
+  }
 
   const bool use_spec = impl_->has_dspark && params.temperature <= 0.0f &&
                         params.max_tokens > 1 && impl_->opts.world == 1u;
@@ -1908,6 +2274,15 @@ bool Inkling2Engine::run_follower_loop(std::string& err) {
     if (cmd == MeshCmdType::Shutdown) return true;
     if (cmd == MeshCmdType::Reset) {
       impl_->reset_state();
+      continue;
+    }
+    if (cmd == MeshCmdType::SetVisionEmbeds) {
+      std::vector<uint16_t> vis_host(static_cast<size_t>(hdr.rows) * impl_->cfg.hidden_size);
+      if (!vis_host.empty() &&
+          !impl_->mesh_link.broadcast(vis_host.data(), vis_host.size() * sizeof(uint16_t), err)) {
+        return false;
+      }
+      if (!impl_->set_vision_embeds(vis_host.data(), hdr.rows, err)) return false;
       continue;
     }
     if (cmd == MeshCmdType::ForwardChunk) {

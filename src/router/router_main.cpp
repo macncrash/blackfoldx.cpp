@@ -1478,9 +1478,35 @@ std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enab
       out.append(m.content);
       out.append("\n</tool_response><|end_message|>");
     } else {
-      out.append("<|message_user|><|content_text|>");
-      out.append(m.content);
-      out.append("<|end_message|>");
+      const std::string_view marker(kImageMarker);
+      if (m.content.find(marker) != std::string::npos) {
+        size_t pos = 0;
+        while (pos < m.content.size()) {
+          const size_t hit = m.content.find(marker, pos);
+          if (hit == std::string::npos) {
+            const std::string seg = m.content.substr(pos);
+            if (!seg.empty()) {
+              out.append("<|message_user|><|content_text|>");
+              out.append(seg);
+              out.append("<|end_message|>");
+            }
+            break;
+          }
+          if (hit > pos) {
+            out.append("<|message_user|><|content_text|>");
+            out.append(m.content, pos, hit - pos);
+            out.append("<|end_message|>");
+          }
+          out.append("<|message_user|><|content_image|>");
+          out.append(kImageMarker);
+          out.append("<|end_message|>");
+          pos = hit + marker.size();
+        }
+      } else {
+        out.append("<|message_user|><|content_text|>");
+        out.append(m.content);
+        out.append("<|end_message|>");
+      }
     }
   }
   if (!effort_emitted) emit_effort();

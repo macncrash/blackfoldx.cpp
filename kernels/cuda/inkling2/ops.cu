@@ -609,4 +609,103 @@ void launch_reduce_ranks_f32_to_bf16(uint64_t gathered_f32, uint64_t dst_bf16,
         count, world);
 }
 
+static __global__ void __launch_bounds__(256)
+bf_ink2_quantize_q8_row(const __nv_bfloat16* __restrict__ src, int8_t* __restrict__ dst,
+                        float* __restrict__ scales, int cols) {
+    const int r = blockIdx.x;
+    const __nv_bfloat16* sr = src + static_cast<int64_t>(r) * cols;
+    int8_t* dr = dst + static_cast<int64_t>(r) * cols;
+    float amax = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += 256) {
+        const float v = fabsf(__bfloat162float(sr[c]));
+        if (v > amax) amax = v;
+    }
+    __shared__ float sm[8];
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, sm[i]);
+        const float sc = (m > 0.0f) ? (m / 127.0f) : 1.0f;
+        scales[r] = sc;
+        sm[0] = (m > 0.0f) ? (127.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int c = threadIdx.x; c < cols; c += 256) {
+        const int q = __float2int_rn(__bfloat162float(sr[c]) * inv);
+        dr[c] = static_cast<int8_t>(max(-127, min(127, q)));
+    }
+}
+
+static __global__ void __launch_bounds__(256)
+bf_ink2_dequant_q8_row_to_bf16(const int8_t* __restrict__ src, const float* __restrict__ scales,
+                               __nv_bfloat16* __restrict__ dst, int rows, int cols) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(rows) * cols;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / cols);
+    dst[idx] = __float2bfloat16_rn(static_cast<float>(src[idx]) * scales[r]);
+}
+
+// 4 warps per block, 1 warp computes 1 output row of [N, K] for each input row in [0..rows).
+static __global__ void __launch_bounds__(128)
+bf_ink2_rowdot_q8_row(const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ w,
+                      const float* __restrict__ scales, __nv_bfloat16* __restrict__ out,
+                      int rows, int n, int k) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int out_row = blockIdx.x * 4 + warp;
+    const int tok = blockIdx.y;
+    if (out_row >= n || tok >= rows) return;
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(tok) * k;
+    const int8_t* wr = w + static_cast<int64_t>(out_row) * k;
+    float acc = 0.0f;
+    int c = lane * 8;
+    for (; c + 7 < k; c += 256) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(xr + c);
+        const uint2 wv = *reinterpret_cast<const uint2*>(wr + c);
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc = fmaf(__bfloat162float(xb[j]), static_cast<float>(wb[j]), acc);
+        }
+    }
+    for (int rem = (k & ~7) + lane; rem < k; rem += 32) {
+        acc = fmaf(__bfloat162float(xr[rem]), static_cast<float>(wr[rem]), acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) {
+        out[static_cast<int64_t>(tok) * n + out_row] = __float2bfloat16_rn(acc * scales[out_row]);
+    }
+}
+
+void launch_quantize_q8_row(uint64_t src_bf16, uint64_t dst_i8, uint64_t dst_scales_f32,
+                            uint32_t rows, uint32_t cols, Stream s) {
+    if (rows == 0 || cols == 0) return;
+    bf_ink2_quantize_q8_row<<<dim3(rows), dim3(256), 0, s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16), reinterpret_cast<int8_t*>(dst_i8),
+        reinterpret_cast<float*>(dst_scales_f32), static_cast<int>(cols));
+}
+
+void launch_dequant_q8_row_to_bf16(uint64_t src_i8, uint64_t src_scales_f32, uint64_t dst_bf16,
+                                   uint32_t rows, uint32_t cols, Stream s) {
+    const size_t total = static_cast<size_t>(rows) * cols;
+    if (total == 0) return;
+    bf_ink2_dequant_q8_row_to_bf16<<<dim3(static_cast<uint32_t>((total + 255u) / 256u)), dim3(256), 0, s>>>(
+        reinterpret_cast<const int8_t*>(src_i8), reinterpret_cast<const float*>(src_scales_f32),
+        reinterpret_cast<__nv_bfloat16*>(dst_bf16), static_cast<int>(rows), static_cast<int>(cols));
+}
+
+void launch_rowdot_q8_row(uint64_t x_bf16, uint64_t w_i8, uint64_t w_scales_f32, uint64_t out_bf16,
+                          uint32_t rows, uint32_t n, uint32_t k, Stream s) {
+    if (rows == 0 || n == 0 || k == 0) return;
+    bf_ink2_rowdot_q8_row<<<dim3((n + 3u) / 4u, rows), dim3(128), 0, s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16), reinterpret_cast<const int8_t*>(w_i8),
+        reinterpret_cast<const float*>(w_scales_f32), reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        static_cast<int>(rows), static_cast<int>(n), static_cast<int>(k));
+}
+
 }  // namespace bf::inkling2

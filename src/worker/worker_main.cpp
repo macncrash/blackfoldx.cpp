@@ -91,6 +91,9 @@ struct WorkerOptions {
   bool use_dspark = true;
   bool use_graphs = true;
   bool use_side = true;
+  bool use_nccl = false;
+  bool q8_attn = false;
+  bool use_vision = true;
 };
 
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
@@ -829,21 +832,41 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
 
 bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
-  const int max_tokens = req.header.seq > 0 ? static_cast<int>(req.header.seq) : 256;
   PayloadSlice slice;
   if (!strip_sampling_prefix(req, slice)) {
     send_err(conn, req, "malformed sampling payload");
     return conn.is_open();
   }
-  const std::string_view prompt_sv(reinterpret_cast<const char*>(slice.data), slice.size);
-  const auto u_ids = gpu().tok.encode(prompt_sv, true);
-  if (u_ids.empty()) {
+  int max_tokens = req.header.seq > 0 ? static_cast<int>(req.header.seq) : 256;
+  TextReq text;
+  std::vector<int32_t> p_ids;
+  if (is_text) {
+    text = decode_text_request(req, slice.data, slice.size, gpu().cli_thinking);
+    max_tokens = text.max_tokens;
+  } else {
+    max_tokens = clamp_max_tokens(req.header.seq);
+    if (slice.size % 4 != 0) {
+      send_err(conn, req, "token payload is not a multiple of 4");
+      return conn.is_open();
+    }
+    p_ids.resize(slice.size / 4);
+    for (size_t i = 0; i < p_ids.size(); ++i) {
+      p_ids[i] = static_cast<int32_t>(bf::read_u32_le(slice.data + i * 4));
+    }
+  }
+  const bool is_multimodal = is_text && !text.images.empty();
+  if (is_text && !is_multimodal) {
+    const auto u_ids = gpu().tok.encode(text.text, true);
+    if (u_ids.empty()) {
+      send_err(conn, req, "empty prompt");
+      return conn.is_open();
+    }
+    p_ids.reserve(u_ids.size());
+    for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
+  } else if (!is_text && p_ids.empty()) {
     send_err(conn, req, "empty prompt");
     return conn.is_open();
   }
-  std::vector<int32_t> p_ids;
-  p_ids.reserve(u_ids.size());
-  for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
 
   bool dropped = false;
   std::string err;
@@ -856,86 +879,144 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
       return false;
     }
     SlotGuard slot(g_active_slots);
-    uint32_t seq = 0;
-    bool in_thinking = false;
-    auto on_token = [&](int32_t tid32) -> bool {
-      if (consume_cancel(conn)) return false;
-      const uint32_t tid = static_cast<uint32_t>(tid32);
-      if (is_text) {
-        std::string piece;
-        if (tid == 200001u || tid == 200004u) {
-          // <|message_model|> or <|content_text|>: control wrappers, do not emit to user text.
-          return true;
-        } else if (tid == 200008u) {
-          in_thinking = true;
-          piece = "<think>";
-        } else if (tid == 200010u) {
-          if (in_thinking) {
-            in_thinking = false;
-            piece = "</think>";
-          } else {
+
+    std::vector<uint16_t> all_vis_embeds;
+    if (is_multimodal) {
+      if (!gpu().inkling2_engine.has_vision()) {
+        err = "Inkling-2 vision tower is not loaded on this worker";
+        gen_ok = false;
+      } else {
+        std::vector<bf::inkling2::EncodedInkling2Image> encoded(text.images.size());
+        bool enc_ok = true;
+        for (size_t i = 0; i < text.images.size(); ++i) {
+          if (!gpu().inkling2_engine.encode_image(text.images[i].data(), text.images[i].size(),
+                                                  encoded[i], err)) {
+            enc_ok = false;
+            break;
+          }
+        }
+        if (enc_ok) {
+          constexpr std::string_view kMarker = "<|blackfold_image|>";
+          auto push_seg = [&](const std::string& seg) {
+            if (seg.empty()) return;
+            const auto toks = gpu().tok.encode(seg, true);
+            for (uint32_t t : toks) p_ids.push_back(static_cast<int32_t>(t));
+          };
+          auto push_img = [&](const bf::inkling2::EncodedInkling2Image& enc) {
+            all_vis_embeds.insert(all_vis_embeds.end(), enc.embeds_bf16.begin(),
+                                  enc.embeds_bf16.end());
+            const uint32_t n_toks = enc.tokens();
+            for (uint32_t k = 0; k < n_toks; ++k) {
+              p_ids.push_back(bf::inkling2::kImageTokenId);
+            }
+          };
+          size_t search_from = 0;
+          size_t img_idx = 0;
+          while (search_from < text.text.size()) {
+            const size_t hit = text.text.find(kMarker, search_from);
+            if (hit == std::string::npos) {
+              push_seg(text.text.substr(search_from));
+              break;
+            }
+            push_seg(text.text.substr(search_from, hit - search_from));
+            if (img_idx < encoded.size()) push_img(encoded[img_idx++]);
+            search_from = hit + kMarker.size();
+          }
+          while (img_idx < encoded.size()) push_img(encoded[img_idx++]);
+        }
+        if (!enc_ok || p_ids.empty()) {
+          if (err.empty()) err = "empty multimodal prompt";
+          gen_ok = false;
+        }
+      }
+    }
+
+    if (err.empty()) {
+      uint32_t seq = 0;
+      bool in_thinking = false;
+      auto on_token = [&](int32_t tid32) -> bool {
+        if (consume_cancel(conn)) return false;
+        const uint32_t tid = static_cast<uint32_t>(tid32);
+        if (is_text) {
+          std::string piece;
+          if (tid == 200001u || tid == 200004u) {
             return true;
+          } else if (tid == 200008u) {
+            in_thinking = true;
+            piece = "<think>";
+          } else if (tid == 200010u) {
+            if (in_thinking) {
+              in_thinking = false;
+              piece = "</think>";
+            } else {
+              return true;
+            }
+          } else {
+            piece = gpu().tok.decode_token(tid);
+          }
+          if (piece.empty()) return true;
+          bf::FrameHeader tok{};
+          tok.opcode = bf::Opcode::Token;
+          tok.flags = bf::wire_flags::kText;
+          tok.req_id = req.header.req_id;
+          tok.session_hash = req.header.session_hash;
+          tok.seq = seq++;
+          if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+            dropped = true;
+            return false;
           }
         } else {
-          piece = gpu().tok.decode_token(tid);
+          uint8_t body[12]{};
+          bf::write_u32_le(body + 0, tid);
+          bf::write_u64_le(body + 4, bf::steady_now_ns());
+          bf::FrameHeader tok{};
+          tok.opcode = bf::Opcode::Token;
+          tok.req_id = req.header.req_id;
+          tok.session_hash = req.header.session_hash;
+          tok.seq = seq++;
+          if (!conn.send_frame(tok, body, sizeof(body))) {
+            dropped = true;
+            return false;
+          }
         }
-        if (piece.empty()) return true;
-        bf::FrameHeader tok{};
-        tok.opcode = bf::Opcode::Token;
-        tok.flags = bf::wire_flags::kText;
-        tok.req_id = req.header.req_id;
-        tok.session_hash = req.header.session_hash;
-        tok.seq = seq++;
-        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+        return true;
+      };
+
+      uint32_t tick_seq = 0;
+      auto on_tick = [&]() -> bool {
+        if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+            consume_cancel(conn)) {
           dropped = true;
           return false;
         }
+        bf::FrameHeader tick{};
+        tick.opcode = bf::Opcode::Tick;
+        tick.req_id = req.header.req_id;
+        tick.session_hash = req.header.session_hash;
+        tick.seq = tick_seq++;
+        if (!conn.send_frame(tick, nullptr, 0)) {
+          dropped = true;
+          return false;
+        }
+        return true;
+      };
+
+      bf::inkling2::Inkling2GenerateParams gp;
+      gp.max_tokens = max_tokens;
+      gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
+      gp.top_p = slice.has_sampling ? slice.sampling.top_p : 0.95f;
+      gp.top_k = slice.has_sampling ? slice.sampling.top_k : 0;
+      gp.seed = (slice.has_sampling && slice.sampling.seed != 0) ? slice.sampling.seed : 42ull;
+      gp.stop_token_ids = {static_cast<int32_t>(gpu().inkling2_engine.config().eos_token_id), 199999};
+      if (is_multimodal) {
+        gen_ok = gpu().inkling2_engine.generate_multimodal(p_ids, all_vis_embeds, gp, generated, st,
+                                                           on_token, err, on_tick);
       } else {
-        uint8_t body[12]{};
-        bf::write_u32_le(body + 0, tid);
-        bf::write_u64_le(body + 4, bf::steady_now_ns());
-        bf::FrameHeader tok{};
-        tok.opcode = bf::Opcode::Token;
-        tok.req_id = req.header.req_id;
-        tok.session_hash = req.header.session_hash;
-        tok.seq = seq++;
-        if (!conn.send_frame(tok, body, sizeof(body))) {
-          dropped = true;
-          return false;
-        }
+        gen_ok = gpu().inkling2_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
       }
-      return true;
-    };
-
-    uint32_t tick_seq = 0;
-    auto on_tick = [&]() -> bool {
-      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
-          consume_cancel(conn)) {
-        dropped = true;
-        return false;
+      if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
+        note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
       }
-      bf::FrameHeader tick{};
-      tick.opcode = bf::Opcode::Tick;
-      tick.req_id = req.header.req_id;
-      tick.session_hash = req.header.session_hash;
-      tick.seq = tick_seq++;
-      if (!conn.send_frame(tick, nullptr, 0)) {
-        dropped = true;
-        return false;
-      }
-      return true;
-    };
-
-    bf::inkling2::Inkling2GenerateParams gp;
-    gp.max_tokens = max_tokens;
-    gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
-    gp.top_p = slice.has_sampling ? slice.sampling.top_p : 0.95f;
-    gp.top_k = slice.has_sampling ? slice.sampling.top_k : 0;
-    gp.seed = (slice.has_sampling && slice.sampling.seed != 0) ? slice.sampling.seed : 42ull;
-    gp.stop_token_ids = {static_cast<int32_t>(gpu().inkling2_engine.config().eos_token_id), 199999};
-    gen_ok = gpu().inkling2_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
-    if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
-      note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
     }
   }
   if (dropped || !conn.is_open()) return false;
@@ -1105,12 +1186,16 @@ bool load_engine(const WorkerOptions& opt) {
   if (opt.arch == "inkling2") {
     bf::inkling2::Inkling2EngineOptions iopt;
     iopt.model_dir = opt.model_dir;
+    iopt.device_id = opt.device_id;
     iopt.max_ctx = opt.max_ctx > 0 ? static_cast<uint32_t>(opt.max_ctx) : 32768u;
     iopt.max_prompt_rows = opt.prefill_chunk > 0 ? std::min<uint32_t>(static_cast<uint32_t>(opt.prefill_chunk), 2048u) : 512u;
     iopt.tp_master = opt.tp_master;
     iopt.tp_port = opt.tp_port;
     iopt.rank = opt.tp_rank;
     iopt.world = opt.tp_world > 0 ? opt.tp_world : 1u;
+    iopt.use_nccl = opt.use_nccl;
+    iopt.q8_attn = opt.q8_attn;
+    iopt.use_vision = opt.use_vision;
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
     if (opt.draft_block > 0 && opt.draft_block <= 7) {
@@ -1379,6 +1464,12 @@ int main(int argc, char** argv) {
       opt.use_graphs = false;
     } else if (a == "--no-side") {
       opt.use_side = false;
+    } else if (a == "--use-nccl") {
+      opt.use_nccl = true;
+    } else if (a == "--q8-attn") {
+      opt.q8_attn = true;
+    } else if (a == "--no-vision") {
+      opt.use_vision = false;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "

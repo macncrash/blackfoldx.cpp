@@ -87,10 +87,11 @@ if(BLACKFOLD_ENABLE_CUDA)
         src/dsv41/dsv41_aot.cpp
         src/dsv41/dsv41_exl3.cpp
         src/dsv41/dsv41_engine.cpp
+        src/inkling2/inkling2_vision.cu
         src/inkling2/inkling2_engine.cpp
         src/glm5/glm5_engine.cpp
     )
-    target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver)
+    target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver ${CMAKE_DL_LIBS})
     if(IBVERBS_LIB)
         target_compile_definitions(blackfold_engine PUBLIC BLACKFOLD_HAS_IBVERBS=1)
         target_link_libraries(blackfold_engine PUBLIC ${IBVERBS_LIB})
@@ -164,6 +165,12 @@ add_executable(blackfold-convert-ple
 target_link_libraries(blackfold-convert-ple PRIVATE Threads::Threads)
 target_compile_options(blackfold-convert-ple PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(blackfold-requant-inkling2-nf3
+    tools/requant_inkling2_nf3.cpp
+)
+target_link_libraries(blackfold-requant-inkling2-nf3 PRIVATE Threads::Threads)
+target_compile_options(blackfold-requant-inkling2-nf3 PRIVATE -Wall -Wextra -Wpedantic)
+
 if(BLACKFOLD_BUILD_TESTS)
     enable_testing()
 
@@ -228,5 +235,9 @@ if(BLACKFOLD_BUILD_TESTS)
         add_executable(blackfold_qwen4_qsa_tc_test tests/qwen4_qsa_tc_test.cu)
         target_link_libraries(blackfold_qwen4_qsa_tc_test PRIVATE blackfold_core)
         add_test(NAME qwen4_qsa_tc_test COMMAND blackfold_qwen4_qsa_tc_test)
+
+        add_executable(blackfold_inkling2_nf3_test tests/inkling2_nf3_test.cu)
+        target_link_libraries(blackfold_inkling2_nf3_test PRIVATE blackfold_core)
+        add_test(NAME inkling2_nf3_test COMMAND blackfold_inkling2_nf3_test)
     endif()
 endif()

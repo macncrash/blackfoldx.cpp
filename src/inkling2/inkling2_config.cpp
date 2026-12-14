@@ -159,6 +159,39 @@ bool parse_loop_obj(JsonCursor& cur, LoopConfig& lp) {
   }
 }
 
+bool parse_vision_obj(JsonCursor& cur, VisionConfig& v) {
+  if (cur.peek() == 'n') return cur.skip_value();
+  if (!cur.consume('{')) return false;
+  v.enabled = true;
+  if (cur.peek() == '}') return cur.consume('}');
+  while (true) {
+    std::string k;
+    if (!cur.parse_string(k) || !cur.consume(':')) return false;
+    double num = 0;
+    if (k == "hidden_size" && cur.parse_number(num)) {
+      v.hidden_size = static_cast<uint32_t>(num);
+    } else if (k == "num_hidden_layers" && cur.parse_number(num)) {
+      v.num_hidden_layers = static_cast<uint32_t>(num);
+    } else if (k == "num_attention_heads" && cur.parse_number(num)) {
+      v.num_attention_heads = static_cast<uint32_t>(num);
+    } else if (k == "native_patch_size" && cur.parse_number(num)) {
+      v.native_patch_size = static_cast<uint32_t>(num);
+    } else if (k == "adapter_merge_size" && cur.parse_number(num)) {
+      v.adapter_merge_size = static_cast<uint32_t>(num);
+    } else if (k == "projection_hidden_dim" && cur.parse_number(num)) {
+      v.projection_hidden_dim = static_cast<uint32_t>(num);
+    } else if (k == "posemb_grid_size" && cur.parse_number(num)) {
+      v.posemb_grid_size = static_cast<uint32_t>(num);
+    } else if (k == "layer_norm_eps" && cur.parse_number(num)) {
+      v.layer_norm_eps = static_cast<float>(num);
+    } else {
+      if (!cur.skip_value()) return false;
+    }
+    if (cur.consume(',')) continue;
+    return cur.consume('}');
+  }
+}
+
 bool parse_mtp_obj(JsonCursor& cur, MtpConfig& mtp) {
   if (cur.peek() == 'n') return cur.skip_value();
   if (!cur.consume('{')) return false;
@@ -321,6 +354,11 @@ bool load_inkling2_config(const std::string& model_dir, Inkling2Config& out, std
         return false;
       }
       saw_text = true;
+    } else if (k == "vision_config") {
+      if (!parse_vision_obj(cur, out.vision)) {
+        err = "failed to parse vision_config";
+        return false;
+      }
     } else if (k == "mtp_config") {
       if (!parse_mtp_obj(cur, out.mtp)) {
         err = "failed to parse mtp_config";

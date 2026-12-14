@@ -12,21 +12,23 @@ __device__ __forceinline__ int xslot(int lr, int c) { return lr * 64 + ((c ^ (((
 
 __device__ __forceinline__ void tile_codes(const Weight& w, long long e, int cb, int g0, int steps, int lane,
                                            uint8_t* dst) {
-  const int bytes = steps * (w.format ? 32 : 16);
+  const int bytes = (w.format == 1) ? (steps * 32) : ((w.format == 2) ? (steps * 12) : (steps * 16));
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int q = lane + 32 * i, lr = q >> 2, chunk = q & 3;
     if (chunk * 16 >= bytes) continue;
     const long long row = w.row0 + w.row_step * (cb * COLS + lr);
-    const long long z = (e * w.N + row) * w.K + 32LL * g0;
-    tf_common::cp16(dst + lr * kWRow + chunk * 16, w.codes + (w.format ? z : z / 2) + chunk * 16);
+    const long long base = (w.format == 1) ? ((e * w.N + row) * w.K + 32LL * g0)
+                         : ((w.format == 2) ? ((e * w.N + row) * ((w.K * 3) / 8) + 12LL * g0)
+                                            : ((e * w.N + row) * (w.K / 2) + 16LL * g0));
+    tf_common::cp16(dst + lr * kWRow + chunk * 16, w.codes + base + chunk * 16);
   }
 }
 
 __device__ __forceinline__ uint2 tile_scales(const Weight& w, long long e, int cb, int g0, int steps, int lane) {
   const long long row = w.row0 + w.row_step * (cb * COLS + lane);
   const long long z = (e * w.N + row) * w.K + 32LL * g0;
-  const int n = w.format ? steps : 2 * steps;
+  const int n = (w.format == 0) ? (2 * steps) : steps;
   const uint8_t* src = w.scales + z / w.G;
   if (((reinterpret_cast<uintptr_t>(src) | n) & 3) == 0)
   {
@@ -41,9 +43,18 @@ __device__ __forceinline__ Raw staged_prompt(const Weight& w, const uint8_t* cod
   const int lr = 8 * j + (lane >> 2), t = lane & 3;
   const uint8_t* c = codes + lr * kWRow;
   Raw r;
-  if (w.format) {
+  if (w.format == 1) {
     r.lo = *reinterpret_cast<const uint32_t*>(c + gg * 32 + 4 * t);
     r.hi = *reinterpret_cast<const uint32_t*>(c + gg * 32 + 4 * t + 16);
+    r.sc = scales[lr * 8 + gg] * 0x101u;
+  } else if (w.format == 2) {
+    const uint8_t* b = c + gg * 12;
+    const int boff = (t >> 1) * 3 + (t & 1);
+    const int sh = (t & 1) << 2;
+    const uint32_t w0 = static_cast<uint32_t>(b[boff]) | (static_cast<uint32_t>(b[boff + 1]) << 8);
+    const uint32_t w1 = static_cast<uint32_t>(b[boff + 6]) | (static_cast<uint32_t>(b[boff + 7]) << 8);
+    r.lo = (w0 >> sh) & 0xFFFu;
+    r.hi = (w1 >> sh) & 0xFFFu;
     r.sc = scales[lr * 8 + gg] * 0x101u;
   } else {
     r.lo = *reinterpret_cast<const uint16_t*>(c + gg * 16 + 2 * t);
@@ -70,12 +81,19 @@ __device__ __forceinline__ float e4m3_p(uint32_t n) {
 
 __device__ __forceinline__ uint4 decode_p(const Weight& w, const Raw& r, float outer) {
   float v[8];
-  if (w.format) {
+  if (w.format == 1) {
     const float s0 = e8m0(r.sc & 255), s1 = e8m0(r.sc >> 8);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       v[i] = __fmul_rn(e4m3_p((r.lo >> (8 * i)) & 255), s0);
       v[4 + i] = __fmul_rn(e4m3_p((r.hi >> (8 * i)) & 255), s1);
+    }
+  } else if (w.format == 2) {
+    const float s0 = __fmul_rn(e4m3_p(r.sc & 255), outer);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[i] = __fmul_rn(nf3((r.lo >> (3 * i)) & 7u), s0);
+      v[4 + i] = __fmul_rn(nf3((r.hi >> (3 * i)) & 7u), s0);
     }
   } else {
     const float s0 = e4m3_p(r.sc & 255), s1 = e4m3_p(r.sc >> 8);
@@ -100,7 +118,7 @@ __device__ __forceinline__ void body_prompt(const __nv_bfloat16* __restrict__ X,
   constexpr int RT = 4;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gq = lane >> 2, t = lane & 3;
   const int nb4 = (NB + 3) / 4, units = __ldg(item_count) * nb4;
-  const int tw = w.format ? 2 : 4;  // steps a weight tile
+  const int tw = (w.format == 1) ? 2 : 4;  // steps a weight tile (MXFP8=2 -> 64B, NVFP4=4 -> 64B, NF3=4 -> 48B)
   const bool a16 = ((reinterpret_cast<uintptr_t>(X) | (uintptr_t)x_stride * 2) & 15) == 0;
   __shared__ __align__(16) uint8_t xs[kXStages][16 * RT * 64];
   __shared__ __align__(16) uint8_t wc[4][2][32 * kWRow];

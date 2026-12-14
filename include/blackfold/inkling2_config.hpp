@@ -25,6 +25,19 @@ inline bool is_global_layer(uint32_t layer_idx) {
 enum class ExpertPrecision : uint8_t {
   Nvfp4 = 0,
   Mxfp8 = 1,
+  Nf3G32 = 2,
+};
+
+struct VisionConfig {
+  bool enabled = false;
+  uint32_t hidden_size = 1024;
+  uint32_t num_hidden_layers = 23;
+  uint32_t num_attention_heads = 16;
+  uint32_t native_patch_size = 20;
+  uint32_t adapter_merge_size = 2;
+  uint32_t projection_hidden_dim = 4096;
+  uint32_t posemb_grid_size = 32;
+  float layer_norm_eps = 1e-5f;
 };
 
 struct HeadsConfig {
@@ -89,6 +102,7 @@ struct Inkling2Config {
 
   LoopConfig loop{};
   MtpConfig mtp{};
+  VisionConfig vision{};
 
   bool is_loop() const { return loop.enabled; }
 

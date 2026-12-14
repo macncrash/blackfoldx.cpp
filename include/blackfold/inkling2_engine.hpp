@@ -8,11 +8,13 @@
 #include <vector>
 
 #include "blackfold/inkling2_config.hpp"
+#include "blackfold/inkling2_vision.hpp"
 
 namespace bf::inkling2 {
 
 struct Inkling2EngineOptions {
   std::string model_dir;
+  int device_id = 0;
   uint32_t max_ctx = 32768;
   uint32_t max_prompt_rows = 512;  // chunk size for prefill (<= 2048)
   uint32_t rank = 0;
@@ -20,6 +22,10 @@ struct Inkling2EngineOptions {
   std::string tp_master = "127.0.0.1";
   uint16_t tp_port = 29630;
   std::vector<std::string> rdma_devices;
+  bool use_nccl = false;
+  bool q8_attn = false;
+  bool use_vision = true;
+  uint32_t vision_max_tokens = kVisionDefaultMaxTokens;
   bool use_graphs = true;
   bool use_dspark = true;
   uint32_t draft_depth = 4;  // DSpark speculative lookahead (1..7)
@@ -62,6 +68,10 @@ class Inkling2Engine {
   uint32_t rank() const;
   uint32_t world() const;
   bool is_loaded() const;
+  bool has_vision() const;
+
+  // Encode PNG/JPEG/BMP bytes on rank 0 using Inkling-2's BF16 vision tower.
+  bool encode_image(const uint8_t* data, size_t len, EncodedInkling2Image& out, std::string& err);
 
   // Format chat prompt using Inkling-2's official <|message_*|> template.
   static std::string format_chat_prompt(const std::string& system_prompt,
@@ -72,6 +82,15 @@ class Inkling2Engine {
                 std::vector<int32_t>& out_tokens, Inkling2GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
                 const TickCallback& on_tick = nullptr);
+
+  // Multimodal generate: prompt_ids contains kImageTokenId (200054) placeholders whose
+  // embeddings are replaced by vis_embeds_bf16 ([total_image_tokens, hidden_size] BF16).
+  bool generate_multimodal(const std::vector<int32_t>& prompt_ids,
+                           const std::vector<uint16_t>& vis_embeds_bf16,
+                           const Inkling2GenerateParams& params,
+                           std::vector<int32_t>& out_tokens, Inkling2GenerateStats& stats,
+                           const TokenCallback& on_token, std::string& err,
+                           const TickCallback& on_tick = nullptr);
 
   // Follower loop for world > 1 (ranks 1..world-1).
   bool run_follower_loop(std::string& err);

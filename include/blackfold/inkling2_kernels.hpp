@@ -174,6 +174,14 @@ void launch_bf16_to_f32(uint64_t src_bf16, uint64_t dst_f32, size_t n, Stream s)
 void launch_reduce_ranks_f32_to_bf16(uint64_t gathered_f32, uint64_t dst_bf16,
                                      size_t count, uint32_t world, Stream s);
 
+// Optional online Q8_ROW (int8 + per-row f32 scale) dense attention compression (in ops.cu)
+void launch_quantize_q8_row(uint64_t src_bf16, uint64_t dst_i8, uint64_t dst_scales_f32,
+                            uint32_t rows, uint32_t cols, Stream s);
+void launch_dequant_q8_row_to_bf16(uint64_t src_i8, uint64_t src_scales_f32, uint64_t dst_bf16,
+                                   uint32_t rows, uint32_t cols, Stream s);
+void launch_rowdot_q8_row(uint64_t x_bf16, uint64_t w_i8, uint64_t w_scales_f32, uint64_t out_bf16,
+                          uint32_t rows, uint32_t n, uint32_t k, Stream s);
+
 // attention.cu & prompt_attention.cu launchers
 void launch_attn_prep(uint64_t q_raw, uint64_t k_raw, uint64_t v_raw, uint64_t rel_raw,
                       uint64_t q_scale, uint64_t rel_scale, uint64_t pos, uint64_t seg_of,

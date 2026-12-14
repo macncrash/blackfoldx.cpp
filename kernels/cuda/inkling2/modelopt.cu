@@ -34,14 +34,21 @@ __device__ __forceinline__ float e8m0(uint32_t n) {
   return __uint_as_float(n << 23);
 }
 
+__device__ __forceinline__ float nf3(uint32_t c) {
+  // Sign-magnitude 8-level optimal codebook: bit 2 = sign, bits 0..1 = {0.095, 0.320, 0.600, 1.000}.
+  const uint32_t m = c & 3u;
+  const float v = (m >= 2u) ? ((m == 3u) ? 1.000f : 0.600f) : ((m == 1u) ? 0.320f : 0.095f);
+  return (c & 4u) ? -v : v;
+}
+
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ uint32_t pair(float lo, float hi) {
   return __bfloat16_as_ushort(__float2bfloat16_rn(lo)) | (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(hi)) << 16;
 }
 
-// An NVFP4 expert's outer factor: the same quotient every element of expert e used to recompute.
+// An NVFP4 or NF3_G32 expert's outer factor: the same quotient every element of expert e used to recompute.
 __device__ __forceinline__ float outer_of(const Weight& w, long long e) {
-  return w.format ? 0.f : __fdiv_rn(bf(__ldg(w.amax + e)), bf(__ldg(w.den)));
+  return (w.format == 1) ? 0.f : __fdiv_rn(bf(__ldg(w.amax + e)), bf(__ldg(w.den)));
 }
 
 // A half-fragment's stored bytes: columns col..col+3 and col+16..col+19 of one row, their two scale bytes.
@@ -70,19 +77,21 @@ __device__ __forceinline__ uint32_t scale_word(const uint8_t* p, int n) {
 
 template <int NT>
 __device__ __forceinline__ void fetch(const Weight& w, long long e, int cb, int g0, int steps, int lane, Tile<NT>& t) {
-  const int bytes = steps * (w.format ? 32 : 16);
+  const int bytes = (w.format == 1) ? (steps * 32) : ((w.format == 2) ? (steps * 12) : (steps * 16));
 #pragma unroll
   for (int i = 0; i < 2 * NT; ++i) {
     const int q = lane + 32 * i, lr = q >> 3, chunk = q & 7;
     if (chunk * 16 >= bytes) continue;
     const long long row = w.row0 + w.row_step * (cb * 8 * NT + lr);
-    const long long z = (e * w.N + row) * w.K + 32LL * g0;  // first element of the tile
-    t.codes[i] = __ldg(reinterpret_cast<const uint4*>(w.codes + (w.format ? z : z / 2) + chunk * 16));
+    const long long base = (w.format == 1) ? ((e * w.N + row) * w.K + 32LL * g0)
+                         : ((w.format == 2) ? ((e * w.N + row) * ((w.K * 3) / 8) + 12LL * g0)
+                                            : ((e * w.N + row) * (w.K / 2) + 16LL * g0));
+    t.codes[i] = __ldg(reinterpret_cast<const uint4*>(w.codes + base + chunk * 16));
   }
   if (lane >= 8 * NT) return;
   const long long row = w.row0 + w.row_step * (cb * 8 * NT + lane);
   const long long z = (e * w.N + row) * w.K + 32LL * g0;
-  const int n = w.format ? steps : 2 * steps;  // the row's scale bytes in this tile; unpadded, the last ends the data
+  const int n = (w.format == 0) ? (2 * steps) : steps;  // group-16 for NVFP4, group-32 for MXFP8 & NF3_G32
   const uint8_t* src = w.scales + z / w.G;
   if (((reinterpret_cast<uintptr_t>(src) | n) & 3) == 0) {  // aligned, no partial word (Mini's shapes): whole words
 #pragma unroll
@@ -98,7 +107,7 @@ __device__ __forceinline__ void fetch(const Weight& w, long long e, int cb, int 
 template <int NT>
 __device__ __forceinline__ void put(const Weight& w, int steps, int lane, const Tile<NT>& t,
                                     uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
-  const int bytes = steps * (w.format ? 32 : 16);
+  const int bytes = (w.format == 1) ? (steps * 32) : ((w.format == 2) ? (steps * 12) : (steps * 16));
 #pragma unroll
   for (int i = 0; i < 2 * NT; ++i) {
     const int q = lane + 32 * i, lr = q >> 3, chunk = q & 7;
@@ -115,10 +124,19 @@ __device__ __forceinline__ Raw staged(const Weight& w, const uint8_t* codes, con
   const int lr = 8 * j + (lane >> 2), t = lane & 3;
   const uint8_t* c = codes + lr * kRowBytes;
   Raw r;
-  if (w.format) {
+  if (w.format == 1) {
     r.lo = *reinterpret_cast<const uint32_t*>(c + gg * 32 + 4 * t);
     r.hi = *reinterpret_cast<const uint32_t*>(c + gg * 32 + 4 * t + 16);
     r.sc = scales[lr * 16 + gg] * 0x101u;  // one MXFP8 scale covers both halves
+  } else if (w.format == 2) {
+    const uint8_t* b = c + gg * 12;
+    const int boff = (t >> 1) * 3 + (t & 1);
+    const int sh = (t & 1) << 2;
+    const uint32_t w0 = static_cast<uint32_t>(b[boff]) | (static_cast<uint32_t>(b[boff + 1]) << 8);
+    const uint32_t w1 = static_cast<uint32_t>(b[boff + 6]) | (static_cast<uint32_t>(b[boff + 7]) << 8);
+    r.lo = (w0 >> sh) & 0xFFFu;
+    r.hi = (w1 >> sh) & 0xFFFu;
+    r.sc = scales[lr * 16 + gg] * 0x101u;  // one NF3_G32 scale covers all 32 elements
   } else {
     r.lo = *reinterpret_cast<const uint16_t*>(c + gg * 16 + 2 * t);
     r.hi = *reinterpret_cast<const uint16_t*>(c + gg * 16 + 2 * t + 8);
@@ -130,12 +148,19 @@ __device__ __forceinline__ Raw staged(const Weight& w, const uint8_t* codes, con
 // Eight BF16 weights in experts_bf16.cu's fragment layout: each the checkpoint's per-element product, rounded alike.
 __device__ __forceinline__ uint4 decode(const Weight& w, const Raw& r, float outer) {
   float v[8];
-  if (w.format) {
+  if (w.format == 1) {
     const float s0 = e8m0(r.sc & 255), s1 = e8m0(r.sc >> 8);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       v[i] = __fmul_rn(e4m3((r.lo >> (8 * i)) & 255), s0);
       v[4 + i] = __fmul_rn(e4m3((r.hi >> (8 * i)) & 255), s1);
+    }
+  } else if (w.format == 2) {
+    const float s0 = __fmul_rn(e4m3(r.sc & 255), outer);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[i] = __fmul_rn(nf3((r.lo >> (3 * i)) & 7u), s0);
+      v[4 + i] = __fmul_rn(nf3((r.hi >> (3 * i)) & 7u), s0);
     }
   } else {
     const float s0 = e4m3(r.sc & 255), s1 = e4m3(r.sc >> 8);
@@ -209,7 +234,7 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
 #pragma unroll
         for (int j = 0; j < NT; ++j) acc[0][r][j][0] = acc[0][r][j][1] = acc[0][r][j][2] = acc[0][r][j][3] = 0.f;
       const uint2 zero = make_uint2(0u, 0u);
-      const int ts = w.format ? 4 : 8;  // steps a staged tile
+      const int ts = (w.format == 1) ? 4 : 8;  // steps a staged tile (MXFP8=4 -> 128B, NVFP4=8 -> 128B, NF3=8 -> 96B)
       uint2 xn[2][2] = {{zero, zero}, {zero, zero}};  // decode: the next step's inputs
       if constexpr (RT == 1)
 #pragma unroll

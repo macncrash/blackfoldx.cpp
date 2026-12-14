@@ -17,6 +17,8 @@ enum class DType : uint8_t {
   F64,
   I32,
   I64,
+  I16,
+  U16,
   U8,
   I8,
   F8_E4M3,

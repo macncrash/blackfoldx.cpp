@@ -574,6 +574,8 @@ DType parse_dtype(std::string_view s) {
   if (s == "F64") return DType::F64;
   if (s == "I32") return DType::I32;
   if (s == "I64") return DType::I64;
+  if (s == "I16") return DType::I16;
+  if (s == "U16") return DType::U16;
   if (s == "U8") return DType::U8;
   if (s == "I8") return DType::I8;
   if (s == "F8_E4M3" || s == "F8_E4M3FN") return DType::F8_E4M3;

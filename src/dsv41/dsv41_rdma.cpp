@@ -1076,8 +1076,8 @@ struct Dsv41RdmaRing::Impl {
           return false;
         }
       }
+      cudaStreamSynchronize(stream);
     }
-    cudaStreamSynchronize(stream);
     cudaFree(tmp);
     return true;
   }

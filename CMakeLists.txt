@@ -27,6 +27,7 @@ add_library(blackfold_core STATIC
     src/dsv41/dsv41_config.cpp
     src/dsv41/dsv41_engram.cpp
     src/inkling2/inkling2_config.cpp
+    src/glm5/glm5_config.cpp
 )
 target_include_directories(blackfold_core PUBLIC include)
 target_include_directories(blackfold_core SYSTEM PRIVATE third_party)
@@ -61,7 +62,20 @@ if(BLACKFOLD_ENABLE_CUDA)
     target_compile_options(blackfold_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
-    target_link_libraries(blackfold_core PUBLIC blackfold_cuda)
+
+    add_library(blackfold_glm5_cuda STATIC
+        kernels/cuda/glm5/glm_glue.cu
+        kernels/cuda/glm5/glm_kda.cu
+        kernels/cuda/glm5/glm_ops.cu
+        kernels/cuda/glm5/exl3_experts.cu
+        kernels/cuda/glm5/glm_dflash.cu
+    )
+    set_source_files_properties(kernels/cuda/glm5/glm_kda.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
+    target_include_directories(blackfold_glm5_cuda PRIVATE include kernels/cuda/glm5)
+    target_compile_options(blackfold_glm5_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--expt-relaxed-constexpr>
+    )
+    target_link_libraries(blackfold_core PUBLIC blackfold_cuda blackfold_glm5_cuda)
     target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_HAS_CUDA=1 BLACKFOLD_HAS_ENGINE=1)
 
     add_library(blackfold_engine STATIC
@@ -74,6 +88,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         src/dsv41/dsv41_exl3.cpp
         src/dsv41/dsv41_engine.cpp
         src/inkling2/inkling2_engine.cpp
+        src/glm5/glm5_engine.cpp
     )
     target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver)
     if(IBVERBS_LIB)
@@ -92,6 +107,10 @@ if(BLACKFOLD_ENABLE_CUDA)
     add_executable(blackfold-inkling2-cli tools/inkling2_cli.cpp)
     target_link_libraries(blackfold-inkling2-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-inkling2-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold-glm5-cli tools/glm5_cli.cpp)
+    target_link_libraries(blackfold-glm5-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-glm5-cli PRIVATE -Wall -Wextra -Wpedantic)
 
     add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
     target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)

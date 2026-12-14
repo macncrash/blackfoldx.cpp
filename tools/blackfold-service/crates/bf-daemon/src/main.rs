@@ -1,3 +1,4 @@
+mod http_gateway;
 mod server;
 mod supervisor;
 
@@ -6,6 +7,7 @@ use bf_common::config::{ensure_private_dir, Config};
 use bf_common::hardware::HardwareInfo;
 use bf_p2p::SeederEngine;
 use server::{handle_client, DaemonState, ModelListCache};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -113,15 +115,31 @@ async fn main() -> Result<()> {
         });
     }
 
+    let http_listen_addr = std::env::var("BLACKFOLD_HTTP_ADDR")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|_| cfg.http_listen_addr.clone());
+
+    let proxy_http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(300))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
     let sup = Arc::new(Mutex::new(Supervisor::new(cfg, hw)));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = Arc::new(DaemonState {
         supervisor: sup.clone(),
         seeder: seeder.clone(),
         model_cache: Arc::new(Mutex::new(ModelListCache::default())),
+        load_locks: Mutex::new(HashMap::new()),
+        proxy_http,
         started_at: Instant::now(),
         shutdown_tx: shutdown_tx.clone(),
     });
+
+    // OpenAI + Ollama drop-in HTTP gateway (default http://127.0.0.1:11434 + [::1]:11434)
+    http_gateway::spawn_http_gateways(&http_listen_addr, state.clone(), shutdown_rx.clone()).await;
 
     // Background idle reaper task
     let sup_reaper = sup.clone();

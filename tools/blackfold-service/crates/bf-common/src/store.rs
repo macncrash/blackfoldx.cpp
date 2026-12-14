@@ -141,6 +141,19 @@ impl ModelStore {
             return Ok(e.clone());
         }
 
+        // Implicit `:latest` tag match (Ollama convention: `nomic-embed-text` -> `nomic-embed-text:latest`)
+        if !target.contains(':') {
+            let with_latest = format!("{target}:latest");
+            let norm_latest = normalize_name(&with_latest);
+            if let Some(e) = entries.iter().find(|e| {
+                e.name.eq_ignore_ascii_case(&with_latest)
+                    || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(&with_latest))
+                    || normalize_name(&e.name) == norm_latest
+            }) {
+                return Ok(e.clone());
+            }
+        }
+
         // Unique suffix match (e.g. `Qwen2.5-0.5B-Instruct-4bit` matches `mlx-community/Qwen2.5-0.5B-Instruct-4bit`)
         let suffix_matches: Vec<&ModelEntry> = entries
             .iter()
@@ -417,5 +430,39 @@ mod tests {
         assert_eq!(sanitize_dir_name("../../etc/passwd"), "etc-passwd");
         assert_eq!(sanitize_dir_name("qwen2.5:0.5b-instruct"), "qwen2.5-0.5b-instruct");
         assert_eq!(sanitize_dir_name("..."), "model");
+    }
+
+    #[test]
+    fn resolve_matches_implicit_latest_tag() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let model_dir = dir.join("nomic-embed-text-latest");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("nomic-embed-text-latest.gguf"), b"GGUF\0\0\0\0").unwrap();
+        std::fs::write(
+            model_dir.join("profile.toml"),
+            "name = \"nomic-embed-text:latest\"\nentrypoint = \"nomic-embed-text-latest.gguf\"\nextra_args = []\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.models_dir = dir.clone();
+        cfg.extra_roots.clear();
+        let hw = HardwareInfo::probe(0.75);
+        let store = ModelStore::new(cfg, hw);
+
+        let exact = store.resolve("nomic-embed-text:latest").unwrap();
+        assert_eq!(exact.name, "nomic-embed-text:latest");
+
+        let implicit = store.resolve("nomic-embed-text").unwrap();
+        assert_eq!(implicit.name, "nomic-embed-text:latest");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

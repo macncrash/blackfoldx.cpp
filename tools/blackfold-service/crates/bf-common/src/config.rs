@@ -25,6 +25,11 @@ pub struct Config {
     #[serde(default = "default_worker_base_port")]
     pub worker_base_port: u16,
 
+    /// Loopback HTTP listen address for the OpenAI + Ollama drop-in gateway
+    /// (default `127.0.0.1:11434`; set to `""` to disable).
+    #[serde(default = "default_http_listen_addr")]
+    pub http_listen_addr: String,
+
     /// Optional explicit binary paths (auto-discovered on PATH if None).
     #[serde(default)]
     pub backends: BackendPaths,
@@ -103,6 +108,13 @@ fn default_worker_base_port() -> u16 {
     11440
 }
 
+fn default_http_listen_addr() -> String {
+    if let Ok(v) = std::env::var("BLACKFOLD_HTTP_ADDR") {
+        return v.trim().to_string();
+    }
+    "127.0.0.1:11434".to_string()
+}
+
 fn default_p2p_port() -> u16 {
     6889
 }
@@ -142,6 +154,7 @@ impl Default for Config {
             keep_alive_secs: default_keep_alive_secs(),
             max_memory_fraction: default_max_memory_fraction(),
             worker_base_port: default_worker_base_port(),
+            http_listen_addr: default_http_listen_addr(),
             backends: BackendPaths::default(),
             p2p: P2pConfig::default(),
             aliases: BTreeMap::new(),

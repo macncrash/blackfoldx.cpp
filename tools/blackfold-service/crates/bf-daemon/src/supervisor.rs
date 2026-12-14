@@ -196,6 +196,62 @@ impl Supervisor {
         false
     }
 
+    /// Fast-path lookup for an already-loaded live worker matching `query` (exact name,
+    /// configured alias, or implicit `:latest` tag). Refreshes `last_used_at` without disk I/O.
+    pub fn get_warm_worker(
+        &mut self,
+        query: &str,
+        keep_alive_override: Option<u64>,
+    ) -> Option<LoadedModelInfo> {
+        let target = self
+            .config
+            .aliases
+            .get(query)
+            .map(String::as_str)
+            .unwrap_or(query);
+        let key = if self.workers.contains_key(target) {
+            target.to_string()
+        } else if !target.contains(':') {
+            let with_latest = format!("{target}:latest");
+            if self.workers.contains_key(&with_latest) {
+                with_latest
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        let w = self.workers.get_mut(&key)?;
+        if w.exited || !matches!(w.child.try_wait(), Ok(None)) {
+            return None;
+        }
+        w.last_used_at = Utc::now();
+        if let Some(ka) = keep_alive_override {
+            w.keep_alive_secs = ka;
+        }
+        let idle_remaining_secs = if w.keep_alive_secs == 0 {
+            None
+        } else {
+            Some(w.keep_alive_secs)
+        };
+        Some(LoadedModelInfo {
+            name: key,
+            backend: w.entry.backend,
+            format: w.entry.format,
+            pid: w.pid,
+            port: w.port,
+            endpoint: format!("http://127.0.0.1:{}", w.port),
+            is_embedding: w.entry.is_embedding,
+            rss_bytes: w.entry.estimated_ram_bytes,
+            estimated_ram_bytes: w.entry.estimated_ram_bytes,
+            started_at: w.started_at,
+            last_used_at: w.last_used_at,
+            keep_alive_secs: w.keep_alive_secs,
+            idle_remaining_secs,
+        })
+    }
+
     /// Phase 1 (holds lock briefly): return existing warm worker OR validate hardware/RAM,
     /// evict LRU idle workers if needed, allocate port, and spawn child process.
     pub async fn prepare_load(

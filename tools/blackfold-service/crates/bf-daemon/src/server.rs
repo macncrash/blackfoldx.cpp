@@ -2,10 +2,11 @@ use crate::supervisor::{enrich_ps_rss, wait_for_ready_unlocked, SharedSupervisor
 use anyhow::Result;
 use bf_common::config::Config;
 use bf_common::ipc::{
-    read_bounded_line, IpcRequest, IpcResponse, ServiceStatus, MAX_IPC_LINE_BYTES,
+    read_bounded_line, IpcRequest, IpcResponse, LoadedModelInfo, ServiceStatus, MAX_IPC_LINE_BYTES,
 };
 use bf_common::store::{ModelEntry, ModelStore};
 use bf_p2p::SeederEngine;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -106,7 +107,7 @@ fn compute_store_stamps(cfg: &Config) -> Vec<PathStamp> {
 
 /// Return cached `ModelStore::list()` results when roots/config mtimes are unchanged and within TTL;
 /// serializes concurrent cache refreshes so back-to-back `Status` + `ListModels` never double-scan.
-async fn cached_model_list(
+pub(crate) async fn cached_model_list(
     cache: &Arc<Mutex<ModelListCache>>,
     cfg: Config,
     store: ModelStore,
@@ -143,8 +144,95 @@ pub struct DaemonState {
     pub supervisor: SharedSupervisor,
     pub seeder: Arc<SeederEngine>,
     pub model_cache: Arc<Mutex<ModelListCache>>,
+    pub load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub proxy_http: reqwest::Client,
     pub started_at: Instant,
     pub shutdown_tx: watch::Sender<bool>,
+}
+
+/// Ensure a model is loaded and ready on its supervised loopback worker.
+///
+/// Uses a zero-I/O fast path when already warm, and serializes concurrent cold loads of the same
+/// model via a per-model async mutex so simultaneous HTTP/IPC requests never spawn duplicates.
+pub async fn ensure_model_loaded(
+    state: &Arc<DaemonState>,
+    name: &str,
+    keep_alive_secs: Option<u64>,
+    context_length: Option<u64>,
+) -> std::result::Result<LoadedModelInfo, (String, String)> {
+    // Fast path: already loaded and alive, no disk scan or load lock needed.
+    {
+        let mut sup = state.supervisor.lock().await;
+        if let Some(info) = sup.get_warm_worker(name, keep_alive_secs) {
+            return Ok(info);
+        }
+    }
+
+    // Resolve canonical model name outside the supervisor lock so aliases and implicit `:latest`
+    // share the same per-model load lock.
+    let store = {
+        let mut sup = state.supervisor.lock().await;
+        sup.reload_config();
+        sup.store()
+    };
+    let query_owned = name.to_string();
+    let canonical = tokio::task::spawn_blocking(move || store.resolve(&query_owned))
+        .await
+        .map_err(|e| ("load_failed".to_string(), format!("resolver join error: {e}")))?
+        .map(|entry| entry.name)
+        .map_err(|e| ("not_found".to_string(), format!("{e:#}")))?;
+
+    let per_model_lock = {
+        let mut locks = state.load_locks.lock().await;
+        locks
+            .entry(canonical.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = per_model_lock.lock().await;
+
+    let (http, prep) = {
+        let mut sup = state.supervisor.lock().await;
+        sup.reload_config();
+        let http = sup.http_client();
+        let res = sup
+            .prepare_load(&canonical, keep_alive_secs, context_length)
+            .await;
+        (http, res)
+    };
+
+    match prep {
+        Ok(Ok(already_loaded)) => Ok(already_loaded),
+        Ok(Err(mut pending)) => {
+            // Readiness wait happens UNLOCKED so Ps/Status/Stop/other models stay instant.
+            match wait_for_ready_unlocked(&http, &mut pending).await {
+                Ok(()) => {
+                    let mut sup = state.supervisor.lock().await;
+                    Ok(sup.commit_loaded(pending))
+                }
+                Err(e) => {
+                    let _ = pending.child.kill().await;
+                    let _ = pending.child.wait().await;
+                    state.supervisor.lock().await.release_port(pending.port);
+                    Err(("load_failed".to_string(), format!("{e:#}")))
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let code = if msg.to_ascii_lowercase().contains("not found") {
+                "not_found"
+            } else {
+                "load_failed"
+            };
+            Err((code.to_string(), msg))
+        }
+    }
+}
+
+pub async fn touch_model(state: &Arc<DaemonState>, name: &str) {
+    let mut sup = state.supervisor.lock().await;
+    sup.touch(name);
 }
 
 pub async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
@@ -258,45 +346,15 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
             name,
             keep_alive_secs,
             context_length,
-        } => {
-            let (http, prep) = {
-                let mut sup = state.supervisor.lock().await;
-                sup.reload_config();
-                let http = sup.http_client();
-                let res = sup.prepare_load(&name, keep_alive_secs, context_length).await;
-                (http, res)
-            };
-            match prep {
-                Ok(Ok(already_loaded)) => {
-                    let enriched = enrich_ps_rss(vec![already_loaded]).await;
-                    let info = enriched.into_iter().next().unwrap();
-                    IpcResponse::ok_data(&info)
-                        .unwrap_or_else(|e| IpcResponse::err("encode", e.to_string()))
-                }
-                Ok(Err(mut pending)) => {
-                    // Readiness wait happens UNLOCKED so Ps/Status/Stop/Quit stay instant!
-                    match wait_for_ready_unlocked(&http, &mut pending).await {
-                        Ok(()) => {
-                            let info = {
-                                let mut sup = state.supervisor.lock().await;
-                                sup.commit_loaded(pending)
-                            };
-                            let enriched = enrich_ps_rss(vec![info]).await;
-                            let info = enriched.into_iter().next().unwrap();
-                            IpcResponse::ok_data(&info)
-                                .unwrap_or_else(|e| IpcResponse::err("encode", e.to_string()))
-                        }
-                        Err(e) => {
-                            let _ = pending.child.kill().await;
-                            let _ = pending.child.wait().await;
-                            state.supervisor.lock().await.release_port(pending.port);
-                            IpcResponse::err("load_failed", format!("{e:#}"))
-                        }
-                    }
-                }
-                Err(e) => IpcResponse::err("load_failed", format!("{e:#}")),
+        } => match ensure_model_loaded(state, &name, keep_alive_secs, context_length).await {
+            Ok(info) => {
+                let enriched = enrich_ps_rss(vec![info]).await;
+                let info = enriched.into_iter().next().unwrap();
+                IpcResponse::ok_data(&info)
+                    .unwrap_or_else(|e| IpcResponse::err("encode", e.to_string()))
             }
-        }
+            Err((code, msg)) => IpcResponse::err(code, msg),
+        },
 
         IpcRequest::StopModel { name, all } => {
             let mut sup = state.supervisor.lock().await;

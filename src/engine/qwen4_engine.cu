@@ -959,7 +959,7 @@ struct Qwen4Engine::Impl {
 
     auto worker_fn = [&]() {
       if (opts.pin_pcores) pin_to_gb10_pcores(false);
-      cudaSetDevice(0);
+      cudaSetDevice(opts.device_id);
       cudaStream_t local_stream = nullptr;
       if (cudaStreamCreateWithFlags(&local_stream, cudaStreamNonBlocking) != cudaSuccess) {
         failed.store(true);
@@ -1726,6 +1726,12 @@ struct Qwen4Engine::Impl {
   bool load(const std::string& model_dir, const Qwen4EngineOptions& options, std::string& err) {
     auto t0 = Clock::now();
     opts = options;
+    if (opts.device_id < 0) opts.device_id = 0;
+    if (cudaError_t ce = cudaSetDevice(opts.device_id); ce != cudaSuccess) {
+      err = std::string("cudaSetDevice(") + std::to_string(opts.device_id) + ") failed: " +
+            cudaGetErrorString(ce);
+      return false;
+    }
     loaded_model_dir = model_dir;
     if (opts.max_batch_rows <= 0) opts.max_batch_rows = 2048;
     if (opts.max_ctx <= 0) opts.max_ctx = 8192;
@@ -1749,8 +1755,8 @@ struct Qwen4Engine::Impl {
 
     cc_major = 0;
     cc_minor = 0;
-    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
-    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, opts.device_id);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opts.device_id);
     use_mxf4_prefill = opts.use_mxf4_prefill;
     stats.mxf4_prefill_active = opts.use_mxf4_prefill && (cc_major >= 12);
 
@@ -4945,6 +4951,10 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
+  void ensure_device() const noexcept {
+    if (opts.device_id != 0) cudaSetDevice(opts.device_id);
+  }
+
   class Qwen4BatchedBackend final : public IBatchedModelBackend {
    public:
     explicit Qwen4BatchedBackend(Impl* owner) : owner_(owner) {}
@@ -4953,16 +4963,22 @@ struct Qwen4Engine::Impl {
     bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
                       const SamplingParams& sampling, uint32_t& first_token,
                       std::string& err) override {
+      owner_->ensure_device();
       return owner_->prefill_slot(slot_id, prompt_tokens, sampling, first_token, err);
     }
     bool decode_batch(const std::vector<int>& slot_ids,
                       const std::vector<uint32_t>& input_tokens,
                       const std::vector<SamplingParams>& samplings,
                       std::vector<uint32_t>& out_tokens, std::string& err) override {
+      owner_->ensure_device();
       return owner_->decode_batch(slot_ids, input_tokens, samplings, out_tokens, err);
     }
-    void release_slot(int slot_id) override { owner_->release_slot(slot_id); }
+    void release_slot(int slot_id) override {
+      owner_->ensure_device();
+      owner_->release_slot(slot_id);
+    }
     bool recover(std::string& err) override {
+      owner_->ensure_device();
       owner_->reset();
       if (owner_->poisoned) {
         err = "CUDA stream sync failed during backend recovery";
@@ -4988,20 +5004,26 @@ bool Qwen4Engine::load(const std::string& model_dir, const Qwen4EngineOptions& o
   return impl_->load(model_dir, opts, err);
 }
 
-void Qwen4Engine::reset() { impl_->reset(); }
+void Qwen4Engine::reset() {
+  impl_->ensure_device();
+  impl_->reset();
+}
 
 bool Qwen4Engine::prefill(const std::vector<uint32_t>& tokens, uint32_t& next_token,
                           std::string& err) {
+  impl_->ensure_device();
   return impl_->prefill_internal(tokens, next_token, err, /*need_topm=*/false);
 }
 
 bool Qwen4Engine::decode_step(uint32_t token_id, uint32_t& next_token, std::string& err) {
+  impl_->ensure_device();
   return impl_->decode_one(token_id, next_token, err);
 }
 
 bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, int max_new_tokens,
                                   const std::function<bool(uint32_t)>& on_token,
                                   std::vector<uint32_t>& generated, std::string& err) {
+  impl_->ensure_device();
   generated.clear();
   if (max_new_tokens <= 0) return true;
 
@@ -5015,6 +5037,7 @@ bool Qwen4Engine::generate_sampled(const std::vector<uint32_t>& prompt_tokens, i
                                    const SamplingParams& sampling,
                                    const std::function<bool(uint32_t)>& on_token,
                                    std::vector<uint32_t>& generated, std::string& err) {
+  impl_->ensure_device();
   if (sampling.temperature <= 0.0f) {
     return generate_greedy(prompt_tokens, max_new_tokens, on_token, generated, err);
   }

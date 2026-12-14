@@ -35,7 +35,7 @@ ExecStart=<BLACKFOLD_REPO_DIR>/build/blackfold-worker \
   --tp-master <RANK0_RAIL0_IP> \
   --tp-port 29620 \
   --rdma rocep1s0f1,roceP2p1s0f1 \
-  --pool-cap 32768
+  --pool-cap 1048576
 
 Restart=on-failure
 RestartSec=10

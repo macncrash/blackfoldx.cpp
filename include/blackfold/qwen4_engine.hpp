@@ -52,6 +52,7 @@ struct Qwen4EngineOptions {
   std::string tap_mode = "hc_mix_next";  // "hc_mix_next" | "hc_mix_same" | "mean_after"
 
   int max_slots = 1;  // 1 = single-slot DFlash2/CUDA-Graph mode; >1 = multi-slot continuous batching
+  int device_id = 0;  // CUDA device ordinal (or use CUDA_VISIBLE_DEVICES)
 };
 
 struct Qwen4Stats {

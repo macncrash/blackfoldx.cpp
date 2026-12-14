@@ -181,6 +181,7 @@ struct ParallelUploader::Impl {
   Batch batch;
   std::string error;
   size_t half = 0;
+  int device_id = 0;
 
   ~Impl() { shutdown_unlocked(); }
 
@@ -261,7 +262,13 @@ struct ParallelUploader::Impl {
       err = "chunk_bytes must be 0 (default 16 MiB) or >= 2";
       return false;
     }
-    cudaError_t ce = cudaSetDevice(0);
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess) {
+      device_id = cur_dev;
+    } else {
+      device_id = 0;
+    }
+    cudaError_t ce = cudaSetDevice(device_id);
     if (ce != cudaSuccess) {
       err = cuda_err("cudaSetDevice", ce);
       return false;
@@ -354,7 +361,7 @@ struct ParallelUploader::Impl {
 
   void thread_main(int index) {
     pin_current_thread_to_pcores(index);
-    cudaSetDevice(0);
+    cudaSetDevice(device_id);
     Worker& self = workers[static_cast<size_t>(index)];
     uint64_t seen = 0;
     while (true) {

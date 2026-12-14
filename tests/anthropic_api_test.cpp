@@ -797,6 +797,19 @@ int test_utf8_stream_buffer_and_hardening() {
     BF_CHECK(r.tools[0].arguments_json == "{\"path\":\"README.md\"}");
   }
 
+  // 4b. GLM-5 XML `<tool_call>func<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
+  const std::string glm5_xml =
+      "<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+      "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>";
+  for (const std::vector<size_t>& splits : {std::vector<size_t>{}, std::vector<size_t>{1}, std::vector<size_t>{5}}) {
+    const CoalescedResult r = run_parser(glm5_xml, splits);
+    BF_CHECK(r.text.empty());
+    BF_CHECK(r.tools.size() == 1);
+    BF_CHECK(r.tools[0].name == "get_weather");
+    BF_CHECK(is_valid_json(r.tools[0].arguments_json));
+    BF_CHECK(r.tools[0].arguments_json == "{\"city\":\"Paris\",\"days\":3}");
+  }
+
   // 5. `parse_tool_calls = false` passes `<tool_call>` through verbatim as TextDelta
   //    while `<think>...</think>` still parses normally.
   const std::string no_tools_stream =

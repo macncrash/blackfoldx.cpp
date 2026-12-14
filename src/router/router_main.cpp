@@ -47,13 +47,14 @@
 namespace {
 
 enum class Routing { Sticky, LeastLoaded };
-enum class ChatTemplate { Auto, Qwen4, DeepSeek, Inkling2 };
+enum class ChatTemplate { Auto, Qwen4, DeepSeek, Inkling2, Glm5 };
 
 struct RouterOptions {
   std::string model_name = "Qwen4-35B-A3B";
   Routing routing = Routing::Sticky;
   ChatTemplate chat_template = ChatTemplate::Auto;
   uint32_t spillover_slots = 0;  // 0 = strict sticky, no overload spill
+  uint32_t max_model_len = 0;    // 0 = omitted from /v1/models
 };
 
 RouterOptions g_opt;
@@ -248,6 +249,8 @@ struct ChatRequest {
   std::string model;
   bool stream = false;
   bool enable_thinking = false;
+  bool has_enable_thinking = false;
+  std::string reasoning_effort;
   bool has_max_tokens = false;
   bool has_messages = false;
   int64_t max_tokens = 256;
@@ -261,6 +264,7 @@ struct ChatRequest {
   bool has_presence_penalty = false;
   uint64_t seed = 0;
   bool has_seed = false;
+  std::vector<std::string> stop_sequences;
   std::vector<bf::anthropic::ToolDefinition> tools;
   std::string tool_choice_type = "auto";
   std::string tool_choice_name;
@@ -915,6 +919,7 @@ bool parse_chat_template_kwargs(Cursor& c, ChatRequest& req) {
     if (!c.parse_string(key) || !c.consume(':')) return false;
     if (key == "enable_thinking") {
       if (!c.parse_bool(req.enable_thinking)) return false;
+      req.has_enable_thinking = true;
     } else if (!c.skip_value()) {
       return false;
     }
@@ -923,6 +928,36 @@ bool parse_chat_template_kwargs(Cursor& c, ChatRequest& req) {
       continue;
     }
     return c.consume('}');
+  }
+}
+
+bool parse_stop_sequences(Cursor& c, std::vector<std::string>& out) {
+  const char p = c.peek();
+  if (p == 'n') return c.skip_value();
+  if (p == '"') {
+    std::string s;
+    if (!c.parse_string(s)) return false;
+    out.clear();
+    if (!s.empty()) out.push_back(std::move(s));
+    return true;
+  }
+  if (p != '[') return c.skip_value();
+  if (!c.consume('[')) return false;
+  out.clear();
+  if (c.try_consume(']')) return true;
+  while (true) {
+    if (c.peek() == '"') {
+      std::string s;
+      if (!c.parse_string(s)) return false;
+      if (!s.empty()) out.push_back(std::move(s));
+    } else if (!c.skip_value()) {
+      return false;
+    }
+    if (c.try_consume(',')) {
+      if (c.try_consume(']')) return true;
+      continue;
+    }
+    return c.consume(']');
   }
 }
 
@@ -1118,6 +1153,16 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
         req.seed = static_cast<uint64_t>(v);
         req.has_seed = true;
       }
+    } else if (key == "stop") {
+      if (!parse_stop_sequences(c, req.stop_sequences)) return false;
+    } else if (key == "reasoning_effort") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (c.peek() == '"') {
+        if (!c.parse_string(req.reasoning_effort)) return false;
+      } else if (!c.skip_value()) {
+        return false;
+      }
     } else if (key == "tools") {
       if (c.peek() == 'n') {
         if (!c.skip_value()) return false;
@@ -1126,10 +1171,31 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
       } else if (!c.skip_value()) {
         return false;
       }
-    } else if (key == "tool_choice") {
-      if (!parse_openai_tool_choice(c, req.tool_choice_type, req.tool_choice_name)) return false;
+    } else if (key == "functions") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (c.peek() == '[') {
+        std::vector<bf::anthropic::ToolDefinition> legacy;
+        if (!parse_openai_tools(c, legacy)) return false;
+        if (req.tools.empty()) req.tools = std::move(legacy);
+      } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "tool_choice" || key == "function_call") {
+      std::string tc_type = "auto";
+      std::string tc_name;
+      if (!parse_openai_tool_choice(c, tc_type, tc_name)) return false;
+      if (key == "tool_choice" || req.tool_choice_type == "auto") {
+        req.tool_choice_type = std::move(tc_type);
+        req.tool_choice_name = std::move(tc_name);
+        if (key == "function_call" && !req.tool_choice_name.empty() &&
+            req.tool_choice_type == "auto") {
+          req.tool_choice_type = "function";
+        }
+      }
     } else if (key == "enable_thinking") {
       if (!c.parse_bool(req.enable_thinking)) return false;
+      req.has_enable_thinking = true;
     } else if (key == "chat_template_kwargs") {
       if (c.peek() == '{') {
         if (!parse_chat_template_kwargs(c, req)) return false;
@@ -1145,10 +1211,19 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
         req.has_messages = true;
       }
     } else if (key == "prompt") {
-      std::string value;
       if (c.peek() == '"') {
+        std::string value;
         if (!c.parse_string(value)) return false;
         req.prompt = std::move(value);
+      } else if (c.peek() == '[') {
+        std::vector<std::string> parts;
+        if (!parse_stop_sequences(c, parts)) return false;
+        std::string joined;
+        for (size_t pi = 0; pi < parts.size(); ++pi) {
+          if (pi > 0) joined.push_back('\n');
+          joined += parts[pi];
+        }
+        req.prompt = std::move(joined);
       } else if (!c.skip_value()) {
         return false;
       }
@@ -1178,7 +1253,33 @@ bool parse_chat_request(std::string_view json, ChatRequest& req, std::string& er
   if (!parse_top_object(c, req)) return false;
   c.skip_ws();
   if (c.i != c.s.size()) return c.fail("trailing data");
+  if (!req.has_enable_thinking && !req.reasoning_effort.empty()) {
+    const std::string eff = lower_copy(req.reasoning_effort);
+    if (eff == "none" || eff == "off" || eff == "disabled" || eff == "0") {
+      req.enable_thinking = false;
+    } else {
+      req.enable_thinking = true;
+    }
+  }
   return true;
+}
+
+bool is_system_role(const std::string& role) {
+  return role == "system" || role == "developer";
+}
+
+void append_tool_calls_xml(std::string& out, const ChatMessage& m) {
+  for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+    const OpenAiToolCall& tc = m.tool_calls[ti];
+    if ((!m.content.empty() || ti > 0) && !out.empty() && out.back() != '\n') {
+      out.push_back('\n');
+    }
+    out.append("<tool_call>\n{\"name\": \"");
+    out.append(bf::anthropic::json_escape(tc.name));
+    out.append("\", \"arguments\": ");
+    out.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+    out.append("}\n</tool_call>");
+  }
 }
 
 std::string build_qwen4_tools_block(const std::vector<bf::anthropic::ToolDefinition>& tools,
@@ -1204,9 +1305,10 @@ std::string build_qwen4_tools_block(const std::vector<bf::anthropic::ToolDefinit
        "<tool_call>\n"
        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
        "</tool_call>";
-  if (tool_choice_type == "required") {
+  if (tool_choice_type == "required" || tool_choice_type == "any") {
     s += "\n\nYou MUST call at least one of the provided tools.";
-  } else if (tool_choice_type == "function" && !tool_choice_name.empty()) {
+  } else if ((tool_choice_type == "function" || tool_choice_type == "tool") &&
+             !tool_choice_name.empty()) {
     s += "\n\nYou MUST call the tool named \"" + tool_choice_name + "\".";
   }
   return s;
@@ -1232,7 +1334,7 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
   out.reserve(bytes);
 
   bool injected = false;
-  if (inject_tools && (messages.empty() || messages.front().role != "system")) {
+  if (inject_tools && (messages.empty() || !is_system_role(messages.front().role))) {
     out.append("<|im_start|>system\n");
     out.append(tools_block);
     out.append("<|im_end|>\n");
@@ -1247,24 +1349,15 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
       out.append("\n</tool_response><|im_end|>\n");
       continue;
     }
+    const bool sys = is_system_role(m.role);
     out.append("<|im_start|>");
-    out.append(m.role);
+    out.append(sys ? "system" : m.role);
     out.append("\n");
     out.append(m.content);
     if (m.role == "assistant" && !m.tool_calls.empty()) {
-      for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
-        const OpenAiToolCall& tc = m.tool_calls[ti];
-        if ((!m.content.empty() || ti > 0) && !out.empty() && out.back() != '\n') {
-          out.push_back('\n');
-        }
-        out.append("<tool_call>\n{\"name\": \"");
-        out.append(bf::anthropic::json_escape(tc.name));
-        out.append("\", \"arguments\": ");
-        out.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-        out.append("}\n</tool_call>");
-      }
+      append_tool_calls_xml(out, m);
     }
-    if (inject_tools && !injected && idx == 0 && m.role == "system") {
+    if (inject_tools && !injected && idx == 0 && sys) {
       if (!m.content.empty()) out.append("\n\n");
       out.append(tools_block);
       injected = true;
@@ -1286,14 +1379,14 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
                    : std::string();
   std::string out = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
   bool injected = false;
-  if (inject_tools && (messages.empty() || messages.front().role != "system")) {
+  if (inject_tools && (messages.empty() || !is_system_role(messages.front().role))) {
     out.append(tools_block);
     out.append("\n\n");
     injected = true;
   }
   for (size_t idx = 0; idx < messages.size(); ++idx) {
     const ChatMessage& m = messages[idx];
-    if (m.role == "system") {
+    if (is_system_role(m.role)) {
       out.append(m.content);
       if (inject_tools && !injected && idx == 0) {
         if (!m.content.empty()) out.append("\n\n");
@@ -1310,16 +1403,8 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
     } else if (m.role == "assistant") {
       out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
       out.append(m.content);
-      for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
-        const OpenAiToolCall& tc = m.tool_calls[ti];
-        if ((!m.content.empty() || ti > 0) && !out.empty() && out.back() != '\n') {
-          out.push_back('\n');
-        }
-        out.append("<tool_call>\n{\"name\": \"");
-        out.append(bf::anthropic::json_escape(tc.name));
-        out.append("\", \"arguments\": ");
-        out.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-        out.append("}\n</tool_call>");
+      if (!m.tool_calls.empty()) {
+        append_tool_calls_xml(out, m);
       }
       out.append("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
     } else {
@@ -1332,31 +1417,66 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
   return out;
 }
 
-std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enable_thinking) {
+std::string inkling2_effort_str(bool enable_thinking, const std::string& reasoning_effort) {
+  if (!enable_thinking) return "0";
+  const std::string eff = lower_copy(reasoning_effort);
+  if (eff == "minimal" || eff == "low") return "0.3";
+  if (eff == "medium") return "0.5";
+  if (eff == "high") return "0.7";
+  if (eff == "max") return "1.0";
+  return "0.7";
+}
+
+std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enable_thinking,
+                                 const std::vector<bf::anthropic::ToolDefinition>& tools,
+                                 const std::string& tool_choice_type,
+                                 const std::string& tool_choice_name,
+                                 const std::string& reasoning_effort) {
+  const bool inject_tools = !tools.empty() && tool_choice_type != "none";
+  const std::string tools_block =
+      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
+                   : std::string();
+
   std::string out;
   bool effort_emitted = false;
+  bool injected = false;
   auto emit_effort = [&]() {
+    if (inject_tools && !injected) {
+      out.append("<|message_system|><|content_text|>");
+      out.append(tools_block);
+      out.append("<|end_message|>");
+      injected = true;
+    }
     out.append("<|message_system|><|content_text|>Thinking effort level: ");
-    out.append(enable_thinking ? "0.7" : "0");
+    out.append(inkling2_effort_str(enable_thinking, reasoning_effort));
     out.append("<|end_message|>");
     effort_emitted = true;
   };
-  for (const ChatMessage& m : msgs) {
-    if (!effort_emitted && m.role != "system") emit_effort();
-    if (m.role == "system") {
+  for (size_t idx = 0; idx < msgs.size(); ++idx) {
+    const ChatMessage& m = msgs[idx];
+    if (!effort_emitted && !is_system_role(m.role)) emit_effort();
+    if (is_system_role(m.role)) {
       out.append("<|message_system|><|content_text|>");
       out.append(m.content);
+      if (inject_tools && !injected && idx == 0) {
+        if (!m.content.empty()) out.append("\n\n");
+        out.append(tools_block);
+        injected = true;
+      }
       out.append("<|end_message|>");
     } else if (m.role == "assistant") {
       out.append("<|message_model|><|content_text|>");
       out.append(m.content);
+      if (!m.tool_calls.empty()) {
+        append_tool_calls_xml(out, m);
+      }
       out.append("<|end_message|>");
     } else if (m.role == "tool") {
       out.append("<|message_tool|>");
       if (!m.name.empty()) out.append(m.name);
-      out.append("<|content_text|>");
+      out.append("<|content_text|><tool_response>\n");
       out.append(m.content);
-      out.append("<|end_message|>");
+      out.append("\n</tool_response><|end_message|>");
     } else {
       out.append("<|message_user|><|content_text|>");
       out.append(m.content);
@@ -1368,6 +1488,70 @@ std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enab
     out.append("<|message_model|><|content_text|>");
   }
   return out;
+}
+
+std::string glm5_effort_str(const std::string& reasoning_effort) {
+  const std::string eff = lower_copy(reasoning_effort);
+  if (eff == "minimal" || eff == "low") return "Low";
+  if (eff == "medium") return "Medium";
+  if (eff == "high") return "High";
+  return "Max";
+}
+
+std::string format_glm5_chat(const std::vector<ChatMessage>& messages, bool enable_thinking,
+                             const std::vector<bf::anthropic::ToolDefinition>& tools,
+                             const std::string& tool_choice_type,
+                             const std::string& tool_choice_name,
+                             const std::string& reasoning_effort) {
+  const bool inject_tools = !tools.empty() && tool_choice_type != "none";
+  const std::string tools_block =
+      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
+                   : std::string();
+
+  std::string out = "[gMASK]<sop><|system|>Reasoning Effort: " + glm5_effort_str(reasoning_effort);
+  bool injected = false;
+  if (inject_tools && (messages.empty() || !is_system_role(messages.front().role))) {
+    out.append("<|system|>");
+    out.append(tools_block);
+    injected = true;
+  }
+  for (size_t idx = 0; idx < messages.size(); ++idx) {
+    const auto& m = messages[idx];
+    if (is_system_role(m.role)) {
+      out.append("<|system|>");
+      out.append(m.content);
+      if (inject_tools && !injected && idx == 0) {
+        if (!m.content.empty()) out.append("\n\n");
+        out.append(tools_block);
+        injected = true;
+      }
+    } else if (m.role == "assistant") {
+      out.append("<|assistant|><think></think>");
+      out.append(m.content);
+      if (!m.tool_calls.empty()) {
+        append_tool_calls_xml(out, m);
+      }
+    } else if (m.role == "tool") {
+      out.append("<|observation|><tool_response>");
+      out.append(m.content);
+      out.append("</tool_response>");
+    } else {
+      out.append("<|user|>");
+      out.append(m.content);
+    }
+  }
+  out.append("<|assistant|><think>");
+  if (!enable_thinking) {
+    out.append("</think>");
+  }
+  return out;
+}
+
+bool use_glm5_template() {
+  if (g_opt.chat_template == ChatTemplate::Glm5) return true;
+  if (g_opt.chat_template != ChatTemplate::Auto) return false;
+  const std::string low = lower_copy(g_opt.model_name);
+  return low.find("glm") != std::string::npos;
 }
 
 bool use_inkling2_template() {
@@ -1386,8 +1570,14 @@ bool use_deepseek_template() {
 
 std::string prompt_from_request(const ChatRequest& req) {
   if (req.has_messages) {
+    if (use_glm5_template()) {
+      return format_glm5_chat(req.messages, req.enable_thinking, req.tools, req.tool_choice_type,
+                              req.tool_choice_name, req.reasoning_effort);
+    }
     if (use_inkling2_template()) {
-      return format_inkling2_chat(req.messages, req.enable_thinking);
+      return format_inkling2_chat(req.messages, req.enable_thinking, req.tools,
+                                  req.tool_choice_type, req.tool_choice_name,
+                                  req.reasoning_effort);
     }
     if (use_deepseek_template()) {
       return format_deepseek_chat(req.messages, req.enable_thinking, req.tools,
@@ -1399,6 +1589,75 @@ std::string prompt_from_request(const ChatRequest& req) {
   if (req.prompt.has_value()) return *req.prompt;
   if (req.content.has_value()) return *req.content;
   return {};
+}
+
+std::string prompt_from_anthropic_request(const bf::anthropic::AnthropicRequest& areq,
+                                          bool* starts_in_think) {
+  if (!use_glm5_template() && !use_inkling2_template() && !use_deepseek_template()) {
+    return bf::anthropic::build_qwen4_prompt(areq, starts_in_think);
+  }
+  ChatRequest creq;
+  creq.has_messages = true;
+  creq.enable_thinking = areq.thinking.enabled;
+  creq.tools = areq.tools;
+  creq.tool_choice_type = areq.tool_choice.type;
+  creq.tool_choice_name = areq.tool_choice.name;
+  if (!areq.system.empty()) {
+    ChatMessage sys;
+    sys.role = "system";
+    sys.content = areq.system;
+    creq.messages.push_back(std::move(sys));
+  }
+  for (const auto& m : areq.messages) {
+    if (m.role == "user") {
+      std::string user_text;
+      auto flush_user = [&]() {
+        if (!user_text.empty()) {
+          ChatMessage cm;
+          cm.role = "user";
+          cm.content = std::move(user_text);
+          user_text.clear();
+          creq.messages.push_back(std::move(cm));
+        }
+      };
+      for (const auto& blk : m.content) {
+        if (blk.type == "text") {
+          if (!user_text.empty() && !blk.text.empty()) user_text.push_back('\n');
+          user_text += blk.text;
+        } else if (blk.type == "image" && !blk.image_bytes.empty()) {
+          if (!user_text.empty()) user_text.push_back('\n');
+          user_text += kImageMarker;
+        } else if (blk.type == "tool_result") {
+          flush_user();
+          ChatMessage tm;
+          tm.role = "tool";
+          tm.tool_call_id = blk.tool_use_id;
+          tm.content = blk.is_error ? ("[ERROR] " + blk.text) : blk.text;
+          creq.messages.push_back(std::move(tm));
+        }
+      }
+      flush_user();
+    } else {
+      ChatMessage am;
+      am.role = "assistant";
+      for (const auto& blk : m.content) {
+        if (blk.type == "text") {
+          am.content += blk.text;
+        } else if (blk.type == "tool_use") {
+          OpenAiToolCall tc;
+          tc.id = blk.id;
+          tc.name = blk.name;
+          tc.arguments_json = blk.input_json.empty() ? "{}" : blk.input_json;
+          am.tool_calls.push_back(std::move(tc));
+        }
+      }
+      creq.messages.push_back(std::move(am));
+    }
+  }
+  if (starts_in_think != nullptr) {
+    *starts_in_think = areq.thinking.enabled && use_glm5_template();
+  }
+  return prompt_from_request(creq);
 }
 
 uint32_t request_max_tokens(const ChatRequest& req) {
@@ -1823,7 +2082,7 @@ void handle_anthropic_messages(int fd, const HttpRequest& req,
   }
 
   bool starts_in_think = false;
-  const std::string prompt = bf::anthropic::build_qwen4_prompt(areq, &starts_in_think);
+  const std::string prompt = prompt_from_anthropic_request(areq, &starts_in_think);
   const bf::SamplingWireHeader sampling = areq.to_sampling_header();
   const bool has_sampling =
       (sampling.temperature > 0.0f || sampling.top_p < 1.0f || sampling.top_k > 0 ||
@@ -2109,6 +2368,330 @@ void handle_anthropic_messages(int fd, const HttpRequest& req,
   ::close(fd);
 }
 
+void handle_openai_completions(int fd, const HttpRequest& req,
+                               std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
+  ChatRequest creq;
+  std::string perr;
+  if (!parse_chat_request(req.body, creq, perr)) {
+    send_http(fd, 400, "application/json",
+              "{\"error\":\"" + json_escape(perr.empty() ? "bad json" : perr) + "\"}");
+    ::close(fd);
+    return;
+  }
+  if (workers.empty()) {
+    g_total.fetch_add(1, std::memory_order_relaxed);
+    g_failed.fetch_add(1, std::memory_order_relaxed);
+    send_http(fd, 503, "application/json", "{\"error\":\"no workers\"}");
+    ::close(fd);
+    return;
+  }
+
+  const std::string model = creq.model.empty() ? g_opt.model_name : creq.model;
+  const std::string prompt =
+      creq.prompt.has_value() ? *creq.prompt
+                              : (creq.content.has_value() ? *creq.content : std::string());
+  const uint32_t max_tokens = request_max_tokens(creq);
+
+  bf::SamplingWireHeader sampling{};
+  if (creq.has_temperature && std::isfinite(creq.temperature) && creq.temperature > 0.0f) {
+    sampling.temperature = std::min(creq.temperature, 10.0f);
+  }
+  if (creq.has_top_p && std::isfinite(creq.top_p) && creq.top_p > 0.0f && creq.top_p <= 1.0f) {
+    sampling.top_p = creq.top_p;
+  }
+  if (creq.has_top_k && creq.top_k > 0) {
+    sampling.top_k = creq.top_k;
+  }
+  if (creq.has_presence_penalty && std::isfinite(creq.presence_penalty)) {
+    sampling.presence_penalty = std::clamp(creq.presence_penalty, -2.0f, 2.0f);
+  }
+  if (creq.has_seed) {
+    sampling.seed = creq.seed;
+  }
+  const bool has_sampling = (sampling.temperature > 0.0f || sampling.presence_penalty != 0.0f ||
+                             sampling.seed != 0);
+
+  std::vector<uint8_t> frame_buf;
+  const uint8_t* payload_ptr = nullptr;
+  size_t payload_len = 0;
+  build_req_payload(prompt, creq.images, max_tokens, creq.enable_thinking,
+                    has_sampling ? &sampling : nullptr, frame_buf, payload_ptr, payload_len);
+  if (payload_len > bf::kMaxFramePayloadBytes) {
+    send_http(fd, 413, "application/json",
+              "{\"error\":\"request payload exceeds 16 MiB wire limit\"}");
+    ::close(fd);
+    return;
+  }
+
+  const std::string session_hdr = header_get(req, "x-session-id");
+  const std::string session_key = !session_hdr.empty()
+                                      ? session_hdr
+                                      : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
+  const uint32_t shash = bf::session_hash_fnv1a(session_key);
+  WorkerEndpoint* worker = admit_worker(workers, shash);
+  if (worker == nullptr) {
+    g_total.fetch_add(1, std::memory_order_relaxed);
+    g_failed.fetch_add(1, std::memory_order_relaxed);
+    send_http(fd, 503, "application/json", "{\"error\":\"no workers\"}");
+    ::close(fd);
+    return;
+  }
+  Admission acct(worker);
+
+  const uint64_t rid = g_req_id.fetch_add(1, std::memory_order_relaxed);
+  const auto created = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+  const auto prompt_tokens = static_cast<unsigned long long>(prompt.size() / 4);
+
+  bf::FrameHeader hdr{};
+  hdr.opcode = bf::Opcode::Req;
+  hdr.flags = bf::wire_flags::kText;
+  if (has_sampling) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
+  hdr.req_id = rid;
+  hdr.session_hash = shash;
+  hdr.seq = max_tokens;
+  hdr.deadline_ms = 200;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  bf::TcpTransport conn = worker->checkout();
+  Recycle recycle;
+  recycle.w = worker;
+  recycle.conn = &conn;
+
+  if (!conn.is_open() || !conn.send_frame(hdr, payload_ptr, payload_len)) {
+    conn = bf::TcpTransport::connect(worker->host, worker->port, WorkerEndpoint::req_tcp_opts());
+    if (!conn.is_open() || !conn.send_frame(hdr, payload_ptr, payload_len)) {
+      worker->healthy.store(false, std::memory_order_relaxed);
+      send_http(fd, 503, "application/json", "{\"error\":\"worker unavailable\"}");
+      ::close(fd);
+      return;
+    }
+  }
+  worker->healthy.store(true, std::memory_order_relaxed);
+
+  const std::string id = "cmpl-bf-" + boot_nonce() + "-" + std::to_string(rid);
+  const std::string created_s = std::to_string(created);
+  auto usage_json = [&](unsigned long long completion) {
+    const unsigned long long total = prompt_tokens + completion;
+    return std::string(",\"usage\":{\"prompt_tokens\":") + std::to_string(prompt_tokens) +
+           ",\"completion_tokens\":" + std::to_string(completion) +
+           ",\"total_tokens\":" + std::to_string(total) + "}";
+  };
+
+  bf::Utf8StreamBuffer utf8_buf;
+  StopSequenceFilter stop_filter(creq.stop_sequences);
+
+  auto wrap_text_ev = [](std::string s) {
+    std::vector<bf::StreamEvent> evs;
+    if (!s.empty()) {
+      bf::StreamEvent ev;
+      ev.type = bf::StreamEventType::TextDelta;
+      ev.text = std::move(s);
+      evs.push_back(std::move(ev));
+    }
+    return evs;
+  };
+
+  if (creq.stream) {
+    const std::string sse_head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    bool sse_started = false;
+    bool client_ok = true;
+    auto ensure_sse = [&]() -> bool {
+      if (sse_started) return true;
+      sse_started = true;
+      if (!write_all(fd, sse_head.data(), sse_head.size())) {
+        client_ok = false;
+        return false;
+      }
+      return true;
+    };
+    auto emit_text = [&](const std::vector<bf::StreamEvent>& evs) {
+      for (const auto& ev : evs) {
+        if (ev.type != bf::StreamEventType::TextDelta || ev.text.empty()) continue;
+        if (!ensure_sse()) return false;
+        const std::string chunk =
+            "data: {\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" +
+            created_s + ",\"model\":\"" + json_escape(model) +
+            "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(ev.text) +
+            "\",\"finish_reason\":null}]}\n\n";
+        if (!write_all(fd, chunk.data(), chunk.size())) {
+          client_ok = false;
+          return false;
+        }
+      }
+      return true;
+    };
+
+    unsigned long long chunks = 0;
+    bool synced = false;
+    bool saw_err = false;
+    bool have_first = false;
+    auto t_first = t0;
+    bf::Frame frame;
+    while (conn.recv_frame(frame)) {
+      if (frame.header.opcode == bf::Opcode::Tick) {
+        if (!ensure_sse()) {
+          send_cancel_frame(conn, rid);
+          break;
+        }
+        static constexpr char kPing[] = ": ping\n\n";
+        if (!write_all(fd, kPing, sizeof(kPing) - 1)) {
+          client_ok = false;
+          send_cancel_frame(conn, rid);
+          break;
+        }
+        continue;
+      }
+      if (frame.header.opcode == bf::Opcode::Token) {
+        if (!have_first) {
+          t_first = std::chrono::steady_clock::now();
+          have_first = true;
+        }
+        const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
+                                     frame.payload.size());
+        const std::string utf8_ready = utf8_buf.feed(piece);
+        ++chunks;
+        if (!utf8_ready.empty()) {
+          const auto evs = stop_filter.push(wrap_text_ev(utf8_ready));
+          if (!emit_text(evs)) {
+            send_cancel_frame(conn, rid);
+            break;
+          }
+          if (stop_filter.stopped()) {
+            send_cancel_frame(conn, rid);
+            break;
+          }
+        }
+      } else if (frame.header.opcode == bf::Opcode::Eos) {
+        synced = true;
+        break;
+      } else if (frame.header.opcode == bf::Opcode::Err) {
+        saw_err = true;
+        synced = true;
+        const std::string msg(reinterpret_cast<const char*>(frame.payload.data()),
+                              frame.payload.size());
+        if (!sse_started) {
+          send_http(fd, 502, "application/json",
+                    "{\"error\":\"" + json_escape(msg.empty() ? "worker error" : msg) + "\"}");
+        } else {
+          const std::string err_chunk = "data: {\"error\":\"" + json_escape(msg) + "\"}\n\n";
+          write_all(fd, err_chunk.data(), err_chunk.size());
+        }
+        break;
+      } else {
+        break;
+      }
+    }
+    if (client_ok && !saw_err && (synced || stop_filter.stopped())) {
+      if (ensure_sse()) {
+        if (!stop_filter.stopped()) {
+          const std::string tail = utf8_buf.finish();
+          if (!tail.empty()) emit_text(stop_filter.push(wrap_text_ev(tail)));
+          if (!stop_filter.stopped()) emit_text(stop_filter.flush());
+        }
+        if (client_ok) {
+          const char* fr = (!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop";
+          const std::string fin =
+              "data: {\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" +
+              created_s + ",\"model\":\"" + json_escape(model) +
+              "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]" +
+              usage_json(chunks) + "}\n\n";
+          write_all(fd, fin.data(), fin.size());
+          static constexpr char kDone[] = "data: [DONE]\n\n";
+          write_all(fd, kDone, sizeof(kDone) - 1);
+        }
+      }
+    }
+    if (have_first) {
+      g_ttft.push(std::chrono::duration<double, std::milli>(t_first - t0).count());
+    }
+    recycle.reuse = synced && !stop_filter.stopped() && conn.is_open() && client_ok;
+    acct.finish(!saw_err && (synced || stop_filter.stopped()));
+    ::close(fd);
+    return;
+  }
+
+  std::string out_text;
+  std::string err_msg;
+  bool failed = false;
+  bool synced = false;
+  bool have_first = false;
+  auto t_first = t0;
+  unsigned long long chunks = 0;
+  bf::Frame frame;
+  while (conn.recv_frame(frame)) {
+    if (frame.header.opcode == bf::Opcode::Tick) continue;
+    if (frame.header.opcode == bf::Opcode::Token) {
+      if (!have_first) {
+        t_first = std::chrono::steady_clock::now();
+        have_first = true;
+      }
+      const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
+                                   frame.payload.size());
+      const std::string utf8_ready = utf8_buf.feed(piece);
+      ++chunks;
+      if (!utf8_ready.empty()) {
+        for (const auto& ev : stop_filter.push(wrap_text_ev(utf8_ready))) {
+          if (ev.type == bf::StreamEventType::TextDelta) out_text += ev.text;
+        }
+        if (stop_filter.stopped()) {
+          send_cancel_frame(conn, rid);
+          break;
+        }
+      }
+    } else if (frame.header.opcode == bf::Opcode::Eos) {
+      synced = true;
+      break;
+    } else if (frame.header.opcode == bf::Opcode::Err) {
+      failed = true;
+      synced = true;
+      err_msg.assign(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
+      break;
+    } else {
+      break;
+    }
+  }
+  if (have_first) {
+    g_ttft.push(std::chrono::duration<double, std::milli>(t_first - t0).count());
+  }
+  recycle.reuse = synced && !stop_filter.stopped() && conn.is_open();
+  if (failed || (!synced && !stop_filter.stopped())) {
+    send_http(fd, 502, "application/json",
+              "{\"error\":\"" +
+                  json_escape(err_msg.empty()
+                                  ? (failed ? "worker error" : "worker disconnected or timed out")
+                                  : err_msg) +
+                  "\"}");
+    acct.finish(false);
+    ::close(fd);
+    return;
+  }
+  if (!stop_filter.stopped()) {
+    const std::string tail = utf8_buf.finish();
+    if (!tail.empty()) {
+      for (const auto& ev : stop_filter.push(wrap_text_ev(tail))) {
+        if (ev.type == bf::StreamEventType::TextDelta) out_text += ev.text;
+      }
+    }
+    if (!stop_filter.stopped()) {
+      for (const auto& ev : stop_filter.flush()) {
+        if (ev.type == bf::StreamEventType::TextDelta) out_text += ev.text;
+      }
+    }
+  }
+  const char* fr = (!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop";
+  const std::string resp = "{\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" +
+                           created_s + ",\"model\":\"" + json_escape(model) +
+                           "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(out_text) +
+                           "\",\"finish_reason\":\"" + fr + "\"}]" + usage_json(chunks) + "}";
+  send_http(fd, 200, "application/json", resp);
+  acct.finish(true);
+  ::close(fd);
+}
+
 void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers) {
   bf::pin_to_gb10_pcores(false);
   int one = 1;
@@ -2137,10 +2720,32 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     return;
   }
 
+  if (req.path == "/ready") {
+    size_t healthy = 0;
+    for (const auto& w : workers) {
+      if (w->healthy.load(std::memory_order_relaxed)) ++healthy;
+    }
+    const bool ready = healthy > 0;
+    const std::string body = std::string("{\"ready\":") + (ready ? "true" : "false") +
+                             ",\"workers\":" + std::to_string(workers.size()) +
+                             ",\"healthy_workers\":" + std::to_string(healthy) + "}";
+    send_http(fd, ready ? 200 : 503, "application/json", body);
+    ::close(fd);
+    return;
+  }
+
   if (req.path == "/v1/models") {
-    const std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" +
-                             json_escape(g_opt.model_name) +
-                             "\",\"object\":\"model\",\"owned_by\":\"blackfold\"}]}";
+    const auto created = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" +
+                       json_escape(g_opt.model_name) +
+                       "\",\"object\":\"model\",\"created\":" + std::to_string(created) +
+                       ",\"owned_by\":\"blackfold\"";
+    if (g_opt.max_model_len > 0) {
+      body += ",\"max_model_len\":" + std::to_string(g_opt.max_model_len);
+    }
+    body += "}]}";
     send_http(fd, 200, "application/json", body);
     ::close(fd);
     return;
@@ -2167,7 +2772,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       ::close(fd);
       return;
     }
-    const std::string prompt = bf::anthropic::build_qwen4_prompt(areq);
+    const std::string prompt = prompt_from_anthropic_request(areq, nullptr);
     send_http(fd, 200, "application/json",
               bf::anthropic::format_count_tokens_response(
                   bf::anthropic::estimate_token_count(prompt)));
@@ -2196,6 +2801,11 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     }
     send_http(fd, 200, "application/json", bf::anthropic::format_tokenize_response(tokens));
     ::close(fd);
+    return;
+  }
+
+  if (req.path == "/v1/completions") {
+    handle_openai_completions(fd, req, workers);
     return;
   }
 
@@ -2324,8 +2934,21 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
 
   const bool has_tools = !chat.tools.empty() && chat.tool_choice_type != "none";
   const bool use_tag_parser = has_tools || chat.enable_thinking;
+  const bool starts_in_think = chat.enable_thinking && use_glm5_template();
   bf::Utf8StreamBuffer utf8_buf;
-  bf::StreamTagParser parser(false, tool_prefix, has_tools);
+  bf::StreamTagParser parser(starts_in_think, tool_prefix, has_tools);
+  StopSequenceFilter stop_filter(chat.stop_sequences);
+  auto to_events = [&](const std::string& text) {
+    if (use_tag_parser) return stop_filter.push(parser.feed(text));
+    std::vector<bf::StreamEvent> evs;
+    if (!text.empty()) {
+      bf::StreamEvent ev;
+      ev.type = bf::StreamEventType::TextDelta;
+      ev.text = text;
+      evs.push_back(std::move(ev));
+    }
+    return stop_filter.push(evs);
+  };
 
   if (stream) {
     const std::string role_chunk =
@@ -2426,15 +3049,20 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
                                      frame.payload.size());
         const std::string utf8_ready = utf8_buf.feed(piece);
+        ++chunks;
         if (!utf8_ready.empty()) {
-          const bool ok = use_tag_parser ? emit_openai_events(parser.feed(utf8_ready))
-                                         : emit_openai_raw_text(utf8_ready);
+          const bool ok = (use_tag_parser || stop_filter.active())
+                              ? emit_openai_events(to_events(utf8_ready))
+                              : emit_openai_raw_text(utf8_ready);
           if (!ok) {
             send_cancel_frame(conn, rid);
             break;
           }
+          if (stop_filter.stopped()) {
+            send_cancel_frame(conn, rid);
+            break;
+          }
         }
-        ++chunks;
       } else if (frame.header.opcode == bf::Opcode::Eos) {
         synced = true;
         break;
@@ -2469,7 +3097,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       }
     }
     if (client_ok) {
-      if (saw_err || !synced) {
+      if (saw_err || (!synced && !stop_filter.stopped())) {
         if (!saw_err) {
           std::cerr << "blackfold-router: worker disconnected or timed out (prompt_bytes="
                     << prompt.size() << ")\n";
@@ -2487,19 +3115,27 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         if (!ensure_sse_started()) {
           client_ok = false;
         }
-        const std::string utf8_tail = utf8_buf.finish();
-        if (client_ok && !utf8_tail.empty()) {
-          if (use_tag_parser) {
-            emit_openai_events(parser.feed(utf8_tail));
-          } else {
-            emit_openai_raw_text(utf8_tail);
+        if (client_ok && !stop_filter.stopped()) {
+          const std::string utf8_tail = utf8_buf.finish();
+          if (!utf8_tail.empty()) {
+            if (use_tag_parser || stop_filter.active()) {
+              emit_openai_events(to_events(utf8_tail));
+            } else {
+              emit_openai_raw_text(utf8_tail);
+            }
+          }
+          if (client_ok && !stop_filter.stopped() && use_tag_parser) {
+            emit_openai_events(stop_filter.push(parser.finish()));
+          }
+          if (client_ok && !stop_filter.stopped() && stop_filter.active()) {
+            emit_openai_events(stop_filter.flush());
           }
         }
-        if (client_ok && use_tag_parser) {
-          emit_openai_events(parser.finish());
-        }
         if (client_ok) {
-          const char* finish_reason = saw_tool_call ? "tool_calls" : "stop";
+          const char* finish_reason =
+              saw_tool_call
+                  ? "tool_calls"
+                  : ((!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop");
           const std::string final_chunk =
               "data: {\"id\":\"" + id +
               "\",\"object\":\"chat.completion.chunk\",\"created\":" + created_s + ",\"model\":\"" +
@@ -2512,8 +3148,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       }
     }
     record_ttft(have_first, t_first);
-    recycle.reuse = synced && conn.is_open() && client_ok;
-    acct.finish(!saw_err && synced);
+    recycle.reuse = synced && !stop_filter.stopped() && conn.is_open() && client_ok;
+    acct.finish(!saw_err && (synced || stop_filter.stopped()));
     ::close(fd);
     return;
   }
@@ -2537,16 +3173,20 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
                                    frame.payload.size());
       const std::string utf8_ready = utf8_buf.feed(piece);
+      ++chunks;
       if (!utf8_ready.empty()) {
-        if (use_tag_parser) {
-          auto evs = parser.feed(utf8_ready);
+        if (use_tag_parser || stop_filter.active()) {
+          auto evs = to_events(utf8_ready);
           all_events.insert(all_events.end(), std::make_move_iterator(evs.begin()),
                             std::make_move_iterator(evs.end()));
+          if (stop_filter.stopped()) {
+            send_cancel_frame(conn, rid);
+            break;
+          }
         } else {
           raw_text += utf8_ready;
         }
       }
-      ++chunks;
     } else if (frame.header.opcode == bf::Opcode::Eos) {
       synced = true;
       break;
@@ -2560,8 +3200,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     }
   }
   record_ttft(have_first, t_first);
-  recycle.reuse = synced && conn.is_open();
-  if (failed || !synced) {
+  recycle.reuse = synced && !stop_filter.stopped() && conn.is_open();
+  if (failed || (!synced && !stop_filter.stopped())) {
     send_http(fd, 502, "application/json",
               "{\"error\":\"" +
                   json_escape(err_msg.empty()
@@ -2572,28 +3212,33 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     ::close(fd);
     return;
   }
-  {
+  if (!stop_filter.stopped()) {
     const std::string utf8_tail = utf8_buf.finish();
     if (!utf8_tail.empty()) {
-      if (use_tag_parser) {
-        auto tail0 = parser.feed(utf8_tail);
+      if (use_tag_parser || stop_filter.active()) {
+        auto tail0 = to_events(utf8_tail);
         all_events.insert(all_events.end(), std::make_move_iterator(tail0.begin()),
                           std::make_move_iterator(tail0.end()));
       } else {
         raw_text += utf8_tail;
       }
     }
-    if (use_tag_parser) {
-      auto tail = parser.finish();
+    if (!stop_filter.stopped() && use_tag_parser) {
+      auto tail = stop_filter.push(parser.finish());
       all_events.insert(all_events.end(), std::make_move_iterator(tail.begin()),
                         std::make_move_iterator(tail.end()));
+    }
+    if (!stop_filter.stopped() && stop_filter.active()) {
+      auto tail2 = stop_filter.flush();
+      all_events.insert(all_events.end(), std::make_move_iterator(tail2.begin()),
+                        std::make_move_iterator(tail2.end()));
     }
   }
 
   std::string full_text;
   std::string full_reasoning;
   bool has_tool_calls = false;
-  if (use_tag_parser) {
+  if (use_tag_parser || stop_filter.active()) {
     for (const bf::StreamEvent& ev : all_events) {
       if (ev.type == bf::StreamEventType::TextDelta) {
         full_text += ev.text;
@@ -2621,7 +3266,10 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   }
   msg_json += "}";
 
-  const char* finish_reason = has_tool_calls ? "tool_calls" : "stop";
+  const char* finish_reason =
+      has_tool_calls
+          ? "tool_calls"
+          : ((!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop");
   const std::string resp = "{\"id\":\"" + id +
                            "\",\"object\":\"chat.completion\",\"created\":" + created_s +
                            ",\"model\":\"" + json_escape(model) +
@@ -2653,14 +3301,18 @@ int main(int argc, char** argv) {
       port = static_cast<uint16_t>(std::atoi(argv[++i]));
     } else if (a == "--model-name" && i + 1 < argc) {
       g_opt.model_name = argv[++i];
+    } else if (a == "--max-model-len" && i + 1 < argc) {
+      const long v = std::strtol(argv[++i], nullptr, 10);
+      if (v > 0 && v <= INT32_MAX) g_opt.max_model_len = static_cast<uint32_t>(v);
     } else if (a == "--chat-template" && i + 1 < argc) {
       const std::string ct = argv[++i];
       if (ct == "qwen4") g_opt.chat_template = ChatTemplate::Qwen4;
       else if (ct == "deepseek") g_opt.chat_template = ChatTemplate::DeepSeek;
       else if (ct == "inkling2") g_opt.chat_template = ChatTemplate::Inkling2;
+      else if (ct == "glm5") g_opt.chat_template = ChatTemplate::Glm5;
       else if (ct == "auto") g_opt.chat_template = ChatTemplate::Auto;
       else {
-        std::cerr << "blackfold-router: --chat-template must be auto|qwen4|deepseek|inkling2\n";
+        std::cerr << "blackfold-router: --chat-template must be auto|qwen4|deepseek|inkling2|glm5\n";
         return 2;
       }
     } else if (a == "--worker" && i + 1 < argc) {

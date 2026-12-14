@@ -617,6 +617,85 @@ bool parse_xml_tool_call(std::string_view body,
   return true;
 }
 
+// Parse GLM-5 XML-format tool call:
+// `func_name<arg_key>k1</arg_key><arg_value>v1</arg_value>...`
+bool parse_glm5_xml_tool_call(std::string_view body,
+                              std::string& name_out,
+                              std::string& args_json_out) {
+  constexpr std::string_view kKeyOpen = "<arg_key>";
+  constexpr std::string_view kKeyClose = "</arg_key>";
+  constexpr std::string_view kValOpen = "<arg_value>";
+  constexpr std::string_view kValClose = "</arg_value>";
+
+  const std::string_view trimmed = trim_ascii_ws(body);
+  if (trimmed.empty() || trimmed.front() == '{' || trimmed.front() == '<') return false;
+
+  const size_t first_key = trimmed.find(kKeyOpen);
+  const std::string_view func_name = trim_ascii_ws(
+      first_key == std::string_view::npos ? trimmed : trimmed.substr(0, first_key));
+  if (func_name.empty()) return false;
+  for (char c : func_name) {
+    if (is_ascii_ws(c) || c == '<' || c == '>' || c == '{' || c == '}' || c == '"') return false;
+  }
+
+  // Require at least one <arg_key> or bare single identifier (no spaces/tags)
+  std::string json = "{";
+  bool first = true;
+  if (first_key != std::string_view::npos) {
+    size_t pos = first_key;
+    while (pos < trimmed.size()) {
+      while (pos < trimmed.size() && is_ascii_ws(trimmed[pos])) ++pos;
+      if (pos >= trimmed.size()) break;
+      if (trimmed.substr(pos, kKeyOpen.size()) != kKeyOpen) return false;
+      const size_t ks = pos + kKeyOpen.size();
+      const size_t ke = trimmed.find(kKeyClose, ks);
+      if (ke == std::string_view::npos) return false;
+      const std::string_view param_name = trim_ascii_ws(trimmed.substr(ks, ke - ks));
+      if (param_name.empty()) return false;
+
+      pos = ke + kKeyClose.size();
+      while (pos < trimmed.size() && is_ascii_ws(trimmed[pos])) ++pos;
+      if (trimmed.substr(pos, kValOpen.size()) != kValOpen) return false;
+      const size_t vs = pos + kValOpen.size();
+      const size_t ve = trimmed.find(kValClose, vs);
+      if (ve == std::string_view::npos) return false;
+
+      std::string_view raw_val = trimmed.substr(vs, ve - vs);
+      if (!raw_val.empty() && raw_val.front() == '\r') raw_val.remove_prefix(1);
+      if (!raw_val.empty() && raw_val.front() == '\n') raw_val.remove_prefix(1);
+      if (!raw_val.empty() && raw_val.back() == '\n') raw_val.remove_suffix(1);
+      if (!raw_val.empty() && raw_val.back() == '\r') raw_val.remove_suffix(1);
+
+      if (!first) json.push_back(',');
+      first = false;
+      json.push_back('"');
+      json += anthropic::json_escape(param_name);
+      json += "\":";
+
+      const std::string_view tv = trim_ascii_ws(raw_val);
+      const bool looks_structured_or_scalar =
+          !tv.empty() &&
+          (tv == "true" || tv == "false" || tv == "null" ||
+           tv.front() == '{' || tv.front() == '[' ||
+           tv.front() == '-' || (tv.front() >= '0' && tv.front() <= '9'));
+      if (looks_structured_or_scalar && is_valid_json_value(tv)) {
+        json.append(tv);
+      } else {
+        json.push_back('"');
+        json += anthropic::json_escape(raw_val);
+        json.push_back('"');
+      }
+
+      pos = ve + kValClose.size();
+    }
+  }
+
+  json.push_back('}');
+  name_out.assign(func_name);
+  args_json_out = std::move(json);
+  return true;
+}
+
 std::string sse_frame(std::string_view event_type, std::string_view json_data) {
   std::string out;
   out.reserve(event_type.size() + json_data.size() + 20);
@@ -1007,6 +1086,9 @@ bool try_parse_tool_call_body(std::string_view body,
   }
   if (trimmed.front() == '<') {
     return parse_xml_tool_call(trimmed, name_out, args_json_out);
+  }
+  if (trimmed.find("<arg_key>") != std::string_view::npos) {
+    return parse_glm5_xml_tool_call(trimmed, name_out, args_json_out);
   }
   return false;
 }

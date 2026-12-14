@@ -799,6 +799,124 @@ int main(int argc, char** argv) {
     BF_REQUIRE(http_status(after_413) == 200);
   }
 
+  // OpenAI GET /ready and GET /v1/models (created field).
+  {
+    const std::string ready_resp = http_get(router_port, "/ready");
+    BF_REQUIRE(http_status(ready_resp) == 200);
+    BF_REQUIRE(http_body(ready_resp).find("\"ready\":true") != std::string::npos);
+
+    const std::string models_resp = http_get(router_port, "/v1/models");
+    BF_REQUIRE(http_status(models_resp) == 200);
+    BF_REQUIRE(http_body(models_resp).find("\"created\":") != std::string::npos);
+  }
+
+  // OpenAI POST /v1/chat/completions with `stop` sequence (non-stream + stream).
+  {
+    const std::string stop_req_ns =
+        R"json({"model":"Qwen4-35B-A3B","stream":false,"max_tokens":64,"stop":["bytes."],"messages":[{"role":"user","content":"Hi"}]})json";
+    const std::string stop_resp_ns = http_post_json(router_port, "/v1/chat/completions", stop_req_ns);
+    BF_REQUIRE(http_status(stop_resp_ns) == 200);
+    std::string stop_content;
+    BF_REQUIRE(json_string_field(http_body(stop_resp_ns), "content", stop_content));
+    BF_REQUIRE(stop_content.find("received ") != std::string::npos);
+    BF_REQUIRE(stop_content.find("bytes.") == std::string::npos);
+    BF_REQUIRE(http_body(stop_resp_ns).find("\"finish_reason\":\"stop\"") != std::string::npos);
+
+    const std::string stop_req_s =
+        R"json({"model":"Qwen4-35B-A3B","stream":true,"max_tokens":64,"stop":"bytes.","messages":[{"role":"user","content":"Hi"}]})json";
+    const std::string stop_resp_s = http_post_json(router_port, "/v1/chat/completions", stop_req_s);
+    BF_REQUIRE(http_status(stop_resp_s) == 200);
+    bool s_done = false, s_stop = false;
+    const std::string s_text = assemble_sse(http_body(stop_resp_s), s_done, s_stop);
+    BF_REQUIRE(s_done && s_stop);
+    BF_REQUIRE(s_text.find("received ") != std::string::npos);
+    BF_REQUIRE(s_text.find("bytes.") == std::string::npos);
+  }
+
+  // Legacy POST /v1/completions (non-stream + stream + stop).
+  {
+    const std::string c_req =
+        R"json({"model":"Qwen4-35B-A3B","prompt":"Hello world","max_tokens":32,"stop":["bytes."],"stream":false})json";
+    const std::string c_resp = http_post_json(router_port, "/v1/completions", c_req);
+    BF_REQUIRE(http_status(c_resp) == 200);
+    const std::string c_body = http_body(c_resp);
+    BF_REQUIRE(c_body.find("\"object\":\"text_completion\"") != std::string::npos);
+    std::string c_text;
+    BF_REQUIRE(json_string_field(c_body, "text", c_text));
+    BF_REQUIRE(c_text.find("received 11 ") != std::string::npos);
+    BF_REQUIRE(c_text.find("bytes.") == std::string::npos);
+
+    const std::string cs_req =
+        R"json({"model":"Qwen4-35B-A3B","prompt":"Hello world","max_tokens":32,"stream":true})json";
+    const std::string cs_resp = http_post_json(router_port, "/v1/completions", cs_req);
+    BF_REQUIRE(http_status(cs_resp) == 200);
+    BF_REQUIRE(http_body(cs_resp).find("data: [DONE]") != std::string::npos);
+    BF_REQUIRE(http_body(cs_resp).find("\"object\":\"text_completion\"") != std::string::npos);
+  }
+
+  // Legacy OpenAI `functions` + `role:"developer"` injects tools properly.
+  {
+    const std::string fn_req =
+        R"json({"model":"Qwen4-35B-A3B","stream":false,"max_tokens":32,"enable_thinking":false,)json"
+        R"json("functions":[{"name":"noop","parameters":{"type":"object","properties":{}}}],)json"
+        R"json("messages":[{"role":"developer","content":"You are a test."},{"role":"user","content":"Say \"hi\"\nnow"}]})json";
+    const std::string fn_resp = http_post_json(router_port, "/v1/chat/completions", fn_req);
+    BF_REQUIRE(http_status(fn_resp) == 200);
+    std::string fn_content;
+    BF_REQUIRE(json_string_field(http_body(fn_resp), "content", fn_content));
+    BF_REQUIRE(fn_content.find("received " + std::to_string(expect_tools.size()) + " bytes") !=
+               std::string::npos);
+  }
+
+  // Verify GLM-5 and Inkling-2 templates inject OpenAI `tools` + `reasoning_effort` (never silently dropped).
+  for (const char* tmpl : {"glm5", "inkling2"}) {
+    Child r2;
+    const std::vector<std::string> r2_args = {
+        router_bin, "--bind", "127.0.0.1", "--port", "0",
+        "--chat-template", tmpl, "--max-model-len", "131072",
+        "--worker", "127.0.0.1:" + std::to_string(worker_port),
+    };
+    r2.pid = spawn_child(r2_args, r2.log_fd);
+    BF_REQUIRE(r2.pid > 0);
+    uint16_t r2_port = 0;
+    BF_REQUIRE(wait_for_port(r2, r2_port));
+
+    const std::string m2 = http_get(r2_port, "/v1/models");
+    BF_REQUIRE(http_status(m2) == 200);
+    BF_REQUIRE(http_body(m2).find("\"max_model_len\":131072") != std::string::npos);
+
+    const std::string no_tools_req =
+        R"json({"model":"test","stream":false,"max_tokens":32,"reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})json";
+    const std::string with_tools_req =
+        R"json({"model":"test","stream":false,"max_tokens":32,"reasoning_effort":"none","tools":[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"hi"}]})json";
+    const std::string resp_no = http_post_json(r2_port, "/v1/chat/completions", no_tools_req);
+    const std::string resp_yes = http_post_json(r2_port, "/v1/chat/completions", with_tools_req);
+    BF_REQUIRE(http_status(resp_no) == 200 && http_status(resp_yes) == 200);
+    std::string c_no, c_yes;
+    BF_REQUIRE(json_string_field(http_body(resp_no), "content", c_no));
+    BF_REQUIRE(json_string_field(http_body(resp_yes), "content", c_yes));
+    // Prompt with tools MUST be substantially larger than prompt without tools!
+    auto extract_bytes = [](const std::string& s) -> size_t {
+      const auto p = s.find("received ");
+      if (p == std::string::npos) return 0;
+      return static_cast<size_t>(std::strtoull(s.c_str() + p + 9, nullptr, 10));
+    };
+    BF_REQUIRE(extract_bytes(c_no) > 0u);
+    BF_REQUIRE(extract_bytes(c_yes) > extract_bytes(c_no) + 150u);
+
+    // Also verify `reasoning_effort:"low"` enables thinking mode (on glm5 -> reasoning_content).
+    if (std::strcmp(tmpl, "glm5") == 0) {
+      const std::string think_req =
+          R"json({"model":"test","stream":false,"max_tokens":32,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]})json";
+      const std::string resp_think = http_post_json(r2_port, "/v1/chat/completions", think_req);
+      BF_REQUIRE(http_status(resp_think) == 200);
+      std::string rc;
+      BF_REQUIRE(json_string_field(http_body(resp_think), "reasoning_content", rc));
+      BF_REQUIRE(extract_bytes(rc) > 0u);
+    }
+    r2.stop();
+  }
+
   g_worker.stop();
   g_router.stop();
   BF_REQUIRE(g_worker.pid < 0);

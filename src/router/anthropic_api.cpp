@@ -1087,10 +1087,7 @@ bool try_parse_tool_call_body(std::string_view body,
   if (trimmed.front() == '<') {
     return parse_xml_tool_call(trimmed, name_out, args_json_out);
   }
-  if (trimmed.find("<arg_key>") != std::string_view::npos) {
-    return parse_glm5_xml_tool_call(trimmed, name_out, args_json_out);
-  }
-  return false;
+  return parse_glm5_xml_tool_call(trimmed, name_out, args_json_out);
 }
 
 }  // namespace

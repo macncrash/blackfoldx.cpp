@@ -1498,33 +1498,53 @@ std::string glm5_effort_str(const std::string& reasoning_effort) {
   return "Max";
 }
 
+std::string build_glm5_tools_block(const std::vector<bf::anthropic::ToolDefinition>& tools,
+                                   const std::string& tool_choice_type,
+                                   const std::string& tool_choice_name) {
+  std::string s;
+  s += "\n# Tools\n\n"
+       "You may call one or more functions to assist with the user query.\n\n"
+       "You are provided with function signatures within <tools></tools> XML tags:\n"
+       "<tools>\n";
+  for (const auto& td : tools) {
+    s += "{\"name\": \"";
+    s += bf::anthropic::json_escape(td.name);
+    s += "\", \"description\": \"";
+    s += bf::anthropic::json_escape(td.description);
+    s += "\", \"parameters\": ";
+    s += td.input_schema_json.empty() ? "{}" : td.input_schema_json;
+    s += "}\n";
+  }
+  s += "</tools>\n\n"
+       "For each function call, output the function name and arguments within the following XML format:\n"
+       "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+       "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+  if (tool_choice_type == "required" || tool_choice_type == "any") {
+    s += "\n\nYou MUST call at least one of the provided tools.";
+  } else if ((tool_choice_type == "function" || tool_choice_type == "tool") &&
+             !tool_choice_name.empty()) {
+    s += "\n\nYou MUST call the tool named \"" + tool_choice_name + "\".";
+  }
+  return s;
+}
+
 std::string format_glm5_chat(const std::vector<ChatMessage>& messages, bool enable_thinking,
                              const std::vector<bf::anthropic::ToolDefinition>& tools,
                              const std::string& tool_choice_type,
                              const std::string& tool_choice_name,
                              const std::string& reasoning_effort) {
   const bool inject_tools = !tools.empty() && tool_choice_type != "none";
-  const std::string tools_block =
-      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
-                   : std::string();
 
   std::string out = "[gMASK]<sop><|system|>Reasoning Effort: " + glm5_effort_str(reasoning_effort);
-  bool injected = false;
-  if (inject_tools && (messages.empty() || !is_system_role(messages.front().role))) {
+  if (inject_tools) {
     out.append("<|system|>");
-    out.append(tools_block);
-    injected = true;
+    out.append(build_glm5_tools_block(tools, tool_choice_type, tool_choice_name));
   }
   for (size_t idx = 0; idx < messages.size(); ++idx) {
     const auto& m = messages[idx];
     if (is_system_role(m.role)) {
       out.append("<|system|>");
       out.append(m.content);
-      if (inject_tools && !injected && idx == 0) {
-        if (!m.content.empty()) out.append("\n\n");
-        out.append(tools_block);
-        injected = true;
-      }
     } else if (m.role == "assistant") {
       out.append("<|assistant|><think></think>");
       out.append(m.content);

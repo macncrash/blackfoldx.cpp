@@ -2104,7 +2104,21 @@ struct Glm5Engine::Impl {
         }
       }
       cur_pos += n;
-      if (on_tick && opts.rank == 0u) on_tick();
+      if (!last_chunk) {
+        bool cancelled = false;
+        if (on_tick && opts.rank == 0u && !on_tick()) cancelled = true;
+        if (opts.world > 1u) {
+          uint32_t flag = cancelled ? 1u : 0u;
+          if (!link.broadcast(&flag, sizeof(flag), err)) return false;
+          cancelled = (flag != 0u);
+        }
+        if (cancelled) {
+          stats.prefill_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_start).count();
+          stats.total_ms = stats.prefill_ms;
+          return true;
+        }
+      }
     }
 
     std::mt19937_64 rng(params.seed);
@@ -2206,12 +2220,12 @@ struct Glm5Engine::Impl {
         prev_keep = 0;
       }
 
+      if (!stop_now && on_tick && opts.rank == 0u && !on_tick()) stop_now = true;
       if (opts.world > 1u) {
         uint32_t flag = stop_now ? 1u : 0u;
         if (!link.broadcast(&flag, sizeof(flag), err)) return false;
         stop_now = (flag != 0u);
       }
-      if (on_tick && opts.rank == 0u) on_tick();
     }
 
     const auto t_end = std::chrono::steady_clock::now();

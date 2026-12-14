@@ -786,14 +786,22 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     };
 
     uint32_t tick_seq = 0;
-    auto on_tick = [&]() {
-      if (dropped || !conn.is_open()) return;
+    auto on_tick = [&]() -> bool {
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
       bf::FrameHeader tick{};
       tick.opcode = bf::Opcode::Tick;
       tick.req_id = req.header.req_id;
       tick.session_hash = req.header.session_hash;
       tick.seq = tick_seq++;
-      if (!conn.send_frame(tick, nullptr, 0)) dropped = true;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
     };
 
     bf::dsv41::Dsv41GenerateParams gp;
@@ -900,14 +908,22 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
     };
 
     uint32_t tick_seq = 0;
-    auto on_tick = [&]() {
-      if (dropped || !conn.is_open()) return;
+    auto on_tick = [&]() -> bool {
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
       bf::FrameHeader tick{};
       tick.opcode = bf::Opcode::Tick;
       tick.req_id = req.header.req_id;
       tick.session_hash = req.header.session_hash;
       tick.seq = tick_seq++;
-      if (!conn.send_frame(tick, nullptr, 0)) dropped = true;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
     };
 
     bf::inkling2::Inkling2GenerateParams gp;
@@ -1000,14 +1016,22 @@ bool serve_glm5(bf::TcpTransport& conn, const bf::Frame& req) {
     };
 
     uint32_t tick_seq = 0;
-    auto on_tick = [&]() {
-      if (dropped || !conn.is_open()) return;
+    auto on_tick = [&]() -> bool {
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
       bf::FrameHeader tick{};
       tick.opcode = bf::Opcode::Tick;
       tick.req_id = req.header.req_id;
       tick.session_hash = req.header.session_hash;
       tick.seq = tick_seq++;
-      if (!conn.send_frame(tick, nullptr, 0)) dropped = true;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
     };
 
     bf::glm5::Glm5GenerateParams gp;

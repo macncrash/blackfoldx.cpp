@@ -46,7 +46,7 @@ struct Inkling2GenerateStats {
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;
-using TickCallback = std::function<void()>;
+using TickCallback = std::function<bool()>;
 
 class Inkling2Engine {
  public:

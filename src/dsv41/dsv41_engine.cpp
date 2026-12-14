@@ -1849,7 +1849,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool fill_prompt(const int32_t* seq, size_t seq_len, std::string& err,
-                   const TickCallback& on_tick = nullptr) {
+                   const TickCallback& on_tick = nullptr, bool* cancelled_out = nullptr) {
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "prompt length out of bounds";
       return false;
@@ -1860,13 +1860,30 @@ struct DeepSeekV41Engine::Impl {
     auto last_tick = std::chrono::steady_clock::now();
     for (size_t start = 0; start < seq_len; start += kChunkRows) {
       const size_t n = std::min(kChunkRows, seq_len - start);
+      const bool last_chunk = (start + n == seq_len);
       bool reached = false;
       if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err)) return false;
-      if (on_tick) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_tick >= std::chrono::seconds(2)) {
-          on_tick();
-          last_tick = now;
+      if (!last_chunk) {
+        bool cancelled = false;
+        if (on_tick && split.rank == 0) {
+          const auto now = std::chrono::steady_clock::now();
+          if (now - last_tick >= std::chrono::seconds(2)) {
+            if (!on_tick()) cancelled = true;
+            last_tick = now;
+          }
+        }
+        if (split.world > 1) {
+          uint32_t flag = cancelled ? 1u : 0u;
+          if (split.rank == 0) {
+            if (!link.send_all(&flag, sizeof(flag), err)) return false;
+          } else {
+            if (!link.recv_all(&flag, sizeof(flag), err)) return false;
+            cancelled = (flag != 0u);
+          }
+        }
+        if (cancelled) {
+          if (cancelled_out != nullptr) *cancelled_out = true;
+          return true;
         }
       }
     }
@@ -2946,7 +2963,13 @@ struct DeepSeekV41Engine::Impl {
 
     // 1. Prefill prompt on both ranks in lockstep
     if (!send_fill_cmd(seq, err)) return false;
-    if (!fill_prompt(seq.data(), seq.size(), err, on_tick)) return false;
+    bool prefill_cancelled = false;
+    if (!fill_prompt(seq.data(), seq.size(), err, on_tick, &prefill_cancelled)) return false;
+    if (prefill_cancelled) {
+      stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+      stats.total_ms = stats.prefill_ms;
+      return true;
+    }
 
     const bool greedy = (params.temperature <= 1e-5f);
     int32_t next_tok = 0;

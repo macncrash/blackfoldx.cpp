@@ -1774,7 +1774,13 @@ bool Inkling2Engine::generate(const std::vector<int32_t>& prompt_ids,
       impl_->dspark_absorb(impl_->taps_buf.addr(), pos, chunk);
     }
     pos += chunk;
-    if (on_tick && !last_chunk) on_tick();
+    if (on_tick && !last_chunk && !on_tick()) {
+      stats.prompt_tokens = n_prompt;
+      stats.prefill_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+              .count();
+      return true;
+    }
   }
 
   std::mt19937_64 rng(params.seed);

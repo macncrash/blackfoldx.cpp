@@ -23,6 +23,7 @@ struct Glm5EngineOptions {
   std::vector<std::string> rdma_devices;
   bool fp8_kv = true;
   bool use_graphs = true;
+  bool prefix_cache = true;
 };
 
 struct Glm5GenerateParams {
@@ -41,6 +42,7 @@ struct Glm5GenerateStats {
   double decode_ms = 0.0;
   double total_ms = 0.0;
   bool hit_eos = false;
+  size_t prefix_cache_hit_tokens = 0;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;

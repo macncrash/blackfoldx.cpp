@@ -1159,6 +1159,7 @@ bool load_engine(const WorkerOptions& opt) {
     dopt.use_dspark = opt.use_dspark;
     dopt.use_graphs = opt.use_graphs;
     dopt.use_side_stream = opt.use_side;
+    dopt.prefix_cache = opt.prefix_cache;
     size_t pos = 0;
     while (pos < opt.rdma_devices.size()) {
       size_t c = opt.rdma_devices.find(',', pos);
@@ -1198,6 +1199,7 @@ bool load_engine(const WorkerOptions& opt) {
     iopt.use_vision = opt.use_vision;
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
+    iopt.prefix_cache = opt.prefix_cache;
     if (opt.draft_block > 0 && opt.draft_block <= 7) {
       iopt.draft_depth = static_cast<uint32_t>(opt.draft_block);
     }
@@ -1237,6 +1239,7 @@ bool load_engine(const WorkerOptions& opt) {
     gopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
     gopt.fp8_kv = opt.fp8_kv;
     gopt.use_graphs = opt.use_graphs;
+    gopt.prefix_cache = opt.prefix_cache;
     size_t pos = 0;
     while (pos < opt.rdma_devices.size()) {
       size_t c = opt.rdma_devices.find(',', pos);

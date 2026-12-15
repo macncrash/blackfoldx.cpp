@@ -24,6 +24,7 @@
 
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/inkling2_kernels.hpp"
+#include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/safetensors.hpp"
 
 namespace bf::inkling2 {
@@ -130,6 +131,8 @@ enum class MeshCmdType : uint32_t {
   ForwardChunk = 2,
   Shutdown = 3,
   SetVisionEmbeds = 4,
+  SavePrefixCheckpoint = 5,
+  RestorePrefixCheckpoint = 6,
 };
 
 struct MeshCmdHeader {
@@ -437,6 +440,18 @@ struct Inkling2Engine::Impl {
 
   // Cached decode/verify CUDA Graphs keyed by (global_stride, rows, flags).
   std::map<uint64_t, cudaGraphExec_t> decode_graphs;
+
+  struct PrefixPayload {
+    std::vector<uint8_t> conv;       // all conv states in cache_buf[conv_base_offset .. total_bytes)
+    std::vector<uint8_t> sliding_kv; // concatenated KV rings for non-global visits (!lp.is_global)
+    std::vector<uint8_t> dsp_k0;
+    std::vector<uint8_t> dsp_v0;
+    std::vector<uint8_t> dsp_k2;
+    std::vector<uint8_t> dsp_v2;
+    std::vector<uint8_t> dsp_newest;
+    uint32_t dsp_end = 0;
+  };
+  bf::KvPrefixTracker<PrefixPayload> prefix_cache{4};
 
   // Optional Inkling-2-Mini DSpark MTP drafter (mtp.safetensors, single-rank world=1).
   static constexpr uint32_t kDspLayers = 3;
@@ -1311,6 +1326,129 @@ struct Inkling2Engine::Impl {
     vis_cursor = 0;
   }
 
+  bool save_prefix_checkpoint(uint32_t slot, uint32_t pos, bool save_dsp, uint64_t aux_digest,
+                              std::string& err) {
+    auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_dsp && has_dspark, aux_digest);
+    auto& p = ckpt.payload;
+
+    const size_t conv_bytes =
+        static_cast<size_t>(cache_layout.total_bytes - cache_layout.conv_base_offset);
+    p.conv.resize(conv_bytes);
+    if (conv_bytes > 0 &&
+        cudaMemcpyAsync(p.conv.data(),
+                        reinterpret_cast<const void*>(cache_buf.addr() + cache_layout.conv_base_offset),
+                        conv_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+      err = "inkling2 save_prefix_checkpoint conv D2H failed";
+      return false;
+    }
+
+    size_t sliding_total = 0;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (!plan.layers[plan.visits[i].layer].is_global) {
+        sliding_total += static_cast<size_t>(cache_layout.slots[i].kv_bytes);
+      }
+    }
+    p.sliding_kv.resize(sliding_total);
+    size_t soff = 0;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (plan.layers[plan.visits[i].layer].is_global) continue;
+      const size_t bytes = static_cast<size_t>(cache_layout.slots[i].kv_bytes);
+      if (bytes > 0 &&
+          cudaMemcpyAsync(p.sliding_kv.data() + soff,
+                          reinterpret_cast<const void*>(cache_buf.addr() + cache_layout.slots[i].kv_offset),
+                          bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint sliding_kv D2H failed";
+        return false;
+      }
+      soff += bytes;
+    }
+
+    if (save_dsp && has_dspark) {
+      p.dsp_k0.resize(dsp_k[0].bytes);
+      p.dsp_v0.resize(dsp_v[0].bytes);
+      p.dsp_k2.resize(dsp_k[2].bytes);
+      p.dsp_v2.resize(dsp_v[2].bytes);
+      p.dsp_newest.resize(dsp_newest.bytes);
+      p.dsp_end = dsp_end;
+      if (cudaMemcpyAsync(p.dsp_k0.data(), dsp_k[0].ptr, dsp_k[0].bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(p.dsp_v0.data(), dsp_v[0].ptr, dsp_v[0].bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(p.dsp_k2.data(), dsp_k[2].ptr, dsp_k[2].bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(p.dsp_v2.data(), dsp_v[2].ptr, dsp_v[2].bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(p.dsp_newest.data(), dsp_newest.ptr, dsp_newest.bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint dspark D2H failed";
+        return false;
+      }
+    } else {
+      p.dsp_k0.clear();
+      p.dsp_v0.clear();
+      p.dsp_k2.clear();
+      p.dsp_v2.clear();
+      p.dsp_newest.clear();
+      p.dsp_end = 0;
+    }
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "inkling2 save_prefix_checkpoint sync failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool restore_prefix_checkpoint(uint32_t slot, bool restore_dsp, std::string& err) {
+    const auto* ckpt = prefix_cache.find_slot(slot);
+    if (!ckpt) {
+      err = "inkling2 missing prefix checkpoint slot";
+      return false;
+    }
+    const auto& p = ckpt->payload;
+    if (!p.conv.empty() &&
+        cudaMemcpyAsync(reinterpret_cast<void*>(cache_buf.addr() + cache_layout.conv_base_offset),
+                        p.conv.data(), p.conv.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+      err = "inkling2 restore_prefix_checkpoint conv H2D failed";
+      return false;
+    }
+
+    size_t soff = 0;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (plan.layers[plan.visits[i].layer].is_global) continue;
+      const size_t bytes = static_cast<size_t>(cache_layout.slots[i].kv_bytes);
+      if (soff + bytes > p.sliding_kv.size()) {
+        err = "inkling2 restore_prefix_checkpoint sliding_kv size mismatch";
+        return false;
+      }
+      if (bytes > 0 &&
+          cudaMemcpyAsync(reinterpret_cast<void*>(cache_buf.addr() + cache_layout.slots[i].kv_offset),
+                          p.sliding_kv.data() + soff, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint sliding_kv H2D failed";
+        return false;
+      }
+      soff += bytes;
+    }
+
+    if (restore_dsp && ckpt->drafter_valid && has_dspark &&
+        p.dsp_k0.size() == dsp_k[0].bytes && p.dsp_v0.size() == dsp_v[0].bytes &&
+        p.dsp_k2.size() == dsp_k[2].bytes && p.dsp_v2.size() == dsp_v[2].bytes &&
+        p.dsp_newest.size() == dsp_newest.bytes) {
+      if (cudaMemcpyAsync(dsp_k[0].ptr, p.dsp_k0.data(), p.dsp_k0.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(dsp_v[0].ptr, p.dsp_v0.data(), p.dsp_v0.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(dsp_k[2].ptr, p.dsp_k2.data(), p.dsp_k2.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(dsp_v[2].ptr, p.dsp_v2.data(), p.dsp_v2.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(dsp_newest.ptr, p.dsp_newest.data(), p.dsp_newest.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint dspark H2D failed";
+        return false;
+      }
+      dsp_end = p.dsp_end;
+    } else {
+      dsp_end = 0;
+    }
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "inkling2 restore_prefix_checkpoint sync failed";
+      return false;
+    }
+    return true;
+  }
+
   bool set_vision_embeds(const uint16_t* data, uint32_t n_tokens, std::string& err) {
     vis_embeds_count = n_tokens;
     vis_cursor = 0;
@@ -1995,6 +2133,7 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
 
 void Inkling2Engine::unload() {
   if (!impl_) return;
+  impl_->prefix_cache.clear();
   impl_->clear_graphs();
   impl_->vision_enc.unload();
   impl_->vis_embeds_buf.free();
@@ -2106,14 +2245,60 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   }
 
   const auto t_start = std::chrono::steady_clock::now();
-  if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
-  impl_->reset_state();
+  const bool use_spec = impl_->has_dspark && params.temperature <= 0.0f &&
+                        params.max_tokens > 1 && impl_->opts.world == 1u;
+  const uint32_t spec_depth = std::clamp<uint32_t>(impl_->opts.draft_depth, 1u, Impl::kDspRows - 1u);
+
+  const uint64_t vis_digest =
+      vis_embeds_bf16.empty()
+          ? 0ull
+          : ((bf::fnv1a_bytes(vis_embeds_bf16.data(), vis_embeds_bf16.size() * sizeof(uint16_t)) ^
+              (static_cast<uint64_t>(n_vis_toks) << 32u)) |
+             1ull);
+
+  const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
+  uint32_t pos = 0;
+  if (impl_->opts.prefix_cache) {
+    const bf::KvPrefixMatch m = impl_->prefix_cache.match(
+        prompt_ids.data(), prompt_ids.size(), /*align=*/1,
+        /*require_drafter=*/use_spec, vis_digest);
+    if (m.kind == bf::KvPrefixMatch::Kind::LiveInPlace) {
+      pos = static_cast<uint32_t>(m.resume_pos);
+      impl_->prefix_cache.prepare_write_from(pos, vis_digest);
+    } else if (m.kind == bf::KvPrefixMatch::Kind::Checkpoint) {
+      if (!impl_->bcast_cmd(MeshCmdType::RestorePrefixCheckpoint, m.checkpoint_slot,
+                            static_cast<uint32_t>(m.resume_pos), false, nullptr, err)) {
+        impl_->prefix_cache.clear();
+        return false;
+      }
+      if (!impl_->restore_prefix_checkpoint(m.checkpoint_slot, use_spec, err)) {
+        impl_->prefix_cache.clear();
+        return false;
+      }
+      pos = static_cast<uint32_t>(m.resume_pos);
+      impl_->prefix_cache.prepare_write_from(pos, vis_digest);
+    } else {
+      if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
+      impl_->reset_state();
+      impl_->prefix_cache.prepare_write_from(0, vis_digest);
+    }
+  } else {
+    if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
+    impl_->reset_state();
+    impl_->prefix_cache.clear();
+  }
+  stats.prefix_cache_hit_tokens = pos;
 
   if (n_vis_toks > 0) {
+    uint32_t skipped_vis = 0;
+    for (uint32_t i = 0; i < pos; ++i) {
+      if (prompt_ids[i] == kImageTokenId) ++skipped_vis;
+    }
     if (impl_->opts.world > 1u) {
       MeshCmdHeader hdr{};
       hdr.type = static_cast<uint32_t>(MeshCmdType::SetVisionEmbeds);
       hdr.rows = n_vis_toks;
+      hdr.p0 = skipped_vis;
       if (!impl_->mesh_link.broadcast(&hdr, sizeof(hdr), err)) return false;
       if (!impl_->mesh_link.broadcast(const_cast<uint16_t*>(vis_embeds_bf16.data()),
                                       vis_embeds_bf16.size() * sizeof(uint16_t), err)) {
@@ -2121,26 +2306,49 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       }
     }
     if (!impl_->set_vision_embeds(vis_embeds_bf16.data(), n_vis_toks, err)) return false;
+    impl_->vis_cursor = skipped_vis;
+  } else {
+    impl_->vis_embeds_count = 0;
+    impl_->vis_cursor = 0;
   }
 
-  const bool use_spec = impl_->has_dspark && params.temperature <= 0.0f &&
-                        params.max_tokens > 1 && impl_->opts.world == 1u;
-  const uint32_t spec_depth = std::clamp<uint32_t>(impl_->opts.draft_depth, 1u, Impl::kDspRows - 1u);
+  const uint32_t start_pos = pos;
+  const uint32_t split_pos =
+      impl_->opts.prefix_cache
+          ? static_cast<uint32_t>(
+                bf::KvPrefixTracker<Impl::PrefixPayload>::pre_tail_pos(n_prompt, 1, 16))
+          : 0u;
 
-  uint32_t pos = 0;
-  const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
   while (pos < n_prompt) {
-    const uint32_t chunk = std::min(impl_->opts.max_prompt_rows, n_prompt - pos);
+    uint32_t limit = n_prompt;
+    if (split_pos > pos && split_pos < n_prompt) limit = split_pos;
+    const uint32_t chunk = std::min(impl_->opts.max_prompt_rows, limit - pos);
     const bool last_chunk = (pos + chunk == n_prompt);
+    const bool hit_split = (split_pos > start_pos && pos + chunk == split_pos);
     if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, chunk, pos, last_chunk,
-                          prompt_ids.data() + pos, err)) return false;
+                          prompt_ids.data() + pos, err)) {
+      impl_->prefix_cache.clear();
+      return false;
+    }
     if (!impl_->forward_chunk(prompt_ids.data() + pos, chunk, pos, last_chunk, err,
-                              false, use_spec, false)) return false;
+                              false, use_spec, false)) {
+      impl_->prefix_cache.clear();
+      return false;
+    }
     if (use_spec) {
       impl_->dspark_absorb(impl_->taps_buf.addr(), pos, chunk);
     }
     pos += chunk;
+    if (hit_split && impl_->opts.prefix_cache) {
+      const uint32_t slot = impl_->prefix_cache.choose_checkpoint_slot(pos);
+      if (!impl_->bcast_cmd(MeshCmdType::SavePrefixCheckpoint, slot, pos, false, nullptr, err) ||
+          !impl_->save_prefix_checkpoint(slot, pos, use_spec, vis_digest, err)) {
+        impl_->prefix_cache.clear();
+        return false;
+      }
+    }
     if (on_tick && !last_chunk && !on_tick()) {
+      impl_->prefix_cache.clear();
       stats.prompt_tokens = n_prompt;
       stats.prefill_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
@@ -2152,6 +2360,15 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   std::mt19937_64 rng(params.seed);
   int32_t next_tok = impl_->sample_next_token(params, rng);
   const auto t_prefill_end = std::chrono::steady_clock::now();
+
+  if (impl_->opts.prefix_cache && n_prompt >= 16u) {
+    const uint32_t slot = impl_->prefix_cache.choose_checkpoint_slot(n_prompt);
+    if (!impl_->bcast_cmd(MeshCmdType::SavePrefixCheckpoint, slot, n_prompt, false, nullptr, err) ||
+        !impl_->save_prefix_checkpoint(slot, n_prompt, use_spec, vis_digest, err)) {
+      impl_->prefix_cache.clear();
+      return false;
+    }
+  }
 
   stats.prompt_tokens = n_prompt;
   stats.prefill_ms =
@@ -2176,6 +2393,9 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
     return static_cast<int>(out_tokens.size()) < params.max_tokens;
   };
 
+  std::vector<int32_t> live_seq = prompt_ids;
+  bool live_dsp_valid = use_spec;
+
   if (!emit_tok(next_tok)) {
     // Stopped on first token (EOS or max_tokens==1 or cancelled).
   } else if (use_spec) {
@@ -2183,7 +2403,12 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       const uint32_t rem_ctx = impl_->opts.max_ctx - pos;
       const uint32_t rem_tok = static_cast<uint32_t>(params.max_tokens - static_cast<int>(out_tokens.size()));
       if (rem_ctx <= 2u || rem_tok <= 1u) {
-        if (!impl_->forward_chunk(&next_tok, 1u, pos, true, err)) return false;
+        if (!impl_->forward_chunk(&next_tok, 1u, pos, true, err)) {
+          impl_->prefix_cache.clear();
+          return false;
+        }
+        live_seq.push_back(next_tok);
+        live_dsp_valid = false;
         ++pos;
         next_tok = impl_->sample_next_token(params, rng);
         if (!emit_tok(next_tok)) break;
@@ -2199,6 +2424,7 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       if (!impl_->forward_chunk(walk, verify_rows, pos, false, err,
                                 /*compute_all_logits=*/true, /*capture_taps=*/true,
                                 /*record_hist=*/true)) {
+        impl_->prefix_cache.clear();
         return false;
       }
       launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
@@ -2224,6 +2450,7 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
                            0, 0, static_cast<int32_t>(keep_rows), impl_->stream);
       }
       impl_->dspark_absorb(impl_->taps_buf.addr(), pos, keep_rows);
+      for (uint32_t i = 0; i < keep_rows; ++i) live_seq.push_back(walk[i]);
       pos += keep_rows;
 
       bool keep_going = true;
@@ -2238,12 +2465,28 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       if (!emit_tok(next_tok)) break;
     }
   } else {
+    live_dsp_valid = false;
     while (static_cast<int>(out_tokens.size()) < params.max_tokens && pos < impl_->opts.max_ctx) {
-      if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, 1u, pos, true, &next_tok, err)) return false;
-      if (!impl_->forward_chunk(&next_tok, 1u, pos, true, err)) return false;
+      if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, 1u, pos, true, &next_tok, err)) {
+        impl_->prefix_cache.clear();
+        return false;
+      }
+      if (!impl_->forward_chunk(&next_tok, 1u, pos, true, err)) {
+        impl_->prefix_cache.clear();
+        return false;
+      }
+      live_seq.push_back(next_tok);
       ++pos;
       next_tok = impl_->sample_next_token(params, rng);
       if (!emit_tok(next_tok)) break;
+    }
+  }
+
+  if (impl_->opts.prefix_cache) {
+    if (live_seq.size() == static_cast<size_t>(pos)) {
+      impl_->prefix_cache.set_live(live_seq.data(), live_seq.size(), live_dsp_valid, vis_digest);
+    } else {
+      impl_->prefix_cache.invalidate_live_only();
     }
   }
 
@@ -2274,6 +2517,16 @@ bool Inkling2Engine::run_follower_loop(std::string& err) {
     if (cmd == MeshCmdType::Shutdown) return true;
     if (cmd == MeshCmdType::Reset) {
       impl_->reset_state();
+      impl_->prefix_cache.prepare_write_from(0, 0);
+      continue;
+    }
+    if (cmd == MeshCmdType::SavePrefixCheckpoint) {
+      if (!impl_->save_prefix_checkpoint(hdr.rows, hdr.p0, false, 0, err)) return false;
+      continue;
+    }
+    if (cmd == MeshCmdType::RestorePrefixCheckpoint) {
+      if (!impl_->restore_prefix_checkpoint(hdr.rows, false, err)) return false;
+      impl_->prefix_cache.prepare_write_from(hdr.p0, 0);
       continue;
     }
     if (cmd == MeshCmdType::SetVisionEmbeds) {
@@ -2283,6 +2536,7 @@ bool Inkling2Engine::run_follower_loop(std::string& err) {
         return false;
       }
       if (!impl_->set_vision_embeds(vis_host.data(), hdr.rows, err)) return false;
+      impl_->vis_cursor = hdr.p0;
       continue;
     }
     if (cmd == MeshCmdType::ForwardChunk) {

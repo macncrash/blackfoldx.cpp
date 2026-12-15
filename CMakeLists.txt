@@ -219,6 +219,11 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_session_pool_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME session_pool_test COMMAND blackfold_session_pool_test)
 
+    add_executable(blackfold_kv_prefix_cache_test tests/kv_prefix_cache_test.cpp)
+    target_link_libraries(blackfold_kv_prefix_cache_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_kv_prefix_cache_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME kv_prefix_cache_test COMMAND blackfold_kv_prefix_cache_test)
+
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)
         target_link_libraries(blackfold_qwen4_kernels_test PRIVATE blackfold_core)

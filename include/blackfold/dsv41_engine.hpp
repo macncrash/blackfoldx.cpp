@@ -25,6 +25,7 @@ struct Dsv41EngineOptions {
   bool use_dspark = true;
   bool use_graphs = true;
   bool use_side_stream = true;
+  bool prefix_cache = true;
 };
 
 struct Dsv41GenerateParams {
@@ -46,6 +47,7 @@ struct Dsv41GenerateStats {
   double decode_ms = 0.0;
   double total_ms = 0.0;
   bool hit_eos = false;
+  size_t prefix_cache_hit_tokens = 0;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;

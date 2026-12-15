@@ -29,6 +29,7 @@ struct Inkling2EngineOptions {
   bool use_graphs = true;
   bool use_dspark = true;
   uint32_t draft_depth = 4;  // DSpark speculative lookahead (1..7)
+  bool prefix_cache = true;
 };
 
 struct Inkling2GenerateParams {
@@ -49,6 +50,7 @@ struct Inkling2GenerateStats {
   bool hit_eos = false;
   size_t draft_rounds = 0;
   size_t draft_accepted = 0;
+  size_t prefix_cache_hit_tokens = 0;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;

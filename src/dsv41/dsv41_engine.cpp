@@ -25,6 +25,7 @@
 #include "blackfold/dsv41_rank_cache.hpp"
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/dsv41_tri.hpp"
+#include "blackfold/kv_prefix_cache.hpp"
 
 #ifdef BLACKFOLD_HAS_CUDA
 #include <cublas_v2.h>
@@ -482,6 +483,23 @@ struct DeepSeekV41Engine::Impl {
 
   size_t dirty_pos = 0;  // tracks highest written cache position for fast targeted reset
 
+  struct PrefixPayload {
+    std::vector<uint8_t> rings;     // cfg.layers * (cfg.window + kRingExtra) * cfg.head_dim * 2
+    std::vector<uint8_t> raw_kv;    // concatenated (raw_kv, raw_score) for ratio > 1 layers
+    std::vector<uint8_t> dpool;     // dpool.stages * dpool.ring * dpool.hd * 2
+    size_t dpool_absorbed = 0;
+  };
+  struct FillPlan {
+    uint32_t mode = 0;        // 0 = cold reset, 1 = live in-place, 2 = restore checkpoint
+    uint32_t resume_pos = 0;
+    uint32_t ckpt_slot = 0;
+    uint32_t split_pos = 0;
+    uint32_t split_slot = 0;
+    uint32_t end_pos = 0;
+    uint32_t end_slot = 0;
+  };
+  bf::KvPrefixTracker<PrefixPayload> prefix_cache{4};
+
   void start_engram_worker() {
     eng_stop = false;
     eng_has_job = false;
@@ -768,6 +786,7 @@ struct DeepSeekV41Engine::Impl {
   void unload() {
     stop_engram_worker();
     if (stream) cudaStreamSynchronize(stream);
+    prefix_cache.clear();
     clear_graphs();
     auto free_pin = [](auto*& p) {
       if (p) { cudaFreeHost(p); p = nullptr; }
@@ -829,6 +848,172 @@ struct DeepSeekV41Engine::Impl {
       dpool.absorbed = 0;
     }
     dirty_pos = 0;
+    return true;
+  }
+
+  size_t prefix_align() const {
+    size_t a = 1;
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (w.layers[i].comp_wkv.present() && w.layers[i].ratio > 1) {
+        const size_t r = w.layers[i].ratio;
+        size_t x = a, y = r;
+        while (y != 0) {
+          const size_t t = x % y;
+          x = y;
+          y = t;
+        }
+        a = (a / x) * r;
+      }
+    }
+    return a;
+  }
+
+  bool clear_state_tail(size_t from_pos, std::string& err) {
+    if (from_pos == 0) return clear_state_caches(false, err);
+    const size_t limit_pos = std::min(caches.cap, std::max(dirty_pos, from_pos) + 64);
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!w.layers[i].comp_wkv.present()) continue;
+      const size_t r = w.layers[i].ratio;
+      const size_t start_row = from_pos / r;
+      const size_t end_row = limit_pos / r + 2;
+      if (end_row <= start_row) continue;
+      const size_t rows = end_row - start_row;
+      if (!memset8(caches.comp_codes[i] + start_row * (cfg.head_dim / 2), 0,
+                   rows * (cfg.head_dim / 2), err))
+        return false;
+      if (!memset8(caches.comp_scales[i] + start_row * (cfg.head_dim / 16), 0,
+                   rows * (cfg.head_dim / 16), err))
+        return false;
+      if (w.layers[i].idx_wk.present()) {
+        if (!memset8(caches.idx_codes[i] + start_row * (cfg.index_head_dim / 2), 0,
+                     rows * (cfg.index_head_dim / 2), err))
+          return false;
+        if (!memset8(caches.idx_scales[i] + start_row * (cfg.index_head_dim / 32), 127,
+                     rows * (cfg.index_head_dim / 32), err))
+          return false;
+      }
+    }
+    dirty_pos = from_pos;
+    return true;
+  }
+
+  bool save_prefix_checkpoint(uint32_t slot, size_t pos, std::string& err) {
+    const bool save_dp = opts.use_dspark && w.dspark.present();
+    auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_dp, 0);
+    auto& p = ckpt.payload;
+
+    const size_t ring_bytes = (cfg.window + kRingExtra) * cfg.head_dim * 2;
+    p.rings.resize(static_cast<size_t>(cfg.layers) * ring_bytes);
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (cudaMemcpyAsync(p.rings.data() + static_cast<size_t>(i) * ring_bytes,
+                          reinterpret_cast<const void*>(rings[i]), ring_bytes,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        err = "dsv41 save_prefix_checkpoint rings D2H failed";
+        return false;
+      }
+    }
+
+    size_t n_raw_layers = 0;
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (w.layers[i].comp_wkv.present() && w.layers[i].ratio > 1) ++n_raw_layers;
+    }
+    const size_t raw_bytes = kRawRows * cfg.head_dim * 4;
+    p.raw_kv.resize(n_raw_layers * 2 * raw_bytes);
+    size_t raw_idx = 0;
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!w.layers[i].comp_wkv.present() || w.layers[i].ratio <= 1) continue;
+      uint8_t* dst0 = p.raw_kv.data() + (raw_idx * 2 + 0) * raw_bytes;
+      uint8_t* dst1 = p.raw_kv.data() + (raw_idx * 2 + 1) * raw_bytes;
+      if (cudaMemcpyAsync(dst0, reinterpret_cast<const void*>(caches.raw_kv[i]), raw_bytes,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(dst1, reinterpret_cast<const void*>(caches.raw_score[i]), raw_bytes,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        err = "dsv41 save_prefix_checkpoint raw_kv D2H failed";
+        return false;
+      }
+      ++raw_idx;
+    }
+
+    if (save_dp && dpool.stages > 0) {
+      const size_t pbytes = dpool.ring * dpool.hd * 2;
+      p.dpool.resize(dpool.stages * pbytes);
+      p.dpool_absorbed = dpool.absorbed;
+      for (size_t j = 0; j < dpool.stages; ++j) {
+        if (cudaMemcpyAsync(p.dpool.data() + j * pbytes,
+                            reinterpret_cast<const void*>(dpool.rings[j]), pbytes,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          err = "dsv41 save_prefix_checkpoint dpool D2H failed";
+          return false;
+        }
+      }
+    } else {
+      p.dpool.clear();
+      p.dpool_absorbed = 0;
+    }
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "dsv41 save_prefix_checkpoint sync failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool restore_prefix_checkpoint(uint32_t slot, std::string& err) {
+    const auto* ckpt = prefix_cache.find_slot(slot);
+    if (!ckpt) {
+      err = "dsv41 missing prefix checkpoint slot";
+      return false;
+    }
+    const auto& p = ckpt->payload;
+    const size_t ring_bytes = (cfg.window + kRingExtra) * cfg.head_dim * 2;
+    if (p.rings.size() != static_cast<size_t>(cfg.layers) * ring_bytes) {
+      err = "dsv41 prefix checkpoint rings size mismatch";
+      return false;
+    }
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(rings[i]),
+                          p.rings.data() + static_cast<size_t>(i) * ring_bytes, ring_bytes,
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "dsv41 restore_prefix_checkpoint rings H2D failed";
+        return false;
+      }
+    }
+
+    const size_t raw_bytes = kRawRows * cfg.head_dim * 4;
+    size_t raw_idx = 0;
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!w.layers[i].comp_wkv.present() || w.layers[i].ratio <= 1) continue;
+      const uint8_t* src0 = p.raw_kv.data() + (raw_idx * 2 + 0) * raw_bytes;
+      const uint8_t* src1 = p.raw_kv.data() + (raw_idx * 2 + 1) * raw_bytes;
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(caches.raw_kv[i]), src0, raw_bytes,
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(reinterpret_cast<void*>(caches.raw_score[i]), src1, raw_bytes,
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "dsv41 restore_prefix_checkpoint raw_kv H2D failed";
+        return false;
+      }
+      ++raw_idx;
+    }
+
+    if (opts.use_dspark && w.dspark.present() && dpool.stages > 0 && !p.dpool.empty()) {
+      const size_t pbytes = dpool.ring * dpool.hd * 2;
+      if (p.dpool.size() == dpool.stages * pbytes) {
+        for (size_t j = 0; j < dpool.stages; ++j) {
+          if (cudaMemcpyAsync(reinterpret_cast<void*>(dpool.rings[j]),
+                              p.dpool.data() + j * pbytes, pbytes,
+                              cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "dsv41 restore_prefix_checkpoint dpool H2D failed";
+            return false;
+          }
+        }
+        dpool.absorbed = p.dpool_absorbed;
+      }
+    }
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "dsv41 restore_prefix_checkpoint sync failed";
+      return false;
+    }
     return true;
   }
 
@@ -1848,21 +2033,64 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
-  bool fill_prompt(const int32_t* seq, size_t seq_len, std::string& err,
+  bool fill_prompt(const int32_t* seq, size_t seq_len, const FillPlan& plan, std::string& err,
                    const TickCallback& on_tick = nullptr, bool* cancelled_out = nullptr) {
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "prompt length out of bounds";
       return false;
     }
-    if (!clear_state_caches(false, err)) return false;
+    const size_t start_off = plan.resume_pos;
+    if (plan.mode == 2u) {
+      if (!restore_prefix_checkpoint(plan.ckpt_slot, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+      if (!clear_state_tail(start_off, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+      prefix_cache.prepare_write_from(start_off, 0);
+    } else if (plan.mode == 1u && start_off > 0) {
+      if (!clear_state_tail(start_off, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+      prefix_cache.prepare_write_from(start_off, 0);
+    } else {
+      if (!clear_state_caches(false, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+      prefix_cache.prepare_write_from(0, 0);
+    }
     dirty_pos = seq_len;
-    const size_t replay = (seq_len > size_t(cfg.window)) ? (seq_len - cfg.window) : 0;
+
+    // Ensure rings[layers/2 .. layers-1] hold the full sliding window ending at `split_pos`
+    // (when splitting for a pre-tail checkpoint) so any future prompt > `split_pos` is exact.
+    const size_t replay_anchor =
+        (plan.split_pos > 0 && plan.split_pos < seq_len) ? size_t(plan.split_pos) : seq_len;
+    const size_t replay =
+        (replay_anchor > size_t(cfg.window)) ? (replay_anchor - cfg.window) : 0;
+
     auto last_tick = std::chrono::steady_clock::now();
-    for (size_t start = 0; start < seq_len; start += kChunkRows) {
-      const size_t n = std::min(kChunkRows, seq_len - start);
+    for (size_t start = start_off; start < seq_len; ) {
+      size_t limit = seq_len;
+      if (plan.split_pos > start && plan.split_pos < seq_len) limit = plan.split_pos;
+      const size_t n = std::min(kChunkRows, limit - start);
       const bool last_chunk = (start + n == seq_len);
+      const bool hit_split = (plan.split_pos > start_off && start + n == plan.split_pos);
       bool reached = false;
-      if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err)) return false;
+      if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+      start += n;
+      if (hit_split) {
+        if (!save_prefix_checkpoint(plan.split_slot, start, err)) {
+          prefix_cache.clear();
+          return false;
+        }
+      }
       if (!last_chunk) {
         bool cancelled = false;
         if (on_tick && split.rank == 0) {
@@ -1875,16 +2103,29 @@ struct DeepSeekV41Engine::Impl {
         if (split.world > 1) {
           uint32_t flag = cancelled ? 1u : 0u;
           if (split.rank == 0) {
-            if (!link.send_all(&flag, sizeof(flag), err)) return false;
+            if (!link.send_all(&flag, sizeof(flag), err)) {
+              prefix_cache.clear();
+              return false;
+            }
           } else {
-            if (!link.recv_all(&flag, sizeof(flag), err)) return false;
+            if (!link.recv_all(&flag, sizeof(flag), err)) {
+              prefix_cache.clear();
+              return false;
+            }
             cancelled = (flag != 0u);
           }
         }
         if (cancelled) {
+          prefix_cache.clear();
           if (cancelled_out != nullptr) *cancelled_out = true;
           return true;
         }
+      }
+    }
+    if (plan.end_pos == seq_len && plan.end_pos > 0) {
+      if (!save_prefix_checkpoint(plan.end_slot, plan.end_pos, err)) {
+        prefix_cache.clear();
+        return false;
       }
     }
     return true;
@@ -2904,9 +3145,16 @@ struct DeepSeekV41Engine::Impl {
     return false;
   }
 
-  bool send_fill_cmd(const std::vector<int32_t>& seq, std::string& err) {
+  bool send_fill_cmd(const std::vector<int32_t>& seq, const FillPlan& plan, std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdFillPrompt);
+    buf.put<uint32_t>(plan.mode);
+    buf.put<uint32_t>(plan.resume_pos);
+    buf.put<uint32_t>(plan.ckpt_slot);
+    buf.put<uint32_t>(plan.split_pos);
+    buf.put<uint32_t>(plan.split_slot);
+    buf.put<uint32_t>(plan.end_pos);
+    buf.put<uint32_t>(plan.end_slot);
     buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
     buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
     return link.send_msg(buf.data.data(), buf.data.size(), err);
@@ -2961,10 +3209,44 @@ struct DeepSeekV41Engine::Impl {
     std::mt19937_64 rng(params.seed);
     std::vector<int32_t> seq = prompt_ids;
 
+    // Build deterministic TP-lockstep KV prefix plan on rank 0
+    const size_t align = prefix_align();
+    const bool want_dpool = opts.use_dspark && w.dspark.present();
+    FillPlan plan{};
+    if (opts.prefix_cache) {
+      const bf::KvPrefixMatch m =
+          prefix_cache.match(seq.data(), seq.size(), align, want_dpool, 0);
+      if (m.kind == bf::KvPrefixMatch::Kind::LiveInPlace) {
+        plan.mode = 1u;
+        plan.resume_pos = static_cast<uint32_t>(m.resume_pos);
+      } else if (m.kind == bf::KvPrefixMatch::Kind::Checkpoint) {
+        plan.mode = 2u;
+        plan.resume_pos = static_cast<uint32_t>(m.resume_pos);
+        plan.ckpt_slot = m.checkpoint_slot;
+      }
+      const size_t sp = bf::KvPrefixTracker<PrefixPayload>::pre_tail_pos(seq.size(), align, 16);
+      if (sp > plan.resume_pos) {
+        plan.split_pos = static_cast<uint32_t>(sp);
+        plan.split_slot = prefix_cache.choose_checkpoint_slot(sp);
+      }
+      if (seq.size() >= 16 && (seq.size() % align) == 0) {
+        plan.end_pos = static_cast<uint32_t>(seq.size());
+        // Avoid colliding with `split_slot` when both split_pos and end_pos are saved in one prefill
+        if (plan.split_pos > 0) {
+          uint32_t s = prefix_cache.choose_checkpoint_slot(seq.size());
+          if (s == plan.split_slot) s = (plan.split_slot + 1u) % 4u;
+          plan.end_slot = s;
+        } else {
+          plan.end_slot = prefix_cache.choose_checkpoint_slot(seq.size());
+        }
+      }
+    }
+    stats.prefix_cache_hit_tokens = plan.resume_pos;
+
     // 1. Prefill prompt on both ranks in lockstep
-    if (!send_fill_cmd(seq, err)) return false;
+    if (!send_fill_cmd(seq, plan, err)) return false;
     bool prefill_cancelled = false;
-    if (!fill_prompt(seq.data(), seq.size(), err, on_tick, &prefill_cancelled)) return false;
+    if (!fill_prompt(seq.data(), seq.size(), plan, err, on_tick, &prefill_cancelled)) return false;
     if (prefill_cancelled) {
       stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
       stats.total_ms = stats.prefill_ms;
@@ -3007,6 +3289,10 @@ struct DeepSeekV41Engine::Impl {
     };
 
     if (!emit(next_tok)) {
+      if (opts.prefix_cache) {
+        const size_t committed_aligned = (seq.size() / align) * align;
+        prefix_cache.set_live(seq.data(), committed_aligned, want_dpool, 0);
+      }
       stats.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
       return true;
     }
@@ -3097,6 +3383,13 @@ struct DeepSeekV41Engine::Impl {
       pending_tok = next_pending;
     }
 
+    if (opts.prefix_cache) {
+      // Truncate live state to an `align`-multiple (`<= seq.size()`) so any rejected speculative
+      // tail rows (`<= kMaxDraftBlock < kRingExtra`) are guaranteed disjoint from the active window.
+      const size_t committed_aligned = (seq.size() / align) * align;
+      prefix_cache.set_live(seq.data(), committed_aligned, want_dpool, 0);
+    }
+
     const auto t_end = Clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill_done).count();
     stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -3115,11 +3408,15 @@ struct DeepSeekV41Engine::Impl {
       }
       if (cmd == kCmdShutdown) return true;
       if (cmd == kCmdFillPrompt) {
+        FillPlan plan{};
         uint32_t n = 0;
-        if (!r.get(n)) return false;
+        if (!r.get(plan.mode) || !r.get(plan.resume_pos) || !r.get(plan.ckpt_slot) ||
+            !r.get(plan.split_pos) || !r.get(plan.split_slot) || !r.get(plan.end_pos) ||
+            !r.get(plan.end_slot) || !r.get(n))
+          return false;
         std::vector<int32_t> seq(n);
         if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
-        if (!fill_prompt(seq.data(), seq.size(), err)) return false;
+        if (!fill_prompt(seq.data(), seq.size(), plan, err)) return false;
       } else if (cmd == kCmdVerifyRound) {
         uint32_t seq_n = 0, R = 0;
         if (!r.get(seq_n) || !r.get(R)) return false;

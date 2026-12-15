@@ -21,6 +21,7 @@
 
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/glm5_kernels.hpp"
+#include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/safetensors.hpp"
 
 #ifdef BLACKFOLD_HAS_CUDA
@@ -439,6 +440,17 @@ struct Glm5Engine::Impl {
   DFlashRuntime df;
   std::map<GraphKey, CapturedGraph> graphs;
 
+  struct PrefixPayload {
+    std::vector<uint8_t> st_conv;
+    std::vector<uint8_t> st_rec;
+    std::vector<uint8_t> idx_tail;  // [num_mla][2 (ik,ig)][idx_tail_rows * index_head_dim * 2]
+    uint32_t idx_tail_rows = 0;
+    uint32_t idx_tail_start = 0;
+    std::vector<uint8_t> df_ring;
+    int64_t df_ring_from = 0;
+  };
+  bf::KvPrefixTracker<PrefixPayload> prefix_cache{4};
+
   ~Impl() { unload(); }
 
   void clear_graphs() {
@@ -448,6 +460,7 @@ struct Glm5Engine::Impl {
 
   void unload() {
     if (stream) cudaStreamSynchronize(stream);
+    prefix_cache.clear();
     clear_graphs();
     df.ring_buf.free();
     df.scratch.free();
@@ -1497,6 +1510,127 @@ struct Glm5Engine::Impl {
     return true;
   }
 
+  bool save_prefix_checkpoint(uint32_t slot, uint32_t pos, bool save_df, std::string& err) {
+    auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_df && df.loaded, 0);
+    auto& p = ckpt.payload;
+    const uint32_t kn = kda_hl * cfg.kda_head_dim;
+    const size_t conv_bytes = static_cast<size_t>(num_kda) * 3u * 3u * kn * 2u;
+    const size_t rec_bytes = static_cast<size_t>(num_kda) * rec_layer_bytes;
+    p.st_conv.resize(conv_bytes);
+    p.st_rec.resize(rec_bytes);
+    if (conv_bytes > 0 &&
+        cudaMemcpyAsync(p.st_conv.data(), reinterpret_cast<const void*>(st_conv), conv_bytes,
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+      err = "glm5 save_prefix_checkpoint st_conv D2H failed";
+      return false;
+    }
+    if (rec_bytes > 0 &&
+        cudaMemcpyAsync(p.st_rec.data(), reinterpret_cast<const void*>(st_rec[cur_parity]), rec_bytes,
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+      err = "glm5 save_prefix_checkpoint st_rec D2H failed";
+      return false;
+    }
+
+    // Save partial-pool rows of (ik, ig) so tf_glm_pool_keys stays bit-exact at non-aligned positions.
+    const uint32_t kpool = std::max<uint32_t>(1u, cfg.index_kpool);
+    p.idx_tail_rows = pos % kpool;
+    p.idx_tail_start = pos - p.idx_tail_rows;
+    const size_t row_bytes = static_cast<size_t>(cfg.index_head_dim) * 2u;
+    const size_t slice_bytes = static_cast<size_t>(p.idx_tail_rows) * row_bytes;
+    p.idx_tail.resize(static_cast<size_t>(num_mla) * 2u * slice_bytes);
+    if (slice_bytes > 0) {
+      const size_t ring_off = static_cast<size_t>(p.idx_tail_start & (kIndexRingRows - 1u)) * row_bytes;
+      for (uint32_t j = 0; j < num_mla; ++j) {
+        uint8_t* dst_ik = p.idx_tail.data() + (static_cast<size_t>(j) * 2u + 0u) * slice_bytes;
+        uint8_t* dst_ig = p.idx_tail.data() + (static_cast<size_t>(j) * 2u + 1u) * slice_bytes;
+        if (cudaMemcpyAsync(dst_ik, reinterpret_cast<const void*>(caches[j].ik + ring_off), slice_bytes,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaMemcpyAsync(dst_ig, reinterpret_cast<const void*>(caches[j].ig + ring_off), slice_bytes,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          err = "glm5 save_prefix_checkpoint ik/ig D2H failed";
+          return false;
+        }
+      }
+    }
+
+    if (save_df && df.loaded && df.ring_buf.ptr && df.ring_buf.bytes > 0) {
+      p.df_ring.resize(df.ring_buf.bytes);
+      p.df_ring_from = df.ring_from;
+      if (cudaMemcpyAsync(p.df_ring.data(), reinterpret_cast<const void*>(df.ring_buf.ptr),
+                          df.ring_buf.bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        err = "glm5 save_prefix_checkpoint df.ring_buf D2H failed";
+        return false;
+      }
+    } else {
+      p.df_ring.clear();
+      p.df_ring_from = 0;
+    }
+
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "glm5 save_prefix_checkpoint sync failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool restore_prefix_checkpoint(uint32_t slot, bool restore_df, std::string& err) {
+    const auto* ckpt = prefix_cache.find_slot(slot);
+    if (!ckpt) {
+      err = "glm5 missing prefix checkpoint slot";
+      return false;
+    }
+    const auto& p = ckpt->payload;
+    if (!p.st_conv.empty() &&
+        cudaMemcpyAsync(reinterpret_cast<void*>(st_conv), p.st_conv.data(), p.st_conv.size(),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+      err = "glm5 restore_prefix_checkpoint st_conv H2D failed";
+      return false;
+    }
+    if (!p.st_rec.empty() &&
+        cudaMemcpyAsync(reinterpret_cast<void*>(st_rec[0]), p.st_rec.data(), p.st_rec.size(),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+      err = "glm5 restore_prefix_checkpoint st_rec H2D failed";
+      return false;
+    }
+    const size_t row_bytes = static_cast<size_t>(cfg.index_head_dim) * 2u;
+    const size_t slice_bytes = static_cast<size_t>(p.idx_tail_rows) * row_bytes;
+    if (slice_bytes > 0) {
+      const size_t ring_off = static_cast<size_t>(p.idx_tail_start & (kIndexRingRows - 1u)) * row_bytes;
+      for (uint32_t j = 0; j < num_mla; ++j) {
+        const uint8_t* src_ik = p.idx_tail.data() + (static_cast<size_t>(j) * 2u + 0u) * slice_bytes;
+        const uint8_t* src_ig = p.idx_tail.data() + (static_cast<size_t>(j) * 2u + 1u) * slice_bytes;
+        if (cudaMemcpyAsync(reinterpret_cast<void*>(caches[j].ik + ring_off), src_ik, slice_bytes,
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(reinterpret_cast<void*>(caches[j].ig + ring_off), src_ig, slice_bytes,
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+          err = "glm5 restore_prefix_checkpoint ik/ig H2D failed";
+          return false;
+        }
+      }
+    }
+    if (restore_df && ckpt->drafter_valid && df.loaded && df.ring_buf.ptr &&
+        p.df_ring.size() == df.ring_buf.bytes) {
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(df.ring_buf.ptr), p.df_ring.data(),
+                          p.df_ring.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "glm5 restore_prefix_checkpoint df.ring_buf H2D failed";
+        return false;
+      }
+      df.ring_from = p.df_ring_from;
+    } else {
+      df.ring_from = static_cast<int64_t>(ckpt->pos);
+    }
+
+    cur_pos = static_cast<uint32_t>(ckpt->pos);
+    cur_parity = 0;
+    *h_pos = static_cast<int32_t>(cur_pos);
+    if (cudaMemcpyAsync(reinterpret_cast<void*>(pos_dev), h_pos, 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "glm5 restore_prefix_checkpoint pos/sync failed";
+      return false;
+    }
+    return true;
+  }
+
   // Enqueue full target forward pass for `rows` tokens already in `b_ids` at `pos_dev` (`host_pos`).
   // If `head_rows > 0`, computes `lm_head` + `top1` for the last `head_rows` rows (1 for prefill, `rows` for decode).
   // If `taps_out != 0`, taps layers {5, 14, 24, 33, 42} into `taps_out` ([rows, 5*D] BF16).
@@ -2058,29 +2192,69 @@ struct Glm5Engine::Impl {
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    if (!reset_state(err)) return false;
-
     const size_t total_p = prompt_ids.size();
-    const size_t keep_from = (total_p > kDfWin) ? (total_p - kDfWin) : 0u;
-    df.ring_from = static_cast<int64_t>(keep_from);
+    const bool want_df = use_dflash && df.loaded;
 
-    // 1. Chunked Prefill
-    for (size_t off = 0; off < total_p; off += max_rows) {
-      const uint32_t n = static_cast<uint32_t>(std::min<size_t>(max_rows, total_p - off));
+    size_t start_off = 0;
+    if (opts.prefix_cache) {
+      const bf::KvPrefixMatch m =
+          prefix_cache.match(prompt_ids.data(), total_p, /*align=*/1,
+                             /*require_drafter=*/want_df, /*aux_digest=*/0);
+      if (m.kind == bf::KvPrefixMatch::Kind::LiveInPlace &&
+          static_cast<size_t>(cur_pos) == m.resume_pos) {
+        start_off = m.resume_pos;
+        prefix_cache.prepare_write_from(start_off, 0);
+      } else if (m.kind == bf::KvPrefixMatch::Kind::Checkpoint) {
+        if (!restore_prefix_checkpoint(m.checkpoint_slot, want_df, err)) return false;
+        start_off = m.resume_pos;
+        prefix_cache.prepare_write_from(start_off, 0);
+      } else {
+        if (!reset_state(err)) return false;
+        prefix_cache.prepare_write_from(0, 0);
+      }
+    } else {
+      if (!reset_state(err)) return false;
+      prefix_cache.clear();
+    }
+    stats.prefix_cache_hit_tokens = start_off;
+
+    const size_t keep_from = (total_p > kDfWin) ? (total_p - kDfWin) : 0u;
+    if (start_off == 0) {
+      df.ring_from = static_cast<int64_t>(keep_from);
+    } else {
+      df.ring_from = std::max<int64_t>(df.ring_from, static_cast<int64_t>(keep_from));
+    }
+
+    // Split off the final prompt token when caching so an exact repeat of this prompt
+    // hits the pre-tail checkpoint and only recomputes 1 token for final logits.
+    const size_t split_pos =
+        opts.prefix_cache ? bf::KvPrefixTracker<PrefixPayload>::pre_tail_pos(total_p, 1, 16) : 0;
+
+    // 1. Chunked Prefill (resuming from `start_off`)
+    for (size_t off = start_off; off < total_p; ) {
+      size_t limit = total_p;
+      if (split_pos > off && split_pos < total_p) limit = split_pos;
+      const uint32_t n = static_cast<uint32_t>(std::min<size_t>(max_rows, limit - off));
       const bool last_chunk = (off + n == total_p);
-      const bool want_taps = use_dflash && df.loaded && (off + n > keep_from);
+      const bool hit_split = (split_pos > start_off && off + n == split_pos);
+      const bool want_taps = want_df && (off + n > keep_from);
       for (uint32_t i = 0; i < n; ++i) h_ids[i] = prompt_ids[off + i];
       *h_pos = static_cast<int32_t>(cur_pos);
       if (cudaMemcpyAsync(reinterpret_cast<void*>(b_ids), h_ids, n * 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
           cudaMemcpyAsync(reinterpret_cast<void*>(pos_dev), h_pos, 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        prefix_cache.clear();
         err = "prefill upload failed";
         return false;
       }
       if (!enqueue_target_forward(n, cur_pos, true, last_chunk ? 1u : 0u,
-                                  want_taps ? df.taps_prefill : 0u, err)) return false;
+                                  want_taps ? df.taps_prefill : 0u, err)) {
+        prefix_cache.clear();
+        return false;
+      }
       {
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) {
+          prefix_cache.clear();
           err = std::string("prefill kernel launch error (n=") + std::to_string(n) +
                 ", pos=" + std::to_string(cur_pos) + "): " + cudaGetErrorString(le);
           return false;
@@ -2091,28 +2265,45 @@ struct Glm5Engine::Impl {
         const size_t lo = (keep_from > off) ? (keep_from - off) : 0u;
         const uint32_t ing_n = n - static_cast<uint32_t>(lo);
         const uint64_t src = df.taps_prefill + static_cast<uint64_t>(lo) * 5u * cfg.hidden_size * 2u;
-        if (!df_ingest(src, ing_n, static_cast<int64_t>(off + lo), err)) return false;
+        if (!df_ingest(src, ing_n, static_cast<int64_t>(off + lo), err)) {
+          prefix_cache.clear();
+          return false;
+        }
       }
       if (!last_chunk) {
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
+          prefix_cache.clear();
           err = "prefill chunk sync failed";
           return false;
         }
         if (opts.world > 1u && rdma.failed()) {
+          prefix_cache.clear();
           err = "RDMA failed during prefill: " + rdma.failure_reason();
           return false;
         }
       }
       cur_pos += n;
+      off += n;
+      if (hit_split && opts.prefix_cache) {
+        const uint32_t slot = prefix_cache.choose_checkpoint_slot(cur_pos);
+        if (!save_prefix_checkpoint(slot, cur_pos, want_df, err)) {
+          prefix_cache.clear();
+          return false;
+        }
+      }
       if (!last_chunk) {
         bool cancelled = false;
         if (on_tick && opts.rank == 0u && !on_tick()) cancelled = true;
         if (opts.world > 1u) {
           uint32_t flag = cancelled ? 1u : 0u;
-          if (!link.broadcast(&flag, sizeof(flag), err)) return false;
+          if (!link.broadcast(&flag, sizeof(flag), err)) {
+            prefix_cache.clear();
+            return false;
+          }
           cancelled = (flag != 0u);
         }
         if (cancelled) {
+          prefix_cache.clear();
           stats.prefill_ms = std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - t_start).count();
           stats.total_ms = stats.prefill_ms;
@@ -2123,7 +2314,19 @@ struct Glm5Engine::Impl {
 
     std::mt19937_64 rng(params.seed);
     int32_t first_tok = 0;
-    if (!sample_row0(params, rng, first_tok, err)) return false;
+    if (!sample_row0(params, rng, first_tok, err)) {
+      prefix_cache.clear();
+      return false;
+    }
+
+    // Save end-of-prefill checkpoint so multi-turn calls that strip <think> resume at `total_p`.
+    if (opts.prefix_cache && total_p >= 16) {
+      const uint32_t slot = prefix_cache.choose_checkpoint_slot(total_p);
+      if (!save_prefix_checkpoint(slot, static_cast<uint32_t>(total_p), want_df, err)) {
+        prefix_cache.clear();
+        return false;
+      }
+    }
 
     const auto t_prefill_end = std::chrono::steady_clock::now();
     stats.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_start).count();
@@ -2146,6 +2349,8 @@ struct Glm5Engine::Impl {
 
     // 2. Decode loop (DFlash2 speculative greedy OR standard 1-token CUDA-graphed decode)
     const auto t_dec_start = std::chrono::steady_clock::now();
+    std::vector<int32_t> live_seq = prompt_ids;
+    bool live_df_valid = want_df;
     int32_t anchor = first_tok;
     uint32_t prev_keep = 0;
     int64_t prev_pos0 = 0;
@@ -2158,20 +2363,32 @@ struct Glm5Engine::Impl {
                         (cur_pos + kDfBlock < opts.max_ctx);
       if (spec) {
         if (prev_keep > 0) {
-          if (!df_ingest(df.taps_step, prev_keep, prev_pos0, err)) return false;
+          if (!df_ingest(df.taps_step, prev_keep, prev_pos0, err)) {
+            prefix_cache.clear();
+            return false;
+          }
         }
         std::array<int32_t, 7> drafts{};
         uint32_t dk = 7u;
-        if (!df_draft_adaptive(anchor, cur_pos, drafts, dk, err)) return false;
+        if (!df_draft_adaptive(anchor, cur_pos, drafts, dk, err)) {
+          prefix_cache.clear();
+          return false;
+        }
         const uint32_t v_rows = dk + 1u;  // 2..8
         int32_t v_in[kDfBlock];
         v_in[0] = anchor;
         for (uint32_t k = 0; k < dk; ++k) v_in[k + 1u] = drafts[k];
 
         const int64_t step_pos0 = static_cast<int64_t>(cur_pos);
-        if (!run_target_step(v_in, v_rows, true, err)) return false;
+        if (!run_target_step(v_in, v_rows, true, err)) {
+          prefix_cache.clear();
+          return false;
+        }
         std::vector<int32_t> verified;
-        if (!resolve_top1(v_rows, verified, err)) return false;
+        if (!resolve_top1(v_rows, verified, err)) {
+          prefix_cache.clear();
+          return false;
+        }
 
         // Lossless greedy acceptance: compare draft[k] against verified[k]
         uint32_t acc = 0;
@@ -2179,7 +2396,11 @@ struct Glm5Engine::Impl {
         const uint32_t keep = acc + 1u;  // 1..v_rows
         ++df_rounds;
         df_kept_sum += keep;
-        if (!commit_decode_rows(keep, v_rows, err)) return false;
+        if (!commit_decode_rows(keep, v_rows, err)) {
+          prefix_cache.clear();
+          return false;
+        }
+        for (uint32_t k = 0; k < keep; ++k) live_seq.push_back(v_in[k]);
 
         // Emit accepted tokens + bonus token
         for (uint32_t k = 0; k < keep; ++k) {
@@ -2204,10 +2425,21 @@ struct Glm5Engine::Impl {
         prev_keep = keep;
         prev_pos0 = step_pos0;
       } else {
-        if (!run_target_step(&anchor, 1u, false, err)) return false;
+        if (!run_target_step(&anchor, 1u, false, err)) {
+          prefix_cache.clear();
+          return false;
+        }
         int32_t next_tok = 0;
-        if (!sample_row0(params, rng, next_tok, err)) return false;
-        if (!commit_decode_rows(1u, 1u, err)) return false;
+        if (!sample_row0(params, rng, next_tok, err)) {
+          prefix_cache.clear();
+          return false;
+        }
+        if (!commit_decode_rows(1u, 1u, err)) {
+          prefix_cache.clear();
+          return false;
+        }
+        live_seq.push_back(anchor);
+        live_df_valid = false;
         if (is_stop_token(next_tok, params.stop_token_ids)) {
           stats.hit_eos = true;
           stop_now = true;
@@ -2223,8 +2455,24 @@ struct Glm5Engine::Impl {
       if (!stop_now && on_tick && opts.rank == 0u && !on_tick()) stop_now = true;
       if (opts.world > 1u) {
         uint32_t flag = stop_now ? 1u : 0u;
-        if (!link.broadcast(&flag, sizeof(flag), err)) return false;
+        if (!link.broadcast(&flag, sizeof(flag), err)) {
+          prefix_cache.clear();
+          return false;
+        }
         stop_now = (flag != 0u);
+      }
+    }
+
+    if (opts.prefix_cache) {
+      if (live_df_valid && prev_keep > 0 && df.loaded) {
+        if (!df_ingest(df.taps_step, prev_keep, prev_pos0, err)) {
+          live_df_valid = false;
+        }
+      }
+      if (live_seq.size() == static_cast<size_t>(cur_pos)) {
+        prefix_cache.set_live(live_seq.data(), live_seq.size(), live_df_valid, 0);
+      } else {
+        prefix_cache.invalidate_live_only();
       }
     }
 

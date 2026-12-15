@@ -1727,7 +1727,14 @@ struct DeepSeekV41Engine::Impl {
     const RopePair rope = (lay.ratio != 0) ? comp_rope : plain_rope;
     const size_t ring_rows = cfg.window + kRingExtra;
     const uint64_t ring = rings[li];
-    const bool ring_mode = (n <= kRingExtra);
+    const size_t comp_end = (lay.ratio != 0) ? ((start + n) / lay.ratio) : 0;
+    const size_t comp_kk = std::min<size_t>(cfg.index_topk, comp_end);
+    // AOT RING=1 SPLITS=8 kernels exist only for NBLK in {4, 5, 20} (comp_kk == 0, <= 32, or >= topk).
+    // For intermediate comp_kk (33..topk-1), route through ring_mode=false + one_split=true
+    // (RING=0, SPLITS=1, FINAL=1), which has every power-of-2 NBLK variant {5, 6, 8, 12, 20}.
+    const bool ring_mode =
+        (n <= kRingExtra) &&
+        (lay.ratio == 0 || comp_kk <= 32 || comp_kk >= size_t(cfg.index_topk));
     const bool one_split = (!ring_mode && n <= tri::kDecodeRowsDefault);
 
     if (n > 128) {

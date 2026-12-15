@@ -815,7 +815,7 @@ struct Qwen4Engine::Impl {
     BUDGET = static_cast<int>(cfg.indexer_budget);
     CR = static_cast<int>(cfg.indexer_compress_ratio);
     eps = static_cast<float>(cfg.rms_norm_eps);
-    R = std::clamp(opts.max_batch_rows, 1, 256);
+    R = std::clamp(opts.max_batch_rows > 0 ? opts.max_batch_rows : 256, 1, 256);
     if (QD > 512 || ID > 256 || QD % 8) return err = "QSA head dims exceed the XPU kernel limits (head_dim <= 512, index dim <= 256)", false;
     if (BUDGET > 0 && (CR <= 0 || BUDGET % CR)) return err = "indexer budget must be a multiple of the compress ratio", false;
     if (NK <= 0 || NV % NK) return err = "invalid GDN head counts", false;

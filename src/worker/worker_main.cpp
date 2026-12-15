@@ -60,7 +60,8 @@ struct WorkerOptions {
   int shortlist_size = 65536;
   std::string tap_mode = "hc_mix_next";
   int max_ctx = 8192;
-  int prefill_chunk = 2048;
+  int prefill_chunk = 0;  // 0 = auto (8192 on RTX PRO 6000 / high-SM Blackwell, 2048 on GB10)
+  int upload_threads = 0; // 0 = auto (up to 32 on discrete workstations, 8 on GB10)
   int top_k = 0;
   bool thinking = false;
   bool w4a16_dense = false;
@@ -68,10 +69,12 @@ struct WorkerOptions {
   bool use_mxf4_prefill = true;
   bool fp8_kv = false;
   bool lm_head_2pass = false;
+  bool lm_head_pca32 = false;
   bool dual_sam = true;
   int dual_sam_min_match = 6;
   int dual_sam_max_k = 64;
   bool prefix_cache = true;
+  size_t prefix_cache_gb = 0;  // 0 = auto (up to 25% of host RAM / 64 GiB on discrete GPUs)
   std::string snap_dir;
   int snap_min_tokens = 1024;
   int max_slots = 1;
@@ -1271,7 +1274,8 @@ bool load_engine(const WorkerOptions& opt) {
   }
   bf::Qwen4EngineOptions eopt;
   eopt.max_ctx = opt.max_ctx > 0 ? opt.max_ctx : 8192;
-  if (opt.prefill_chunk > 0) eopt.max_batch_rows = opt.prefill_chunk;
+  eopt.max_batch_rows = opt.prefill_chunk;
+  eopt.upload_threads = opt.upload_threads;
   eopt.override_top_k = opt.top_k;
   eopt.pin_pcores = true;
   eopt.drafter_dir = opt.drafter_dir;
@@ -1284,10 +1288,15 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.use_mxf4_prefill = opt.use_mxf4_prefill;
   eopt.fp8_kv = opt.fp8_kv;
   eopt.lm_head_2pass = opt.lm_head_2pass;
+  eopt.lm_head_pca32 = opt.lm_head_pca32;
   eopt.dual_sam = opt.dual_sam;
   eopt.dual_sam_min_match = opt.dual_sam_min_match;
   eopt.dual_sam_max_k = opt.dual_sam_max_k;
   eopt.prefix_cache = opt.prefix_cache;
+  if (opt.prefix_cache_gb > 0) {
+    eopt.prefix_cache_max_bytes = opt.prefix_cache_gb * (size_t{1} << 30);
+    eopt.prefix_cache_max_entries = std::max<size_t>(32, opt.prefix_cache_gb * 4);
+  }
   eopt.snap_dir = opt.snap_dir;
   eopt.snap_min_tokens = opt.snap_min_tokens;
   eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
@@ -1314,16 +1323,22 @@ bool load_engine(const WorkerOptions& opt) {
                                                   : gpu().engine.max_slots();
   std::cerr << "blackfold-worker ready | load " << (st.load_ms / 1000.0) << " s | weights " << gib
             << " GiB | top_k=" << gpu().engine.top_k() << " | max_ctx=" << eopt.max_ctx
+            << " | prefill_chunk=" << st.effective_prefill_chunk
             << " | max_slots=" << active_max_slots
             << " | dflash2=" << (st.dflash2_active ? 1 : 0)
             << " | spec_graph=" << (st.spec_graph_active ? 1 : 0)
             << " | vision=" << (st.vision_active ? 1 : 0)
             << " | thinking=" << (opt.thinking ? 1 : 0)
             << " | fp8_kv=" << (st.fp8_kv_active ? 1 : 0)
+            << " | lm_pca32=" << (st.lm_pca32_active ? 1 : 0)
             << " | lm_2pass=" << (st.lm_2pass_active ? 1 : 0)
             << " | mxf4_prefill=" << (st.mxf4_prefill_active ? 1 : 0)
             << " | qsa_tc=" << (st.qsa_tc_prefill_active ? 1 : 0)
             << " | dual_sam=" << (eopt.dual_sam ? 1 : 0);
+  if (st.prefix_cache_budget_bytes > 0) {
+    std::cerr << " | prefix_cache_gib="
+              << (static_cast<double>(st.prefix_cache_budget_bytes) / (1024.0 * 1024.0 * 1024.0));
+  }
   if (!eopt.snap_dir.empty()) {
     std::cerr << " | snap_dir=" << eopt.snap_dir;
   }
@@ -1409,6 +1424,8 @@ int main(int argc, char** argv) {
       opt.max_ctx = std::atoi(argv[++i]);
     } else if (a == "--prefill-chunk" && i + 1 < argc) {
       opt.prefill_chunk = std::atoi(argv[++i]);
+    } else if (a == "--upload-threads" && i + 1 < argc) {
+      opt.upload_threads = std::atoi(argv[++i]);
     } else if (a == "--top-k" && i + 1 < argc) {
       opt.top_k = std::atoi(argv[++i]);
     } else if (a == "--thinking") {
@@ -1421,6 +1438,8 @@ int main(int argc, char** argv) {
       opt.fp8_kv = true;
     } else if (a == "--lm-2pass") {
       opt.lm_head_2pass = true;
+    } else if (a == "--lm-pca32") {
+      opt.lm_head_pca32 = true;
     } else if (a == "--no-dual-sam") {
       opt.dual_sam = false;
     } else if (a == "--dual-sam-min-match" && i + 1 < argc) {
@@ -1431,6 +1450,8 @@ int main(int argc, char** argv) {
       opt.use_mxf4_prefill = false;
     } else if (a == "--no-prefix-cache") {
       opt.prefix_cache = false;
+    } else if (a == "--prefix-cache-gb" && i + 1 < argc) {
+      opt.prefix_cache_gb = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (a == "--snap-dir" && i + 1 < argc) {
       opt.snap_dir = argv[++i];
     } else if (a == "--snap-min-tokens" && i + 1 < argc) {
@@ -1477,9 +1498,9 @@ int main(int argc, char** argv) {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
                    "[--tap-mode hc_mix_next] [--w4a16-dense] [--no-adaptive-w] "
-                   "[--max-ctx 8192] [--prefill-chunk 2048] [--top-k 0] [--thinking] "
-                   "[--fp8-kv] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
-                   "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] "
+                   "[--max-ctx 8192] [--prefill-chunk 0] [--upload-threads 0] [--top-k 0] [--thinking] "
+                   "[--fp8-kv] [--lm-pca32] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
+                   "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] [--prefix-cache-gb 0] "
                    "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1] [--max-queued 1024] [--device 0]\n";
       return 0;
     }

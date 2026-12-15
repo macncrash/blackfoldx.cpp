@@ -27,7 +27,7 @@ namespace bf {
 namespace {
 
 constexpr int kDefaultThreads = 8;
-constexpr int kMaxThreads = 16;
+constexpr int kMaxThreads = 32;
 constexpr size_t kDefaultChunkBytes = 16ull * 1024ull * 1024ull;
 
 std::string cuda_err(const char* what, cudaError_t ce) {
@@ -257,7 +257,7 @@ struct ParallelUploader::Impl {
     int threads = threads_in <= 0 ? kDefaultThreads : threads_in;
     if (threads < 1) threads = 1;
     if (threads > kMaxThreads) threads = kMaxThreads;
-    size_t chunk = chunk_in == 0 ? kDefaultChunkBytes : chunk_in;
+    size_t chunk = chunk_in == 0 ? (threads > 16 ? (8ull * 1024ull * 1024ull) : kDefaultChunkBytes) : chunk_in;
     if (chunk < 2) {
       err = "chunk_bytes must be 0 (default 16 MiB) or >= 2";
       return false;

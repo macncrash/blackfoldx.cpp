@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "blackfold/host_resources.hpp"
 #include "blackfold/qwen4_prefill_kernels.hpp"
 #include "qwen4_ops.cuh"
 
@@ -1798,6 +1799,29 @@ MoeMxf4Ws moe_mxf4_carve(void* base, size_t* bytes, int rows, int hidden, int in
   return w;
 }
 
+// Cached L2-adaptive GDN macro-wave chunk count per device (safe during CUDA Graph capture).
+//   8 chunks  (512 tok/wave,  ~21 MiB ws) -> GB10 (24 MiB L2)
+//   16 chunks (1024 tok/wave, ~42 MiB ws) -> 48-79 MiB L2 GPUs
+//   32 chunks (2048 tok/wave, ~84 MiB ws) -> RTX PRO 6000 (128 MiB L2, 1024 CTAs saturating 188 SMs)
+inline int device_gdn_macro_chunks() {
+  static int cache[64] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 8;
+  if (dev >= 64) {
+    int l2 = 0;
+    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) return 8;
+    return bf::auto_gdn_macro_chunks(l2);
+  }
+  if (cache[dev] == 0) {
+    int l2 = 0;
+    const int mc = (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess)
+                       ? bf::auto_gdn_macro_chunks(l2)
+                       : 8;
+    cache[dev] = mc;
+  }
+  return cache[dev];
+}
+
 // =============================================================================================
 // 2. Tensor-Core Chunk-64 WY GDN Prefill (FP16 MMA with dynamic per-row FP32 scaling)
 // =============================================================================================
@@ -1805,7 +1829,6 @@ constexpr int kGdnDK = 128;
 constexpr int kGdnDV = 128;
 constexpr int kGdnTaps = 4;
 constexpr int kGdnC = 64;
-constexpr int kGdnMacroChunks = 8;  // 512 tokens/wave -> <= ~21 MiB L2-resident on GB10
 
 // Exact stable e^-|x| forms matching qwen4_layers.cu:242-250.
 __device__ __forceinline__ float gdn_tc_sigmoid(float x) {
@@ -1833,11 +1856,11 @@ struct GdnTcWs {
   float* o;        // [macro_rows, NV, DV]
 };
 
-GdnTcWs gdn_tc_carve(void* base, size_t* bytes, int rows, int NK, int NV) {
+GdnTcWs gdn_tc_carve(void* base, size_t* bytes, int rows, int NK, int NV, int macro_chunks) {
   Carver cv{static_cast<char*>(base)};
   const int nc_all = (rows + kGdnC - 1) / kGdnC;
-  const size_t nc = static_cast<size_t>(std::min(nc_all, kGdnMacroChunks));
-  const size_t mr = static_cast<size_t>(std::min(rows, kGdnMacroChunks * kGdnC));
+  const size_t nc = static_cast<size_t>(std::min(nc_all, macro_chunks));
+  const size_t mr = static_cast<size_t>(std::min(rows, macro_chunks * kGdnC));
   const size_t vb = nc * NV;
   const size_t kb = nc * NK;
   GdnTcWs w;
@@ -2747,19 +2770,31 @@ __global__ void __launch_bounds__(256, 2) lm_sketch_score_r4_kernel(
 }
 
 // Pass 1b: Exact 4-pass radix select of top-K candidates per row (ties -> lower vocab id).
-__global__ void __launch_bounds__(1024) lm_sketch_select_topk_kernel(const float* __restrict__ scores,
-                                                                     int32_t* __restrict__ cand_ids, int vocab, int K) {
+// Optional outputs:
+//   out_kth_key:     if non-null, writes the f32_order_key of the K-th selected score (0 if K >= vocab)
+//   out_cand_vals:   if non-null, copies scores[r, out[idx]] alongside out[idx]
+//   skip_if_nonzero: if non-null and skip_if_nonzero[r] != 0, returns immediately (CUDA-Graph-safe)
+__global__ void __launch_bounds__(1024) lm_sketch_select_topk_kernel(
+    const float* __restrict__ scores, int32_t* __restrict__ cand_ids, int vocab, int K,
+    uint32_t* __restrict__ out_kth_key = nullptr, float* __restrict__ out_cand_vals = nullptr,
+    const int32_t* __restrict__ skip_if_nonzero = nullptr) {
   __shared__ unsigned hist[256];
   __shared__ int wsum[32];
   __shared__ unsigned s_prefix, s_mask;
   __shared__ int s_need;
   const int r = blockIdx.x, tid = threadIdx.x;
+  if (skip_if_nonzero && skip_if_nonzero[r] != 0) return;
   int32_t* out = cand_ids + static_cast<long long>(r) * K;
+  float* out_v = out_cand_vals ? (out_cand_vals + static_cast<long long>(r) * K) : nullptr;
+  const float* sc = scores + static_cast<long long>(r) * vocab;
   if (K >= vocab) {
-    for (int i = tid; i < vocab; i += blockDim.x) out[i] = i;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+      out[i] = i;
+      if (out_v) out_v[i] = sc[i];
+    }
+    if (tid == 0 && out_kth_key) out_kth_key[r] = 0u;
     return;
   }
-  const float* sc = scores + static_cast<long long>(r) * vocab;
   if (tid == 0) {
     s_prefix = 0u;
     s_mask = 0u;
@@ -2792,17 +2827,22 @@ __global__ void __launch_bounds__(1024) lm_sketch_select_topk_kernel(const float
     __syncthreads();
   }
   const uint32_t T = s_prefix;
+  if (tid == 0 && out_kth_key) out_kth_key[r] = T;
   const int take_eq = s_need;
   int carry_eq = 0, carry_sel = 0;
   for (int base = 0; base < vocab; base += blockDim.x) {
     const int v = base + tid;
-    const uint32_t k = (v < vocab) ? f32_order_key(sc[v]) : 0u;
+    const float sv = (v < vocab) ? sc[v] : 0.0f;
+    const uint32_t k = (v < vocab) ? f32_order_key(sv) : 0u;
     const int eq = (v < vocab && k == T) ? 1 : 0;
     int tot_eq = 0, tot_sel = 0;
     const int eq_rank = carry_eq + pf_block_excl_scan(eq, wsum, tot_eq);
     const int sel = (v < vocab && (k > T || (eq && eq_rank < take_eq))) ? 1 : 0;
     const int idx = carry_sel + pf_block_excl_scan(sel, wsum, tot_sel);
-    if (sel && idx < K) out[idx] = v;
+    if (sel && idx < K) {
+      out[idx] = v;
+      if (out_v) out_v[idx] = sv;
+    }
     carry_eq += tot_eq;
     carry_sel += tot_sel;
   }
@@ -2858,16 +2898,17 @@ __device__ __forceinline__ bool lm_pair_better(float la, int32_t ia, float lb, i
   return ia < ib;
 }
 
-__global__ void __launch_bounds__(256) lm_head_sort_topm_kernel(const int32_t* __restrict__ cand_ids,
-                                                                const float* __restrict__ cand_logits,
-                                                                int32_t* __restrict__ out_top_ids,
-                                                                float* __restrict__ out_top_logits,
-                                                                int32_t* __restrict__ out_argmax, int K, int out_m,
-                                                                int N_pow2) {
+__global__ void __launch_bounds__(256) lm_head_sort_topm_kernel(
+    const int32_t* __restrict__ cand_ids, const float* __restrict__ cand_logits,
+    int32_t* __restrict__ out_top_ids, float* __restrict__ out_top_logits, int32_t* __restrict__ out_argmax,
+    int K, int out_m, int N_pow2, const uint32_t* __restrict__ kth_key = nullptr, int check_idx = 0,
+    int vocab_total = 0, int32_t* __restrict__ certified_out = nullptr,
+    const int32_t* __restrict__ skip_if_nonzero = nullptr) {
   __shared__ int32_t s_id[kLmMaxSortK];
   __shared__ float s_lg[kLmMaxSortK];
   __shared__ unsigned long long sbest[8];
   const int r = blockIdx.x, tid = threadIdx.x;
+  if (skip_if_nonzero && skip_if_nonzero[r] != 0) return;
   const int32_t* id_in = cand_ids + static_cast<long long>(r) * K;
   const float* lg_in = cand_logits + static_cast<long long>(r) * K;
   for (int i = tid; i < N_pow2; i += blockDim.x) {
@@ -2901,6 +2942,12 @@ __global__ void __launch_bounds__(256) lm_head_sort_topm_kernel(const int32_t* _
       }
       __syncthreads();
     }
+  }
+
+  if (tid == 0 && certified_out && kth_key) {
+    const int ci = (check_idx >= 0 && check_idx < K) ? check_idx : 0;
+    const bool ok = (K >= vocab_total) || (f32_order_key(s_lg[ci]) > kth_key[r]);
+    certified_out[r] = ok ? 1 : 0;
   }
 
   for (int i = tid; i < out_m; i += blockDim.x) {
@@ -2947,6 +2994,166 @@ Lm2PassWs lm_2pass_carve(void* base, size_t* bytes, int rows, int vocab, int K) 
   w.scores = cv.take<float>(static_cast<size_t>(rows) * vocab);
   w.cand_ids = cv.take<int32_t>(static_cast<size_t>(rows) * K);
   w.cand_logits = cv.take<float>(static_cast<size_t>(rows) * K);
+  if (bytes) *bytes = cv.off;
+  return w;
+}
+
+// =============================================================================================
+// 3B. Certified Rank-32 PCA lm_head Kernels (0.0000 ΔNLL, CUDA-Graph-safe)
+// =============================================================================================
+constexpr int kLmPca32Rank = 32;
+
+// Pass 1a: Project x[r, hidden] onto orthonormal V_basis [32, hidden] and compute ||x_perp||_2
+// plus FP16 rounding + FP32 accumulation safety margin. Grid = rows, Block = 256 (8 warps).
+__global__ void __launch_bounds__(256) lm_pca32_project_x_kernel(
+    const uint16_t* __restrict__ x, const float* __restrict__ v_basis, float eps_u,
+    float* __restrict__ x_proj, float* __restrict__ x_perp, float* __restrict__ x_margin, int hidden) {
+  __shared__ float s_wsum[8];
+  __shared__ float s_c[kLmPca32Rank];
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const uint16_t* xr = x + static_cast<long long>(r) * hidden;
+
+  float xn2 = 0.0f;
+  for (int d = tid; d < hidden; d += blockDim.x) {
+    const float xv = bf2f(xr[d]);
+    xn2 = __fmaf_rn(xv, xv, xn2);
+  }
+  xn2 = warp_sum(xn2);
+  if (lane == 0) s_wsum[wid] = xn2;
+
+  // 8 warps compute 4 rank components each (32 total).
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int comp = wid * 4 + j;
+    const float* vr = v_basis + static_cast<long long>(comp) * hidden;
+    float acc = 0.0f;
+    for (int d = lane; d < hidden; d += 32) {
+      acc = __fmaf_rn(bf2f(xr[d]), __ldg(vr + d), acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) s_c[comp] = acc;
+  }
+  __syncthreads();
+
+  if (tid < kLmPca32Rank) {
+    x_proj[static_cast<long long>(r) * kLmPca32Rank + tid] = s_c[tid];
+  }
+  if (tid == 0) {
+    float tot_xn2 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot_xn2 += s_wsum[w];
+    float cn2 = 0.0f;
+#pragma unroll
+    for (int c = 0; c < kLmPca32Rank; ++c) cn2 = __fmaf_rn(s_c[c], s_c[c], cn2);
+    const float x_norm = sqrtf(fmaxf(0.0f, tot_xn2));
+    const float c_norm = sqrtf(fmaxf(0.0f, cn2));
+    x_perp[r] = sqrtf(fmaxf(0.0f, tot_xn2 - cn2));
+    x_margin[r] = __fmaf_rn(eps_u, c_norm, 1e-4f * x_norm);
+  }
+}
+
+// Pass 1b: Score all `vocab` rows via coalesced 64B warp loads of U_f16 [vocab, 32] + r_norm [vocab]
+// (~16.8 MiB total, L2-resident on RTX PRO 6000's 128 MiB L2).
+// Grid = dim3(min(256, blocks_for(vocab, 8)), rows), Block = 256 (8 warps).
+__global__ void __launch_bounds__(256) lm_pca32_score_kernel(
+    const uint16_t* __restrict__ u_f16, const float* __restrict__ r_norm,
+    const float* __restrict__ x_proj, const float* __restrict__ x_perp,
+    const float* __restrict__ x_margin, float* __restrict__ scores, int vocab) {
+  __shared__ float s_c[kLmPca32Rank];
+  __shared__ float s_perp;
+  __shared__ float s_margin;
+  const int r = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  if (tid < kLmPca32Rank) s_c[tid] = x_proj[static_cast<long long>(r) * kLmPca32Rank + tid];
+  if (tid == 0) {
+    s_perp = x_perp[r];
+    s_margin = x_margin[r];
+  }
+  __syncthreads();
+
+  const float c_lane = s_c[lane];
+  const float perp = s_perp;
+  const float margin = s_margin;
+  const __half* u_h = reinterpret_cast<const __half*>(u_f16);
+  float* sc_row = scores + static_cast<long long>(r) * vocab;
+  const int v_stride = gridDim.x * 8;
+  for (int v = blockIdx.x * 8 + wid; v < vocab; v += v_stride) {
+    const float uval = __half2float(__ldg(u_h + static_cast<long long>(v) * kLmPca32Rank + lane));
+    const float approx = warp_sum(__fmul_rn(uval, c_lane));
+    if (lane == 0) {
+      sc_row[v] = __fmaf_rn(__ldg(r_norm + v), perp, approx) + margin;
+    }
+  }
+}
+
+// Predicated GPU exact full-vocab fallback: returns immediately (< 1.5 us) when certified[r] != 0.
+// When certified[r] == 0 (rare flat distribution), computes exact FP32 logits into scores[r, 0..V).
+template <int FMT>
+__global__ void __launch_bounds__(256) lm_pca32_fallback_score_kernel(
+    const uint16_t* __restrict__ x, Weight exact_w, const int32_t* __restrict__ certified,
+    float* __restrict__ scores, int vocab, int hidden, int use_smem) {
+  extern __shared__ uint4 smem_x4[];
+  const int r = blockIdx.y;
+  if (certified[r] != 0) return;
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const uint16_t* xg = x + static_cast<long long>(r) * hidden;
+  const uint16_t* xr[1] = {xg};
+  bool xvec = aligned_to(xg, 16) && (hidden & 7) == 0;
+  if (use_smem) {
+    uint16_t* sx = reinterpret_cast<uint16_t*>(smem_x4);
+    stage_rows(sx, xg, hidden, 1, hidden);
+    xr[0] = sx;
+    xvec = true;
+  }
+
+  const long long wrow = weight_row_bytes(FMT, hidden);
+  const long long srow = scale_row_bytes(FMT, hidden);
+  float* sc_row = scores + static_cast<long long>(r) * vocab;
+  const int v_stride = gridDim.x * 8;
+  for (int v = blockIdx.x * 8 + warp; v < vocab; v += v_stride) {
+    const uint8_t* const wp[1] = {static_cast<const uint8_t*>(exact_w.weight) + static_cast<long long>(v) * wrow};
+    const uint8_t* const sp[1] = {exact_w.scale ? exact_w.scale + static_cast<long long>(v) * srow : nullptr};
+    float acc[1][1] = {{0.0f}};
+    row_dot<FMT, 1, 1, kWarp, 2>(xr, xvec, wp, sp, hidden, lane, acc);
+    float dot = group_sum<kWarp>(acc[0][0]);
+    if constexpr (FMT == kNVFP4) {
+      dot = __fmul_rn(dot, exact_w.global_scale);
+    } else if constexpr (FMT == kW8A16) {
+      dot = __fmul_rn(dot, __ldg(exact_w.row_scale + v));
+    }
+    if (lane == 0) sc_row[v] = dot;
+  }
+}
+
+struct LmPca32Ws {
+  float* scores;
+  int32_t* cand_ids;
+  float* cand_logits;
+  float* x_proj;
+  float* x_perp;
+  float* x_margin;
+  uint32_t* kth_key;
+  int32_t* certified;
+};
+
+LmPca32Ws lm_pca32_carve(void* base, size_t* bytes, int rows, int vocab, int K) {
+  Carver cv{static_cast<char*>(base)};
+  LmPca32Ws w;
+  w.scores = cv.take<float>(static_cast<size_t>(rows) * vocab);
+  w.cand_ids = cv.take<int32_t>(static_cast<size_t>(rows) * K);
+  w.cand_logits = cv.take<float>(static_cast<size_t>(rows) * K);
+  w.x_proj = cv.take<float>(static_cast<size_t>(rows) * kLmPca32Rank);
+  w.x_perp = cv.take<float>(static_cast<size_t>(rows));
+  w.x_margin = cv.take<float>(static_cast<size_t>(rows));
+  w.kth_key = cv.take<uint32_t>(static_cast<size_t>(rows));
+  w.certified = cv.take<int32_t>(static_cast<size_t>(rows));
   if (bytes) *bytes = cv.off;
   return w;
 }
@@ -3902,7 +4109,7 @@ int launch_prefill_tiny_linear(const Weight& w, const uint16_t* x, uint16_t* y, 
 size_t gdn_prefill_tc_workspace_bytes(int rows, int num_k_heads, int num_v_heads) {
   if (rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0) return 0;
   size_t bytes = 0;
-  gdn_tc_carve(nullptr, &bytes, rows, num_k_heads, num_v_heads);
+  gdn_tc_carve(nullptr, &bytes, rows, num_k_heads, num_v_heads, device_gdn_macro_chunks());
   return bytes;
 }
 
@@ -3922,8 +4129,9 @@ int launch_gdn_prefill_tc(const uint16_t* qkv, const uint16_t* z, const uint16_t
 
   const int NK = num_k_heads, NV = num_v_heads;
   const int C = 2 * NK * kGdnDK + NV * kGdnDV;
-  const int macro_cap = kGdnMacroChunks * kGdnC;
-  GdnTcWs ws = gdn_tc_carve(workspace, nullptr, rows, NK, NV);
+  const int macro_chunks = device_gdn_macro_chunks();
+  const int macro_cap = macro_chunks * kGdnC;
+  GdnTcWs ws = gdn_tc_carve(workspace, nullptr, rows, NK, NV, macro_chunks);
 
   for (int row0 = 0; row0 < rows; row0 += macro_cap) {
     const int mr = std::min(macro_cap, rows - row0);
@@ -4045,6 +4253,111 @@ int launch_lm_head_2pass(const uint16_t* x, const Weight& exact_lm_head, const L
   while (n_pow2 < K) n_pow2 <<= 1;
   lm_head_sort_topm_kernel<<<rows, 256, 0, stream>>>(ws.cand_ids, ws.cand_logits, out_top_ids, out_top_logits,
                                                      out_argmax, K, out_top_m, n_pow2);
+  return last_error();
+}
+
+size_t lm_head_pca32_workspace_bytes(int rows, int vocab, int top_k_cands) {
+  if (rows <= 0 || vocab <= 0 || top_k_cands <= 0) return 0;
+  const int K = std::min(std::min(top_k_cands, vocab), kLmMaxSortK);
+  size_t bytes = 0;
+  lm_pca32_carve(nullptr, &bytes, rows, vocab, K);
+  return bytes;
+}
+
+int launch_lm_head_pca32(const uint16_t* x, const Weight& exact_lm_head, const LmHeadPca32& pca,
+                         int32_t* out_top_ids, float* out_top_logits, int32_t* out_argmax, void* workspace, int rows,
+                         int vocab, int hidden, int top_cands, Stream stream, int out_top_m, bool need_topm) {
+  if (!x || !exact_lm_head.weight || !pca.u_f16 || !pca.v_basis || !pca.r_norm || !workspace) return kInvalid;
+  if (rows <= 0 || vocab <= 0 || hidden <= 0 || top_cands <= 0 || out_top_m <= 0) return kInvalid;
+  if (pca.vocab != vocab || pca.hidden != hidden) return kInvalid;
+  if ((exact_lm_head.format == WeightFormat::MXFP8 || exact_lm_head.format == WeightFormat::NVFP4) &&
+      !exact_lm_head.scale)
+    return kInvalid;
+  if (exact_lm_head.format == WeightFormat::W8A16 && !exact_lm_head.row_scale) return kInvalid;
+
+  const int K = std::min(std::min(top_cands, vocab), kLmMaxSortK);
+  LmPca32Ws ws = lm_pca32_carve(workspace, nullptr, rows, vocab, K);
+
+  // Pass 1a: Project x[rows, hidden] onto V_basis [32, hidden] and compute ||x_perp||_2 + safety margin.
+  lm_pca32_project_x_kernel<<<rows, 256, 0, stream>>>(x, pca.v_basis, pca.eps_u, ws.x_proj, ws.x_perp, ws.x_margin,
+                                                      hidden);
+
+  // Pass 1b: Score all `vocab` rows via L2-resident U_f16 [vocab, 32] + r_norm [vocab] (~16.8 MiB).
+  const int cta_x = std::min<int>(256, static_cast<int>(blocks_for(vocab, 8)));
+  lm_pca32_score_kernel<<<dim3(cta_x, rows), 256, 0, stream>>>(pca.u_f16, pca.r_norm, ws.x_proj, ws.x_perp,
+                                                               ws.x_margin, ws.scores, vocab);
+
+  // Pass 1c: Radix-select top-K upper-bound candidates and record the K-th upper-bound key.
+  lm_sketch_select_topk_kernel<<<rows, 1024, 0, stream>>>(ws.scores, ws.cand_ids, vocab, K, ws.kth_key);
+
+  // Pass 2: Exact dot products on ONLY the K selected candidate rows.
+  const int ldk = (hidden + 7) & ~7;
+  const size_t smem_x = static_cast<size_t>(ldk) * sizeof(uint16_t);
+  const int use_smem = smem_x <= static_cast<size_t>(kMaxSmemX) ? 1 : 0;
+  const dim3 grid2(blocks_for(K, 8), rows);
+  switch (exact_lm_head.format) {
+    case WeightFormat::BF16:
+      lm_head_exact_cands_kernel<kBF16><<<grid2, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.cand_ids, ws.cand_logits, K, hidden, use_smem);
+      break;
+    case WeightFormat::MXFP8:
+      lm_head_exact_cands_kernel<kMXFP8><<<grid2, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.cand_ids, ws.cand_logits, K, hidden, use_smem);
+      break;
+    case WeightFormat::NVFP4:
+      lm_head_exact_cands_kernel<kNVFP4><<<grid2, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.cand_ids, ws.cand_logits, K, hidden, use_smem);
+      break;
+    case WeightFormat::W8A16:
+      lm_head_exact_cands_kernel<kW8A16><<<grid2, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.cand_ids, ws.cand_logits, K, hidden, use_smem);
+      break;
+    default:
+      return kInvalid;
+  }
+
+  // Pass 3: Sort K exact candidates, emit top-M + BF16-parity argmax, and certify exactness on GPU.
+  int n_pow2 = 1;
+  while (n_pow2 < K) n_pow2 <<= 1;
+  const int check_idx = need_topm ? (std::min(out_top_m, K) - 1) : 0;
+  lm_head_sort_topm_kernel<<<rows, 256, 0, stream>>>(ws.cand_ids, ws.cand_logits, out_top_ids, out_top_logits,
+                                                     out_argmax, K, out_top_m, n_pow2, ws.kth_key, check_idx, vocab,
+                                                     ws.certified);
+
+  // Pass 4 (Zero-sync CUDA-Graph-safe predicated exact fallback):
+  // Immediately returns (< 1.5 us) for every certified row; evaluates exact full-vocab lm_head
+  // ONLY for uncertified rows, guaranteeing 0.0000 ΔNLL even on flat distributions.
+  const int fb_cta_x = std::min<int>(512, static_cast<int>(blocks_for(vocab, 8)));
+  const dim3 fb_grid(fb_cta_x, rows);
+  switch (exact_lm_head.format) {
+    case WeightFormat::BF16:
+      lm_pca32_fallback_score_kernel<kBF16><<<fb_grid, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.certified, ws.scores, vocab, hidden, use_smem);
+      break;
+    case WeightFormat::MXFP8:
+      lm_pca32_fallback_score_kernel<kMXFP8><<<fb_grid, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.certified, ws.scores, vocab, hidden, use_smem);
+      break;
+    case WeightFormat::NVFP4:
+      lm_pca32_fallback_score_kernel<kNVFP4><<<fb_grid, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.certified, ws.scores, vocab, hidden, use_smem);
+      break;
+    case WeightFormat::W8A16:
+      lm_pca32_fallback_score_kernel<kW8A16><<<fb_grid, 256, use_smem ? smem_x : 0, stream>>>(
+          x, exact_lm_head, ws.certified, ws.scores, vocab, hidden, use_smem);
+      break;
+    default:
+      return kInvalid;
+  }
+
+  const int fb_k = std::min(K, std::max(out_top_m, 32));
+  int fb_pow2 = 1;
+  while (fb_pow2 < fb_k) fb_pow2 <<= 1;
+  lm_sketch_select_topk_kernel<<<rows, 1024, 0, stream>>>(ws.scores, ws.cand_ids, vocab, fb_k, nullptr,
+                                                          ws.cand_logits, ws.certified);
+  lm_head_sort_topm_kernel<<<rows, 256, 0, stream>>>(ws.cand_ids, ws.cand_logits, out_top_ids, out_top_logits,
+                                                     out_argmax, fb_k, out_top_m, fb_pow2, nullptr, 0, vocab, nullptr,
+                                                     ws.certified);
   return last_error();
 }
 

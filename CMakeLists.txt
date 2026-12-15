@@ -224,6 +224,11 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_kv_prefix_cache_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME kv_prefix_cache_test COMMAND blackfold_kv_prefix_cache_test)
 
+    add_executable(blackfold_pro6000_workstation_opt_test tests/pro6000_workstation_opt_test.cpp)
+    target_link_libraries(blackfold_pro6000_workstation_opt_test PRIVATE blackfold_core Threads::Threads)
+    target_compile_options(blackfold_pro6000_workstation_opt_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pro6000_workstation_opt_test COMMAND blackfold_pro6000_workstation_opt_test)
+
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)
         target_link_libraries(blackfold_qwen4_kernels_test PRIVATE blackfold_core)

@@ -24,6 +24,8 @@
 #include "blackfold/dflash2.hpp"
 #include "blackfold/dflash2_loader.hpp"
 #include "blackfold/dual_sam.hpp"
+#include "blackfold/host_resources.hpp"
+#include "blackfold/lm_head_pca.hpp"
 #include "blackfold/parallel_upload.hpp"
 #include "blackfold/pcore_pin.hpp"
 #include "blackfold/prefix_snapshot.hpp"
@@ -489,11 +491,13 @@ struct Qwen4Engine::Impl {
   // Track A/B active runtime configuration
   bool use_fp8_kv = false;
   bool use_lm_2pass = false;
+  bool use_lm_pca32 = false;
   bool use_mxf4_prefill = false;
   bool poisoned = false;
   bool ple_hist_dirty = false;
   int cc_major = 0;
   int cc_minor = 0;
+  GpuProfile gpu_prof;
   int max_verify_rows = 1;
   int qsa_max_rows = 1;
   int qsa_tc_max_rows = 1;
@@ -597,11 +601,16 @@ struct Qwen4Engine::Impl {
 
   std::unique_ptr<IBatchedModelBackend> batched_backend_ptr;
 
-  // 2-pass sign-sketch lm_head + top-M sampling buffers
+  // 2-pass sign-sketch / certified Rank-32 PCA lm_head + top-M sampling buffers
   qwen4::LmHeadSignSketch lm_sketch;
   DevAlloc d_lm_sketch_bits;   // [V, D/32] uint32
   DevAlloc d_lm_sketch_norms;  // [V] FP32
   DevAlloc d_lm_2pass_ws;      // lm_head_2pass_workspace_bytes(max_verify_rows, V, kLm2PassTopCands)
+  qwen4::LmHeadPca32 lm_pca;
+  DevAlloc d_lm_pca_u;         // [V, 32] FP16
+  DevAlloc d_lm_pca_v;         // [32, D] FP32
+  DevAlloc d_lm_pca_r;         // [V] FP32
+  DevAlloc d_lm_pca_ws;        // lm_head_pca32_workspace_bytes(max_verify_rows, V, kLm2PassTopCands)
   DevAlloc d_lm_top_ids;       // [max_verify_rows, kSampleTopM] int32
   DevAlloc d_lm_top_logits;    // [max_verify_rows, kSampleTopM] FP32
   DevAlloc d_gen_seen;         // [V] uint8 bitmap of generated tokens for exact 0-TV presence_penalty
@@ -610,6 +619,10 @@ struct Qwen4Engine::Impl {
   DualSamDrafter sam_drafter;
   std::unique_ptr<PrefixSnapshotStore> snap_store;
   SnapshotCompatKey snap_compat_key;
+  static constexpr size_t kSnapStageBytes = 8ull * 1024ull * 1024ull;  // 2 x 8 MiB double-buffered PCIe DMA
+  uint8_t* h_snap_stage[2] = {nullptr, nullptr};
+  cudaEvent_t ev_snap_stage[2] = {nullptr, nullptr};
+  size_t max_single_snap_bytes = 4ull << 30;
 
   // M3 DFlash2 drafter weights, state, and workspaces
   bool dflash2_ready = false;
@@ -684,6 +697,10 @@ struct Qwen4Engine::Impl {
       cudaStreamSynchronize(stream);
       cudaStreamDestroy(stream);
       stream = nullptr;
+    }
+    for (int s = 0; s < 2; ++s) {
+      if (ev_snap_stage[s]) cudaEventDestroy(ev_snap_stage[s]);
+      if (h_snap_stage[s]) cudaFreeHost(h_snap_stage[s]);
     }
     if (h_tok_in) cudaFreeHost(h_tok_in);
     if (h_tok_out) cudaFreeHost(h_tok_out);
@@ -1410,6 +1427,21 @@ struct Qwen4Engine::Impl {
     return k;
   }
 
+  bool ensure_snap_staging() {
+    if (gpu_prof.integrated) return false;  // Unified-memory SoCs (GB10) don't benefit from extra staging copies
+    if (h_snap_stage[0] && h_snap_stage[1] && ev_snap_stage[0] && ev_snap_stage[1]) return true;
+    for (int s = 0; s < 2; ++s) {
+      if (!h_snap_stage[s] && cudaMallocHost(&h_snap_stage[s], kSnapStageBytes) != cudaSuccess) {
+        return false;
+      }
+      if (!ev_snap_stage[s] &&
+          cudaEventCreateWithFlags(&ev_snap_stage[s], cudaEventDisableTiming) != cudaSuccess) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool restore_prefix_snapshot(const PrefixSnapshotStore::RestoredView& view, std::string& err) {
     const int P = view.matched_tokens;
     if (P <= 0 || P >= opts.max_ctx) return false;
@@ -1455,12 +1487,53 @@ struct Qwen4Engine::Impl {
       return false;
     }
 
+    // On discrete PCIe Gen5 GPUs (e.g. RTX PRO 6000), stream through 2 x 8 MiB pinned staging
+    // slabs so CPU memcpy overlaps true pinned DMA (~45-55 GB/s vs ~10-14 GB/s pageable).
+    const bool use_pinned = ensure_snap_staging();
+    int stage_slot = 0;
+    size_t stage_used = 0;
+    bool stage_armed[2] = {false, false};
+    auto flip_h2d_slot = [&]() -> bool {
+      if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return false;
+      stage_armed[stage_slot] = true;
+      stage_slot ^= 1;
+      if (stage_armed[stage_slot]) {
+        if (cudaEventSynchronize(ev_snap_stage[stage_slot]) != cudaSuccess) return false;
+        stage_armed[stage_slot] = false;
+      }
+      stage_used = 0;
+      return true;
+    };
+
     auto h2d = [&](void* dst, const uint8_t* src, size_t nbytes, const char* what) -> bool {
       if (nbytes == 0) return true;
-      cudaError_t ce = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
-      if (ce != cudaSuccess) {
-        err = std::string("snapshot H2D (") + what + ") failed: " + cudaGetErrorString(ce);
-        return false;
+      if (!use_pinned) {
+        cudaError_t ce = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+          err = std::string("snapshot H2D (") + what + ") failed: " + cudaGetErrorString(ce);
+          return false;
+        }
+        return true;
+      }
+      auto* dst_u8 = static_cast<uint8_t*>(dst);
+      size_t off = 0;
+      while (off < nbytes) {
+        if (stage_used == kSnapStageBytes) {
+          if (!flip_h2d_slot()) {
+            err = std::string("snapshot pinned H2D sync (") + what + ") failed";
+            return false;
+          }
+        }
+        const size_t chunk = std::min(nbytes - off, kSnapStageBytes - stage_used);
+        uint8_t* sp = h_snap_stage[stage_slot] + stage_used;
+        std::memcpy(sp, src + off, chunk);
+        cudaError_t ce = cudaMemcpyAsync(dst_u8 + off, sp, chunk, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+          err = std::string("snapshot pinned H2D (") + what + ") failed: " + cudaGetErrorString(ce);
+          return false;
+        }
+        stage_used += chunk;
+        off += chunk;
       }
       return true;
     };
@@ -1612,8 +1685,7 @@ struct Qwen4Engine::Impl {
     const size_t est_bytes =
         sz_tokens + sz_gdn_st + sz_gdn_ct + sz_ple_ct + sz_qsa_kv + sz_qsa_ik + sz_df_ring;
 
-    constexpr size_t kMaxSingleSnapshotBytes = 4ull << 30;  // 4 GiB hard safety cap
-    if (est_bytes > kMaxSingleSnapshotBytes) {
+    if (est_bytes > max_single_snap_bytes) {
       return;
     }
     const size_t max_mem_bytes = snap_store->options().max_mem_bytes;
@@ -1634,9 +1706,57 @@ struct Qwen4Engine::Impl {
     blob->qsa_idx_k.resize(sz_qsa_ik);
     if (sz_df_ring > 0) blob->dflash2_ring.resize(sz_df_ring);
 
+    const bool use_pinned = ensure_snap_staging();
+    struct PendingD2H {
+      uint8_t* dst;
+      size_t stage_off;
+      size_t len;
+    };
+    std::vector<PendingD2H> pending[2];
+    int stage_slot = 0;
+    size_t stage_used = 0;
+    bool stage_armed[2] = {false, false};
+    auto drain_d2h_slot = [&](int s) -> bool {
+      if (stage_armed[s]) {
+        if (cudaEventSynchronize(ev_snap_stage[s]) != cudaSuccess) return false;
+        stage_armed[s] = false;
+      }
+      for (const auto& pc : pending[s]) {
+        std::memcpy(pc.dst, h_snap_stage[s] + pc.stage_off, pc.len);
+      }
+      pending[s].clear();
+      return true;
+    };
+    auto flip_d2h_slot = [&]() -> bool {
+      if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return false;
+      stage_armed[stage_slot] = true;
+      stage_slot ^= 1;
+      if (!drain_d2h_slot(stage_slot)) return false;
+      stage_used = 0;
+      return true;
+    };
+
     auto d2h = [&](uint8_t* dst, const void* src, size_t nbytes) -> bool {
       if (nbytes == 0) return true;
-      return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+      if (!use_pinned) {
+        return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+      }
+      const auto* src_u8 = static_cast<const uint8_t*>(src);
+      size_t off = 0;
+      while (off < nbytes) {
+        if (stage_used == kSnapStageBytes) {
+          if (!flip_d2h_slot()) return false;
+        }
+        const size_t chunk = std::min(nbytes - off, kSnapStageBytes - stage_used);
+        if (cudaMemcpyAsync(h_snap_stage[stage_slot] + stage_used, src_u8 + off, chunk,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          return false;
+        }
+        pending[stage_slot].push_back(PendingD2H{dst + off, stage_used, chunk});
+        stage_used += chunk;
+        off += chunk;
+      }
+      return true;
     };
 
     size_t off_gdn_st = 0;
@@ -1718,8 +1838,16 @@ struct Qwen4Engine::Impl {
       }
     }
 
-    // Must synchronize D2H copies before handing host buffers to async background writer thread.
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    // Must finish all D2H copies before handing host buffers to async background writer thread.
+    if (use_pinned) {
+      if (stage_used > 0) {
+        if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return;
+        stage_armed[stage_slot] = true;
+      }
+      if (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot)) return;
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    }
     snap_store->enqueue_save(snap_compat_key, std::move(blob));
   }
 
@@ -1733,8 +1861,36 @@ struct Qwen4Engine::Impl {
       return false;
     }
     loaded_model_dir = model_dir;
-    if (opts.max_batch_rows <= 0) opts.max_batch_rows = 2048;
     if (opts.max_ctx <= 0) opts.max_ctx = 8192;
+
+    // Probe GPU capabilities early so prefill chunking, upload threads, and host-RAM prefix cache
+    // scale automatically on discrete Blackwell workstations (RTX PRO 6000) without regressing GB10.
+    cc_major = 0;
+    cc_minor = 0;
+    int sm_count = 0;
+    int l2_bytes = 0;
+    int integrated = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, opts.device_id);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opts.device_id);
+    cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, opts.device_id);
+    cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, opts.device_id);
+    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, opts.device_id);
+    size_t vram_free = 0, vram_total = 0;
+    (void)cudaMemGetInfo(&vram_free, &vram_total);
+    gpu_prof.cc_major = cc_major;
+    gpu_prof.cc_minor = cc_minor;
+    gpu_prof.sm_count = sm_count;
+    gpu_prof.l2_bytes = l2_bytes;
+    gpu_prof.vram_bytes = vram_total;
+    gpu_prof.integrated = (integrated != 0);
+
+    if (opts.max_batch_rows <= 0) {
+      opts.max_batch_rows = auto_prefill_chunk(gpu_prof, opts.max_ctx);
+    }
+    if (opts.upload_threads <= 0) {
+      opts.upload_threads = auto_upload_threads(detect_cpu_threads(), gpu_prof.integrated);
+    }
+    stats.effective_prefill_chunk = opts.max_batch_rows;
     if (opts.pin_pcores) pin_to_gb10_pcores(true);
 
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -1753,10 +1909,6 @@ struct Qwen4Engine::Impl {
       return false;
     }
 
-    cc_major = 0;
-    cc_minor = 0;
-    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, opts.device_id);
-    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opts.device_id);
     use_mxf4_prefill = opts.use_mxf4_prefill;
     stats.mxf4_prefill_active = opts.use_mxf4_prefill && (cc_major >= 12);
 
@@ -1922,7 +2074,7 @@ struct Qwen4Engine::Impl {
     // 2. Execute ALL raw H2D uploads (incl. 11.5 GB PLE shards!) + W8A16 + NVFP4 quantizations in parallel!
     {
       ParallelUploader uploader;
-      if (!uploader.init(opts.upload_threads, 16ull * 1024ull * 1024ull, err)) return false;
+      if (!uploader.init(opts.upload_threads, 0, err)) return false;
       if (!uploader.upload_batch(plan.raw_jobs, err)) return false;
       if (!uploader.upload_and_quantize_w8a16_batch(plan.quant_jobs, err)) return false;
       if (!uploader.upload_and_quantize_nvfp4_batch(plan.nvfp4_jobs, err)) return false;
@@ -1964,20 +2116,20 @@ struct Qwen4Engine::Impl {
       return false;
     }
 
-    // Cap QSA prefill micro-chunk rows so d_qsa_ws stays bounded (<= ~128 MiB) at 131K-1M max_ctx,
+    // Cap QSA prefill micro-chunk rows so d_qsa_ws stays bounded (128 MiB on GB10, 256 MiB on >=64 GiB discrete),
     // while always supporting at least max_verify_rows in a single launch.
     qsa_max_rows = R;
-    constexpr size_t kQsaWsSoftCap = 128ull * 1024ull * 1024ull;
+    const size_t qsa_ws_soft_cap = auto_qsa_ws_cap_bytes(gpu_prof);
     while (qsa_max_rows > max_verify_rows &&
-           qwen4::qsa_workspace_bytes(qsa_max_rows, opts.max_ctx, qsa_cfg) > kQsaWsSoftCap) {
+           qwen4::qsa_workspace_bytes(qsa_max_rows, opts.max_ctx, qsa_cfg) > qsa_ws_soft_cap) {
       qsa_max_rows = std::max(max_verify_rows, qsa_max_rows / 2);
     }
 
-    // Track 1: Flash-QSA Tensor-Core prefill workspace (cap <= 256 MiB so 1M ctx never OOMs).
+    // Track 1: Flash-QSA Tensor-Core prefill workspace (256 MiB on GB10, 512 MiB on >=64 GiB discrete).
     qsa_tc_max_rows = R;
-    constexpr size_t kQsaTcWsSoftCap = 256ull * 1024ull * 1024ull;
+    const size_t qsa_tc_ws_soft_cap = auto_qsa_tc_ws_cap_bytes(gpu_prof);
     size_t qsa_tc_ws = qwen4::qsa_prefill_tc_workspace_bytes(qsa_tc_max_rows, opts.max_ctx, qsa_cfg);
-    while (qsa_tc_max_rows > 16 && qsa_tc_ws > kQsaTcWsSoftCap) {
+    while (qsa_tc_max_rows > 16 && qsa_tc_ws > qsa_tc_ws_soft_cap) {
       qsa_tc_max_rows = std::max(16, (qsa_tc_max_rows / 2) & ~15);
       qsa_tc_ws = qwen4::qsa_prefill_tc_workspace_bytes(qsa_tc_max_rows, opts.max_ctx, qsa_cfg);
     }
@@ -2001,8 +2153,106 @@ struct Qwen4Engine::Impl {
           std::max(prefill_ws_bytes, qwen4::gdn_prefill_workspace_bytes(R, NK, NV));
     }
 
-    // Optional 2-pass 1-bit sign-sketch lm_head
-    use_lm_2pass = opts.lm_head_2pass && ((D % 32) == 0);
+    // Optional Certified Rank-32 PCA lm_head (0.0000 ΔNLL, L2-resident on RTX PRO 6000, CUDA-Graph-safe)
+    use_lm_pca32 = false;
+    if (opts.lm_head_pca32 && D >= kLmPcaRank) {
+      const TensorView* tv_lm = store.find("lm_head.weight");
+      const TensorView* tv_lm_sc = store.find("lm_head.weight_scale");
+      LmHeadPca32Host pca_host;
+      auto t_pca = Clock::now();
+      bool built = false;
+      if (lm_head.format == qwen4::WeightFormat::BF16 && tv_lm && tv_lm->dtype == DType::BF16) {
+        const auto* w_bf16 = reinterpret_cast<const uint16_t*>(tv_lm->data);
+        built = build_lm_head_pca32(
+            V, D, opts.upload_threads,
+            [w_bf16, D](int v, float* dst) { dequant_row_bf16(w_bf16, v, D, dst); }, pca_host, err);
+      } else if (lm_head.format == qwen4::WeightFormat::W8A16 && tv_lm &&
+                 tv_lm->dtype == DType::BF16) {
+        const auto* w_bf16 = reinterpret_cast<const uint16_t*>(tv_lm->data);
+        built = build_lm_head_pca32(
+            V, D, opts.upload_threads,
+            [w_bf16, D](int v, float* dst) { dequant_row_w8a16_from_bf16(w_bf16, v, D, dst); },
+            pca_host, err);
+      } else if (lm_head.format == qwen4::WeightFormat::MXFP8 && tv_lm && tv_lm_sc &&
+                 tv_lm->dtype == DType::F8_E4M3) {
+        const auto* w_fp8 = reinterpret_cast<const uint8_t*>(tv_lm->data);
+        const auto* s_u8 = reinterpret_cast<const uint8_t*>(tv_lm_sc->data);
+        built = build_lm_head_pca32(
+            V, D, opts.upload_threads,
+            [w_fp8, s_u8, D](int v, float* dst) { dequant_row_mxfp8(w_fp8, s_u8, v, D, dst); },
+            pca_host, err);
+      } else if (lm_head.format == qwen4::WeightFormat::NVFP4) {
+        const float gs = lm_head.global_scale;
+        if (tv_lm && tv_lm_sc && tv_lm->dtype == DType::U8) {
+          const auto* w_u8 = reinterpret_cast<const uint8_t*>(tv_lm->data);
+          const auto* s_u8 = reinterpret_cast<const uint8_t*>(tv_lm_sc->data);
+          built = build_lm_head_pca32(
+              V, D, opts.upload_threads,
+              [w_u8, s_u8, gs, D](int v, float* dst) {
+                dequant_row_nvfp4(w_u8, s_u8, gs, v, D, dst);
+              },
+              pca_host, err);
+        } else if (lm_head.weight && lm_head.scale) {
+          // Online-quantized NVFP4 lm_head: one-time D2H copy (~5 ms on PCIe Gen5) for bit-exact PCA.
+          std::vector<uint8_t> h_w(static_cast<size_t>(V) * (D / 2));
+          std::vector<uint8_t> h_s(static_cast<size_t>(V) * (D / 16));
+          if (cudaMemcpy(h_w.data(), lm_head.weight, h_w.size(), cudaMemcpyDeviceToHost) ==
+                  cudaSuccess &&
+              cudaMemcpy(h_s.data(), lm_head.scale, h_s.size(), cudaMemcpyDeviceToHost) ==
+                  cudaSuccess) {
+            const uint8_t* w_u8 = h_w.data();
+            const uint8_t* s_u8 = h_s.data();
+            built = build_lm_head_pca32(
+                V, D, opts.upload_threads,
+                [w_u8, s_u8, gs, D](int v, float* dst) {
+                  dequant_row_nvfp4(w_u8, s_u8, gs, v, D, dst);
+                },
+                pca_host, err);
+          }
+        }
+      }
+      if (!built) {
+        if (err.empty()) err = "failed to build certified Rank-32 PCA for lm_head";
+        return false;
+      }
+      const size_t u_bytes = pca_host.u_f16.size() * sizeof(uint16_t);
+      const size_t v_bytes = pca_host.v_basis.size() * sizeof(float);
+      const size_t r_bytes = pca_host.r_norm.size() * sizeof(float);
+      if (!d_lm_pca_u.alloc(u_bytes, err) || !d_lm_pca_v.alloc(v_bytes, err) ||
+          !d_lm_pca_r.alloc(r_bytes, err) ||
+          !d_lm_pca_ws.alloc(
+              qwen4::lm_head_pca32_workspace_bytes(max_verify_rows, V, kLm2PassTopCands), err)) {
+        return false;
+      }
+      if (cudaMemcpyAsync(d_lm_pca_u.ptr, pca_host.u_f16.data(), u_bytes, cudaMemcpyHostToDevice,
+                          stream) != cudaSuccess ||
+          cudaMemcpyAsync(d_lm_pca_v.ptr, pca_host.v_basis.data(), v_bytes, cudaMemcpyHostToDevice,
+                          stream) != cudaSuccess ||
+          cudaMemcpyAsync(d_lm_pca_r.ptr, pca_host.r_norm.data(), r_bytes, cudaMemcpyHostToDevice,
+                          stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "failed to upload Certified Rank-32 PCA lm_head tensors";
+        return false;
+      }
+      lm_pca.u_f16 = static_cast<const uint16_t*>(d_lm_pca_u.ptr);
+      lm_pca.v_basis = static_cast<const float*>(d_lm_pca_v.ptr);
+      lm_pca.r_norm = static_cast<const float*>(d_lm_pca_r.ptr);
+      lm_pca.eps_u = pca_host.eps_u;
+      lm_pca.vocab = V;
+      lm_pca.hidden = D;
+      use_lm_pca32 = true;
+      stats.device_weight_bytes += u_bytes + v_bytes + r_bytes;
+      std::fprintf(stderr,
+                   "blackfold: built certified Rank-32 PCA lm_head in %.0f ms (%d threads, "
+                   "%.1f MiB, eps_u=%.2e)\n",
+                   elapsed_ms(t_pca), opts.upload_threads,
+                   static_cast<double>(u_bytes + v_bytes + r_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(lm_pca.eps_u));
+    }
+    stats.lm_pca32_active = use_lm_pca32;
+
+    // Optional 2-pass 1-bit sign-sketch lm_head (disabled if certified PCA32 is active)
+    use_lm_2pass = !use_lm_pca32 && opts.lm_head_2pass && ((D % 32) == 0);
     if (use_lm_2pass) {
       const size_t bits_bytes = static_cast<size_t>(V) * (D / 32) * sizeof(uint32_t);
       const size_t norms_bytes = static_cast<size_t>(V) * sizeof(float);
@@ -2053,7 +2303,8 @@ struct Qwen4Engine::Impl {
         !d_router_log.alloc(static_cast<size_t>(R) * E * 2, err) ||
         !d_picks.alloc(static_cast<size_t>(R) * top_k * sizeof(int32_t), err) ||
         !d_weights.alloc(static_cast<size_t>(R) * top_k * 2, err) ||
-        (!use_lm_2pass && !d_logits.alloc(static_cast<size_t>(max_verify_rows) * V * 2, err)) ||
+        (!use_lm_2pass && !use_lm_pca32 &&
+         !d_logits.alloc(static_cast<size_t>(max_verify_rows) * V * 2, err)) ||
         !d_argmax_id.alloc(static_cast<size_t>(max_verify_rows) * sizeof(int32_t), err) ||
         !d_lm_top_ids.alloc(static_cast<size_t>(max_verify_rows) * kSampleTopM * sizeof(int32_t),
                             err) ||
@@ -2134,10 +2385,18 @@ struct Qwen4Engine::Impl {
       }
     }
 
-    // 5c. Prefix Cache / Persistent NVMe .bfsnap store
+    // 5c. Prefix Cache / Persistent NVMe .bfsnap store (auto-scales with host RAM on discrete GPUs)
     if (opts.prefix_cache || !opts.snap_dir.empty()) {
       PrefixSnapshotOptions sopts;
       sopts.snap_dir = opts.snap_dir;
+      size_t auto_bytes = 0, auto_entries = 0;
+      auto_prefix_cache_budget(detect_host_ram_bytes(), gpu_prof, auto_bytes, auto_entries);
+      sopts.max_mem_bytes = opts.prefix_cache_max_bytes > 0 ? opts.prefix_cache_max_bytes : auto_bytes;
+      sopts.max_mem_entries =
+          opts.prefix_cache_max_entries > 0 ? opts.prefix_cache_max_entries : auto_entries;
+      max_single_snap_bytes =
+          auto_max_single_snapshot_bytes(sopts.max_mem_bytes, gpu_prof.integrated);
+      stats.prefix_cache_budget_bytes = sopts.max_mem_bytes;
       snap_store = std::make_unique<PrefixSnapshotStore>(std::move(sopts));
       snap_compat_key = build_compat_key();
     }
@@ -2392,6 +2651,15 @@ struct Qwen4Engine::Impl {
       err = std::string(what) + " failed (cuda rc=" + std::to_string(rc) + ")";
       return false;
     };
+    if (use_lm_pca32) {
+      return check(qwen4::launch_lm_head_pca32(
+                       static_cast<const uint16_t*>(d_mixed.ptr), lm_head, lm_pca,
+                       static_cast<int32_t*>(d_lm_top_ids.ptr),
+                       static_cast<float*>(d_lm_top_logits.ptr),
+                       static_cast<int32_t*>(d_argmax_id.ptr), d_lm_pca_ws.ptr, rows, V, D,
+                       kLm2PassTopCands, stream, kSampleTopM, need_topm),
+                   "lm_head_pca32");
+    }
     if (use_lm_2pass) {
       return check(qwen4::launch_lm_head_2pass(
                        static_cast<const uint16_t*>(d_mixed.ptr), lm_head, lm_sketch,

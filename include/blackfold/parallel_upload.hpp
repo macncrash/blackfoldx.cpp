@@ -52,8 +52,8 @@ class ParallelUploader {
   ParallelUploader(const ParallelUploader&) = delete;
   ParallelUploader& operator=(const ParallelUploader&) = delete;
 
-  // num_threads <= 0 selects 8, then clamps to [1, 16].
-  // chunk_bytes == 0 selects 16 MiB (2 x 8 MiB double buffers per worker).
+  // num_threads <= 0 selects 8, then clamps to [1, 32].
+  // chunk_bytes == 0 selects 16 MiB (8 MiB when num_threads > 16 to cap total staging <= 256 MiB).
   bool init(int num_threads, size_t chunk_bytes, std::string& err);
 
   // Splits every job into half-buffer stripes and copies them on all worker streams.

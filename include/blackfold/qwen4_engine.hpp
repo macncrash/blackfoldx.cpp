@@ -22,7 +22,7 @@ struct SamplingParams {
 
 struct Qwen4EngineOptions {
   int max_ctx = 8192;            // KV cache capacity (tokens)
-  int max_batch_rows = 2048;     // Max rows per prefill chunk (amortizes MoE + WY GDN prefill)
+  int max_batch_rows = 0;        // 0 = auto (8192 on RTX PRO 6000 / high-SM Blackwell, 2048 on GB10)
   bool pin_pcores = true;        // Pin host thread to GB10 X925 P-cores (5-9,15-19)
   int override_top_k = 0;        // 0 = use config.json num_experts_per_tok (4 or 8)
   bool quantize_w8a16 = true;    // Online BF16 -> W8A16 INT8 for lm_head, HC, shared, routers
@@ -30,16 +30,19 @@ struct Qwen4EngineOptions {
   bool quantize_w4a16_draft = false;  // Online BF16 -> NVFP4 for DFlash2 + shortlist (auto-on with w4a16_dense)
   bool use_cuda_graph = true;    // Capture static CUDA Graphs (W=1 decode + speculative rounds)
   bool zero_copy_ple = false;    // Legacy opt-in; parallel pinned staging is faster on GB10
-  int upload_threads = 8;        // P-core parallel upload & quantization threads
+  int upload_threads = 0;        // 0 = auto (up to 32 threads on discrete workstations, 8 on GB10)
 
-  // Blackwell mxf4nvf4 prefill, FP8 KV cache, 2-pass lm_head, Dual-SAM, and prefix snapshots
+  // Blackwell mxf4nvf4 prefill, FP8 KV cache, 2-pass / certified PCA lm_head, Dual-SAM, and prefix snapshots
   bool use_mxf4_prefill = true;  // Native SM120 mxf4nvf4 W4A4 prefill + Tensor-Core WY GDN
   bool fp8_kv = false;           // FP8 E4M3 QSA KV cache (auto-enabled when max_ctx > 65536)
   bool lm_head_2pass = false;    // 2-pass 1-bit sign-sketch lm_head with exact Pass 2 reranking
+  bool lm_head_pca32 = false;    // Certified Rank-32 PCA lm_head (0.0000 ΔNLL, L2-resident on PRO 6000)
   bool dual_sam = true;          // Prompt-bounded Dual-SAM suffix continuation drafter
   int dual_sam_min_match = 8;    // Minimum suffix match length (tokens) to trigger Dual-SAM
   int dual_sam_max_k = 64;       // Maximum continuation tokens drafted per Dual-SAM step
   bool prefix_cache = true;      // In-memory LRU prefix state cache across requests
+  size_t prefix_cache_max_bytes = 0;    // 0 = auto (up to 25% of host RAM / 64 GiB on discrete GPUs; 2 GiB on GB10)
+  size_t prefix_cache_max_entries = 0;  // 0 = auto (256 on large-RAM workstations, 8 on GB10)
   std::string snap_dir;          // Optional directory for persistent NVMe .bfsnap snapshots
   int snap_min_tokens = 1024;    // Minimum prompt length to capture a prefix snapshot
 
@@ -79,9 +82,12 @@ struct Qwen4Stats {
   bool vision_active = false;
   bool fp8_kv_active = false;
   bool lm_2pass_active = false;
+  bool lm_pca32_active = false;
   bool mxf4_prefill_active = false;
   bool qsa_tc_prefill_active = false;
   int allocated_slots = 1;
+  int effective_prefill_chunk = 2048;
+  size_t prefix_cache_budget_bytes = 0;
 };
 
 class Qwen4Engine {

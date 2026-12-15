@@ -100,8 +100,9 @@ int launch_prefill_tiny_linear(const Weight& w, const uint16_t* x, uint16_t* y, 
 // .f32.f16 with dynamic per-row FP32 scaling.  Because the 6 chunk GEMM operands are rounded to
 // scaled FP16, results are high-accuracy approximations (typically cosine > 0.999 vs exact serial
 // launch_gdn_step) rather than bit-identical.
-// Macro-batched in 512-token (8-chunk) waves so the workspace stays <= ~24 MiB (L2-resident on GB10)
-// regardless of prompt length.
+// Macro-batched in L2-adaptive waves (512 tokens / 8 chunks on 24 MiB L2 GB10; 1024 tokens /
+// 16 chunks on 48-79 MiB L2; 2048 tokens / 32 chunks on >= 80 MiB L2 like RTX PRO 6000's 128 MiB
+// L2, saturating all 188 SMs with 4x fewer macro-wave barriers while staying L2-resident).
 size_t gdn_prefill_tc_workspace_bytes(int rows, int num_k_heads, int num_v_heads);
 int launch_gdn_prefill_tc(const uint16_t* qkv, const uint16_t* z, const uint16_t* b, const uint16_t* a,
                           uint16_t* conv_tail, const void* conv_w, const float* a_log, const float* dt_bias,
@@ -141,6 +142,36 @@ size_t lm_head_2pass_workspace_bytes(int rows, int vocab, int top_k_cands = 512)
 int launch_lm_head_2pass(const uint16_t* x, const Weight& exact_lm_head, const LmHeadSignSketch& sketch,
                          int32_t* out_top_ids, float* out_top_logits, int32_t* out_argmax, void* workspace, int rows,
                          int vocab, int hidden, int top_cands, Stream stream, int out_top_m = 32);
+
+// =============================================================================================
+// 3B. Certified Rank-32 PCA lm_head (0.0000 ΔNLL via Cauchy-Schwarz Bound + Predicated Fallback)
+// =============================================================================================
+// Device-resident online Rank-32 PCA factorization of exact_lm_head [vocab, hidden] built on CPU
+// at load time (no offline calibration files):
+//   u_f16   [vocab, 32]      FP16 projections (~15.8 MiB for V=248320, L2-resident on RTX PRO 6000)
+//   v_basis [32, hidden]     FP32 orthonormal right singular basis (~256 KiB)
+//   r_norm  [vocab]          FP32 exact orthogonal residual L2 norms (~993 KiB)
+//   eps_u   float            max_v ||U_f16[v] - U_exact[v]||_2
+struct LmHeadPca32 {
+  const uint16_t* u_f16 = nullptr;
+  const float* v_basis = nullptr;
+  const float* r_norm = nullptr;
+  float eps_u = 0.0f;
+  int vocab = 0;
+  int hidden = 0;
+};
+
+size_t lm_head_pca32_workspace_bytes(int rows, int vocab, int top_k_cands = 512);
+
+// Computes exact Cauchy-Schwarz upper bounds across all `vocab` rows reading only ~16.8 MiB,
+// evaluates exact_lm_head on ONLY the top `top_cands` candidates, certifies exactness on GPU,
+// and runs a zero-sync CUDA-Graph-safe predicated exact full-vocab fallback for any uncertified
+// row — guaranteeing 0.0000 ΔNLL bit-exact argmax (when !need_topm) and exact top-M (when
+// need_topm).
+int launch_lm_head_pca32(const uint16_t* x, const Weight& exact_lm_head, const LmHeadPca32& pca,
+                         int32_t* out_top_ids, float* out_top_logits, int32_t* out_argmax, void* workspace, int rows,
+                         int vocab, int hidden, int top_cands, Stream stream, int out_top_m = 32,
+                         bool need_topm = false);
 
 // =============================================================================================
 // 4. Exact 0-TV Dirac Sampled Speculative Verification (Leviathan / Chen Rejection Sampling)

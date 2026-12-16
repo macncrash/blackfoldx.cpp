@@ -62,6 +62,11 @@ class KvPrefixTracker {
   explicit KvPrefixTracker(size_t max_checkpoints = 4)
       : max_checkpoints_(std::max<size_t>(1, max_checkpoints)) {}
 
+  void set_max_checkpoints(size_t n) {
+    max_checkpoints_ = std::max<size_t>(1, n);
+  }
+  size_t max_checkpoints() const noexcept { return max_checkpoints_; }
+
   void clear() {
     active_tokens_.clear();
     live_valid_ = false;

@@ -21,6 +21,7 @@
 
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/glm5_kernels.hpp"
+#include "blackfold/host_resources.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/safetensors.hpp"
 
@@ -1486,6 +1487,7 @@ struct Glm5Engine::Impl {
       return false;
     }
     if (opts.world > 1u && !link.barrier(err)) return false;
+    prefix_cache.set_max_checkpoints(bf::auto_kv_checkpoint_slots(bf::detect_host_ram_bytes()));
     loaded = true;
     return true;
   }

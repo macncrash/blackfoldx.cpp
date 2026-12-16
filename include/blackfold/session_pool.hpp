@@ -33,6 +33,36 @@ class IBatchedModelBackend {
                             const SamplingParams& sampling, uint32_t& first_token,
                             std::string& err) = 0;
 
+  // Optional chunked prefill interleaving: when true, SessionPool interleaves one prefill chunk
+  // per decode_batch() step so long prompts never stall active decoding slots.
+  virtual bool supports_chunked_prefill() const noexcept { return false; }
+
+  // Reset `slot_id`, restore any cached prefix snapshot, and write `start_offset` (number of
+  // matched prefix tokens already restored in [0, prompt_tokens.size() - 1]).
+  virtual bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                                  int& start_offset, std::string& err) {
+    (void)slot_id;
+    (void)prompt_tokens;
+    start_offset = 0;
+    (void)err;
+    return false;
+  }
+
+  // Advance chunked prefill for `slot_id` by one chunk starting at `offset`.
+  // Updates `offset`; when `offset == prompt_tokens.size()`, sets `done = true` and `first_token`.
+  virtual bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                                 const SamplingParams& sampling, int& offset, bool& done,
+                                 uint32_t& first_token, std::string& err) {
+    (void)slot_id;
+    (void)prompt_tokens;
+    (void)sampling;
+    (void)offset;
+    done = true;
+    first_token = 0;
+    err = "chunked prefill not supported";
+    return false;
+  }
+
   // Execute ONE batched decode step across all `slot_ids` simultaneously.
   // `input_tokens[i]` is the last emitted token for `slot_ids[i]`; writes `out_tokens[i]`.
   // Returns false on fatal backend/GPU error (setting `err`).

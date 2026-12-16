@@ -147,4 +147,13 @@ inline int auto_upload_threads(int cpu_threads, bool integrated) noexcept {
   return std::clamp(cpu_threads / 2, 8, 32);
 }
 
+// Checkpoint slot count for in-place KV prefix trackers (DeepSeek-V4.1, GLM-5.3, Inkling-2).
+// Each checkpoint stores only recurrent/conv/ring state (~30-120 MiB), not full KV arrays.
+inline size_t auto_kv_checkpoint_slots(size_t host_ram_bytes) noexcept {
+  constexpr size_t kGiB = size_t{1} << 30;
+  if (host_ram_bytes >= 220 * kGiB) return 32;
+  if (host_ram_bytes >= 96 * kGiB) return 16;
+  return 8;
+}
+
 }  // namespace bf

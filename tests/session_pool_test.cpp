@@ -1511,6 +1511,219 @@ void test_stop_waits_for_in_flight_callers() {
   CHECK(backend.violation_count() == 0);
 }
 
+// ============================================================================
+// 16. Chunked Prefill / Decode Interleaving (Zero-Stall ITL Proof + Cancel)
+// ============================================================================
+class ChunkedInterleaveBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit ChunkedInterleaveBackend(int slots, int chunk_size)
+      : max_slots_(slots), chunk_size_(chunk_size), slots_(static_cast<size_t>(slots)) {}
+
+  int max_slots() const noexcept override { return max_slots_; }
+  bool supports_chunked_prefill() const noexcept override { return true; }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    int offset = 0;
+    if (!begin_prefill_slot(slot_id, prompt_tokens, offset, err)) return false;
+    bool done = false;
+    while (!done) {
+      if (!step_prefill_slot(slot_id, prompt_tokens, sampling, offset, done, first_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& offset, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.allocated) {
+      err = "double allocate in begin_prefill_slot";
+      return false;
+    }
+    s.allocated = true;
+    s.prompt = prompt_tokens;
+    s.seed = 0;
+    s.step = 0;
+    s.pos = 0;
+    ++allocated_;
+    offset = 0;
+    return true;
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    (void)err;
+    if (chunk_delay_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(chunk_delay_us));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.seed = sampling.seed;
+    const int n = static_cast<int>(prompt_tokens.size());
+    const int take = std::min(chunk_size_, n - offset);
+    offset += take;
+    s.pos = offset;
+    timeline.push_back('P');
+    done = (offset >= n);
+    if (done) {
+      first_token = expected_token_at(s.prompt, s.seed, 0);
+      s.last_emitted = first_token;
+      s.step = 1;
+    }
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens, std::string& err) override {
+    (void)samplings;
+    (void)err;
+    if (decode_delay_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(decode_delay_us));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    timeline.push_back('D');
+    out_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[i])];
+      CHECK(s.allocated);
+      CHECK(s.last_emitted == input_tokens[i]);
+      const uint32_t tok = expected_token_at(s.prompt, s.seed, s.step);
+      s.last_emitted = tok;
+      ++s.step;
+      ++s.pos;
+      out_tokens[i] = tok;
+    }
+    return true;
+  }
+
+  void release_slot(int slot_id) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.allocated) {
+      s.allocated = false;
+      --allocated_;
+    }
+  }
+
+  int allocated_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return allocated_;
+  }
+
+  std::string timeline_copy() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return timeline;
+  }
+
+  int chunk_delay_us = 2000;
+  int decode_delay_us = 1000;
+
+ private:
+  int max_slots_;
+  int chunk_size_;
+  mutable std::mutex mu_;
+  std::vector<MockSlotState> slots_;
+  int allocated_ = 0;
+  std::string timeline;
+};
+
+void test_chunked_prefill_interleaving() {
+  std::printf("[TEST] chunked prefill / decode interleaving + mid-prefill cancel...\n");
+  ChunkedInterleaveBackend backend(/*slots=*/4, /*chunk_size=*/16);
+  bf::SessionPoolOptions opt;
+  opt.max_active_slots = 4;
+  opt.tick_interval_ms = 5;
+  bf::SessionPool pool(backend, opt);
+
+  // Start request A (short prompt, 24 decode tokens) so slot 0 is actively decoding.
+  std::atomic<int> a_emitted{0};
+  bf::BatchedPrefillRequest req_a{};
+  req_a.prompt_tokens = {11, 22, 33, 44};
+  req_a.max_new_tokens = 24;
+  req_a.sampling.seed = 101;
+  const auto exp_a = compute_serial_expected(req_a);
+
+  std::vector<uint32_t> got_a;
+  bf::SessionResult res_a;
+  std::thread t_a([&]() {
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t tok) {
+      got_a.push_back(tok);
+      a_emitted.fetch_add(1, std::memory_order_release);
+      return true;
+    };
+    res_a = pool.run(req_a, cb);
+  });
+
+  // Wait until A has emitted >= 2 tokens (actively decoding).
+  for (int i = 0; i < 500 && a_emitted.load(std::memory_order_acquire) < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(a_emitted.load(std::memory_order_acquire) >= 2);
+
+  // Submit request B with 96 prompt tokens (6 prefill chunks of 16).
+  bf::BatchedPrefillRequest req_b{};
+  req_b.prompt_tokens.resize(96);
+  for (size_t i = 0; i < req_b.prompt_tokens.size(); ++i) {
+    req_b.prompt_tokens[i] = static_cast<uint32_t>(500 + i);
+  }
+  req_b.max_new_tokens = 8;
+  req_b.sampling.seed = 202;
+  const auto exp_b = compute_serial_expected(req_b);
+
+  std::vector<uint32_t> got_b;
+  bf::SessionResult res_b;
+  std::thread t_b([&]() {
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t tok) {
+      got_b.push_back(tok);
+      return true;
+    };
+    res_b = pool.run(req_b, cb);
+  });
+
+  t_a.join();
+  t_b.join();
+
+  CHECK(res_a.ok && got_a == exp_a);
+  CHECK(res_b.ok && got_b == exp_b);
+
+  // Prove interleaving: there must be at least one 'D' strictly between two 'P' chunks!
+  const std::string tl = backend.timeline_copy();
+  const size_t first_b_p = tl.find('P', 1);  // after A's initial P
+  const size_t last_p = tl.rfind('P');
+  CHECK(first_b_p != std::string::npos && last_p > first_b_p);
+  const size_t d_between = tl.find('D', first_b_p);
+  CHECK(d_between != std::string::npos && d_between < last_p);
+
+  // Also test mid-prefill cancellation via on_tick returning false.
+  bf::BatchedPrefillRequest req_c{};
+  req_c.prompt_tokens.resize(160);  // 10 chunks
+  for (size_t i = 0; i < req_c.prompt_tokens.size(); ++i) {
+    req_c.prompt_tokens[i] = static_cast<uint32_t>(900 + i);
+  }
+  req_c.max_new_tokens = 8;
+  req_c.sampling.seed = 303;
+  int ticks = 0;
+  bf::SessionCallbacks cb_c{};
+  cb_c.on_tick = [&]() {
+    ++ticks;
+    return ticks < 2;  // cancel mid-prefill
+  };
+  cb_c.on_token = [&](uint32_t) { return true; };
+  const auto res_c = pool.run(req_c, cb_c);
+  CHECK(res_c.cancelled);
+  CHECK(backend.allocated_count() == 0);
+  std::printf("  PASS (timeline=%s, mid-prefill cancel clean)\n", tl.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1529,6 +1742,7 @@ int main() {
   test_max_ctx_reject_and_clamp();
   test_prefill_ticks_and_backend_exceptions();
   test_stop_waits_for_in_flight_callers();
+  test_chunked_prefill_interleaving();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

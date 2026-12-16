@@ -39,6 +39,7 @@
 #include "blackfold/tokenizer.hpp"
 #ifdef BLACKFOLD_HAS_CUDA
 #include "blackfold/dsv41_engine.hpp"
+#include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/glm5_engine.hpp"
 #include "blackfold/inkling2_engine.hpp"
 #endif
@@ -77,6 +78,7 @@ struct WorkerOptions {
   size_t prefix_cache_gb = 0;  // 0 = auto (up to 25% of host RAM / 64 GiB on discrete GPUs)
   std::string snap_dir;
   int snap_min_tokens = 1024;
+  std::string lora_dir;
   int max_slots = 1;
   int max_queued = 1024;
   int device_id = 0;
@@ -99,7 +101,26 @@ struct WorkerOptions {
   bool use_vision = true;
 };
 
-void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
+void handle_signal(int) {
+  g_stop.store(true, std::memory_order_release);
+#ifdef BLACKFOLD_HAS_CUDA
+  bf::dsv41::request_tp_stop();
+#endif
+}
+
+#ifdef BLACKFOLD_HAS_CUDA
+bool is_fatal_tp_peer_error(const std::string& err) {
+  return err.find("link send failed") != std::string::npos ||
+         err.find("link recv failed") != std::string::npos ||
+         err.find("link peer closed") != std::string::npos ||
+         err.find("mesh send failed") != std::string::npos ||
+         err.find("mesh recv failed") != std::string::npos ||
+         err.find("mesh peer closed") != std::string::npos ||
+         err.find("RDMA ring failed") != std::string::npos ||
+         err.find("RDMA WC error") != std::string::npos ||
+         err.find("RDMA timeout") != std::string::npos;
+}
+#endif
 
 void install_signals() {
   struct sigaction sa {};
@@ -822,6 +843,14 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   if (dropped || !conn.is_open()) return false;
   if (!gen_ok) {
     send_err(conn, req, err.empty() ? "dsv41 generation failed" : err);
+    if (is_fatal_tp_peer_error(err)) {
+      std::cerr << "blackfold-worker: fatal dsv41 TP peer error (" << err
+                << "); requesting exit for systemd recovery\n";
+      g_stop.store(true, std::memory_order_release);
+      bf::dsv41::request_tp_stop();
+      ::raise(SIGTERM);
+      return false;
+    }
     return conn.is_open();
   }
   bf::FrameHeader eos{};
@@ -1132,6 +1161,14 @@ bool serve_glm5(bf::TcpTransport& conn, const bf::Frame& req) {
   if (dropped || !conn.is_open()) return false;
   if (!gen_ok) {
     send_err(conn, req, err.empty() ? "glm5 generation failed" : err);
+    if (is_fatal_tp_peer_error(err)) {
+      std::cerr << "blackfold-worker: fatal glm5 TP peer error (" << err
+                << "); requesting exit for systemd recovery\n";
+      g_stop.store(true, std::memory_order_release);
+      bf::dsv41::request_tp_stop();
+      ::raise(SIGTERM);
+      return false;
+    }
     return conn.is_open();
   }
   bf::FrameHeader eos{};
@@ -1299,6 +1336,7 @@ bool load_engine(const WorkerOptions& opt) {
   }
   eopt.snap_dir = opt.snap_dir;
   eopt.snap_min_tokens = opt.snap_min_tokens;
+  eopt.lora_dir = opt.lora_dir;
   eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
   eopt.device_id = opt.device_id;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
@@ -1341,6 +1379,9 @@ bool load_engine(const WorkerOptions& opt) {
   }
   if (!eopt.snap_dir.empty()) {
     std::cerr << " | snap_dir=" << eopt.snap_dir;
+  }
+  if (st.lora_adapters_loaded > 0) {
+    std::cerr << " | lora=" << st.lora_adapters_loaded;
   }
   std::cerr << "\n";
   return true;
@@ -1456,6 +1497,8 @@ int main(int argc, char** argv) {
       opt.snap_dir = argv[++i];
     } else if (a == "--snap-min-tokens" && i + 1 < argc) {
       opt.snap_min_tokens = std::atoi(argv[++i]);
+    } else if (a == "--lora" && i + 1 < argc) {
+      opt.lora_dir = argv[++i];
     } else if (a == "--max-slots" && i + 1 < argc) {
       opt.max_slots = std::atoi(argv[++i]);
     } else if (a == "--max-queued" && i + 1 < argc) {
@@ -1524,6 +1567,10 @@ int main(int argc, char** argv) {
       std::string err;
       std::cerr << "blackfold-worker dsv41 rank " << opt.tp_rank << " entering follower loop\n";
       if (!gpu().dsv41_engine.run_follower_loop(err)) {
+        if (g_stop.load(std::memory_order_acquire)) {
+          std::cerr << "blackfold-worker dsv41 follower exiting cleanly on stop signal\n";
+          return 0;
+        }
         std::cerr << "blackfold-worker dsv41 follower stopped: " << err << "\n";
         return 1;
       }
@@ -1533,6 +1580,10 @@ int main(int argc, char** argv) {
       std::string err;
       std::cerr << "blackfold-worker inkling2 rank " << opt.tp_rank << " entering follower loop\n";
       if (!gpu().inkling2_engine.run_follower_loop(err)) {
+        if (g_stop.load(std::memory_order_acquire)) {
+          std::cerr << "blackfold-worker inkling2 follower exiting cleanly on stop signal\n";
+          return 0;
+        }
         std::cerr << "blackfold-worker inkling2 follower stopped: " << err << "\n";
         return 1;
       }
@@ -1542,6 +1593,10 @@ int main(int argc, char** argv) {
       std::string err;
       std::cerr << "blackfold-worker glm5 rank " << opt.tp_rank << " entering follower loop\n";
       if (!gpu().glm5_engine.run_follower_loop(err)) {
+        if (g_stop.load(std::memory_order_acquire)) {
+          std::cerr << "blackfold-worker glm5 follower exiting cleanly on stop signal\n";
+          return 0;
+        }
         std::cerr << "blackfold-worker glm5 follower stopped: " << err << "\n";
         return 1;
       }

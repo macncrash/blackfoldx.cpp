@@ -47,6 +47,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/qwen4_layers.cu
         kernels/cuda/qwen4_prefill_mxf4.cu
         kernels/cuda/qwen4_qsa_tc.cu
+        kernels/cuda/nvfp4_lora.cu
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
@@ -249,5 +250,9 @@ if(BLACKFOLD_BUILD_TESTS)
         add_executable(blackfold_inkling2_nf3_test tests/inkling2_nf3_test.cu)
         target_link_libraries(blackfold_inkling2_nf3_test PRIVATE blackfold_core)
         add_test(NAME inkling2_nf3_test COMMAND blackfold_inkling2_nf3_test)
+
+        add_executable(blackfold_nvfp4_lora_test tests/nvfp4_lora_test.cu)
+        target_link_libraries(blackfold_nvfp4_lora_test PRIVATE blackfold_core)
+        add_test(NAME nvfp4_lora_test COMMAND blackfold_nvfp4_lora_test)
     endif()
 endif()

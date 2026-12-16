@@ -33,6 +33,13 @@
 namespace bf::dsv41 {
 
 namespace {
+std::atomic<bool> g_tp_stop{false};
+}  // namespace
+
+void request_tp_stop() noexcept { g_tp_stop.store(true, std::memory_order_release); }
+bool tp_stop_requested() noexcept { return g_tp_stop.load(std::memory_order_acquire); }
+
+namespace {
 
 bool set_tcp_opts(int fd) {
   int one = 1;
@@ -155,7 +162,13 @@ bool Dsv41Link::recv_all(void* data, size_t len, std::string& err) {
   while (off < len) {
     ssize_t n = ::recv(fd_, p + off, len - off, 0);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (tp_stop_requested()) {
+          err = "link recv interrupted by stop signal";
+          return false;
+        }
+        continue;
+      }
       err = std::string("link recv failed: ") + std::strerror(errno);
       return false;
     }
@@ -210,7 +223,13 @@ bool fd_recv_all(int fd, void* data, size_t len, std::string& err) {
   while (off < len) {
     ssize_t n = ::recv(fd, p + off, len - off, 0);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (tp_stop_requested()) {
+          err = "mesh recv interrupted by stop signal";
+          return false;
+        }
+        continue;
+      }
       err = std::string("mesh recv failed: ") + std::strerror(errno);
       return false;
     }

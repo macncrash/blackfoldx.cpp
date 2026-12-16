@@ -54,6 +54,8 @@ struct SessionPool::RequestState {
 
   // Scheduler-thread-only state (never accessed by caller thread):
   int slot_id = -1;
+  int prefill_offset = 0;
+  SteadyClock::time_point prefill_start_time{};
   uint32_t last_token = 0;
   int emitted_count = 0;
   SteadyClock::time_point decode_start_time{};
@@ -559,6 +561,33 @@ void SessionPool::scheduler_loop() {
 
   std::vector<std::shared_ptr<RequestState>> active;
   active.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
+  std::shared_ptr<RequestState> prefilling_req;
+  const bool chunked_prefill = backend_.supports_chunked_prefill();
+
+  auto release_prefilling = [&](bool cancelled, const std::string& perr) {
+    if (!prefilling_req) return;
+    auto st = std::move(prefilling_req);
+    safe_release_slot(st->slot_id);
+    free_slots.push_back(st->slot_id);
+    {
+      std::lock_guard<std::mutex> plock(pool_mu_);
+      if (active_count_ > 0) --active_count_;
+    }
+    const double p_ms = elapsed_ms(st->prefill_start_time);
+    {
+      std::lock_guard<std::mutex> rlock(st->mu);
+      st->prefill_ms = p_ms;
+      st->phase = RequestState::Phase::Finished;
+      st->done = true;
+      st->ok = false;
+      if (cancelled) {
+        st->stopped_by_cancel = true;
+      } else {
+        st->err = perr.empty() ? "chunked prefill failed" : perr;
+      }
+    }
+    st->cv.notify_one();
+  };
 
   // Reusable batch scratch buffers (zero steady-state heap allocations).
   std::vector<int> slot_ids;
@@ -572,15 +601,22 @@ void SessionPool::scheduler_loop() {
 
   while (true) {
     if (stop_requested_.load(std::memory_order_acquire)) {
+      if (prefilling_req) {
+        release_prefilling(prefilling_req->cancelled.load(std::memory_order_acquire),
+                           "session pool stopped");
+      }
       shutdown_drain(active, free_slots);
       break;
     }
 
     reap_cancelled_active(active, free_slots);
+    if (prefilling_req && prefilling_req->cancelled.load(std::memory_order_acquire)) {
+      release_prefilling(/*cancelled=*/true, {});
+    }
 
-    // When all active slots have drained to 0, service any exclusive GPU tasks first,
-    // or wait for new work when idle.
-    if (active.empty()) {
+    // When all active and prefilling slots have drained to 0, service any exclusive GPU tasks
+    // first, or wait for new work when idle.
+    if (active.empty() && !prefilling_req) {
       std::shared_ptr<ExclusiveTask> excl_task;
       {
         std::unique_lock<std::mutex> plock(pool_mu_);
@@ -619,6 +655,137 @@ void SessionPool::scheduler_loop() {
       }
     }
 
+    if (chunked_prefill) {
+      // Interleaved chunked prefill: admit at most 1 in-flight prefill at a time and execute
+      // ONE chunk per decode cycle so active decoding slots never stall on long prompts.
+      if (!prefilling_req && !free_slots.empty() &&
+          !stop_requested_.load(std::memory_order_acquire)) {
+        std::shared_ptr<RequestState> next_req;
+        bool cancelled_before_admit = false;
+        {
+          std::lock_guard<std::mutex> plock(pool_mu_);
+          if (!stopped_ && exclusive_waiters_ == 0 && !queue_.empty()) {
+            next_req = std::move(queue_.front());
+            queue_.pop_front();
+            next_req->in_queue = false;
+            cancelled_before_admit = next_req->cancelled.load(std::memory_order_acquire);
+            if (!cancelled_before_admit) {
+              ++active_count_;
+            }
+          }
+        }
+        if (next_req && cancelled_before_admit) {
+          {
+            std::lock_guard<std::mutex> rlock(next_req->mu);
+            next_req->queue_ms = elapsed_ms(next_req->enqueue_time);
+            next_req->phase = RequestState::Phase::Finished;
+            next_req->done = true;
+            next_req->stopped_by_cancel = true;
+            next_req->ok = false;
+          }
+          next_req->cv.notify_one();
+        } else if (next_req) {
+          const int slot_id = free_slots.back();
+          free_slots.pop_back();
+          next_req->slot_id = slot_id;
+          next_req->prefill_offset = 0;
+          next_req->prefill_start_time = SteadyClock::now();
+          const double q_ms = elapsed_ms(next_req->enqueue_time);
+          {
+            std::lock_guard<std::mutex> rlock(next_req->mu);
+            next_req->queue_ms = q_ms;
+            next_req->phase = RequestState::Phase::Prefilling;
+          }
+          next_req->cv.notify_one();
+          std::string berr;
+          bool bok = false;
+          try {
+            bok = backend_.begin_prefill_slot(slot_id, next_req->req.prompt_tokens,
+                                              next_req->prefill_offset, berr);
+          } catch (const std::exception& e) {
+            bok = false;
+            berr = std::string("begin_prefill_slot exception: ") + e.what();
+          } catch (...) {
+            bok = false;
+            berr = "begin_prefill_slot unknown exception";
+          }
+          if (!bok) {
+            prefilling_req = std::move(next_req);
+            release_prefilling(prefilling_req->cancelled.load(std::memory_order_acquire), berr);
+            if (active.empty()) {
+              std::string rec_err;
+              try { (void)backend_.recover(rec_err); } catch (...) {}
+            }
+          } else {
+            prefilling_req = std::move(next_req);
+          }
+        }
+      }
+
+      if (prefilling_req && !stop_requested_.load(std::memory_order_acquire)) {
+        uint32_t first_token = 0;
+        bool chunk_done = false;
+        std::string serr;
+        bool sok = false;
+        try {
+          sok = backend_.step_prefill_slot(
+              prefilling_req->slot_id, prefilling_req->req.prompt_tokens,
+              prefilling_req->req.sampling, prefilling_req->prefill_offset, chunk_done,
+              first_token, serr);
+        } catch (const std::exception& e) {
+          sok = false;
+          serr = std::string("step_prefill_slot exception: ") + e.what();
+        } catch (...) {
+          sok = false;
+          serr = "step_prefill_slot unknown exception";
+        }
+        if (!sok) {
+          release_prefilling(prefilling_req->cancelled.load(std::memory_order_acquire), serr);
+          if (active.empty()) {
+            std::string rec_err;
+            try { (void)backend_.recover(rec_err); } catch (...) {}
+          }
+        } else if (prefilling_req->cancelled.load(std::memory_order_acquire)) {
+          release_prefilling(/*cancelled=*/true, {});
+        } else if (chunk_done) {
+          auto st = std::move(prefilling_req);
+          const double p_ms = elapsed_ms(st->prefill_start_time);
+          st->last_token = first_token;
+          st->emitted_count = 1;
+          const bool is_stop_tok = (first_token == st->req.eos_token_id ||
+                                    first_token == st->req.im_end_token_id);
+          const bool finished_on_first =
+              is_stop_tok || (st->emitted_count >= st->req.max_new_tokens);
+          if (finished_on_first) {
+            safe_release_slot(st->slot_id);
+            free_slots.push_back(st->slot_id);
+            {
+              std::lock_guard<std::mutex> plock(pool_mu_);
+              if (active_count_ > 0) --active_count_;
+            }
+            {
+              std::lock_guard<std::mutex> rlock(st->mu);
+              st->prefill_ms = p_ms;
+              st->pending_tokens.push_back(first_token);
+              st->phase = RequestState::Phase::Finished;
+              st->done = true;
+              st->ok = true;
+            }
+            st->cv.notify_one();
+          } else {
+            st->decode_start_time = SteadyClock::now();
+            {
+              std::lock_guard<std::mutex> rlock(st->mu);
+              st->prefill_ms = p_ms;
+              st->pending_tokens.push_back(first_token);
+              st->phase = RequestState::Phase::Decoding;
+            }
+            st->cv.notify_one();
+            active.push_back(std::move(st));
+          }
+        }
+      }
+    } else {
     // Admit up to `max_prefills_per_step_` queued requests into free slots.
     // Pause admission while exclusive waiters are pending so active slots drain to 0.
     int prefills_done = 0;
@@ -785,8 +952,13 @@ void SessionPool::scheduler_loop() {
         active.push_back(std::move(next_req));
       }
     }
+    }
 
     if (stop_requested_.load(std::memory_order_acquire)) {
+      if (prefilling_req) {
+        release_prefilling(prefilling_req->cancelled.load(std::memory_order_acquire),
+                           "session pool stopped");
+      }
       shutdown_drain(active, free_slots);
       break;
     }

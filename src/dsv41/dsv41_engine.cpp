@@ -25,6 +25,7 @@
 #include "blackfold/dsv41_rank_cache.hpp"
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/dsv41_tri.hpp"
+#include "blackfold/host_resources.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
 
 #ifdef BLACKFOLD_HAS_CUDA
@@ -1556,6 +1557,7 @@ struct DeepSeekV41Engine::Impl {
     host_pos.resize(cap);
     host_ids64.resize(cap);
     host_logits.resize(kRoundMaxRows * cfg.vocab);
+    prefix_cache.set_max_checkpoints(bf::auto_kv_checkpoint_slots(bf::detect_host_ram_bytes()));
     loaded = true;
     std::fprintf(stderr,
                  "blackfold-dsv41: rank %u/%u READY | weights %.2f GiB | arena %.2f GiB | "
@@ -3241,7 +3243,8 @@ struct DeepSeekV41Engine::Impl {
         // Avoid colliding with `split_slot` when both split_pos and end_pos are saved in one prefill
         if (plan.split_pos > 0) {
           uint32_t s = prefix_cache.choose_checkpoint_slot(seq.size());
-          if (s == plan.split_slot) s = (plan.split_slot + 1u) % 4u;
+          const uint32_t max_ckpts = static_cast<uint32_t>(prefix_cache.max_checkpoints());
+          if (s == plan.split_slot && max_ckpts > 1u) s = (plan.split_slot + 1u) % max_ckpts;
           plan.end_slot = s;
         } else {
           plan.end_slot = prefix_cache.choose_checkpoint_slot(seq.size());

@@ -12,6 +12,11 @@ namespace bf::dsv41 {
 
 using Stream = CUstream_st*;
 
+// Async-signal-safe stop flag polled by Dsv41Link / Dsv41MeshLink recv loops on EINTR so
+// TP follower ranks exit immediately on SIGTERM/SIGINT instead of hanging until SIGKILL.
+void request_tp_stop() noexcept;
+bool tp_stop_requested() noexcept;
+
 // Simple framed TCP link between TP Rank 0 (master/listener) and TP Rank 1 (follower/connector).
 class Dsv41Link {
  public:

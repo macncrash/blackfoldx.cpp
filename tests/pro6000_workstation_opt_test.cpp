@@ -10,14 +10,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "blackfold/host_resources.hpp"
+#include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/lm_head_pca.hpp"
+#include "blackfold/lora_loader.hpp"
 #include "blackfold/prefix_snapshot.hpp"
 
 #define CHECK(cond)                                                                      \
@@ -344,12 +349,80 @@ void test_workstation_prefix_cache_multi_session() {
               kSessions);
 }
 
+void test_kv_checkpoint_slots_and_lora_loader() {
+  constexpr size_t kGiB = size_t{1} << 30;
+  CHECK(bf::auto_kv_checkpoint_slots(256 * kGiB) == 32);
+  CHECK(bf::auto_kv_checkpoint_slots(128 * kGiB) == 16);
+  CHECK(bf::auto_kv_checkpoint_slots(32 * kGiB) == 8);
+
+  bf::KvPrefixTracker<int> tracker;
+  CHECK(tracker.max_checkpoints() == 4);
+  tracker.set_max_checkpoints(16);
+  CHECK(tracker.max_checkpoints() == 16);
+  std::vector<int32_t> seq(64);
+  for (int i = 0; i < 64; ++i) seq[static_cast<size_t>(i)] = 1000 + i;
+  tracker.set_live(seq.data(), seq.size(), /*drafter_valid=*/true);
+  for (int i = 0; i < 16; ++i) {
+    const size_t pos = static_cast<size_t>((i + 1) * 3);
+    const uint32_t slot = tracker.choose_checkpoint_slot(pos);
+    CHECK(slot == static_cast<uint32_t>(i));
+    auto& ckpt = tracker.upsert_checkpoint(slot, pos, /*drafter_valid=*/true);
+    ckpt.payload = i + 10;
+  }
+  // Verify deep checkpoint match along the prefix without eviction of all 16 slots
+  for (int i = 0; i < 16; ++i) {
+    const size_t pos = static_cast<size_t>((i + 1) * 3);
+    std::vector<int32_t> q(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(pos));
+    q.push_back(999999);
+    auto m = tracker.match(q.data(), q.size());
+    CHECK(m.kind == bf::KvPrefixMatch::Kind::Checkpoint);
+    CHECK(m.resume_pos == pos);
+    CHECK(m.checkpoint_slot == static_cast<uint32_t>(i));
+  }
+
+  // Test PEFT LoRA config parsing + key matching + dtype conversion
+  const std::string tmp_dir = "/tmp/blackfold_lora_loader_test";
+  std::filesystem::create_directories(tmp_dir);
+  {
+    std::ofstream ofs(tmp_dir + "/adapter_config.json");
+    ofs << "{\n  \"peft_type\": \"LORA\",\n  \"r\": 16,\n  \"lora_alpha\": 32,\n  \"target_modules\": [\"q_proj\", \"v_proj\"]\n}\n";
+  }
+  bf::PeftLoraConfig lcfg;
+  std::string err;
+  CHECK(bf::load_peft_lora_config(tmp_dir, lcfg, err));
+  CHECK(lcfg.rank == 16);
+  CHECK(std::fabs(lcfg.lora_alpha - 32.0f) < 1e-6f);
+  CHECK(std::fabs(lcfg.scale() - 2.0f) < 1e-6f);
+
+  std::set<std::string> fake_keys = {
+      "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+      "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+      "model.layers.1.linear_attn.in_proj_qkv.lora_A.default.weight",
+      "model.layers.1.linear_attn.in_proj_qkv.lora_B.default.weight",
+  };
+  std::string ka, kb;
+  CHECK(bf::find_peft_lora_pair([&](std::string_view k) { return fake_keys.count(std::string(k)) > 0; },
+                                "layers.0.self_attn.q_proj", ka, kb));
+  CHECK(ka.find("q_proj.lora_A.weight") != std::string::npos);
+  CHECK(bf::find_peft_lora_pair([&](std::string_view k) { return fake_keys.count(std::string(k)) > 0; },
+                                "layers.1.linear_attn.in_proj_qkv", ka, kb));
+  CHECK(kb.find("in_proj_qkv.lora_B.default.weight") != std::string::npos);
+  CHECK(!bf::find_peft_lora_pair([&](std::string_view k) { return fake_keys.count(std::string(k)) > 0; },
+                                 "layers.2.self_attn.o_proj", ka, kb));
+
+  // FP16(1.5) = 0x3E00 -> BF16(1.5) = 0x3FC0
+  CHECK(bf::lora_f16_to_bf16(0x3E00u) == 0x3FC0u);
+  CHECK(bf::lora_f32_to_bf16(-2.0f) == 0xC000u);
+  std::printf("PASS: test_kv_checkpoint_slots_and_lora_loader\n");
+}
+
 }  // namespace
 
 int main() {
   test_host_resources_profiles();
   test_lm_head_pca32_all_formats();
   test_workstation_prefix_cache_multi_session();
+  test_kv_checkpoint_slots_and_lora_loader();
   std::printf("ALL PRO6000 WORKSTATION OPTIMIZATION TESTS PASSED!\n");
   return 0;
 }

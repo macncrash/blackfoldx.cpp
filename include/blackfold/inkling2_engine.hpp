@@ -94,6 +94,31 @@ class Inkling2Engine {
                            const TokenCallback& on_token, std::string& err,
                            const TickCallback& on_tick = nullptr);
 
+  // Dump last-token hidden states across all layers (pre-MLP AttnRes-mixed, post-layer partial,
+  // and final AttnRes-mixed hidden before unembed) as FP32 vectors on rank 0.
+  bool dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                           std::vector<float>& out_pre_mlp,
+                           std::vector<float>& out_post_layer,
+                           std::vector<float>& out_final,
+                           std::string& err);
+
+  // Exact teacher-forced continuation log-probabilities & top-K distributions on rank 0.
+  // For each position t in [0, target_ids.size()), computes exact log P(v | prompt, target[0..t-1]):
+  //   - out_target_logp[t] = log P(target_ids[t])
+  //   - out_entropy[t]     = -sum_v P(v) log P(v)
+  //   - out_top_ids[t], out_top_logp[t]: top-K (id, log P) if top_k > 0
+  //   - out_query_logp[t]: log P(v) for each v in query_ids[t] (when query_ids.size() == target_ids.size())
+  bool eval_teacher_forced_logits(const std::vector<int32_t>& prompt_ids,
+                                  const std::vector<int32_t>& target_ids,
+                                  const std::vector<std::vector<int32_t>>& query_ids,
+                                  std::vector<float>& out_target_logp,
+                                  std::vector<float>& out_entropy,
+                                  std::vector<std::vector<int32_t>>& out_top_ids,
+                                  std::vector<std::vector<float>>& out_top_logp,
+                                  std::vector<std::vector<float>>& out_query_logp,
+                                  int top_k,
+                                  std::string& err);
+
   // Follower loop for world > 1 (ranks 1..world-1).
   bool run_follower_loop(std::string& err);
   void send_shutdown();

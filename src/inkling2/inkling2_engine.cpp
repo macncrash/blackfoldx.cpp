@@ -523,6 +523,11 @@ struct Inkling2Engine::Impl {
   DevBuf conv_hist_buf;
   std::vector<int64_t> conv_hist_offsets;  // [visit_slot * 4 + site] byte offset into conv_hist_buf
   uint32_t conv_n_sites = 0;
+
+  // Optional host BF16 capture targets for dump_prompt_hiddens (null during normal inference).
+  uint16_t* capture_pre_mlp_bf16 = nullptr;
+  uint16_t* capture_post_layer_bf16 = nullptr;
+  uint16_t* capture_final_bf16 = nullptr;
   uint32_t conv_max_c = 0;
 
   void clear_graphs() {
@@ -1720,6 +1725,13 @@ struct Inkling2Engine::Impl {
                             normalized_buf.addr(), 1u, false, n_blocks), stream);
       }
 
+      if (capture_pre_mlp_bf16 != nullptr && visit.layer < cfg.num_hidden_layers) {
+        const uint64_t last_row = normalized_buf.addr() + static_cast<size_t>(rows - 1u) * h * 2u;
+        cudaMemcpyAsync(capture_pre_mlp_bf16 + static_cast<size_t>(visit.layer) * h,
+                        reinterpret_cast<const void*>(last_row),
+                        static_cast<size_t>(h) * 2u, cudaMemcpyDeviceToHost, stream);
+      }
+
       launch_rowdot(normalized_buf.addr(), lw.router, route_scores_buf.addr(),
                     rows, cfg.n_routed_experts, h, false, true, stream);
       launch_topk(route_scores_buf.addr(), lw.router_bias, route_pick_buf.addr(),
@@ -1759,6 +1771,13 @@ struct Inkling2Engine::Impl {
       }
       std::swap(partial, next);
 
+      if (capture_post_layer_bf16 != nullptr && visit.layer < cfg.num_hidden_layers) {
+        const uint64_t last_row = partial + static_cast<size_t>(rows - 1u) * h * 2u;
+        cudaMemcpyAsync(capture_post_layer_bf16 + static_cast<size_t>(visit.layer) * h,
+                        reinterpret_cast<const void*>(last_row),
+                        static_cast<size_t>(h) * 2u, cudaMemcpyDeviceToHost, stream);
+      }
+
       if (cfg.is_loop()) {
         if (visit.layer + 1u == cfg.loop.core_start) {
           cudaMemcpyAsync(prelude_buf.ptr, reinterpret_cast<const void*>(partial),
@@ -1773,10 +1792,18 @@ struct Inkling2Engine::Impl {
       }
     }
 
-    if (!compute_last_logits && !compute_all_logits && !capture_taps) return true;
+    if (!compute_last_logits && !compute_all_logits && !capture_taps &&
+        capture_final_bf16 == nullptr) {
+      return true;
+    }
 
     const uint64_t final_n3[3] = {norm, norm, norm};
     launch_mix(make_mix(partial, output_query, final_n3, hidden_buf.addr(), 1u, true, n_blocks), stream);
+    if (capture_final_bf16 != nullptr) {
+      const uint64_t last_row = hidden_buf.addr() + static_cast<size_t>(rows - 1u) * h * 2u;
+      cudaMemcpyAsync(capture_final_bf16, reinterpret_cast<const void*>(last_row),
+                      static_cast<size_t>(h) * 2u, cudaMemcpyDeviceToHost, stream);
+    }
     if (capture_taps) {
       launch_mini_tap(hidden_buf.addr(), taps_buf.addr(), rows, 3u, h, stream);
     }
@@ -2559,6 +2586,211 @@ void Inkling2Engine::send_shutdown() {
     std::string ignored;
     impl_->bcast_cmd(MeshCmdType::Shutdown, 0, 0, false, nullptr, ignored);
   }
+}
+
+bool Inkling2Engine::dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                                         std::vector<float>& out_pre_mlp,
+                                         std::vector<float>& out_post_layer,
+                                         std::vector<float>& out_final,
+                                         std::string& err) {
+  if (!impl_->loaded || impl_->opts.rank != 0u) {
+    err = "dump_prompt_hiddens requires loaded rank 0";
+    return false;
+  }
+  if (prompt_ids.empty() || prompt_ids.size() > impl_->opts.max_ctx) {
+    err = "invalid prompt_ids length for dump_prompt_hiddens";
+    return false;
+  }
+  if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
+  impl_->reset_state();
+  impl_->prefix_cache.clear();
+  impl_->vis_embeds_count = 0;
+  impl_->vis_cursor = 0;
+
+  const uint32_t L = impl_->cfg.num_hidden_layers;
+  const uint32_t h = impl_->cfg.hidden_size;
+  std::vector<uint16_t> pre_bf16(static_cast<size_t>(L) * h, 0);
+  std::vector<uint16_t> post_bf16(static_cast<size_t>(L) * h, 0);
+  std::vector<uint16_t> fin_bf16(h, 0);
+
+  const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
+  uint32_t pos = 0;
+  while (pos < n_prompt) {
+    const uint32_t chunk = std::min<uint32_t>(impl_->opts.max_prompt_rows, n_prompt - pos);
+    const bool is_last = (pos + chunk == n_prompt);
+    if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, chunk, pos, false,
+                          prompt_ids.data() + pos, err)) {
+      return false;
+    }
+    if (is_last) {
+      impl_->capture_pre_mlp_bf16 = pre_bf16.data();
+      impl_->capture_post_layer_bf16 = post_bf16.data();
+      impl_->capture_final_bf16 = fin_bf16.data();
+    }
+    const bool ok = impl_->forward_chunk(prompt_ids.data() + pos, chunk, pos, false, err);
+    impl_->capture_pre_mlp_bf16 = nullptr;
+    impl_->capture_post_layer_bf16 = nullptr;
+    impl_->capture_final_bf16 = nullptr;
+    if (!ok) return false;
+    pos += chunk;
+  }
+  cudaError_t ce = cudaStreamSynchronize(impl_->stream);
+  if (ce != cudaSuccess) {
+    err = std::string("cudaStreamSynchronize failed in dump_prompt_hiddens: ") +
+          cudaGetErrorString(ce);
+    return false;
+  }
+
+  auto bf16_to_f32 = [](uint16_t b) -> float {
+    uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+  };
+  out_pre_mlp.resize(pre_bf16.size());
+  out_post_layer.resize(post_bf16.size());
+  out_final.resize(fin_bf16.size());
+  for (size_t i = 0; i < pre_bf16.size(); ++i) out_pre_mlp[i] = bf16_to_f32(pre_bf16[i]);
+  for (size_t i = 0; i < post_bf16.size(); ++i) out_post_layer[i] = bf16_to_f32(post_bf16[i]);
+  for (size_t i = 0; i < fin_bf16.size(); ++i) out_final[i] = bf16_to_f32(fin_bf16[i]);
+  return true;
+}
+
+bool Inkling2Engine::eval_teacher_forced_logits(
+    const std::vector<int32_t>& prompt_ids,
+    const std::vector<int32_t>& target_ids,
+    const std::vector<std::vector<int32_t>>& query_ids,
+    std::vector<float>& out_target_logp,
+    std::vector<float>& out_entropy,
+    std::vector<std::vector<int32_t>>& out_top_ids,
+    std::vector<std::vector<float>>& out_top_logp,
+    std::vector<std::vector<float>>& out_query_logp,
+    int top_k,
+    std::string& err) {
+  if (!impl_->loaded || impl_->opts.rank != 0u) {
+    err = "eval_teacher_forced_logits requires loaded rank 0";
+    return false;
+  }
+  if (prompt_ids.empty() || target_ids.empty() ||
+      prompt_ids.size() + target_ids.size() > impl_->opts.max_ctx) {
+    err = "invalid prompt/target length for eval_teacher_forced_logits";
+    return false;
+  }
+  if (!impl_->bcast_cmd(MeshCmdType::Reset, 0, 0, false, nullptr, err)) return false;
+  impl_->reset_state();
+  impl_->prefix_cache.clear();
+  impl_->vis_embeds_count = 0;
+  impl_->vis_cursor = 0;
+
+  const uint32_t V = impl_->cfg.unpadded_vocab_size;
+  const size_t M = target_ids.size();
+  out_target_logp.assign(M, 0.0f);
+  out_entropy.assign(M, 0.0f);
+  out_top_ids.assign(M, {});
+  out_top_logp.assign(M, {});
+  out_query_logp.assign(M, {});
+
+  const bool has_queries = (query_ids.size() == M);
+  std::vector<float> host_logits(static_cast<size_t>(16u) * V);
+  std::vector<int32_t> idx_buf(V);
+  for (uint32_t i = 0; i < V; ++i) idx_buf[i] = static_cast<int32_t>(i);
+
+  auto process_row = [&](size_t t, const float* row_logits) {
+    double max_l = -1e300;
+    for (uint32_t v = 0; v < V; ++v) {
+      if (row_logits[v] > max_l) max_l = row_logits[v];
+    }
+    double sum_exp = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+      sum_exp += std::exp(static_cast<double>(row_logits[v]) - max_l);
+    }
+    const double lse = max_l + std::log(sum_exp);
+    double ent = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+      const double lp = static_cast<double>(row_logits[v]) - lse;
+      const double p = std::exp(lp);
+      if (p > 0.0) ent -= p * lp;
+    }
+    const int32_t tid = target_ids[t];
+    out_target_logp[t] = (tid >= 0 && static_cast<uint32_t>(tid) < V)
+                             ? static_cast<float>(static_cast<double>(row_logits[tid]) - lse)
+                             : -100.0f;
+    out_entropy[t] = static_cast<float>(ent);
+
+    if (top_k > 0) {
+      const uint32_t K = std::min<uint32_t>(static_cast<uint32_t>(top_k), V);
+      std::partial_sort(idx_buf.begin(), idx_buf.begin() + K, idx_buf.end(),
+                        [&](int32_t a, int32_t b) { return row_logits[a] > row_logits[b]; });
+      out_top_ids[t].resize(K);
+      out_top_logp[t].resize(K);
+      for (uint32_t k = 0; k < K; ++k) {
+        const int32_t id = idx_buf[k];
+        out_top_ids[t][k] = id;
+        out_top_logp[t][k] = static_cast<float>(static_cast<double>(row_logits[id]) - lse);
+      }
+    }
+    if (has_queries) {
+      out_query_logp[t].resize(query_ids[t].size());
+      for (size_t j = 0; j < query_ids[t].size(); ++j) {
+        const int32_t qid = query_ids[t][j];
+        out_query_logp[t][j] = (qid >= 0 && static_cast<uint32_t>(qid) < V)
+                                   ? static_cast<float>(static_cast<double>(row_logits[qid]) - lse)
+                                   : -100.0f;
+      }
+    }
+  };
+
+  // 1. Prefill prompt -> last row predicts target_ids[0].
+  const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
+  uint32_t pos = 0;
+  while (pos < n_prompt) {
+    const uint32_t chunk = std::min<uint32_t>(impl_->opts.max_prompt_rows, n_prompt - pos);
+    const bool is_last = (pos + chunk == n_prompt);
+    if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, chunk, pos, false,
+                          prompt_ids.data() + pos, err)) {
+      return false;
+    }
+    if (!impl_->forward_chunk(prompt_ids.data() + pos, chunk, pos, is_last, err)) return false;
+    pos += chunk;
+  }
+  cudaMemcpyAsync(host_logits.data(), impl_->logits_buf.ptr,
+                  static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream);
+  cudaError_t ce = cudaStreamSynchronize(impl_->stream);
+  if (ce != cudaSuccess) {
+    err = std::string("CUDA sync failed in eval_teacher_forced_logits (prompt): ") +
+          cudaGetErrorString(ce);
+    return false;
+  }
+  process_row(0, host_logits.data());
+
+  // 2. Feed target_ids[0..M-2] in chunks of <= 16 (logits_buf capacity is 16 rows).
+  size_t done = 0;
+  while (done + 1 < M) {
+    const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(16u, (M - 1) - done));
+    if (!impl_->bcast_cmd(MeshCmdType::ForwardChunk, chunk, pos, false,
+                          target_ids.data() + done, err)) {
+      return false;
+    }
+    if (!impl_->forward_chunk(target_ids.data() + done, chunk, pos, false, err,
+                              /*compute_all_logits=*/true)) {
+      return false;
+    }
+    cudaMemcpyAsync(host_logits.data(), impl_->logits_buf.ptr,
+                    static_cast<size_t>(chunk) * V * sizeof(float),
+                    cudaMemcpyDeviceToHost, impl_->stream);
+    ce = cudaStreamSynchronize(impl_->stream);
+    if (ce != cudaSuccess) {
+      err = std::string("CUDA sync failed in eval_teacher_forced_logits (target): ") +
+            cudaGetErrorString(ce);
+      return false;
+    }
+    for (uint32_t r = 0; r < chunk; ++r) {
+      process_row(done + 1 + r, host_logits.data() + static_cast<size_t>(r) * V);
+    }
+    done += chunk;
+    pos += chunk;
+  }
+  return true;
 }
 
 }  // namespace bf::inkling2

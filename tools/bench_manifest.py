@@ -271,13 +271,13 @@ def run_correctness_gate(base_url: str, model: str, needle_tokens: int, steering
         filler = f"[{n_nonce}] The telemetry relay recorded nominal thermal readings across all Blackwell nodes. "
         est_lines = max(20, int(needle_tokens / 18))
         pos = int(est_lines * 0.62)
-        secret = "VAULT-7429-ORION"
+        secret = "LIB-7429-ORION"
         lines = [f"Line {i}: {filler}" for i in range(est_lines)]
-        lines[pos] = f"Line {pos}: CRITICAL RECORD — the exact vault override code is {secret}."
+        lines[pos] = f"Line {pos}: ARCHIVE ENTRY - the library book catalog tag is {secret}."
         doc = "\n".join(lines)
         p_needle = {
             "model": model,
-            "messages": [{"role": "user", "content": doc + "\n\nWhat is the exact vault override code mentioned above? Answer with the code only."}],
+            "messages": [{"role": "user", "content": doc + "\n\nWhat is the exact library book catalog tag mentioned above? Reply with only the tag."}],
             "max_tokens": 32,
             "temperature": 0.0,
         }

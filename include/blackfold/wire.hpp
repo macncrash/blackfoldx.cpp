@@ -34,6 +34,7 @@ inline constexpr uint16_t kDelta = 1u << 3;      // Suffix-only turn reusing res
 inline constexpr uint16_t kText = 1u << 4;       // Payload is UTF-8 text (else packed u32 IDs)
 inline constexpr uint16_t kReasoning = 1u << 5;  // Reasoning/thinking token delta
 inline constexpr uint16_t kSampling = 1u << 6;   // Req payload prefixed with 24B SamplingWireHeader
+inline constexpr uint16_t kSteering = 1u << 7;   // Req payload prefixed with 8B SteeringWireHeader (after Sampling)
 }  // namespace wire_flags
 
 // Fixed 32-byte little-endian frame header.
@@ -188,6 +189,34 @@ inline bool decode_sampling_header(const uint8_t* bytes, size_t len,
   out.top_k = top_k;
   out.presence_penalty = pp;
   out.seed = seed;
+  return true;
+}
+
+inline constexpr size_t kSteeringHeaderBytes = 8u;
+
+// Optional 8-byte little-endian per-request steering header on Opcode::Req when
+// wire_flags::kSteering is set (placed immediately after SamplingWireHeader if kSampling is also set).
+// Zero weight duplication: scale == 0.0f produces bit-exact stock model output.
+struct SteeringWireHeader {
+  float scale = 0.0f;       // multiplier applied to loaded steering vector (0.0 = stock)
+  uint32_t profile_id = 0;  // optional steering profile selector (0 = default loaded vector)
+};
+
+inline std::array<uint8_t, kSteeringHeaderBytes> encode_steering_header(
+    const SteeringWireHeader& s) noexcept {
+  std::array<uint8_t, kSteeringHeaderBytes> out{};
+  write_f32_le(out.data() + 0, s.scale);
+  write_u32_le(out.data() + 4, s.profile_id);
+  return out;
+}
+
+inline bool decode_steering_header(const uint8_t* bytes, size_t len,
+                                   SteeringWireHeader& out) noexcept {
+  if (bytes == nullptr || len < kSteeringHeaderBytes) return false;
+  const float scale = read_f32_le(bytes + 0);
+  if (!std::isfinite(scale)) return false;
+  out.scale = (scale < -64.0f) ? -64.0f : ((scale > 64.0f) ? 64.0f : scale);
+  out.profile_id = read_u32_le(bytes + 4);
   return true;
 }
 

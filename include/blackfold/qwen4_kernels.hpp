@@ -258,11 +258,14 @@ int launch_ple_step(const int32_t* ngram_tokens, const PleTable& table, const We
 // ---------------------------------------------------------------------------------------------
 // MoE.
 // ---------------------------------------------------------------------------------------------
-// Router (TensorFold q4_route): top_k (1..8) largest logits, ties -> lower expert, NaN ranks
-// highest; weights = softmax over the selected logits (norm_topk_prob).  logits [rows, n_experts]
-// BF16 -> picks [rows, top_k] int32, weights [rows, top_k] BF16.
+// Router (TensorFold q4_route): top_k (1..8) largest logits, ties -> lower expert; weights =
+// softmax over the selected logits (norm_topk_prob).  logits [rows, n_experts] BF16 ->
+// picks [rows, top_k] int32, weights [rows, top_k] BF16.
+// When `nonfinite_flag != nullptr`, enables warp-wide non-finite router quarantine: NaN/Inf logits
+// are masked out, `nonfinite_flag` is atomically incremented, and degenerate rows fall back to
+// finite uniform weights without firing device_assert or poisoning the CUDA context.
 int launch_moe_route(const uint16_t* logits, int32_t* picks, uint16_t* weights, int rows, int n_experts, int top_k,
-                     Stream stream);
+                     Stream stream, uint32_t* nonfinite_flag = nullptr);
 
 // Routed NVFP4 experts (ModelOpt, group 16), device arrays indexed by expert id.
 struct ExpertTable {

@@ -79,6 +79,7 @@ struct WorkerOptions {
   std::string snap_dir;
   int snap_min_tokens = 1024;
   std::string lora_dir;
+  std::string steering_path;
   int max_slots = 1;
   int max_queued = 1024;
   int device_id = 0;
@@ -155,6 +156,8 @@ struct PayloadSlice {
   size_t size = 0;
   bf::SamplingWireHeader sampling{};
   bool has_sampling = false;
+  bf::SteeringWireHeader steering{};
+  bool has_steering = false;
 };
 
 bool strip_sampling_prefix(const bf::Frame& req, PayloadSlice& out) {
@@ -162,6 +165,8 @@ bool strip_sampling_prefix(const bf::Frame& req, PayloadSlice& out) {
   out.size = req.payload.size();
   out.sampling = bf::SamplingWireHeader{};
   out.has_sampling = false;
+  out.steering = bf::SteeringWireHeader{};
+  out.has_steering = false;
   if ((req.header.flags & bf::wire_flags::kSampling) != 0) {
     if (!bf::decode_sampling_header(out.data, out.size, out.sampling)) {
       return false;
@@ -169,6 +174,14 @@ bool strip_sampling_prefix(const bf::Frame& req, PayloadSlice& out) {
     out.data += bf::kSamplingHeaderBytes;
     out.size -= bf::kSamplingHeaderBytes;
     out.has_sampling = true;
+  }
+  if ((req.header.flags & bf::wire_flags::kSteering) != 0) {
+    if (!bf::decode_steering_header(out.data, out.size, out.steering)) {
+      return false;
+    }
+    out.data += bf::kSteeringHeaderBytes;
+    out.size -= bf::kSteeringHeaderBytes;
+    out.has_steering = true;
   }
   return true;
 }
@@ -408,7 +421,18 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     sp.presence_penalty = slice.sampling.presence_penalty;
     sp.seed = slice.sampling.seed;
   }
-  const bool use_sampling = sp.temperature > 0.0f;
+  if (slice.has_steering && slice.steering.scale != 0.0f) {
+    if (gpu().engine.stats().steering_layers_loaded == 0) {
+      send_err(conn, req, "steering requested but worker has no --steering vectors loaded");
+      return conn.is_open();
+    }
+    if (slice.steering.profile_id != 0) {
+      send_err(conn, req, "unsupported steering profile_id");
+      return conn.is_open();
+    }
+    sp.steering_scale = slice.steering.scale;
+  }
+  const bool use_sampling = (sp.temperature > 0.0f || sp.steering_scale != 0.0f);
 
   std::vector<uint32_t> ids;
   TextReq text;
@@ -743,6 +767,10 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     send_err(conn, req, "truncated sampling header");
     return conn.is_open();
   }
+  if (slice.has_steering && slice.steering.scale != 0.0f) {
+    send_err(conn, req, "per-request steering not loaded on dsv41 worker");
+    return conn.is_open();
+  }
   std::vector<uint32_t> u_ids;
   int max_tokens = 4096;
   if (is_text) {
@@ -867,6 +895,10 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
   PayloadSlice slice;
   if (!strip_sampling_prefix(req, slice)) {
     send_err(conn, req, "malformed sampling payload");
+    return conn.is_open();
+  }
+  if (slice.has_steering && slice.steering.scale != 0.0f) {
+    send_err(conn, req, "per-request steering not loaded on inkling2 worker");
     return conn.is_open();
   }
   int max_tokens = req.header.seq > 0 ? static_cast<int>(req.header.seq) : 256;
@@ -1071,6 +1103,10 @@ bool serve_glm5(bf::TcpTransport& conn, const bf::Frame& req) {
   PayloadSlice slice;
   if (!strip_sampling_prefix(req, slice)) {
     send_err(conn, req, "malformed sampling payload");
+    return conn.is_open();
+  }
+  if (slice.has_steering && slice.steering.scale != 0.0f) {
+    send_err(conn, req, "per-request steering not loaded on glm5 worker");
     return conn.is_open();
   }
   const std::string_view prompt_sv(reinterpret_cast<const char*>(slice.data), slice.size);
@@ -1337,6 +1373,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.snap_dir = opt.snap_dir;
   eopt.snap_min_tokens = opt.snap_min_tokens;
   eopt.lora_dir = opt.lora_dir;
+  eopt.steering_path = opt.steering_path;
   eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
   eopt.device_id = opt.device_id;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
@@ -1382,6 +1419,9 @@ bool load_engine(const WorkerOptions& opt) {
   }
   if (st.lora_adapters_loaded > 0) {
     std::cerr << " | lora=" << st.lora_adapters_loaded;
+  }
+  if (st.steering_layers_loaded > 0) {
+    std::cerr << " | steering=" << st.steering_layers_loaded;
   }
   std::cerr << "\n";
   return true;
@@ -1499,6 +1539,8 @@ int main(int argc, char** argv) {
       opt.snap_min_tokens = std::atoi(argv[++i]);
     } else if (a == "--lora" && i + 1 < argc) {
       opt.lora_dir = argv[++i];
+    } else if (a == "--steering" && i + 1 < argc) {
+      opt.steering_path = argv[++i];
     } else if (a == "--max-slots" && i + 1 < argc) {
       opt.max_slots = std::atoi(argv[++i]);
     } else if (a == "--max-queued" && i + 1 < argc) {

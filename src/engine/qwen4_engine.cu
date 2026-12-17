@@ -36,6 +36,7 @@
 #include "blackfold/qwen4_qsa_tc.hpp"
 #include "blackfold/safetensors.hpp"
 #include "blackfold/session_pool.hpp"
+#include "blackfold/steering.hpp"
 
 namespace bf {
 namespace {
@@ -576,6 +577,13 @@ struct Qwen4Engine::Impl {
   DevAlloc d_prefill_ws;  // shared 256B-aligned workspace for mxf4 GEMM, MoE, and WY/TC GDN
   DevAlloc d_lora_ws;     // [R, max_lora_rank] FP32 scratch when --lora is active
   int max_lora_rank = 0;
+  std::vector<const uint16_t*> steering_vecs;  // [L] optional per-layer 1D BF16 steering vector
+  uint64_t steering_digest = 0;                // FNV-1a digest of loaded steering vectors
+  float active_steering_scale = 0.0f;          // per-request steering scale (0.0 = bit-exact stock)
+  DevAlloc d_bat_steer_scale;                  // [allocated_slots] FP32 per-row steering scale
+  float* h_bat_steer_scale = nullptr;
+  DevAlloc d_router_nonfinite;                 // [1] uint32 warp-wide non-finite router quarantine flag
+  uint32_t* h_router_nonfinite = nullptr;      // pinned host mirror read alongside h_tok_out (0 extra syncs)
 
   // Track 2: shared pre-quantized NVFP4 activation buffers [R, max(D, NV*128)]
   DevAlloc d_x_q4;      // [R, max_pq_k / 8] uint32
@@ -732,6 +740,8 @@ struct Qwen4Engine::Impl {
     if (h_bat_tok_in) cudaFreeHost(h_bat_tok_in);
     if (h_bat_tok_out) cudaFreeHost(h_bat_tok_out);
     if (h_bat_ngrams) cudaFreeHost(h_bat_ngrams);
+    if (h_bat_steer_scale) cudaFreeHost(h_bat_steer_scale);
+    if (h_router_nonfinite) cudaFreeHost(h_router_nonfinite);
     for (void* p : registered_host_ptrs) {
       cudaHostUnregister(p);
     }
@@ -1443,6 +1453,42 @@ struct Qwen4Engine::Impl {
     return k;
   }
 
+  SnapshotCompatKey active_compat_key() const {
+    SnapshotCompatKey k = snap_compat_key;
+    if (active_steering_scale != 0.0f && stats.steering_layers_loaded > 0) {
+      uint32_t sbits = 0;
+      std::memcpy(&sbits, &active_steering_scale, sizeof(sbits));
+      k.model_fingerprint ^= (static_cast<uint64_t>(sbits) * 0x9E3779B97F4A7C15ULL) ^
+                             steering_digest ^ 0x5354454552ULL;
+    }
+    return k;
+  }
+
+  void clear_router_quarantine() {
+    if (h_router_nonfinite) *h_router_nonfinite = 0u;
+    if (d_router_nonfinite.ptr) {
+      (void)cudaMemsetAsync(d_router_nonfinite.ptr, 0, sizeof(uint32_t), stream);
+    }
+  }
+
+  // Fail-closed check: returns true if router NaN/Inf tripped OR if reading the flag failed.
+  bool consume_router_quarantine() {
+    if (!d_router_nonfinite.ptr) return false;
+    uint32_t flag = 0;
+    if (cudaMemcpyAsync(&flag, d_router_nonfinite.ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      ++stats.router_quarantines;
+      return true;
+    }
+    if (flag != 0) {
+      ++stats.router_quarantines;
+      clear_router_quarantine();
+      return true;
+    }
+    return false;
+  }
+
   bool ensure_snap_staging() {
     if (gpu_prof.integrated) return false;  // Unified-memory SoCs (GB10) don't benefit from extra staging copies
     if (h_snap_stage[0] && h_snap_stage[1] && ev_snap_stage[0] && ev_snap_stage[1]) return true;
@@ -1864,7 +1910,12 @@ struct Qwen4Engine::Impl {
     } else {
       if (cudaStreamSynchronize(stream) != cudaSuccess) return;
     }
-    snap_store->enqueue_save(snap_compat_key, std::move(blob));
+    // Never pollute prefix cache with KV state from a request that tripped router NaN quarantine!
+    if (consume_router_quarantine()) {
+      std::fprintf(stderr, "blackfold: router non-finite quarantine skipped prefix snapshot save\n");
+      return;
+    }
+    snap_store->enqueue_save(active_compat_key(), std::move(blob));
   }
 
   bool load(const std::string& model_dir, const Qwen4EngineOptions& options, std::string& err) {
@@ -2332,9 +2383,15 @@ struct Qwen4Engine::Impl {
         !d_prefill_ws.alloc(prefill_ws_bytes, err) ||
         !d_x_q4.alloc(static_cast<size_t>(R) * (max_pq_k / 8) * sizeof(uint32_t), err) ||
         !d_x_s4.alloc(static_cast<size_t>(R) * (max_pq_k / 64) * sizeof(uint32_t), err) ||
-        !d_x_tok_sc.alloc(static_cast<size_t>(R) * sizeof(float), err)) {
+        !d_x_tok_sc.alloc(static_cast<size_t>(R) * sizeof(float), err) ||
+        !d_router_nonfinite.alloc(sizeof(uint32_t), err)) {
       return false;
     }
+    if (cudaMallocHost(&h_router_nonfinite, sizeof(uint32_t)) != cudaSuccess) {
+      err = "cudaMallocHost failed for h_router_nonfinite";
+      return false;
+    }
+    clear_router_quarantine();
 
     // 5a. Allocate zero-snapshot verify buffers whenever DFlash2 OR Dual-SAM is enabled
     if (dflash2_ready || opts.dual_sam) {
@@ -2486,7 +2543,8 @@ struct Qwen4Engine::Impl {
           !d_bat_gdn_conv.alloc(gdn_tab_elems * sizeof(uint16_t*), err) ||
           !d_bat_qsa_ik.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
           !d_bat_qsa_pos.alloc(slot_elems * sizeof(int32_t), err) ||
-          !d_bat_ple_tail.alloc(slot_elems * sizeof(uint16_t*), err)) {
+          !d_bat_ple_tail.alloc(slot_elems * sizeof(uint16_t*), err) ||
+          !d_bat_steer_scale.alloc(slot_elems * sizeof(float), err)) {
         return false;
       }
       if (use_fp8_kv) {
@@ -2510,6 +2568,7 @@ struct Qwen4Engine::Impl {
           cudaMallocHost(&h_bat_tok_in, slot_elems * sizeof(int32_t)) != cudaSuccess ||
           cudaMallocHost(&h_bat_tok_out, slot_elems * sizeof(int32_t)) != cudaSuccess ||
           cudaMallocHost(&h_bat_ngrams, slot_elems * 3 * sizeof(int32_t)) != cudaSuccess ||
+          cudaMallocHost(&h_bat_steer_scale, slot_elems * sizeof(float)) != cudaSuccess ||
           (use_fp8_kv
                ? (cudaMallocHost(&h_bat_qsa_k_fp8, qsa_tab_elems * sizeof(uint8_t*)) != cudaSuccess ||
                   cudaMallocHost(&h_bat_qsa_v_fp8, qsa_tab_elems * sizeof(uint8_t*)) != cudaSuccess ||
@@ -2624,6 +2683,33 @@ struct Qwen4Engine::Impl {
         std::fprintf(stderr, "blackfold: warning: 0 matching Qwen4 LoRA adapters found in %s\n",
                      opts.lora_dir.c_str());
       }
+    }
+
+    // 5e-2. Load optional per-layer 1D steering vectors (zero-copy per-request activation steering)
+    if (!opts.steering_path.empty()) {
+      SteeringVectorsHost sv;
+      if (!load_steering_vectors_safetensors(opts.steering_path, L, D, sv, err)) return false;
+      steering_vecs.assign(static_cast<size_t>(L), nullptr);
+      for (int i = 0; i < L; ++i) {
+        const auto& v = sv.layer_bf16[static_cast<size_t>(i)];
+        if (v.empty()) continue;
+        DevAlloc buf;
+        if (!buf.alloc(v.size() * sizeof(uint16_t), err)) return false;
+        cudaError_t ce = cudaMemcpy(buf.ptr, v.data(), buf.bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+          err = std::string("steering cudaMemcpy failed: ") + cudaGetErrorString(ce);
+          return false;
+        }
+        stats.device_weight_bytes += buf.bytes;
+        steering_vecs[static_cast<size_t>(i)] = static_cast<const uint16_t*>(buf.ptr);
+        pool.push_back(std::move(buf));
+      }
+      stats.steering_layers_loaded = sv.active_layers;
+      steering_digest = sv.content_digest;
+      std::fprintf(stderr, "blackfold: loaded %d/%d steering layers (%.1f KiB) from %s\n",
+                   sv.active_layers, L,
+                   static_cast<double>(sv.active_layers) * D * 2.0 / 1024.0,
+                   opts.steering_path.c_str());
     }
 
     // 5f. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
@@ -2766,6 +2852,14 @@ struct Qwen4Engine::Impl {
                      int rows) {
     if (!lora.active()) return 0;
     return qwen4::launch_lora_add_bf16(x, lora, y, d_lora_ws.ptr, rows, stream);
+  }
+
+  int maybe_add_steering(int layer_idx, int rows, int hidden, int hc_streams) {
+    if (active_steering_scale == 0.0f || steering_vecs.empty()) return 0;
+    const uint16_t* vec = steering_vecs[static_cast<size_t>(layer_idx)];
+    if (!vec) return 0;
+    return qwen4::launch_steering_add_bf16(static_cast<uint16_t*>(d_h.ptr), vec,
+                                           active_steering_scale, rows, hidden, hc_streams, stream);
   }
 
   bool enqueue_lm_head_readout(int rows, bool need_topm, std::string& err) {
@@ -3350,6 +3444,7 @@ struct Qwen4Engine::Impl {
                      rows, D, S, /*round_mid=*/0, stream),
                  "attn_writeback"))
         return false;
+      if (!check(maybe_add_steering(i, rows, D, S), "steering_add")) return false;
       pf_add(pf_wb);
 
       pf_start();
@@ -3364,7 +3459,8 @@ struct Qwen4Engine::Impl {
       if (!check(qwen4::launch_moe_route(static_cast<const uint16_t*>(d_router_log.ptr),
                                          static_cast<int32_t*>(d_picks.ptr),
                                          static_cast<uint16_t*>(d_weights.ptr), rows, E, top_k,
-                                         stream),
+                                         stream,
+                                         static_cast<uint32_t*>(d_router_nonfinite.ptr)),
                  "moe_route"))
         return false;
       pf_add(pf_router);
@@ -3900,7 +3996,8 @@ struct Qwen4Engine::Impl {
                        static_cast<const uint16_t*>(d_branch.ptr),
                        static_cast<const uint16_t*>(d_hc_inj.ptr), static_cast<uint16_t*>(d_h.ptr), B,
                        D, S, /*round_mid=*/0, stream),
-                   "v_attn_wb");
+                   "v_attn_wb") &&
+               check(maybe_add_steering(i, B, D, S), "v_steering_add");
       })) return false;
 
       if (!mark(t_hc, [&]() { return run_hc(lw.mlp_hc, B, err); })) return false;
@@ -3914,7 +4011,8 @@ struct Qwen4Engine::Impl {
         return check(qwen4::launch_moe_route(static_cast<const uint16_t*>(d_router_log.ptr),
                                            static_cast<int32_t*>(d_picks.ptr),
                                            static_cast<uint16_t*>(d_weights.ptr), B, E, top_k,
-                                           stream),
+                                           stream,
+                                           static_cast<uint32_t*>(d_router_nonfinite.ptr)),
                    "v_moe_route");
       })) return false;
       if (!mark(t_moe_fwd, [&]() {
@@ -4231,7 +4329,8 @@ struct Qwen4Engine::Impl {
     *h_tok_in = static_cast<int32_t>(token_id);
     cudaMemcpyAsync(d_tokens.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
-    if (decode_graph_exec) {
+    const bool steered = (active_steering_scale != 0.0f && !steering_vecs.empty());
+    if (decode_graph_exec && !steered) {
       cudaError_t ce = cudaGraphLaunch(decode_graph_exec, stream);
       if (ce != cudaSuccess) {
         poisoned = true;
@@ -4247,10 +4346,21 @@ struct Qwen4Engine::Impl {
     }
 
     cudaMemcpyAsync(h_tok_out, d_argmax_id.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    if (h_router_nonfinite && d_router_nonfinite.ptr) {
+      cudaMemcpyAsync(h_router_nonfinite, d_router_nonfinite.ptr, sizeof(uint32_t),
+                      cudaMemcpyDeviceToHost, stream);
+    }
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
       poisoned = true;
       err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    if (h_router_nonfinite && *h_router_nonfinite != 0u) {
+      ++stats.router_quarantines;
+      clear_router_quarantine();
+      reset_active_state();
+      err = "router non-finite logits quarantined";
       return false;
     }
     ple_state.hist[0] = ple_state.hist[1];
@@ -4271,7 +4381,8 @@ struct Qwen4Engine::Impl {
     *h_tok_in = static_cast<int32_t>(token_id);
     cudaMemcpyAsync(d_tokens.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
-    if (use_lm_2pass && decode_graph_exec) {
+    const bool steered = (active_steering_scale != 0.0f && !steering_vecs.empty());
+    if (use_lm_2pass && decode_graph_exec && !steered) {
       // Captured W=1 graph with 2-pass lm_head already populates d_lm_top_ids / d_lm_top_logits.
       cudaError_t ce = cudaGraphLaunch(decode_graph_exec, stream);
       if (ce != cudaSuccess) {
@@ -4369,8 +4480,10 @@ struct Qwen4Engine::Impl {
           static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds);
       return true;
     }
-    cudaGraphExec_t exec = (cur_w == 4 && spec_graph_exec_w4) ? spec_graph_exec_w4
-                           : (cur_w == draft_block ? spec_graph_exec : nullptr);
+    const bool steered = (active_steering_scale != 0.0f && !steering_vecs.empty());
+    cudaGraphExec_t exec = steered ? nullptr
+                           : ((cur_w == 4 && spec_graph_exec_w4) ? spec_graph_exec_w4
+                              : (cur_w == draft_block ? spec_graph_exec : nullptr));
     if (exec) {
       cudaError_t ce = cudaGraphLaunch(exec, stream);
       if (ce != cudaSuccess) {
@@ -4518,7 +4631,7 @@ struct Qwen4Engine::Impl {
         i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[i]);
       const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
       PrefixSnapshotStore::RestoredView restored_view;
-      if (snap_store->find_longest_match(snap_compat_key, i32_tokens.data(), n, min_match,
+      if (snap_store->find_longest_match(active_compat_key(), i32_tokens.data(), n, min_match,
                                          restored_view, /*allow_exact_len=*/false)) {
         if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
           std::string snap_err;
@@ -4941,6 +5054,7 @@ struct Qwen4Engine::Impl {
 
     release_slot(slot_id);
     SlotBindGuard guard(this, slot_id);
+    clear_router_quarantine();
 
     const bool sampled = (sampling.temperature > 0.0f);
     uint32_t greedy_tok = 0;
@@ -4989,6 +5103,7 @@ struct Qwen4Engine::Impl {
 
     release_slot(slot_id);
     SlotBindGuard guard(this, slot_id);
+    clear_router_quarantine();
 
     stats.prefix_cache_hit_tokens = 0;
     stats.prefix_restored_from_disk = false;
@@ -4998,14 +5113,14 @@ struct Qwen4Engine::Impl {
 
     const int n = static_cast<int>(prompt_tokens.size());
     int matched_tokens = 0;
-    const bool allow_snap = (snap_store != nullptr) && !dflash2_ready;
+    const bool allow_snap = (snap_store != nullptr) && !dflash2_ready && steering_vecs.empty();
     if (pos == 0 && allow_snap && n > 1) {
       std::vector<int32_t> i32_tokens(static_cast<size_t>(n));
       for (int i = 0; i < n; ++i)
         i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_tokens[i]);
       const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
       PrefixSnapshotStore::RestoredView restored_view;
-      if (snap_store->find_longest_match(snap_compat_key, i32_tokens.data(), n, min_match,
+      if (snap_store->find_longest_match(active_compat_key(), i32_tokens.data(), n, min_match,
                                          restored_view, /*allow_exact_len=*/false)) {
         if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
           std::string snap_err;
@@ -5060,6 +5175,13 @@ struct Qwen4Engine::Impl {
     }
 
     SlotBindGuard guard(this, slot_id);
+    const float prev_steer = active_steering_scale;
+    active_steering_scale = sampling.steering_scale;
+    struct SteerReset {
+      float& dst;
+      float prev;
+      ~SteerReset() { dst = prev; }
+    } steer_guard{active_steering_scale, prev_steer};
     const int snap_target = slot_pool[slot_id].snap_target;
     int rows = std::min(opts.max_batch_rows, n - offset);
     if (snap_target > offset && offset + rows > snap_target) {
@@ -5174,6 +5296,7 @@ struct Qwen4Engine::Impl {
 
     // Pack per-slot input tokens, PLE n-grams, QSA positions, and per-layer state pointer tables.
     bool any_sampled = false;
+    bool any_steered = false;
     int active_max_pos = 0;
     for (int r = 0; r < B; ++r) {
       const int sid = slot_ids[r];
@@ -5183,6 +5306,8 @@ struct Qwen4Engine::Impl {
       h_bat_qsa_pos[r] = spos;
       if (spos > active_max_pos) active_max_pos = spos;
       if (samplings[r].temperature > 0.0f) any_sampled = true;
+      h_bat_steer_scale[r] = samplings[r].steering_scale;
+      if (samplings[r].steering_scale != 0.0f) any_steered = true;
       if (ple_layer >= 0) {
         h_bat_ngrams[r * 3 + 0] = tok;
         bool cut = false;
@@ -5228,6 +5353,14 @@ struct Qwen4Engine::Impl {
                                   cudaMemcpyHostToDevice, stream),
                   "bat_h2d_tokens"))
       return false;
+    const bool bat_use_steering = any_steered && !steering_vecs.empty();
+    if (bat_use_steering) {
+      if (!check_ce(cudaMemcpyAsync(d_bat_steer_scale.ptr, h_bat_steer_scale,
+                                    static_cast<size_t>(B) * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream),
+                    "bat_h2d_steer_scale"))
+        return false;
+    }
     if (ple_layer >= 0) {
       if (!check_ce(cudaMemcpyAsync(d_ngram_toks.ptr, h_bat_ngrams,
                                     static_cast<size_t>(B) * 3 * sizeof(int32_t),
@@ -5533,6 +5666,13 @@ struct Qwen4Engine::Impl {
                      D, S, /*round_mid=*/0, stream),
                  "bat_attn_wb"))
         return false;
+      if (bat_use_steering && steering_vecs[static_cast<size_t>(i)] != nullptr) {
+        if (!check(qwen4::launch_steering_add_batched_bf16(
+                       static_cast<uint16_t*>(d_h.ptr), steering_vecs[static_cast<size_t>(i)],
+                       static_cast<const float*>(d_bat_steer_scale.ptr), B, D, S, stream),
+                   "bat_steering_add"))
+          return false;
+      }
 
       if (!run_hc(lw.mlp_hc, B, err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
         poisoned = true;
@@ -5563,7 +5703,8 @@ struct Qwen4Engine::Impl {
       if (!check(qwen4::launch_moe_route(static_cast<const uint16_t*>(d_router_log.ptr),
                                          static_cast<int32_t*>(d_picks.ptr),
                                          static_cast<uint16_t*>(d_weights.ptr), B, E, top_k,
-                                         stream),
+                                         stream,
+                                         static_cast<uint32_t*>(d_router_nonfinite.ptr)),
                  "bat_moe_route"))
         return false;
       if (bat_prequant) {
@@ -5762,6 +5903,7 @@ bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, in
                                   const std::function<bool(uint32_t)>& on_token,
                                   std::vector<uint32_t>& generated, std::string& err) {
   impl_->ensure_device();
+  impl_->clear_router_quarantine();
   generated.clear();
   if (max_new_tokens <= 0) return true;
 
@@ -5776,6 +5918,15 @@ bool Qwen4Engine::generate_sampled(const std::vector<uint32_t>& prompt_tokens, i
                                    const std::function<bool(uint32_t)>& on_token,
                                    std::vector<uint32_t>& generated, std::string& err) {
   impl_->ensure_device();
+  impl_->clear_router_quarantine();
+  const float prev_steer = impl_->active_steering_scale;
+  impl_->active_steering_scale = sampling.steering_scale;
+  struct SteerScope {
+    float& dst;
+    float prev;
+    ~SteerScope() { dst = prev; }
+  } steer_scope{impl_->active_steering_scale, prev_steer};
+
   if (sampling.temperature <= 0.0f) {
     return generate_greedy(prompt_tokens, max_new_tokens, on_token, generated, err);
   }
@@ -5830,6 +5981,8 @@ bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt
                                              int32_t post_prefill_rope_delta, int max_new_tokens,
                                              const std::function<bool(uint32_t)>& on_token,
                                              std::vector<uint32_t>& generated, std::string& err) {
+  impl_->ensure_device();
+  impl_->clear_router_quarantine();
   generated.clear();
   if (max_new_tokens <= 0) return true;
 
@@ -5850,6 +6003,16 @@ bool Qwen4Engine::generate_sampled_multimodal(const std::vector<uint32_t>& promp
                                               const SamplingParams& sampling,
                                               const std::function<bool(uint32_t)>& on_token,
                                               std::vector<uint32_t>& generated, std::string& err) {
+  impl_->ensure_device();
+  impl_->clear_router_quarantine();
+  const float prev_steer = impl_->active_steering_scale;
+  impl_->active_steering_scale = sampling.steering_scale;
+  struct SteerScope {
+    float& dst;
+    float prev;
+    ~SteerScope() { dst = prev; }
+  } steer_scope{impl_->active_steering_scale, prev_steer};
+
   if (sampling.temperature <= 0.0f) {
     return generate_greedy_multimodal(prompt_tokens, vis_slot_idx, vis_embeds_bf16, mrope_pos_3d,
                                       post_prefill_rope_delta, max_new_tokens, on_token, generated,

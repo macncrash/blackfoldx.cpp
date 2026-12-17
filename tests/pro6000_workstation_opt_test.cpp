@@ -24,6 +24,7 @@
 #include "blackfold/lm_head_pca.hpp"
 #include "blackfold/lora_loader.hpp"
 #include "blackfold/prefix_snapshot.hpp"
+#include "blackfold/steering.hpp"
 
 #define CHECK(cond)                                                                      \
   do {                                                                                   \
@@ -413,6 +414,24 @@ void test_kv_checkpoint_slots_and_lora_loader() {
   // FP16(1.5) = 0x3E00 -> BF16(1.5) = 0x3FC0
   CHECK(bf::lora_f16_to_bf16(0x3E00u) == 0x3FC0u);
   CHECK(bf::lora_f32_to_bf16(-2.0f) == 0xC000u);
+
+  // Zero-copy steering alias spec parsing (ALIAS or ALIAS=SCALE)
+  bf::SteeringAliasSpec sa;
+  CHECK(bf::parse_steering_alias_spec("Qwen4-steered", sa));
+  CHECK(sa.alias == "Qwen4-steered" && std::fabs(sa.scale - 1.0f) < 1e-6f);
+  CHECK(bf::parse_steering_alias_spec("DSV4.1-weightless=1.75", sa));
+  CHECK(sa.alias == "DSV4.1-weightless" && std::fabs(sa.scale - 1.75f) < 1e-6f);
+  CHECK(bf::parse_steering_alias_spec("llama:3=-0.5", sa));
+  CHECK(sa.alias == "llama:3" && std::fabs(sa.scale - (-0.5f)) < 1e-6f);
+  CHECK(bf::parse_steering_alias_spec("llama:3", sa));
+  CHECK(sa.alias == "llama:3" && std::fabs(sa.scale - 1.0f) < 1e-6f);
+  CHECK(!bf::parse_steering_alias_spec("", sa));
+  CHECK(!bf::parse_steering_alias_spec("=1.0", sa));
+  CHECK(!bf::parse_steering_alias_spec("alias=nan", sa));
+  CHECK(!bf::parse_steering_alias_spec("alias=inf", sa));
+  CHECK(!bf::parse_steering_alias_spec("alias=0", sa));
+  CHECK(!bf::parse_steering_alias_spec("alias=1e999", sa));
+  CHECK(!bf::parse_steering_alias_spec("alias=0x1p2", sa));
   std::printf("PASS: test_kv_checkpoint_slots_and_lora_loader\n");
 }
 

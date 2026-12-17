@@ -1412,15 +1412,28 @@ __device__ __forceinline__ uint32_t route_key(uint32_t u) {
 // (key, ~index) strictly below round j-1's winner, so ties go to the lower expert exactly as in
 // the sequential insertion sort; lane 0 then runs the original softmax arithmetic.
 __global__ void __launch_bounds__(32) moe_route_kernel(const uint16_t* __restrict__ logits, int32_t* __restrict__ picks,
-                                                       uint16_t* __restrict__ weights, int E, int top_k) {
+                                                       uint16_t* __restrict__ weights, int E, int top_k,
+                                                       uint32_t* __restrict__ nonfinite_flag) {
   const int row = blockIdx.x, lane = threadIdx.x;
   const uint16_t* lr = logits + static_cast<long long>(row) * E;
+  const bool quarantine = (nonfinite_flag != nullptr);
+  bool lane_nonfinite = false;
+  if (quarantine) {
+    for (int i = lane; i < E; i += kWarp) {
+      if ((lr[i] & 0x7f80u) == 0x7f80u) lane_nonfinite = true;
+    }
+  }
+  const bool row_nonfinite = quarantine && (__any_sync(kFull, lane_nonfinite) != 0);
+  if (row_nonfinite && lane == 0) atomicAdd(nonfinite_flag, 1u);
+
   int ids[kMaxTopK];
   unsigned long long last = ~0ull;
   for (int j = 0; j < top_k; ++j) {
     unsigned long long best = 0ull;
     for (int i = lane; i < E; i += kWarp) {
-      const unsigned long long packed = (static_cast<unsigned long long>(route_key(lr[i])) << 32) |
+      const uint16_t raw = lr[i];
+      const uint32_t rk = (quarantine && (raw & 0x7f80u) == 0x7f80u) ? 0u : route_key(raw);
+      const unsigned long long packed = (static_cast<unsigned long long>(rk) << 32) |
                                         static_cast<unsigned long long>(0xffffffffu - static_cast<uint32_t>(i));
       if (packed < last && packed > best) best = packed;
     }
@@ -1434,12 +1447,33 @@ __global__ void __launch_bounds__(32) moe_route_kernel(const uint16_t* __restric
   }
   if (lane != 0) return;
   float values[kMaxTopK];
-  for (int j = 0; j < top_k; ++j) values[j] = bf2f(lr[ids[j]]);
+  bool deg = false;
+  for (int j = 0; j < top_k; ++j) {
+    if (ids[j] < 0 || ids[j] >= E) ids[j] = j % E;
+    values[j] = bf2f(lr[ids[j]]);
+    if (quarantine && !isfinite(values[j])) deg = true;
+  }
+  if (quarantine && deg) {
+    const uint16_t u = f2bf(1.0f / static_cast<float>(top_k));
+    for (int j = 0; j < top_k; ++j) {
+      picks[row * top_k + j] = ids[j];
+      weights[row * top_k + j] = u;
+    }
+    return;
+  }
   const float hi = values[0];
   float sum = 0.0f;
   for (int j = 0; j < top_k; ++j) {
     values[j] = expf(__fsub_rn(values[j], hi));
     sum = __fadd_rn(sum, values[j]);
+  }
+  if (quarantine && (!isfinite(sum) || !(sum > 0.0f))) {
+    const uint16_t u = f2bf(1.0f / static_cast<float>(top_k));
+    for (int j = 0; j < top_k; ++j) {
+      picks[row * top_k + j] = ids[j];
+      weights[row * top_k + j] = u;
+    }
+    return;
   }
   for (int j = 0; j < top_k; ++j) {
     picks[row * top_k + j] = ids[j];
@@ -2652,11 +2686,11 @@ int launch_ple_step_batched(const int32_t* ngram_tokens, const PleTable& table, 
 }
 
 int launch_moe_route(const uint16_t* logits, int32_t* picks, uint16_t* weights, int rows, int n_experts, int top_k,
-                     Stream stream) {
+                     Stream stream, uint32_t* nonfinite_flag) {
   if (!logits || !picks || !weights || rows <= 0 || n_experts <= 0 || top_k <= 0 || top_k > kMaxTopK ||
       top_k > n_experts)
     return kInvalid;
-  moe_route_kernel<<<rows, 32, 0, stream>>>(logits, picks, weights, n_experts, top_k);
+  moe_route_kernel<<<rows, 32, 0, stream>>>(logits, picks, weights, n_experts, top_k, nonfinite_flag);
   return last_error();
 }
 

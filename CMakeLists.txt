@@ -48,6 +48,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/qwen4_prefill_mxf4.cu
         kernels/cuda/qwen4_qsa_tc.cu
         kernels/cuda/nvfp4_lora.cu
+        kernels/cuda/steering.cu
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
@@ -158,6 +159,16 @@ add_executable(blackfold-router
 )
 target_link_libraries(blackfold-router PRIVATE blackfold_core)
 target_compile_options(blackfold-router PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(blackfold-doctor
+    tools/doctor_main.cpp
+)
+if(BLACKFOLD_ENABLE_CUDA)
+    target_link_libraries(blackfold-doctor PRIVATE blackfold_core CUDA::cudart)
+else()
+    target_link_libraries(blackfold-doctor PRIVATE blackfold_core)
+endif()
+target_compile_options(blackfold-doctor PRIVATE -Wall -Wextra -Wpedantic)
 
 find_package(Threads REQUIRED)
 add_executable(blackfold-convert-ple

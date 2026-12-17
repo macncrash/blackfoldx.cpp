@@ -99,6 +99,7 @@ __global__ void k_gather_rows(const uint8_t* src, int64_t sld, const int64_t* id
 }
 
 __device__ __forceinline__ unsigned long long score_key(float x, int j) {
+  if (isnan(x)) x = __int_as_float(0xFF800000u);  // Quarantine NaN to -Inf (below all finite scores)
   unsigned int bits = __float_as_uint(x);
   if (bits == 0x80000000u) bits = 0u;
   const int sb = static_cast<int>(bits);

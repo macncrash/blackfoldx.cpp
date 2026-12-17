@@ -64,6 +64,20 @@ int main() {
   BF_CHECK(gdn == 30 && qsa == 10 && ple == 1);
   BF_CHECK(bf::Qwen4_35B_A3B_Config::gdn_state_bytes() == 30ull * 32 * 128 * 128 * 4);
 
+  // 5. Optional SteeringWireHeader round-trip, clamping, and NaN rejection.
+  bf::SteeringWireHeader st_in{1.5f, 7u};
+  auto st_raw = bf::encode_steering_header(st_in);
+  bf::SteeringWireHeader st_out{};
+  BF_CHECK(bf::decode_steering_header(st_raw.data(), st_raw.size(), st_out));
+  BF_CHECK(st_out.scale == 1.5f && st_out.profile_id == 7u);
+  bf::SteeringWireHeader st_big{999.0f, 1u};
+  auto st_big_raw = bf::encode_steering_header(st_big);
+  BF_CHECK(bf::decode_steering_header(st_big_raw.data(), st_big_raw.size(), st_out));
+  BF_CHECK(st_out.scale == 64.0f);
+  bf::SteeringWireHeader st_nan{std::nanf(""), 0u};
+  auto st_nan_raw = bf::encode_steering_header(st_nan);
+  BF_CHECK(!bf::decode_steering_header(st_nan_raw.data(), st_nan_raw.size(), st_out));
+
   std::printf("wire_test: PASS (header=%zuB, gdn_state=%.2f MiB)\n",
               bf::kFrameHeaderBytes,
               static_cast<double>(bf::Qwen4_35B_A3B_Config::gdn_state_bytes()) / (1024.0 * 1024.0));

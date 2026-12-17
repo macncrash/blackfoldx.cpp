@@ -41,6 +41,7 @@
 
 #include "blackfold/anthropic_api.hpp"
 #include "blackfold/pcore_pin.hpp"
+#include "blackfold/steering.hpp"
 #include "blackfold/transport.hpp"
 #include "blackfold/wire.hpp"
 
@@ -55,9 +56,21 @@ struct RouterOptions {
   ChatTemplate chat_template = ChatTemplate::Auto;
   uint32_t spillover_slots = 0;  // 0 = strict sticky, no overload spill
   uint32_t max_model_len = 0;    // 0 = omitted from /v1/models
+  std::vector<bf::SteeringAliasSpec> steering_aliases;
 };
 
 RouterOptions g_opt;
+
+bool lookup_steering_alias(const std::string& model, bf::SteeringWireHeader& out) {
+  for (const auto& spec : g_opt.steering_aliases) {
+    if (spec.alias == model && spec.scale != 0.0f) {
+      out.scale = spec.scale;
+      out.profile_id = spec.profile_id;
+      return true;
+    }
+  }
+  return false;
+}
 
 // One bf_transport socket is one in-flight request: the worker reads a REQ and
 // streams TOKEN/EOS before accepting the next frame on that connection.
@@ -1950,36 +1963,51 @@ void build_req_payload(const std::string& prompt,
                        uint32_t max_tokens,
                        bool enable_thinking,
                        const bf::SamplingWireHeader* sampling,
+                       const bf::SteeringWireHeader* steering,
                        std::vector<uint8_t>& frame_buf,
                        const uint8_t*& payload_ptr,
                        size_t& payload_len) {
   const size_t samp_bytes = (sampling != nullptr) ? bf::kSamplingHeaderBytes : 0u;
-  if (sampling == nullptr && images.empty()) {
+  const size_t steer_bytes = (steering != nullptr) ? bf::kSteeringHeaderBytes : 0u;
+  const size_t prefix_bytes = samp_bytes + steer_bytes;
+  if (prefix_bytes == 0u && images.empty()) {
     payload_ptr = reinterpret_cast<const uint8_t*>(prompt.data());
     payload_len = prompt.size();
     return;
   }
   if (images.empty()) {
-    frame_buf.resize(samp_bytes + prompt.size());
+    frame_buf.resize(prefix_bytes + prompt.size());
+    size_t off = 0;
     if (sampling != nullptr) {
       const auto sh = bf::encode_sampling_header(*sampling);
-      std::memcpy(frame_buf.data(), sh.data(), sh.size());
+      std::memcpy(frame_buf.data() + off, sh.data(), sh.size());
+      off += sh.size();
+    }
+    if (steering != nullptr) {
+      const auto st = bf::encode_steering_header(*steering);
+      std::memcpy(frame_buf.data() + off, st.data(), st.size());
+      off += st.size();
     }
     if (!prompt.empty()) {
-      std::memcpy(frame_buf.data() + samp_bytes, prompt.data(), prompt.size());
+      std::memcpy(frame_buf.data() + off, prompt.data(), prompt.size());
     }
     payload_ptr = frame_buf.data();
     payload_len = frame_buf.size();
     return;
   }
-  size_t total = samp_bytes + 16 + prompt.size();
+  size_t total = prefix_bytes + 16 + prompt.size();
   for (const auto& img : images) total += 4 + img.size();
   frame_buf.resize(total);
   size_t off = 0;
   if (sampling != nullptr) {
     const auto sh = bf::encode_sampling_header(*sampling);
-    std::memcpy(frame_buf.data(), sh.data(), sh.size());
+    std::memcpy(frame_buf.data() + off, sh.data(), sh.size());
     off += sh.size();
+  }
+  if (steering != nullptr) {
+    const auto st = bf::encode_steering_header(*steering);
+    std::memcpy(frame_buf.data() + off, st.data(), st.size());
+    off += st.size();
   }
   uint8_t* p = frame_buf.data() + off;
   p[0] = 'B';
@@ -2139,11 +2167,14 @@ void handle_anthropic_messages(int fd, const HttpRequest& req,
           ? static_cast<uint32_t>(std::min<int64_t>(areq.max_tokens, UINT32_MAX))
           : 4096u;
 
+  bf::SteeringWireHeader steering{};
+  const bool has_steering = lookup_steering_alias(model, steering);
   std::vector<uint8_t> frame_buf;
   const uint8_t* payload_ptr = nullptr;
   size_t payload_len = 0;
   build_req_payload(prompt, areq.images, max_tokens, areq.thinking.enabled,
-                    has_sampling ? &sampling : nullptr, frame_buf, payload_ptr, payload_len);
+                    has_sampling ? &sampling : nullptr, has_steering ? &steering : nullptr,
+                    frame_buf, payload_ptr, payload_len);
   if (payload_len > bf::kMaxFramePayloadBytes) {
     send_http(fd, 413, "application/json",
               bf::anthropic::format_error_response(
@@ -2156,7 +2187,8 @@ void handle_anthropic_messages(int fd, const HttpRequest& req,
   const std::string session_key = !session_hdr.empty()
                                       ? session_hdr
                                       : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
-  const uint32_t shash = bf::session_hash_fnv1a(session_key);
+  uint32_t shash = bf::session_hash_fnv1a(session_key);
+  if (has_steering) shash ^= (0x9E3779B9u ^ (steering.profile_id + 1u));
   WorkerEndpoint* worker = admit_worker(workers, shash);
   if (worker == nullptr) {
     g_total.fetch_add(1, std::memory_order_relaxed);
@@ -2181,6 +2213,9 @@ void handle_anthropic_messages(int fd, const HttpRequest& req,
   }
   if (has_sampling) {
     hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
+  }
+  if (has_steering) {
+    hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSteering);
   }
   hdr.req_id = rid;
   hdr.session_hash = shash;
@@ -2457,11 +2492,14 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   const bool has_sampling = (sampling.temperature > 0.0f || sampling.presence_penalty != 0.0f ||
                              sampling.seed != 0);
 
+  bf::SteeringWireHeader steering{};
+  const bool has_steering = lookup_steering_alias(model, steering);
   std::vector<uint8_t> frame_buf;
   const uint8_t* payload_ptr = nullptr;
   size_t payload_len = 0;
   build_req_payload(prompt, creq.images, max_tokens, creq.enable_thinking,
-                    has_sampling ? &sampling : nullptr, frame_buf, payload_ptr, payload_len);
+                    has_sampling ? &sampling : nullptr, has_steering ? &steering : nullptr,
+                    frame_buf, payload_ptr, payload_len);
   if (payload_len > bf::kMaxFramePayloadBytes) {
     send_http(fd, 413, "application/json",
               "{\"error\":\"request payload exceeds 16 MiB wire limit\"}");
@@ -2473,7 +2511,8 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   const std::string session_key = !session_hdr.empty()
                                       ? session_hdr
                                       : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
-  const uint32_t shash = bf::session_hash_fnv1a(session_key);
+  uint32_t shash = bf::session_hash_fnv1a(session_key);
+  if (has_steering) shash ^= (0x9E3779B9u ^ (steering.profile_id + 1u));
   WorkerEndpoint* worker = admit_worker(workers, shash);
   if (worker == nullptr) {
     g_total.fetch_add(1, std::memory_order_relaxed);
@@ -2494,6 +2533,7 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   hdr.opcode = bf::Opcode::Req;
   hdr.flags = bf::wire_flags::kText;
   if (has_sampling) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
+  if (has_steering) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSteering);
   hdr.req_id = rid;
   hdr.session_hash = shash;
   hdr.seq = max_tokens;
@@ -2784,14 +2824,21 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     const auto created = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
-    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" +
-                       json_escape(g_opt.model_name) +
-                       "\",\"object\":\"model\",\"created\":" + std::to_string(created) +
-                       ",\"owned_by\":\"blackfold\"";
-    if (g_opt.max_model_len > 0) {
-      body += ",\"max_model_len\":" + std::to_string(g_opt.max_model_len);
+    auto append_model_obj = [&](const std::string& id, bool first) {
+      std::string s = first ? "" : ",";
+      s += "{\"id\":\"" + json_escape(id) + "\",\"object\":\"model\",\"created\":" +
+           std::to_string(created) + ",\"owned_by\":\"blackfold\"";
+      if (g_opt.max_model_len > 0) {
+        s += ",\"max_model_len\":" + std::to_string(g_opt.max_model_len);
+      }
+      s += "}";
+      return s;
+    };
+    std::string body = "{\"object\":\"list\",\"data\":[" + append_model_obj(g_opt.model_name, true);
+    for (const auto& sa : g_opt.steering_aliases) {
+      body += append_model_obj(sa.alias, false);
     }
-    body += "}]}";
+    body += "]}";
     send_http(fd, 200, "application/json", body);
     ::close(fd);
     return;
@@ -2901,11 +2948,14 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   const bool has_sampling = (sampling.temperature > 0.0f || sampling.presence_penalty != 0.0f ||
                              sampling.seed != 0);
 
+  bf::SteeringWireHeader steering{};
+  const bool has_steering = lookup_steering_alias(model, steering);
   std::vector<uint8_t> frame_buf;
   const uint8_t* payload_ptr = nullptr;
   size_t payload_len = 0;
   build_req_payload(prompt, chat.images, max_tokens, chat.enable_thinking,
-                    has_sampling ? &sampling : nullptr, frame_buf, payload_ptr, payload_len);
+                    has_sampling ? &sampling : nullptr, has_steering ? &steering : nullptr,
+                    frame_buf, payload_ptr, payload_len);
   if (payload_len > bf::kMaxFramePayloadBytes) {
     send_http(fd, 413, "application/json",
               "{\"error\":\"request payload exceeds 16 MiB wire limit\"}");
@@ -2917,7 +2967,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   const std::string session_key = !session_hdr.empty()
                                       ? session_hdr
                                       : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
-  const uint32_t shash = bf::session_hash_fnv1a(session_key);
+  uint32_t shash = bf::session_hash_fnv1a(session_key);
+  if (has_steering) shash ^= (0x9E3779B9u ^ (steering.profile_id + 1u));
   WorkerEndpoint* worker = admit_worker(workers, shash);
   if (worker == nullptr) {
     g_total.fetch_add(1, std::memory_order_relaxed);
@@ -2939,6 +2990,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   hdr.flags = bf::wire_flags::kText;
   if (chat.enable_thinking) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kReasoning);
   if (has_sampling) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
+  if (has_steering) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSteering);
   hdr.req_id = rid;
   hdr.session_hash = shash;
   hdr.seq = max_tokens;
@@ -3347,6 +3399,24 @@ int main(int argc, char** argv) {
       port = static_cast<uint16_t>(std::atoi(argv[++i]));
     } else if (a == "--model-name" && i + 1 < argc) {
       g_opt.model_name = argv[++i];
+    } else if (a == "--steering-alias" && i + 1 < argc) {
+      bf::SteeringAliasSpec spec;
+      if (!bf::parse_steering_alias_spec(argv[++i], spec)) {
+        std::cerr << "blackfold-router: bad --steering-alias (expected ALIAS or ALIAS=SCALE)\n";
+        return 2;
+      }
+      if (spec.alias == g_opt.model_name) {
+        std::cerr << "blackfold-router: --steering-alias cannot match --model-name\n";
+        return 2;
+      }
+      for (const auto& ex : g_opt.steering_aliases) {
+        if (ex.alias == spec.alias) {
+          std::cerr << "blackfold-router: duplicate --steering-alias '" << spec.alias << "'\n";
+          return 2;
+        }
+      }
+      spec.profile_id = static_cast<uint32_t>(g_opt.steering_aliases.size());
+      g_opt.steering_aliases.push_back(std::move(spec));
     } else if (a == "--max-model-len" && i + 1 < argc) {
       const long v = std::strtol(argv[++i], nullptr, 10);
       if (v > 0 && v <= INT32_MAX) g_opt.max_model_len = static_cast<uint32_t>(v);

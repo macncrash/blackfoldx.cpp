@@ -20,6 +20,7 @@
 
 #include "blackfold/nvfp4_lora.hpp"
 #include "blackfold/qwen4_kernels.hpp"
+#include "blackfold/steering.hpp"
 
 #define CHECK(cond)                                                                      \
   do {                                                                                   \
@@ -613,6 +614,99 @@ void test_end_to_end_nvfp4_lora_sft_convergence() {
               first_loss, last_loss, ms, (steps * T) / (ms / 1000.0));
 }
 
+void test_zero_copy_steering_and_router_quarantine() {
+  // 1. Mixed stock (scale=0.0) + steered (scale=1.5) rows inside ONE batch
+  const int rows = 4, S = 4, D = 128;
+  std::vector<uint16_t> h_in(rows * S * D, f32_to_bf16(1.0f));
+  std::vector<uint16_t> h_vec(D);
+  for (int d = 0; d < D; ++d) h_vec[d] = f32_to_bf16((d % 2 == 0) ? 0.5f : -0.25f);
+  std::vector<float> h_scales = {0.0f, 1.5f, -2.0f, 0.0f};
+
+  uint16_t *d_h = nullptr, *d_vec = nullptr;
+  float* d_sc = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_h, h_in.size() * 2));
+  CUDA_CHECK(cudaMalloc(&d_vec, h_vec.size() * 2));
+  CUDA_CHECK(cudaMalloc(&d_sc, h_scales.size() * 4));
+  CUDA_CHECK(cudaMemcpy(d_h, h_in.data(), h_in.size() * 2, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_vec, h_vec.data(), h_vec.size() * 2, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_sc, h_scales.data(), h_scales.size() * 4, cudaMemcpyHostToDevice));
+
+  CHECK(bf::qwen4::launch_steering_add_batched_bf16(d_h, d_vec, d_sc, rows, D, S, nullptr) == 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::vector<uint16_t> h_out(h_in.size());
+  CUDA_CHECK(cudaMemcpy(h_out.data(), d_h, h_out.size() * 2, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < rows; ++r) {
+    for (int s = 0; s < S; ++s) {
+      for (int d = 0; d < D; ++d) {
+        const float expected = 1.0f + h_scales[r] * bf16_to_f32(h_vec[d]);
+        const float got = bf16_to_f32(h_out[(r * S + s) * D + d]);
+        CHECK(std::fabs(got - expected) < 0.02f);
+      }
+    }
+  }
+  cudaFree(d_h);
+  cudaFree(d_vec);
+  cudaFree(d_sc);
+
+  // 1b. Regression test for P0-1: rows * hc_streams = 65536 (exceeds grid.y 65535 limit!)
+  {
+    const int big_rows = 16384, big_s = 4, big_d = 16;
+    uint16_t *d_bh = nullptr, *d_bv = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_bh, static_cast<size_t>(big_rows) * big_s * big_d * 2));
+    CUDA_CHECK(cudaMalloc(&d_bv, static_cast<size_t>(big_d) * 2));
+    CUDA_CHECK(cudaMemset(d_bh, 0, static_cast<size_t>(big_rows) * big_s * big_d * 2));
+    std::vector<uint16_t> bv(big_d, f32_to_bf16(0.5f));
+    CUDA_CHECK(cudaMemcpy(d_bv, bv.data(), bv.size() * 2, cudaMemcpyHostToDevice));
+    CHECK(bf::qwen4::launch_steering_add_bf16(d_bh, d_bv, 2.0f, big_rows, big_d, big_s, nullptr) == 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    uint16_t last_val = 0;
+    CUDA_CHECK(cudaMemcpy(&last_val, d_bh + static_cast<size_t>(big_rows * big_s - 1) * big_d, 2,
+                          cudaMemcpyDeviceToHost));
+    CHECK(std::fabs(bf16_to_f32(last_val) - 1.0f) < 0.01f);
+    cudaFree(d_bh);
+    cudaFree(d_bv);
+  }
+
+  // 2. Warp-wide non-finite router quarantine: NaN/Inf logits must NOT poison weights or CUDA ctx
+  const int E = 64, top_k = 4;
+  std::vector<uint16_t> rlog(2 * E, f32_to_bf16(0.5f));
+  rlog[0 * E + 7] = 0x7FC0u;   // NaN on row 0
+  rlog[0 * E + 13] = 0x7F80u;  // +Inf on row 0
+  for (int e = 0; e < E; ++e) rlog[1 * E + e] = 0x7FC0u;  // All-NaN degenerate row 1
+
+  uint16_t *d_rlog = nullptr, *d_rw = nullptr;
+  int32_t* d_rp = nullptr;
+  uint32_t* d_nf = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_rlog, rlog.size() * 2));
+  CUDA_CHECK(cudaMalloc(&d_rw, 2 * top_k * 2));
+  CUDA_CHECK(cudaMalloc(&d_rp, 2 * top_k * 4));
+  CUDA_CHECK(cudaMalloc(&d_nf, 4));
+  CUDA_CHECK(cudaMemcpy(d_rlog, rlog.data(), rlog.size() * 2, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemset(d_nf, 0, 4));
+
+  CHECK(bf::qwen4::launch_moe_route(d_rlog, d_rp, d_rw, 2, E, top_k, nullptr, d_nf) == 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  uint32_t nf_count = 0;
+  std::vector<int32_t> h_rp(2 * top_k);
+  std::vector<uint16_t> h_rw(2 * top_k);
+  CUDA_CHECK(cudaMemcpy(&nf_count, d_nf, 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(h_rp.data(), d_rp, h_rp.size() * 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(h_rw.data(), d_rw, h_rw.size() * 2, cudaMemcpyDeviceToHost));
+  CHECK(nf_count == 2u);  // Both corrupted rows flagged!
+  for (int i = 0; i < 2 * top_k; ++i) {
+    CHECK(h_rp[i] >= 0 && h_rp[i] < E);
+    const float wv = bf16_to_f32(h_rw[i]);
+    CHECK(std::isfinite(wv) && wv > 0.0f);
+    if (i < top_k) CHECK(h_rp[i] != 7 && h_rp[i] != 13);  // NaN/+Inf experts never selected!
+  }
+  cudaFree(d_rlog);
+  cudaFree(d_rw);
+  cudaFree(d_rp);
+  cudaFree(d_nf);
+  std::printf("PASS: test_zero_copy_steering_and_router_quarantine (quarantined=%u)\n", nf_count);
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +720,7 @@ int main() {
   test_lora_backward_finite_diff();
   test_chunked_ce_loss_grad();
   test_end_to_end_nvfp4_lora_sft_convergence();
+  test_zero_copy_steering_and_router_quarantine();
   std::printf("ALL NATIVE PACKED-NVFP4 LORA TESTS PASSED!\n");
   return 0;
 }

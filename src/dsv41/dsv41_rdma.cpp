@@ -705,10 +705,18 @@ struct Dsv41RdmaRing::Impl {
     uint64_t recv_pub[kMaxRanks]{};
     uint64_t posted = 0;
     ibv_wc wc[64];
+    // Adaptive spin-then-park: hot zero-latency polling for 10 ms after any RDMA/doorbell activity
+    // (zero added latency during active decode/prefill and well below RNR timer), then parks at
+    // 250 us sleep when genuinely idle so idle TP workers use ~0.2% CPU instead of 100%.
+    uint32_t idle_spins = 0;
+    auto last_active = std::chrono::steady_clock::now();
+    constexpr auto kHotWindow = std::chrono::milliseconds(10);
 
-    while (running.load(std::memory_order_relaxed)) {
+    while (running.load(std::memory_order_relaxed) && !tp_stop_requested()) {
+      bool did_work = false;
       const uint64_t ring = __atomic_load_n(doorbell(), __ATOMIC_ACQUIRE);
       while (posted < ring) {
+        did_work = true;
         const uint64_t q = posted + 1;
         const size_t slot = static_cast<size_t>(q % cfg.slots);
         const uint64_t nbytes = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
@@ -735,6 +743,7 @@ struct Dsv41RdmaRing::Impl {
           set_fail("ibv_poll_cq failed on " + nics[d].name);
           return;
         }
+        if (k > 0) did_work = true;
         for (int i = 0; i < k; ++i) {
           if (wc[i].status != IBV_WC_SUCCESS) {
             set_fail(std::string("RDMA WC error on ") + nics[d].name + ": " +
@@ -778,6 +787,26 @@ struct Dsv41RdmaRing::Impl {
           }
         }
       }
+
+      if (did_work) {
+        idle_spins = 0;
+        last_active = std::chrono::steady_clock::now();
+      } else {
+        ++idle_spins;
+        if ((idle_spins & 255u) == 0u &&
+            (std::chrono::steady_clock::now() - last_active) >= kHotWindow) {
+          std::this_thread::sleep_for(std::chrono::microseconds(250));
+        } else {
+#if defined(__aarch64__)
+          asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+          __builtin_ia32_pause();
+#endif
+        }
+      }
+    }
+    if (tp_stop_requested()) {
+      __atomic_store_n(abort_word(), 1ull, __ATOMIC_RELEASE);
     }
   }
 

@@ -18,6 +18,7 @@ struct SamplingParams {
   int32_t top_k = 0;
   float presence_penalty = 0.0f;
   uint64_t seed = 0;
+  float steering_scale = 0.0f;    // 0.0f => bit-exact stock model; != 0.0f => per-request steering
 };
 
 struct Qwen4EngineOptions {
@@ -46,6 +47,7 @@ struct Qwen4EngineOptions {
   std::string snap_dir;          // Optional directory for persistent NVMe .bfsnap snapshots
   int snap_min_tokens = 1024;    // Minimum prompt length to capture a prefix snapshot
   std::string lora_dir;          // Optional HuggingFace PEFT LoRA directory (native packed-NVFP4 fusion)
+  std::string steering_path;     // Optional per-layer 1D steering vector .safetensors (zero-copy per-request)
 
   // M3/M4 DFlash2 speculative decoding options
   std::string drafter_dir;       // Path to RadixArk/Qwen4-35B-A3B-Dflash2 (empty = serial W=1)
@@ -90,6 +92,8 @@ struct Qwen4Stats {
   int effective_prefill_chunk = 2048;
   size_t prefix_cache_budget_bytes = 0;
   int lora_adapters_loaded = 0;
+  int steering_layers_loaded = 0;
+  uint64_t router_quarantines = 0;
 };
 
 class Qwen4Engine {

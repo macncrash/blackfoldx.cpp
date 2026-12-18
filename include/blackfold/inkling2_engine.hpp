@@ -30,6 +30,7 @@ struct Inkling2EngineOptions {
   bool use_dspark = true;
   uint32_t draft_depth = 4;  // DSpark speculative lookahead (1..7)
   bool prefix_cache = true;
+  uint32_t max_batch_slots = 4;  // Concurrent KV slots for continuous batched decode (1..16)
 };
 
 struct Inkling2GenerateParams {
@@ -122,6 +123,23 @@ class Inkling2Engine {
   // Follower loop for world > 1 (ranks 1..world-1).
   bool run_follower_loop(std::string& err);
   void send_shutdown();
+
+  // Multi-slot continuous-batching API (for bf::SessionPool on world == 1):
+  // Global KV rings are partitioned zero-copy across `max_batch_slots()` slots, while
+  // sliding-window KV rings and 4-tap conv states are replicated per slot.
+  int max_batch_slots() const noexcept;
+  uint32_t slot_max_ctx() const noexcept;
+  bool begin_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids,
+                          int& start_offset, std::string& err);
+  bool step_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids,
+                         const Inkling2GenerateParams& params, int& offset, bool& done,
+                         int32_t& first_token, std::string& err);
+  bool decode_batch_slots(const std::vector<int>& slot_ids,
+                          const std::vector<int32_t>& input_tokens,
+                          const std::vector<Inkling2GenerateParams>& params,
+                          std::vector<int32_t>& out_tokens,
+                          std::string& err);
+  void release_slot(int slot_id);
 
  private:
   struct Impl;

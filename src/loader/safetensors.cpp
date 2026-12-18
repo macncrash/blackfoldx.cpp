@@ -1115,6 +1115,16 @@ const TensorView* SafetensorsStore::find(std::string_view name) const {
   return &it->second;
 }
 
+std::vector<const TensorView*> SafetensorsStore::all_tensors() const {
+  std::vector<const TensorView*> out;
+  if (!impl_) return out;
+  out.reserve(impl_->tensors.size());
+  for (const auto& kv : impl_->tensors) {
+    out.push_back(&kv.second);
+  }
+  return out;
+}
+
 size_t SafetensorsStore::tensor_count() const {
   return impl_ ? impl_->tensors.size() : 0;
 }

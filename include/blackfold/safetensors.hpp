@@ -91,6 +91,7 @@ class SafetensorsStore {
   bool open(const std::string& dir_or_file, std::string& err);
 
   const TensorView* find(std::string_view name) const;
+  std::vector<const TensorView*> all_tensors() const;
   size_t tensor_count() const;
   size_t shard_count() const;
   const RuntimeModelConfig& config() const;

@@ -23,6 +23,8 @@ add_library(blackfold_core STATIC
     src/engine/dual_sam.cpp
     src/engine/prefix_snapshot.cpp
     src/engine/session_pool.cpp
+    src/engine/kv_quant_hadamard_host.cpp
+    src/quant/quant_planner.cpp
     src/router/anthropic_api.cpp
     src/dsv41/dsv41_config.cpp
     src/dsv41/dsv41_engram.cpp
@@ -49,6 +51,8 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/qwen4_qsa_tc.cu
         kernels/cuda/nvfp4_lora.cu
         kernels/cuda/steering.cu
+        kernels/cuda/kv_quant_hadamard.cu
+        kernels/cuda/exl3_linear.cu
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
@@ -170,6 +174,12 @@ else()
 endif()
 target_compile_options(blackfold-doctor PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(blackfold-quant
+    tools/quant_main.cpp
+)
+target_link_libraries(blackfold-quant PRIVATE blackfold_core)
+target_compile_options(blackfold-quant PRIVATE -Wall -Wextra -Wpedantic)
+
 find_package(Threads REQUIRED)
 add_executable(blackfold-convert-ple
     tools/convert_ple_nvfp4.cpp
@@ -241,6 +251,11 @@ if(BLACKFOLD_BUILD_TESTS)
     target_compile_options(blackfold_pro6000_workstation_opt_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME pro6000_workstation_opt_test COMMAND blackfold_pro6000_workstation_opt_test)
 
+    add_executable(blackfold_quant_planner_test tests/quant_planner_test.cpp)
+    target_link_libraries(blackfold_quant_planner_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_quant_planner_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME quant_planner_test COMMAND blackfold_quant_planner_test)
+
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)
         target_link_libraries(blackfold_qwen4_kernels_test PRIVATE blackfold_core)
@@ -265,5 +280,9 @@ if(BLACKFOLD_BUILD_TESTS)
         add_executable(blackfold_nvfp4_lora_test tests/nvfp4_lora_test.cu)
         target_link_libraries(blackfold_nvfp4_lora_test PRIVATE blackfold_core)
         add_test(NAME nvfp4_lora_test COMMAND blackfold_nvfp4_lora_test)
+
+        add_executable(blackfold_kv_quant_hadamard_test tests/kv_quant_hadamard_test.cu)
+        target_link_libraries(blackfold_kv_quant_hadamard_test PRIVATE blackfold_core)
+        add_test(NAME kv_quant_hadamard_test COMMAND blackfold_kv_quant_hadamard_test)
     endif()
 endif()

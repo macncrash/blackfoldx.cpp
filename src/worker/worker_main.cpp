@@ -68,7 +68,7 @@ struct WorkerOptions {
   bool w4a16_dense = false;
   bool adaptive_w = true;
   bool use_mxf4_prefill = true;
-  bool fp8_kv = false;
+  int kv_quant_mode = -1;  // -1 = auto (glm5 defaults fp8), 0 = bf16, 1 = fp8, 2 = q4
   bool lm_head_2pass = false;
   bool lm_head_pca32 = false;
   bool dual_sam = true;
@@ -80,7 +80,7 @@ struct WorkerOptions {
   int snap_min_tokens = 1024;
   std::string lora_dir;
   std::string steering_path;
-  int max_slots = 1;
+  int max_slots = 0;  // 0 = auto (4 for single-rank inkling2, 1 for qwen4 unless set)
   int max_queued = 1024;
   int device_id = 0;
   // Multi-node TP/EP options (dsv41 defaults world=2, inkling2 defaults world=1)
@@ -334,6 +334,7 @@ int clamp_max_tokens(uint32_t raw) {
 struct GpuRuntime {
   bf::BpeTokenizer tok;
   bf::Qwen4Engine engine;
+  std::unique_ptr<bf::IBatchedModelBackend> custom_backend;
   std::unique_ptr<bf::SessionPool> session_pool;
 #ifdef BLACKFOLD_HAS_CUDA
   bf::dsv41::DeepSeekV41Engine dsv41_engine;
@@ -348,6 +349,80 @@ struct GpuRuntime {
   bool is_glm5 = false;
   bool ready = false;
 };
+
+#ifdef BLACKFOLD_HAS_CUDA
+class Inkling2BatchedBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit Inkling2BatchedBackend(bf::inkling2::Inkling2Engine& eng) : eng_(eng) {}
+
+  int max_slots() const noexcept override { return eng_.max_batch_slots(); }
+  bool supports_chunked_prefill() const noexcept override { return true; }
+  int max_ctx() const noexcept override { return static_cast<int>(eng_.slot_max_ctx()); }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    int offset = 0;
+    if (!begin_prefill_slot(slot_id, prompt_tokens, offset, err)) return false;
+    bool done = false;
+    while (!done) {
+      if (!step_prefill_slot(slot_id, prompt_tokens, sampling, offset, done, first_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& start_offset, std::string& err) override {
+    std::vector<int32_t> p32(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+    return eng_.begin_prefill_slot(slot_id, p32, start_offset, err);
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    std::vector<int32_t> p32(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+    bf::inkling2::Inkling2GenerateParams gp;
+    gp.temperature = sampling.temperature;
+    gp.top_p = sampling.top_p;
+    gp.top_k = sampling.top_k;
+    gp.seed = sampling.seed != 0 ? sampling.seed : 42ull;
+    int32_t tok32 = 0;
+    if (!eng_.step_prefill_slot(slot_id, p32, gp, offset, done, tok32, err)) return false;
+    first_token = static_cast<uint32_t>(tok32);
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens,
+                    std::string& err) override {
+    std::vector<int32_t> in32(input_tokens.size());
+    std::vector<bf::inkling2::Inkling2GenerateParams> gps(samplings.size());
+    for (size_t i = 0; i < input_tokens.size(); ++i) {
+      in32[i] = static_cast<int32_t>(input_tokens[i]);
+      gps[i].temperature = samplings[i].temperature;
+      gps[i].top_p = samplings[i].top_p;
+      gps[i].top_k = samplings[i].top_k;
+      gps[i].seed = samplings[i].seed != 0 ? samplings[i].seed : 42ull;
+    }
+    std::vector<int32_t> out32;
+    if (!eng_.decode_batch_slots(slot_ids, in32, gps, out32, err)) return false;
+    out_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
+
+  void release_slot(int slot_id) override { eng_.release_slot(slot_id); }
+
+ private:
+  bf::inkling2::Inkling2Engine& eng_;
+};
+#endif
 
 GpuRuntime& gpu() {
   static GpuRuntime g;
@@ -937,10 +1012,119 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
   std::vector<int32_t> generated;
   bf::inkling2::Inkling2GenerateStats st;
   bool gen_ok = false;
-  {
+
+  // Continuous-batching fast path via SessionPool (normal text within slot_max_ctx).
+  const uint32_t slot_lim = gpu().inkling2_engine.slot_max_ctx();
+  if (gpu().session_pool && !is_multimodal && slot_lim > 0u &&
+      p_ids.size() + static_cast<size_t>(std::max(1, max_tokens)) <= slot_lim) {
+    SlotGuard slot(g_active_slots);
+    bf::BatchedPrefillRequest breq;
+    breq.prompt_tokens.resize(p_ids.size());
+    for (size_t i = 0; i < p_ids.size(); ++i) breq.prompt_tokens[i] = static_cast<uint32_t>(p_ids[i]);
+    breq.max_new_tokens = max_tokens;
+    if (slice.has_sampling) breq.sampling = slice.sampling;
+    breq.eos_token_id = gpu().inkling2_engine.config().eos_token_id;
+    breq.im_end_token_id = 199999u;
+
+    uint32_t seq = 0;
+    uint32_t tick_seq = 0;
+    bool in_thinking = false;
+    bf::SessionCallbacks scb;
+    scb.on_token = [&](uint32_t tid) -> bool {
+      if (consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
+      if (is_text) {
+        std::string piece;
+        if (tid == 200001u || tid == 200004u) {
+          return true;
+        } else if (tid == 200008u) {
+          in_thinking = true;
+          piece = "<think>";
+        } else if (tid == 200010u) {
+          if (in_thinking) {
+            in_thinking = false;
+            piece = "</think>";
+          } else {
+            return true;
+          }
+        } else {
+          piece = gpu().tok.decode_token(tid);
+        }
+        if (piece.empty()) return true;
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+          dropped = true;
+          return false;
+        }
+      } else {
+        uint8_t body[12]{};
+        bf::write_u32_le(body + 0, tid);
+        bf::write_u64_le(body + 4, bf::steady_now_ns());
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, body, sizeof(body))) {
+          dropped = true;
+          return false;
+        }
+      }
+      return true;
+    };
+    scb.on_tick = [&]() -> bool {
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
+    };
+    scb.is_cancelled = [&]() -> bool {
+      return dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+             consume_cancel(conn);
+    };
+
+    const bf::SessionResult sres = gpu().session_pool->run(breq, scb);
+    if (sres.cancelled || dropped || !conn.is_open()) return false;
+    if (!sres.ok) {
+      send_err(conn, req, sres.err.empty() ? "inkling2 batched generation failed" : sres.err);
+      return conn.is_open();
+    }
+    if (sres.generated_tokens.size() > 1 && sres.decode_ms > 0.0) {
+      note_ewma_tps((static_cast<double>(sres.generated_tokens.size()) - 1.0) * 1000.0 /
+                    sres.decode_ms);
+    }
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = static_cast<uint32_t>(sres.generated_tokens.size());
+    return conn.send_frame(eos, nullptr, 0);
+  }
+
+  auto run_exclusive_inkling2 = [&]() {
     std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
     if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
-      return false;
+      dropped = true;
+      return;
     }
     SlotGuard slot(g_active_slots);
 
@@ -1082,6 +1266,14 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
         note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
       }
     }
+  };
+  if (gpu().session_pool) {
+    if (!gpu().session_pool->run_exclusive(run_exclusive_inkling2)) {
+      send_err(conn, req, "inkling2 session pool stopped");
+      return conn.is_open();
+    }
+  } else {
+    run_exclusive_inkling2();
   }
   if (dropped || !conn.is_open()) return false;
   if (!gen_ok) {
@@ -1276,6 +1468,10 @@ bool load_engine(const WorkerOptions& opt) {
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
     iopt.prefix_cache = opt.prefix_cache;
+    iopt.max_batch_slots =
+        (iopt.world <= 1u)
+            ? static_cast<uint32_t>(opt.max_slots > 0 ? opt.max_slots : 4)
+            : 1u;
     if (opt.draft_block > 0 && opt.draft_block <= 7) {
       iopt.draft_depth = static_cast<uint32_t>(opt.draft_block);
     }
@@ -1298,6 +1494,16 @@ bool load_engine(const WorkerOptions& opt) {
       std::cerr << "blackfold-worker: inkling2 engine: " << err << "\n";
       return false;
     }
+    if (gpu().inkling2_engine.max_batch_slots() > 1) {
+      gpu().custom_backend = std::make_unique<Inkling2BatchedBackend>(gpu().inkling2_engine);
+      bf::SessionPoolOptions popts;
+      popts.max_active_slots = gpu().inkling2_engine.max_batch_slots();
+      popts.max_queued_requests = std::max(1, opt.max_queued);
+      gpu().session_pool = std::make_unique<bf::SessionPool>(*gpu().custom_backend, popts);
+      std::cerr << "blackfold-worker: inkling2 SessionPool active (max_slots="
+                << gpu().session_pool->max_active_slots()
+                << ", slot_max_ctx=" << gpu().inkling2_engine.slot_max_ctx() << ")\n";
+    }
     gpu().cli_thinking = opt.thinking;
     gpu().is_inkling2 = true;
     gpu().ready = true;
@@ -1313,7 +1519,8 @@ bool load_engine(const WorkerOptions& opt) {
     gopt.tp_port = opt.tp_port;
     gopt.rank = opt.tp_rank;
     gopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
-    gopt.fp8_kv = opt.fp8_kv;
+    // Preserve GLM-5's FP8 KV cache default unless `--bf16-kv` / `--kv-quant bf16` is explicitly set.
+    gopt.fp8_kv = (opt.kv_quant_mode != 0);
     gopt.use_graphs = opt.use_graphs;
     gopt.prefix_cache = opt.prefix_cache;
     size_t pos = 0;
@@ -1359,7 +1566,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.quantize_w4a16_draft = opt.w4a16_dense;
   eopt.adaptive_w = opt.adaptive_w;
   eopt.use_mxf4_prefill = opt.use_mxf4_prefill;
-  eopt.fp8_kv = opt.fp8_kv;
+  eopt.fp8_kv = (opt.kv_quant_mode == 1);
   eopt.lm_head_2pass = opt.lm_head_2pass;
   eopt.lm_head_pca32 = opt.lm_head_pca32;
   eopt.dual_sam = opt.dual_sam;
@@ -1374,7 +1581,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.snap_min_tokens = opt.snap_min_tokens;
   eopt.lora_dir = opt.lora_dir;
   eopt.steering_path = opt.steering_path;
-  eopt.max_slots = std::clamp(opt.max_slots, 1, 64);
+  eopt.max_slots = std::clamp(opt.max_slots > 0 ? opt.max_slots : 1, 1, 64);
   eopt.device_id = opt.device_id;
   if (!gpu().engine.load(opt.model_dir, eopt, err)) {
     std::cerr << "blackfold-worker: engine: " << err << "\n";
@@ -1516,7 +1723,26 @@ int main(int argc, char** argv) {
     } else if (a == "--no-adaptive-w") {
       opt.adaptive_w = false;
     } else if (a == "--fp8-kv") {
-      opt.fp8_kv = true;
+      opt.kv_quant_mode = 1;
+    } else if (a == "--bf16-kv") {
+      opt.kv_quant_mode = 0;
+    } else if (a == "--kv-quant" && i + 1 < argc) {
+      const std::string qm = argv[++i];
+      if (qm == "bf16") {
+        opt.kv_quant_mode = 0;
+      } else if (qm == "fp8") {
+        opt.kv_quant_mode = 1;
+      } else if (qm == "q4" || qm == "q4_had") {
+        std::cerr << "blackfold-worker: --kv-quant q4 is not yet wired into engine decode loops "
+                     "(use --kv-quant fp8 or --kv-quant bf16)\n";
+        return 2;
+      } else if (qm == "auto") {
+        opt.kv_quant_mode = -1;
+      } else {
+        std::cerr << "blackfold-worker: unknown --kv-quant mode '" << qm
+                  << "' (expected auto|bf16|fp8|q4)\n";
+        return 2;
+      }
     } else if (a == "--lm-2pass") {
       opt.lm_head_2pass = true;
     } else if (a == "--lm-pca32") {

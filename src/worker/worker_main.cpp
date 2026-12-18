@@ -1022,7 +1022,12 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
     breq.prompt_tokens.resize(p_ids.size());
     for (size_t i = 0; i < p_ids.size(); ++i) breq.prompt_tokens[i] = static_cast<uint32_t>(p_ids[i]);
     breq.max_new_tokens = max_tokens;
-    if (slice.has_sampling) breq.sampling = slice.sampling;
+    if (slice.has_sampling) {
+      breq.sampling.temperature = slice.sampling.temperature;
+      breq.sampling.top_p = slice.sampling.top_p;
+      breq.sampling.top_k = slice.sampling.top_k;
+      breq.sampling.seed = slice.sampling.seed;
+    }
     breq.eos_token_id = gpu().inkling2_engine.config().eos_token_id;
     breq.im_end_token_id = 199999u;
 

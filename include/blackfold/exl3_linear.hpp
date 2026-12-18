@@ -58,7 +58,7 @@ inline void decode_procedural_pair(uint32_t state16, CodebookKind kind, float& w
   w1 = u4_norm((h >> 16) & 0xFFFFu);
 }
 
-#ifdef BLACKFOLD_ENABLE_CUDA
+#if defined(BLACKFOLD_HAS_CUDA) || defined(__CUDACC__)
 // Apply in-place 128-point normalized FWHT with optional FP16 sign/scale vector `scale_fp16`
 // to `rows` vectors of width `dim` (dim % 128 == 0).
 int launch_fwht128_bf16(const uint16_t* src_bf16, const uint16_t* scale_fp16, uint16_t* dst_bf16,

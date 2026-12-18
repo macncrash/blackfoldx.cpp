@@ -58,7 +58,7 @@ void q4_had_pack_host(const float* src, int num_rows, int dim, uint8_t* dst_pack
 void q4_had_unpack_host(const uint8_t* src_packed, const uint16_t* src_scales_fp16, int num_rows, int dim,
                         float* dst);
 
-#ifdef BLACKFOLD_ENABLE_CUDA
+#if defined(BLACKFOLD_HAS_CUDA) || defined(__CUDACC__)
 // Pack `num_rows` BF16 vectors [num_rows, dim] (dim % 32 == 0) into Q4_HAD:
 //   dst_packed: [num_rows, dim / 2] uint8_t
 //   dst_scales: [num_rows, dim / 32] uint16_t (FP16)

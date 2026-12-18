@@ -220,6 +220,13 @@ class KvPrefixTracker {
     return nullptr;
   }
 
+  void erase_checkpoint_slot(uint32_t slot) {
+    checkpoints_.erase(
+        std::remove_if(checkpoints_.begin(), checkpoints_.end(),
+                       [slot](const KvPrefixCheckpoint<Payload>& c) { return c.slot == slot; }),
+        checkpoints_.end());
+  }
+
   // Compute the optimal pre-tail checkpoint position for a prompt of length `prompt_len`
   // aligned to `align`, leaving 1..align tail tokens so an exact repeat of this prompt
   // still achieves a cache hit while recomputing only the final tail logits.

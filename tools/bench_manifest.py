@@ -347,8 +347,46 @@ def bench_decode_workload(base_url: str, model: str, prompt: str, concurrency: i
         "concurrency": concurrency,
         "usage_exact": usage_exact_all,
         "tps": ci95_summary(wall_tps if concurrency > 1 else decode_tps),
+        "decode_tps": ci95_summary(decode_tps),
         "wall_tps": ci95_summary(wall_tps),
         "ttft_s": ci95_summary(ttfts),
+    }
+
+
+def bench_warm_ttft(base_url: str, model: str, target_tokens: int, trials: int = 3) -> dict[str, Any]:
+    """Measure cold vs warm TTFT on an exact repeated long prompt (tests zero-copy KV prefix hit)."""
+    nonce = uuid.uuid4().hex[:12]
+    unit = "Blackwell unified memory KV prefix reuse verification telemetry payload block. "
+    prefix = f"[warm:{nonce}:{target_tokens}] "
+    reps = max(16, int((target_tokens * 4) / len(unit)))
+    doc = (prefix + (unit * reps))[: target_tokens * 4]
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": doc + "\nReply with OK."}],
+        "max_tokens": 4,
+        "temperature": 0.0,
+    }
+    cold = stream_chat(base_url, payload, timeout=300.0)
+    warm_ttfts: list[float] = []
+    ok = (cold["status"] == 200)
+    for _ in range(max(1, trials)):
+        r = stream_chat(base_url, payload, timeout=120.0)
+        if r["status"] == 200:
+            warm_ttfts.append(r["ttft_s"])
+        else:
+            ok = False
+    ptoks = cold["prompt_tokens"] or target_tokens
+    warm_sum = ci95_summary(warm_ttfts)
+    unrounded_p50 = sorted(warm_ttfts)[len(warm_ttfts) // 2] if warm_ttfts else 0.0
+    speedup = round(cold["ttft_s"] / max(unrounded_p50, 1e-4), 2) if (ok and unrounded_p50 > 0.0) else 0.0
+    return {
+        "target_tokens": target_tokens,
+        "prompt_tokens": ptoks,
+        "cold_ttft_s": round(cold["ttft_s"], 3),
+        "cold_prefill_tps": round(ptoks / max(cold["ttft_s"], 1e-4), 1) if cold["status"] == 200 else 0.0,
+        "warm_ttft_s": warm_sum,
+        "speedup_x": speedup,
+        "ok": ok,
     }
 
 
@@ -420,8 +458,8 @@ def render_report(manifests_dir: Path, report_path: Path) -> None:
         "",
         "_Auto-generated from committed JSON manifests by `tools/bench_manifest.py`._",
         "",
-        "| Date | Host | Model | Git | Gate | Prose c1 | Code c1 | Peak Conc | Prefix Hit |",
-        "|---|---|---|---|---|---:|---:|---:|---:|",
+        "| Date | Host | Model | Git | Gate | Prose c1 (dec/e2e) | Code c1 (dec/e2e) | Peak Conc | Peak Prefill | Warm TTFT |",
+        "|---|---|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for fp in files:
         try:
@@ -431,17 +469,38 @@ def render_report(manifests_dir: Path, report_path: Path) -> None:
         except Exception:
             continue
         gate = "PASS" if (m.get("correctness") or {}).get("all_pass") else "FAIL"
-        prose_c1 = float((((m.get("decode") or {}).get("prose") or {}).get("c1") or {}).get("tps", {}).get("mean") or 0.0)
-        code_c1 = float((((m.get("decode") or {}).get("code") or {}).get("c1") or {}).get("tps", {}).get("mean") or 0.0)
+        prose_c1_obj = (((m.get("decode") or {}).get("prose") or {}).get("c1") or {})
+        code_c1_obj = (((m.get("decode") or {}).get("code") or {}).get("c1") or {})
+        prose_dec = float((prose_c1_obj.get("decode_tps") or prose_c1_obj.get("tps") or {}).get("mean") or 0.0)
+        prose_e2e = float((prose_c1_obj.get("wall_tps") or prose_c1_obj.get("tps") or {}).get("mean") or 0.0)
+        code_dec = float((code_c1_obj.get("decode_tps") or code_c1_obj.get("tps") or {}).get("mean") or 0.0)
+        code_e2e = float((code_c1_obj.get("wall_tps") or code_c1_obj.get("tps") or {}).get("mean") or 0.0)
         peak = 0.0
         for dom in ("prose", "code"):
             for entry in ((m.get("decode") or {}).get(dom) or {}).values():
                 if isinstance(entry, dict):
                     peak = max(peak, float((entry.get("tps") or {}).get("mean") or 0.0))
-        pf_x = float((((m.get("correctness") or {}).get("checks") or {}).get("prefix_cache") or {}).get("speedup_x") or 0.0)
+        peak_pf = 0.0
+        for p in (m.get("prefill") or []):
+            if isinstance(p, dict):
+                peak_pf = max(peak_pf, float(p.get("prefill_tps") or 0.0))
+        warm_obj = m.get("warm_ttft") or {}
+        if isinstance(warm_obj, dict) and warm_obj.get("warm_ttft_s"):
+            if warm_obj.get("ok"):
+                warm_s = float((warm_obj.get("warm_ttft_s") or {}).get("p50") or 0.0)
+                warm_str = f"{warm_s:.3f}s ({float(warm_obj.get('speedup_x') or 0.0):.1f}x)"
+            else:
+                warm_str = "FAIL"
+        else:
+            pc = (((m.get("correctness") or {}).get("checks") or {}).get("prefix_cache") or {})
+            warm_s = float(pc.get("warm_ttft_s") or 0.0)
+            pf_x = float(pc.get("speedup_x") or 0.0)
+            warm_str = f"{warm_s:.3f}s ({pf_x:.1f}x)" if warm_s > 0 else f"{pf_x:.1f}x"
+        pf_str = f"{peak_pf:,.0f} tok/s" if peak_pf > 0 else "—"
         lines.append(
             f"| {m.get('date','')} | {m.get('host','')} | `{m.get('model','')}` | `{m.get('git_rev','')}` | "
-            f"**{gate}** | {prose_c1:.1f} tok/s | {code_c1:.1f} tok/s | {peak:.1f} tok/s | {pf_x:.1f}x |"
+            f"**{gate}** | {prose_dec:.1f} / {prose_e2e:.1f} | {code_dec:.1f} / {code_e2e:.1f} | "
+            f"{peak:.1f} tok/s | {pf_str} | {warm_str} |"
         )
     lines.append("")
     report_path.write_text("\n".join(lines), encoding="utf-8")
@@ -458,6 +517,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=96, help="Generated tokens per decode run")
     ap.add_argument("--needle-tokens", type=int, default=4096, help="Needle-in-a-haystack context size (0 to skip)")
     ap.add_argument("--prefill-sizes", default="2048,8192", help="Comma-separated prefill sizes (empty to skip)")
+    ap.add_argument("--warm-ttft-tokens", type=int, default=0, help="Exact repeated-prompt Warm TTFT size (0 to skip)")
     ap.add_argument("--busy-tokens", type=int, default=8192, help="Background prefill tokens for busy-TTFT test (0 to skip)")
     ap.add_argument("--require-gate", action="store_true", help="Abort before perf benchmarks if Correctness Gate fails")
     ap.add_argument("--out", default="", help="Output JSON manifest path")
@@ -488,6 +548,7 @@ def main() -> int:
 
     decode_res: dict[str, dict[str, Any]] = {"prose": {}, "code": {}}
     prefill_res: list[dict[str, Any]] = []
+    warm_res: dict[str, Any] = {}
     busy_res: dict[str, Any] = {}
 
     if not (args.require_gate and not correctness["all_pass"]):
@@ -499,7 +560,10 @@ def main() -> int:
                 print(f"==> Benchmarking decode.{dom} c={c} (n={args.trials})...")
                 r = bench_decode_workload(base_url, model, prompt, c, args.trials, args.max_tokens)
                 decode_res[dom][f"c{c}"] = r
-                print(f"    c{c}: {r['tps']['mean']:.1f} tok/s (±{r['tps']['ci95_pct']:.1f}% CI95), ttft p50={r['ttft_s']['p50']:.3f}s")
+                print(
+                    f"    c{c}: decode={r['decode_tps']['mean']:.1f} tok/s, e2e={r['wall_tps']['mean']:.1f} tok/s "
+                    f"(±{r['tps']['ci95_pct']:.1f}% CI95), ttft p50={r['ttft_s']['p50']:.3f}s"
+                )
 
         prefill_sizes = [int(x) for x in args.prefill_sizes.split(",") if x.strip()]
         if prefill_sizes:
@@ -507,6 +571,15 @@ def main() -> int:
             prefill_res = bench_prefill_sweep(base_url, model, prefill_sizes)
             for p in prefill_res:
                 print(f"    {p['target_tokens']} tok: {p['prefill_tps']:.1f} tok/s (ttft={p['ttft_s']:.3f}s)")
+
+        if args.warm_ttft_tokens > 0:
+            print(f"==> Benchmarking warm-TTFT ({args.warm_ttft_tokens} tok, n={args.trials})...")
+            warm_res = bench_warm_ttft(base_url, model, args.warm_ttft_tokens, args.trials)
+            print(
+                f"    {warm_res['prompt_tokens']} tok: cold={warm_res['cold_ttft_s']:.3f}s "
+                f"({warm_res['cold_prefill_tps']:.1f} tok/s) -> warm p50={warm_res['warm_ttft_s']['p50']:.3f}s "
+                f"({warm_res['speedup_x']:.1f}x)"
+            )
 
         if args.busy_tokens > 0:
             print(f"==> Benchmarking busy-TTFT (short alongside {args.busy_tokens}-tok prefill)...")
@@ -524,6 +597,7 @@ def main() -> int:
         "correctness": correctness,
         "decode": decode_res,
         "prefill": prefill_res,
+        "warm_ttft": warm_res,
         "busy_ttft": busy_res,
     }
 

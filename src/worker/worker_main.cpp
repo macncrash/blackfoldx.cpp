@@ -1042,7 +1042,8 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
       }
       if (is_text) {
         std::string piece;
-        if (tid == 200001u || tid == 200004u) {
+        if (tid == breq.eos_token_id || tid == breq.im_end_token_id ||
+            tid == 200001u || tid == 200004u) {
           return true;
         } else if (tid == 200008u) {
           in_thinking = true;
@@ -1192,7 +1193,9 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
         const uint32_t tid = static_cast<uint32_t>(tid32);
         if (is_text) {
           std::string piece;
-          if (tid == 200001u || tid == 200004u) {
+          const uint32_t ink_eos =
+              static_cast<uint32_t>(gpu().inkling2_engine.config().eos_token_id);
+          if (tid == ink_eos || tid == 199999u || tid == 200001u || tid == 200004u) {
             return true;
           } else if (tid == 200008u) {
             in_thinking = true;

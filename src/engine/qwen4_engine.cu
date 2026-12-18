@@ -25,6 +25,7 @@
 #include "blackfold/dflash2_loader.hpp"
 #include "blackfold/dual_sam.hpp"
 #include "blackfold/host_resources.hpp"
+#include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/lm_head_pca.hpp"
 #include "blackfold/lora_loader.hpp"
 #include "blackfold/nvfp4_lora.hpp"
@@ -459,6 +460,18 @@ struct DFlash2LayerState {
   DevAlloc v_ring;  // [ring_size, kv_heads, head_dim] BF16
 };
 
+// Lightweight recurrent-only checkpoint for Tier-1 zero-copy GPU QSA KV prefix caching.
+// Stores ONLY non-append-only state (GDN state + GDN conv_tail + PLE conv_tail + DFlash2 rings),
+// leaving all gigabytes of append-only QSA KV cache completely untouched in GPU VRAM!
+struct Qwen4RecurrentCkpt {
+  std::vector<uint8_t> gdn_state;
+  std::vector<uint8_t> gdn_conv_tail;
+  std::vector<uint8_t> ple_conv_tail;
+  std::vector<uint8_t> dflash2_ring;
+  int32_t rope_delta = 0;
+  int32_t ple_hist[2] = {0, 0};
+};
+
 enum class TapMode : int {
   HcMixNext = 0,
   HcMixSame = 1,
@@ -635,8 +648,11 @@ struct Qwen4Engine::Impl {
   DevAlloc d_lm_top_logits;    // [max_verify_rows, kSampleTopM] FP32
   DevAlloc d_gen_seen;         // [V] uint8 bitmap of generated tokens for exact 0-TV presence_penalty
 
-  // Track B: Dual-SAM suffix drafter + Prefix Cache / Persistent NVMe .bfsnap store
+  // Track B: Dual-SAM suffix drafter + Tier-1 In-Place GPU KV tracker + Tier-2 PrefixSnapshotStore
   DualSamDrafter sam_drafter;
+  KvPrefixTracker<Qwen4RecurrentCkpt> live_kv_tracker{4};
+  bool pending_reset = false;
+  bool live_df_valid = false;
   std::unique_ptr<PrefixSnapshotStore> snap_store;
   SnapshotCompatKey snap_compat_key;
   static constexpr size_t kSnapStageBytes = 8ull * 1024ull * 1024ull;  // 2 x 8 MiB double-buffered PCIe DMA
@@ -1705,10 +1721,11 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  void capture_and_enqueue_snapshot(const std::vector<int32_t>& i32_tokens) {
-    if (!snap_store) return;
+  // Returns false if router non-finite quarantine tripped (callers must discard Tier-1 cache).
+  bool capture_and_enqueue_snapshot(const std::vector<int32_t>& i32_tokens) {
+    if (!snap_store) return true;
     const int P = static_cast<int>(i32_tokens.size());
-    if (P <= 0 || P != pos || P > opts.max_ctx) return;
+    if (P <= 0 || P != pos || P > opts.max_ctx) return true;
 
     const int L = static_cast<int>(cfg.num_hidden_layers);
     const int NK = static_cast<int>(cfg.linear_num_key_heads);
@@ -1748,11 +1765,11 @@ struct Qwen4Engine::Impl {
         sz_tokens + sz_gdn_st + sz_gdn_ct + sz_ple_ct + sz_qsa_kv + sz_qsa_ik + sz_df_ring;
 
     if (est_bytes > max_single_snap_bytes) {
-      return;
+      return true;
     }
     const size_t max_mem_bytes = snap_store->options().max_mem_bytes;
     if (opts.snap_dir.empty() && max_mem_bytes > 0 && est_bytes > max_mem_bytes) {
-      return;
+      return true;
     }
 
     auto blob = std::make_shared<PrefixStateBlob>();
@@ -1839,22 +1856,22 @@ struct Qwen4Engine::Impl {
           const auto* vs_src = static_cast<const uint8_t*>(qs.v_scale.ptr);
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
-              return;
+              return true;
             off_qsa_kv += head_kv_bytes;
           }
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
-              return;
+              return true;
             off_qsa_kv += head_kv_bytes;
           }
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, ks_src + h * head_sc_stride, head_sc_bytes))
-              return;
+              return true;
             off_qsa_kv += head_sc_bytes;
           }
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, vs_src + h * head_sc_stride, head_sc_bytes))
-              return;
+              return true;
             off_qsa_kv += head_sc_bytes;
           }
         } else {
@@ -1864,38 +1881,39 @@ struct Qwen4Engine::Impl {
           const auto* v_src = static_cast<const uint8_t*>(qs.v_cache.ptr);
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
-              return;
+              return true;
             off_qsa_kv += head_kv_bytes;
           }
           for (size_t h = 0; h < kv_heads; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
-              return;
+              return true;
             off_qsa_kv += head_kv_bytes;
           }
         }
         const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
-        if (!d2h(blob->qsa_idx_k.data() + off_qsa_ik, qs.idx_k_cache.ptr, ik_bytes)) return;
+        if (!d2h(blob->qsa_idx_k.data() + off_qsa_ik, qs.idx_k_cache.ptr, ik_bytes)) return true;
         off_qsa_ik += ik_bytes;
       } else {
         const auto& gs = gdn_states[i];
-        if (!d2h(blob->gdn_state.data() + off_gdn_st, gs.state.ptr, gdn_st_each)) return;
+        if (!d2h(blob->gdn_state.data() + off_gdn_st, gs.state.ptr, gdn_st_each)) return true;
         off_gdn_st += gdn_st_each;
-        if (!d2h(blob->gdn_conv_tail.data() + off_gdn_ct, gs.conv_tail.ptr, gdn_ct_each)) return;
+        if (!d2h(blob->gdn_conv_tail.data() + off_gdn_ct, gs.conv_tail.ptr, gdn_ct_each))
+          return true;
         off_gdn_ct += gdn_ct_each;
       }
     }
 
     if (ple_layer >= 0 && !blob->ple_conv_tail.empty()) {
       if (!d2h(blob->ple_conv_tail.data(), ple_state.conv_tail.ptr, blob->ple_conv_tail.size()))
-        return;
+        return true;
     }
 
     if (dflash2_ready && !blob->dflash2_ring.empty()) {
       size_t off_df = 0;
       for (const auto& st : df_states) {
-        if (!d2h(blob->dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) return;
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) return true;
         off_df += st.k_ring.bytes;
-        if (!d2h(blob->dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) return;
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) return true;
         off_df += st.v_ring.bytes;
       }
     }
@@ -1903,19 +1921,308 @@ struct Qwen4Engine::Impl {
     // Must finish all D2H copies before handing host buffers to async background writer thread.
     if (use_pinned) {
       if (stage_used > 0) {
-        if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return;
+        if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return true;
         stage_armed[stage_slot] = true;
       }
-      if (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot)) return;
+      if (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot)) return true;
     } else {
-      if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+      if (cudaStreamSynchronize(stream) != cudaSuccess) return true;
     }
     // Never pollute prefix cache with KV state from a request that tripped router NaN quarantine!
     if (consume_router_quarantine()) {
       std::fprintf(stderr, "blackfold: router non-finite quarantine skipped prefix snapshot save\n");
-      return;
+      return false;
     }
     snap_store->enqueue_save(active_compat_key(), std::move(blob));
+    return true;
+  }
+
+  uint64_t live_kv_aux_digest() const {
+    const SnapshotCompatKey ck = active_compat_key();
+    uint64_t h = ck.model_fingerprint;
+    h ^= static_cast<uint64_t>(ck.flags) * 0x9E3779B97F4A7C15ULL;
+    return h;
+  }
+
+  // Non-destructive stream-ordered read of router non-finite quarantine flag.
+  bool peek_router_quarantine() const {
+    if (!d_router_nonfinite.ptr) return false;
+    uint32_t flag = 0;
+    if (cudaMemcpyAsync(&flag, d_router_nonfinite.ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      return true;
+    }
+    return flag != 0u;
+  }
+
+  // Capture ONLY the small recurrent state (GDN + PLE + DFlash2 rings; ZERO QSA KV copy!)
+  // at the current exact `pos` so subsequent warm turns reuse GPU QSA KV zero-copy in-place.
+  bool capture_recurrent_checkpoint(size_t target_pos, bool df_valid, uint64_t aux_digest) {
+    if (!opts.prefix_cache || allocated_slots != 1) return false;
+    if (target_pos == 0 || static_cast<int>(target_pos) != pos || pos > opts.max_ctx) return false;
+
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const int NK = static_cast<int>(cfg.linear_num_key_heads);
+    const int NV = static_cast<int>(cfg.linear_num_value_heads);
+    const int C_gdn = 2 * NK * 128 + NV * 128;
+    const size_t gdn_st_each = static_cast<size_t>(NV) * 128 * 128 * sizeof(float);
+    const size_t gdn_ct_each = static_cast<size_t>(3) * C_gdn * sizeof(uint16_t);
+    size_t n_gdn = 0;
+    for (int i = 0; i < L; ++i) {
+      if (!layers[i].is_qsa) ++n_gdn;
+    }
+    const size_t sz_gdn_st = n_gdn * gdn_st_each;
+    const size_t sz_gdn_ct = n_gdn * gdn_ct_each;
+    const size_t sz_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
+    size_t sz_df_ring = 0;
+    if (df_valid && dflash2_ready) {
+      for (const auto& st : df_states) sz_df_ring += st.k_ring.bytes + st.v_ring.bytes;
+    }
+
+    if (ple_hist_dirty && pos > 0 && ple_layer >= 0) {
+      if (cudaMemcpyAsync(ple_state.hist, d_ple_hist2.ptr, 2 * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        return false;
+      }
+      ple_hist_dirty = false;
+    }
+
+    const uint32_t slot = live_kv_tracker.choose_checkpoint_slot(target_pos);
+    // Stage into a fresh or reused checkpoint slot buffer (preserving vector capacity across hits).
+    auto& ck = live_kv_tracker.upsert_checkpoint(slot, target_pos, df_valid && dflash2_ready,
+                                                 aux_digest);
+    auto& pl = ck.payload;
+    pl.rope_delta = rope_delta;
+    pl.ple_hist[0] = ple_state.hist[0];
+    pl.ple_hist[1] = ple_state.hist[1];
+    pl.gdn_state.resize(sz_gdn_st);
+    pl.gdn_conv_tail.resize(sz_gdn_ct);
+    pl.ple_conv_tail.resize(sz_ple_ct);
+    pl.dflash2_ring.resize(sz_df_ring);
+
+    const bool use_pinned = ensure_snap_staging();
+    struct PendingD2H {
+      uint8_t* dst;
+      size_t stage_off;
+      size_t len;
+    };
+    std::vector<PendingD2H> pending[2];
+    int stage_slot = 0;
+    size_t stage_used = 0;
+    bool stage_armed[2] = {false, false};
+    auto drain_d2h_slot = [&](int s) -> bool {
+      if (stage_armed[s]) {
+        if (cudaEventSynchronize(ev_snap_stage[s]) != cudaSuccess) return false;
+        stage_armed[s] = false;
+      }
+      for (const auto& pc : pending[s]) {
+        std::memcpy(pc.dst, h_snap_stage[s] + pc.stage_off, pc.len);
+      }
+      pending[s].clear();
+      return true;
+    };
+    auto flip_d2h_slot = [&]() -> bool {
+      if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return false;
+      stage_armed[stage_slot] = true;
+      stage_slot ^= 1;
+      if (!drain_d2h_slot(stage_slot)) return false;
+      stage_used = 0;
+      return true;
+    };
+    auto d2h = [&](uint8_t* dst, const void* src, size_t nbytes) -> bool {
+      if (nbytes == 0) return true;
+      if (!use_pinned) {
+        return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+      }
+      const auto* src_u8 = static_cast<const uint8_t*>(src);
+      size_t off = 0;
+      while (off < nbytes) {
+        if (stage_used == kSnapStageBytes) {
+          if (!flip_d2h_slot()) return false;
+        }
+        const size_t chunk = std::min(nbytes - off, kSnapStageBytes - stage_used);
+        if (cudaMemcpyAsync(h_snap_stage[stage_slot] + stage_used, src_u8 + off, chunk,
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          return false;
+        }
+        pending[stage_slot].push_back(PendingD2H{dst + off, stage_used, chunk});
+        stage_used += chunk;
+        off += chunk;
+      }
+      return true;
+    };
+
+    bool ok = true;
+    size_t off_st = 0;
+    size_t off_ct = 0;
+    for (int i = 0; i < L && ok; ++i) {
+      if (layers[i].is_qsa) continue;
+      const auto& gs = gdn_states[i];
+      if (!d2h(pl.gdn_state.data() + off_st, gs.state.ptr, gdn_st_each)) ok = false;
+      off_st += gdn_st_each;
+      if (ok && !d2h(pl.gdn_conv_tail.data() + off_ct, gs.conv_tail.ptr, gdn_ct_each)) ok = false;
+      off_ct += gdn_ct_each;
+    }
+    if (ok && sz_ple_ct > 0) {
+      if (!d2h(pl.ple_conv_tail.data(), ple_state.conv_tail.ptr, sz_ple_ct)) ok = false;
+    }
+    if (ok && sz_df_ring > 0) {
+      size_t off_df = 0;
+      for (const auto& st : df_states) {
+        if (!d2h(pl.dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) {
+          ok = false;
+          break;
+        }
+        off_df += st.k_ring.bytes;
+        if (!d2h(pl.dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) {
+          ok = false;
+          break;
+        }
+        off_df += st.v_ring.bytes;
+      }
+    }
+    if (ok) {
+      if (use_pinned) {
+        if (stage_used > 0) {
+          if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) ok = false;
+          stage_armed[stage_slot] = true;
+        }
+        if (ok && (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot))) ok = false;
+      } else {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
+      }
+    } else if (use_pinned) {
+      // Drain any in-flight pinned staging DMA before returning so next caller cannot race.
+      (void)cudaStreamSynchronize(stream);
+    }
+    if (!ok || peek_router_quarantine()) {
+      live_kv_tracker.erase_checkpoint_slot(slot);
+      return false;
+    }
+    return true;
+  }
+
+  // Restore ONLY recurrent state from a Tier-1 checkpoint; QSA KV stays 100% zero-copy in VRAM!
+  bool restore_recurrent_checkpoint(const KvPrefixCheckpoint<Qwen4RecurrentCkpt>& ck,
+                                    std::string& err) {
+    const int P = static_cast<int>(ck.pos);
+    if (P <= 0 || P >= opts.max_ctx) return false;
+
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const int NK = static_cast<int>(cfg.linear_num_key_heads);
+    const int NV = static_cast<int>(cfg.linear_num_value_heads);
+    const int C_gdn = 2 * NK * 128 + NV * 128;
+    const size_t gdn_st_each = static_cast<size_t>(NV) * 128 * 128 * sizeof(float);
+    const size_t gdn_ct_each = static_cast<size_t>(3) * C_gdn * sizeof(uint16_t);
+    size_t n_gdn = 0;
+    for (int i = 0; i < L; ++i) {
+      if (!layers[i].is_qsa) ++n_gdn;
+    }
+    const size_t exp_gdn_st = n_gdn * gdn_st_each;
+    const size_t exp_gdn_ct = n_gdn * gdn_ct_each;
+    const size_t exp_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
+    size_t exp_df_ring = 0;
+    if (ck.drafter_valid && dflash2_ready) {
+      for (const auto& st : df_states) exp_df_ring += st.k_ring.bytes + st.v_ring.bytes;
+    }
+
+    const auto& pl = ck.payload;
+    if (pl.gdn_state.size() != exp_gdn_st || pl.gdn_conv_tail.size() != exp_gdn_ct ||
+        pl.ple_conv_tail.size() != exp_ple_ct || pl.dflash2_ring.size() != exp_df_ring) {
+      return false;
+    }
+
+    const bool use_pinned = ensure_snap_staging();
+    int stage_slot = 0;
+    size_t stage_used = 0;
+    bool stage_armed[2] = {false, false};
+    auto flip_h2d_slot = [&]() -> bool {
+      if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return false;
+      stage_armed[stage_slot] = true;
+      stage_slot ^= 1;
+      if (stage_armed[stage_slot]) {
+        if (cudaEventSynchronize(ev_snap_stage[stage_slot]) != cudaSuccess) return false;
+        stage_armed[stage_slot] = false;
+      }
+      stage_used = 0;
+      return true;
+    };
+    auto h2d = [&](void* dst, const uint8_t* src, size_t nbytes, const char* what) -> bool {
+      if (nbytes == 0) return true;
+      if (!use_pinned) {
+        cudaError_t ce = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+          err = std::string("recurrent ckpt H2D (") + what + ") failed: " + cudaGetErrorString(ce);
+          return false;
+        }
+        return true;
+      }
+      auto* dst_u8 = static_cast<uint8_t*>(dst);
+      size_t off = 0;
+      while (off < nbytes) {
+        if (stage_used == kSnapStageBytes) {
+          if (!flip_h2d_slot()) {
+            err = std::string("recurrent ckpt pinned H2D sync (") + what + ") failed";
+            return false;
+          }
+        }
+        const size_t chunk = std::min(nbytes - off, kSnapStageBytes - stage_used);
+        uint8_t* sp = h_snap_stage[stage_slot] + stage_used;
+        std::memcpy(sp, src + off, chunk);
+        cudaError_t ce = cudaMemcpyAsync(dst_u8 + off, sp, chunk, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+          err = std::string("recurrent ckpt pinned H2D (") + what + ") failed: " +
+                cudaGetErrorString(ce);
+          return false;
+        }
+        stage_used += chunk;
+        off += chunk;
+      }
+      return true;
+    };
+
+    size_t off_st = 0;
+    size_t off_ct = 0;
+    for (int i = 0; i < L; ++i) {
+      if (layers[i].is_qsa) continue;
+      auto& gs = gdn_states[i];
+      if (!h2d(gs.state.ptr, pl.gdn_state.data() + off_st, gdn_st_each, "gdn_state")) return false;
+      off_st += gdn_st_each;
+      if (!h2d(gs.conv_tail.ptr, pl.gdn_conv_tail.data() + off_ct, gdn_ct_each, "gdn_conv_tail"))
+        return false;
+      off_ct += gdn_ct_each;
+    }
+    if (exp_ple_ct > 0) {
+      if (!h2d(ple_state.conv_tail.ptr, pl.ple_conv_tail.data(), exp_ple_ct, "ple_conv_tail"))
+        return false;
+    }
+    if (exp_df_ring > 0) {
+      size_t off_df = 0;
+      for (auto& st : df_states) {
+        if (!h2d(st.k_ring.ptr, pl.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring"))
+          return false;
+        off_df += st.k_ring.bytes;
+        if (!h2d(st.v_ring.ptr, pl.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring"))
+          return false;
+        off_df += st.v_ring.bytes;
+      }
+    }
+
+    pos = P;
+    rope_delta = pl.rope_delta;
+    ple_state.hist[0] = pl.ple_hist[0];
+    ple_state.hist[1] = pl.ple_hist[1];
+    ple_hist_dirty = false;
+    live_df_valid = ck.drafter_valid && dflash2_ready;
+    sync_dev_state_from_host();
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) {
+      err = std::string("recurrent ckpt restore sync failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    return true;
   }
 
   bool load(const std::string& model_dir, const Qwen4EngineOptions& options, std::string& err) {
@@ -2459,6 +2766,7 @@ struct Qwen4Engine::Impl {
     }
 
     // 5c. Prefix Cache / Persistent NVMe .bfsnap store (auto-scales with host RAM on discrete GPUs)
+    live_kv_tracker.set_max_checkpoints(gpu_prof.integrated ? 4 : 8);
     if (opts.prefix_cache || !opts.snap_dir.empty()) {
       PrefixSnapshotOptions sopts;
       sopts.snap_dir = opts.snap_dir;
@@ -2717,7 +3025,7 @@ struct Qwen4Engine::Impl {
     stats.vision_active = vision.is_loaded();
     stats.device_weight_bytes += vision.device_bytes();
 
-    reset();
+    hard_reset();
     cudaDeviceSynchronize();
     stats.load_ms = elapsed_ms(t0);
 
@@ -2731,7 +3039,7 @@ struct Qwen4Engine::Impl {
       } else {
         stats.cuda_graph_active = true;
       }
-      reset();
+      hard_reset();
 
       if (dflash2_ready) {
         if (!capture_spec_graph(draft_block, spec_graph, spec_graph_exec, err)) {
@@ -2742,13 +3050,13 @@ struct Qwen4Engine::Impl {
         } else {
           stats.spec_graph_active = true;
         }
-        reset();
+        hard_reset();
         if (stats.spec_graph_active && opts.adaptive_w && draft_block > 4) {
           if (!capture_spec_graph(4, spec_graph_w4, spec_graph_exec_w4, err)) {
             std::fprintf(stderr, "blackfold: DFlash2 W=4 graph fallback (%s)\n", err.c_str());
             err.clear();
           }
-          reset();
+          hard_reset();
         }
       }
       stats.graph_capture_ms = elapsed_ms(tg0);
@@ -2790,11 +3098,23 @@ struct Qwen4Engine::Impl {
       if (g.conv_tail.ptr) cudaMemsetAsync(g.conv_tail.ptr, 0, g.conv_tail.bytes, stream);
       if (g.state.ptr) cudaMemsetAsync(g.state.ptr, 0, g.state.bytes, stream);
     }
+    clear_router_quarantine();
     sync_dev_state_from_host();
   }
 
-  void reset() {
+  void flush_pending_reset() {
+    if (!pending_reset) return;
+    pending_reset = false;
+    live_df_valid = false;
+    live_kv_tracker.clear();
+    reset_active_state();
+  }
+
+  void hard_reset() {
     poisoned = false;
+    pending_reset = false;
+    live_df_valid = false;
+    live_kv_tracker.clear();
     (void)cudaGetLastError();
     stats.spec_rounds = 0;
     stats.spec_accepted_tokens = 0;
@@ -2803,9 +3123,6 @@ struct Qwen4Engine::Impl {
     stats.prefix_restored_from_disk = false;
     stats.dual_sam_steps = 0;
     stats.dual_sam_accepted_tokens = 0;
-    // Note: sam_drafter index is preserved across reset(); index_prompt() verifies the prefix
-    // and extends in O(delta) for multi-turn prompts or rebuilds automatically on divergence.
-    // Note: snap_store is intentionally preserved across reset() calls.
     reset_active_state();
     if (!slot_pool.empty()) {
       const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
@@ -2820,6 +3137,23 @@ struct Qwen4Engine::Impl {
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
       poisoned = true;
     }
+  }
+
+  void reset() {
+    if (!poisoned && allocated_slots == 1 && opts.prefix_cache && cudaGetLastError() == cudaSuccess) {
+      // Lazy reset: keep live GPU QSA KV + recurrent state intact until the next prefill decides
+      // between zero-copy LiveInPlace, zero-QSA-copy Checkpoint restore, or cold reset!
+      stats.spec_rounds = 0;
+      stats.spec_accepted_tokens = 0;
+      stats.spec_avg_accept = 0.0;
+      stats.prefix_cache_hit_tokens = 0;
+      stats.prefix_restored_from_disk = false;
+      stats.dual_sam_steps = 0;
+      stats.dual_sam_accepted_tokens = 0;
+      pending_reset = true;
+      return;
+    }
+    hard_reset();
   }
 
   int launch_linear(const qwen4::Weight& w, const uint16_t* x, uint16_t* y, int rows, int N, int K,
@@ -4142,7 +4476,7 @@ struct Qwen4Engine::Impl {
                          err))
       return false;
     cudaStreamSynchronize(stream);
-    reset();
+    hard_reset();
 
     cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
     if (ce != cudaSuccess) {
@@ -4176,7 +4510,7 @@ struct Qwen4Engine::Impl {
     cudaMemcpyAsync(d_anchor.ptr, h_tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (!enqueue_spec_round(B, err)) return false;
     cudaStreamSynchronize(stream);
-    reset();
+    hard_reset();
 
     cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
     if (ce != cudaSuccess) {
@@ -4322,6 +4656,7 @@ struct Qwen4Engine::Impl {
 
   bool decode_one(uint32_t token_id, uint32_t& next_token, std::string& err) {
     if (!check_not_poisoned(err)) return false;
+    flush_pending_reset();
     if (pos + 1 > opts.max_ctx) {
       err = "max_ctx exceeded";
       return false;
@@ -4359,10 +4694,13 @@ struct Qwen4Engine::Impl {
     if (h_router_nonfinite && *h_router_nonfinite != 0u) {
       ++stats.router_quarantines;
       clear_router_quarantine();
+      live_kv_tracker.clear();
       reset_active_state();
       err = "router non-finite logits quarantined";
       return false;
     }
+    live_df_valid = false;
+    live_kv_tracker.invalidate_live_only();
     ple_state.hist[0] = ple_state.hist[1];
     ple_state.hist[1] = static_cast<int32_t>(token_id);
     ++pos;
@@ -4373,6 +4711,7 @@ struct Qwen4Engine::Impl {
   bool decode_one_sampled(uint32_t token_id, const qwen4::SamplingConfig& scfg,
                           uint32_t& next_token, std::string& err) {
     if (!check_not_poisoned(err)) return false;
+    flush_pending_reset();
     if (pos + 1 > opts.max_ctx) {
       err = "max_ctx exceeded";
       return false;
@@ -4424,6 +4763,8 @@ struct Qwen4Engine::Impl {
       err = std::string("cudaStreamSynchronize(sampled) failed: ") + cudaGetErrorString(ce);
       return false;
     }
+    live_df_valid = false;
+    live_kv_tracker.invalidate_live_only();
     ple_state.hist[0] = ple_state.hist[1];
     ple_state.hist[1] = static_cast<int32_t>(token_id);
     ++pos;
@@ -4616,56 +4957,152 @@ struct Qwen4Engine::Impl {
     auto t0 = Clock::now();
     stats.prefix_cache_hit_tokens = 0;
     stats.prefix_restored_from_disk = false;
-    if (pos == 0 && d_gen_seen.ptr) {
-      cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
-    }
 
     const int n = static_cast<int>(tokens.size());
-    std::vector<int32_t> i32_tokens;
-    int matched_tokens = 0;
+    const bool use_df = allow_dflash2 && dflash2_ready;
+    const bool allow_live_kv = opts.prefix_cache && (allocated_slots == 1);
     const bool allow_snap = (snap_store != nullptr) && (allow_dflash2 || !dflash2_ready);
+    const uint64_t live_aux = live_kv_aux_digest();
+    const bool fresh_prompt = pending_reset || (pos == 0);
 
-    if (pos == 0 && allow_snap && n > 1) {
+    std::vector<int32_t> i32_tokens;
+    auto ensure_i32_tokens = [&]() {
+      if (!i32_tokens.empty()) return;
       i32_tokens.resize(static_cast<size_t>(n));
       for (int i = 0; i < n; ++i)
         i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[i]);
-      const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
-      PrefixSnapshotStore::RestoredView restored_view;
-      if (snap_store->find_longest_match(active_compat_key(), i32_tokens.data(), n, min_match,
-                                         restored_view, /*allow_exact_len=*/false)) {
-        if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
-          std::string snap_err;
-          if (restore_prefix_snapshot(restored_view, snap_err)) {
-            matched_tokens = restored_view.matched_tokens;
+    };
+
+    int matched_tokens = 0;
+    if (fresh_prompt) {
+      clear_router_quarantine();
+      bool live_hit = false;
+      if (allow_live_kv && n > 1) {
+        ensure_i32_tokens();
+        const KvPrefixMatch m =
+            live_kv_tracker.match(i32_tokens.data(), static_cast<size_t>(n), /*align=*/1,
+                                  /*require_drafter=*/use_df, live_aux);
+        if (m.kind == KvPrefixMatch::Kind::LiveInPlace && pending_reset && m.resume_pos > 0 &&
+            m.resume_pos < static_cast<size_t>(n) && static_cast<int>(m.resume_pos) == pos) {
+          // Tier-1 zero-copy hit: live GPU QSA KV + GDN + PLE + DFlash2 match exact prefix!
+          pending_reset = false;
+          if (d_gen_seen.ptr) {
+            cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+          }
+          matched_tokens = static_cast<int>(m.resume_pos);
+          stats.prefix_cache_hit_tokens = matched_tokens;
+          live_kv_tracker.prepare_write_from(m.resume_pos, live_aux);
+          live_hit = true;
+        } else if (m.kind == KvPrefixMatch::Kind::Checkpoint && m.resume_pos > 0 &&
+                   m.resume_pos < static_cast<size_t>(n)) {
+          const auto* ck = live_kv_tracker.find_slot(m.checkpoint_slot);
+          std::string ck_err;
+          if (ck != nullptr && restore_recurrent_checkpoint(*ck, ck_err)) {
+            // Tier-1 zero-QSA-KV-copy hit: only small recurrent state restored, QSA KV untouched!
+            pending_reset = false;
+            if (d_gen_seen.ptr) {
+              cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+            }
+            matched_tokens = static_cast<int>(m.resume_pos);
             stats.prefix_cache_hit_tokens = matched_tokens;
-            stats.prefix_restored_from_disk = restored_view.from_disk;
+            live_kv_tracker.prepare_write_from(m.resume_pos, live_aux);
+            live_hit = true;
           } else {
+            pending_reset = false;
+            live_kv_tracker.clear();
             reset_active_state();
             cudaStreamSynchronize(stream);
           }
         }
       }
+
+      if (!live_hit) {
+        flush_pending_reset();
+        if (pos == 0 && d_gen_seen.ptr) {
+          cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
+        }
+        bool snap_hit = false;
+        if (pos == 0 && allow_snap && n > 1) {
+          ensure_i32_tokens();
+          const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
+          PrefixSnapshotStore::RestoredView restored_view;
+          if (snap_store->find_longest_match(active_compat_key(), i32_tokens.data(), n, min_match,
+                                             restored_view, /*allow_exact_len=*/false)) {
+            if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
+              std::string snap_err;
+              if (restore_prefix_snapshot(restored_view, snap_err)) {
+                matched_tokens = restored_view.matched_tokens;
+                stats.prefix_cache_hit_tokens = matched_tokens;
+                stats.prefix_restored_from_disk = restored_view.from_disk;
+                snap_hit = true;
+                if (allow_live_kv) {
+                  live_kv_tracker.clear();
+                  live_kv_tracker.set_live(i32_tokens.data(), static_cast<size_t>(matched_tokens),
+                                           use_df, live_aux);
+                  (void)capture_recurrent_checkpoint(static_cast<size_t>(matched_tokens), use_df,
+                                                     live_aux);
+                  live_kv_tracker.prepare_write_from(static_cast<size_t>(matched_tokens), live_aux);
+                }
+              } else {
+                reset_active_state();
+                cudaStreamSynchronize(stream);
+              }
+            }
+          }
+        }
+        if (!snap_hit && allow_live_kv) {
+          live_kv_tracker.prepare_write_from(0, live_aux);
+        }
+      }
+    } else {
+      // Explicit incremental prefill() call without reset(): keep pos, drop stale live tracker.
+      if (allow_live_kv) live_kv_tracker.clear();
     }
 
-    // Pick snapshot checkpoint right after the trailing `<|im_end|>` turn boundary (if present
-    // within the last 48 tokens), before `<|im_start|>assistant\n<think>...`, so subsequent
-    // multi-turn requests (OpenAI / Anthropic) share a 99%+ exact prefix match!
-    int snap_target = -1;
-    if (allow_snap && n >= opts.snap_min_tokens && n > matched_tokens + 256) {
-      int boundary = n;
+    // Locate trailing `<|im_end|>` turn boundary (within last 48 tokens) for multi-turn reuse.
+    int turn_boundary = -1;
+    if (fresh_prompt && n > 1) {
       const int scan_lo = std::max(matched_tokens + 1, n - 48);
       for (int i = n - 1; i >= scan_lo; --i) {
         const uint32_t tk = tokens[static_cast<size_t>(i)];
         if (tk == 248046u ||
             (cfg.eos_token_id >= 0 && tk == static_cast<uint32_t>(cfg.eos_token_id))) {
-          boundary = i + 1;
+          turn_boundary = i + 1;
           break;
         }
       }
+    }
+
+    // Tier-2 full host/NVMe snapshot target (when snap_store is enabled).
+    int snap_target = -1;
+    if (fresh_prompt && allow_snap && n >= opts.snap_min_tokens && n > matched_tokens + 256) {
+      const int boundary = (turn_boundary > 0) ? turn_boundary : n;
       if (boundary >= opts.snap_min_tokens && boundary > matched_tokens + 256) {
         snap_target = boundary;
       }
     }
+
+    // Tier-1 recurrent-only checkpoints (zero QSA KV copy, ~0.4 ms each on GB10):
+    //   1) `turn_boundary` -> instant multi-turn chat hits
+    //   2) `pre_tail = n - 1` -> instant exact-repeat Warm TTFT hits (even at 128K-1M ctx!)
+    std::vector<int> live_ckpt_targets;
+    if (fresh_prompt && allow_live_kv && n >= 16) {
+      if (turn_boundary >= 16 && turn_boundary < n && turn_boundary > matched_tokens) {
+        live_ckpt_targets.push_back(turn_boundary);
+      }
+      const int pre_tail =
+          static_cast<int>(KvPrefixTracker<Qwen4RecurrentCkpt>::pre_tail_pos(static_cast<size_t>(n),
+                                                                             /*align=*/1, 15));
+      if (pre_tail > matched_tokens && pre_tail < n &&
+          (live_ckpt_targets.empty() || live_ckpt_targets.back() != pre_tail)) {
+        live_ckpt_targets.push_back(pre_tail);
+      }
+      std::sort(live_ckpt_targets.begin(), live_ckpt_targets.end());
+      live_ckpt_targets.erase(std::unique(live_ckpt_targets.begin(), live_ckpt_targets.end()),
+                              live_ckpt_targets.end());
+    }
+    size_t next_live_ckpt = 0;
+    bool prefill_quarantined = false;
 
     const int chunk = opts.max_batch_rows;
     int off = matched_tokens;
@@ -4674,20 +5111,47 @@ struct Qwen4Engine::Impl {
       if (snap_target > off && off + rows > snap_target) {
         rows = snap_target - off;
       }
+      if (next_live_ckpt < live_ckpt_targets.size()) {
+        const int tgt = live_ckpt_targets[next_live_ckpt];
+        if (tgt > off && off + rows > tgt) {
+          rows = tgt - off;
+        }
+      }
       bool last = (off + rows == n);
       if (!prefill_chunk(tokens.data() + off, rows, last, next_token, err, nullptr, nullptr,
                          last && need_topm, allow_dflash2)) {
+        if (allow_live_kv) live_kv_tracker.clear();
         return false;
       }
       off += rows;
-      if (snap_target > 0 && off == snap_target && pos == snap_target) {
-        if (i32_tokens.empty()) {
-          i32_tokens.resize(static_cast<size_t>(n));
-          for (int i = 0; i < n; ++i)
-            i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[i]);
+      if (next_live_ckpt < live_ckpt_targets.size() && off == live_ckpt_targets[next_live_ckpt]) {
+        if (!prefill_quarantined && pos == off) {
+          if (!capture_recurrent_checkpoint(static_cast<size_t>(off), use_df, live_aux) &&
+              peek_router_quarantine()) {
+            prefill_quarantined = true;
+            live_kv_tracker.clear();
+          }
         }
+        ++next_live_ckpt;
+      }
+      if (snap_target > 0 && off == snap_target && pos == snap_target) {
+        ensure_i32_tokens();
         std::vector<int32_t> snap_prefix(i32_tokens.begin(), i32_tokens.begin() + snap_target);
-        capture_and_enqueue_snapshot(snap_prefix);
+        if (!capture_and_enqueue_snapshot(snap_prefix)) {
+          prefill_quarantined = true;
+          if (allow_live_kv) live_kv_tracker.clear();
+        }
+      }
+    }
+
+    if (fresh_prompt && allow_live_kv && pos == n) {
+      if (!prefill_quarantined && !peek_router_quarantine()) {
+        ensure_i32_tokens();
+        live_kv_tracker.set_live(i32_tokens.data(), static_cast<size_t>(n), use_df, live_aux);
+        live_df_valid = use_df;
+      } else {
+        live_kv_tracker.clear();
+        live_df_valid = false;
       }
     }
 
@@ -4703,6 +5167,9 @@ struct Qwen4Engine::Impl {
                                    int32_t post_prefill_rope_delta, uint32_t& next_token,
                                    std::string& err, bool need_topm) {
     if (!check_not_poisoned(err)) return false;
+    flush_pending_reset();
+    live_df_valid = false;
+    live_kv_tracker.clear();
     if (tokens.empty()) {
       err = "empty prompt";
       return false;
@@ -4761,7 +5228,8 @@ struct Qwen4Engine::Impl {
   bool run_decode_loop(const std::vector<uint32_t>& prompt_tokens, uint32_t first_tok,
                        int max_new_tokens, const SamplingParams* sampling,
                        const std::function<bool(uint32_t)>& on_token,
-                       std::vector<uint32_t>& generated, std::string& err) {
+                       std::vector<uint32_t>& generated, std::string& err,
+                       bool allow_live_track = true) {
     auto t0 = Clock::now();
     const bool sampled = (sampling != nullptr && sampling->temperature > 0.0f);
     qwen4::SamplingConfig scfg{};
@@ -4783,6 +5251,16 @@ struct Qwen4Engine::Impl {
                       static_cast<int>(generated.size()) < max_new_tokens;
 
     const int32_t prompt_len = static_cast<int32_t>(prompt_tokens.size());
+    const bool track_live = allow_live_track && opts.prefix_cache && (allocated_slots == 1) &&
+                            (rope_delta == 0) && (pos == prompt_len) &&
+                            (live_kv_tracker.live_len() == prompt_tokens.size());
+    std::vector<int32_t> live_committed_tokens;
+    bool track_live_df = live_df_valid;
+    if (track_live) {
+      live_committed_tokens.reserve(prompt_tokens.size() + static_cast<size_t>(max_new_tokens) +
+                                    static_cast<size_t>(std::max(max_verify_rows, 16)));
+      for (uint32_t pt : prompt_tokens) live_committed_tokens.push_back(static_cast<int32_t>(pt));
+    }
     std::vector<int32_t> history_tokens;
     std::vector<int32_t> sam_draft_buf;
     std::vector<int32_t> round_toks(static_cast<size_t>(std::max(max_verify_rows, 16)));
@@ -4807,6 +5285,14 @@ struct Qwen4Engine::Impl {
     const bool can_adapt = opts.adaptive_w && draft_block > 4 &&
                            (sampled || spec_graph_exec_w4 != nullptr);
     int sam_cooldown = 0;
+
+    auto record_committed = [&](uint32_t anchor_t, const int32_t* accepted_out, int acc) {
+      if (!track_live || acc <= 0) return;
+      live_committed_tokens.push_back(static_cast<int32_t>(anchor_t));
+      for (int i = 0; i + 1 < acc; ++i) {
+        live_committed_tokens.push_back(accepted_out[i]);
+      }
+    };
 
     auto emit_batch = [&](const int32_t* toks, int count) {
       for (int i = 0; i < count; ++i) {
@@ -4851,10 +5337,13 @@ struct Qwen4Engine::Impl {
           }
           if (k >= 2) {
             int acc = 0;
-            if (!run_sam_verify_round(tok, sam_draft_buf.data(), k, sampled ? &scfg : nullptr, acc,
-                                      round_toks.data(), err)) {
+            const uint32_t anchor_t = tok;
+            if (!run_sam_verify_round(anchor_t, sam_draft_buf.data(), k, sampled ? &scfg : nullptr,
+                                      acc, round_toks.data(), err)) {
+              live_kv_tracker.invalidate_live_only();
               return false;
             }
+            record_committed(anchor_t, round_toks.data(), acc);
             if (sampled) scfg.step_idx += 1;
             if (acc < 2) {
               sam_cooldown = 4;
@@ -4878,12 +5367,20 @@ struct Qwen4Engine::Impl {
       }
       if (step_w >= 2 && pos + step_w <= opts.max_ctx) {
         int acc = 0;
+        const uint32_t anchor_t = tok;
         if (sampled) {
-          if (!run_dflash2_sampled_round(step_w, scfg, acc, round_toks.data(), err)) return false;
+          if (!run_dflash2_sampled_round(step_w, scfg, acc, round_toks.data(), err)) {
+            live_kv_tracker.invalidate_live_only();
+            return false;
+          }
           scfg.step_idx += 1;
         } else {
-          if (!run_spec_round_once(step_w, acc, round_toks.data(), err)) return false;
+          if (!run_spec_round_once(step_w, acc, round_toks.data(), err)) {
+            live_kv_tracker.invalidate_live_only();
+            return false;
+          }
         }
+        record_committed(anchor_t, round_toks.data(), acc);
         if (can_adapt && step_w == cur_w) {
           ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * ewma_acc;
           if (cur_w == draft_block && ewma_acc < 2.6) {
@@ -4899,14 +5396,36 @@ struct Qwen4Engine::Impl {
 
       // 3. Serial W=1 decode (drafter disabled, final 1-3 tokens, or final tail near max_ctx)
       uint32_t next = 0;
+      const uint32_t anchor_t = tok;
       if (sampled) {
-        if (!decode_one_sampled(tok, scfg, next, err)) return false;
+        if (!decode_one_sampled(anchor_t, scfg, next, err)) {
+          live_kv_tracker.invalidate_live_only();
+          return false;
+        }
         scfg.step_idx += 1;
       } else {
-        if (!decode_one(tok, next, err)) return false;
+        if (!decode_one(anchor_t, next, err)) {
+          live_kv_tracker.invalidate_live_only();
+          return false;
+        }
       }
+      track_live_df = false;
       int32_t next_i32 = static_cast<int32_t>(next);
+      record_committed(anchor_t, &next_i32, 1);
       emit_batch(&next_i32, 1);
+    }
+
+    if (track_live && pos == static_cast<int>(live_committed_tokens.size())) {
+      if (!peek_router_quarantine()) {
+        live_kv_tracker.set_live(live_committed_tokens.data(), live_committed_tokens.size(),
+                                 track_live_df && dflash2_ready, live_kv_aux_digest());
+        live_df_valid = track_live_df && dflash2_ready;
+      } else {
+        live_kv_tracker.clear();
+        live_df_valid = false;
+      }
+    } else if (track_live) {
+      live_kv_tracker.invalidate_live_only();
     }
 
     stats.decode_ms = elapsed_ms(t0);
@@ -4958,6 +5477,8 @@ struct Qwen4Engine::Impl {
     sl.ple_hist[0] = eos;
     sl.ple_hist[1] = eos;
     if (slot_id == 0) {
+      pending_reset = false;
+      live_kv_tracker.clear();
       pos = 0;
       rope_delta = 0;
       ple_hist_dirty = false;
@@ -5992,7 +6513,7 @@ bool Qwen4Engine::generate_greedy_multimodal(const std::vector<uint32_t>& prompt
     return false;
   }
   return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, /*sampling=*/nullptr, on_token,
-                                generated, err);
+                                generated, err, /*allow_live_track=*/false);
 }
 
 bool Qwen4Engine::generate_sampled_multimodal(const std::vector<uint32_t>& prompt_tokens,
@@ -6041,7 +6562,7 @@ bool Qwen4Engine::generate_sampled_multimodal(const std::vector<uint32_t>& promp
     return false;
   }
   return impl_->run_decode_loop(prompt_tokens, tok, max_new_tokens, &sampling, on_token, generated,
-                                err);
+                                err, /*allow_live_track=*/false);
 }
 
 const Qwen4Stats& Qwen4Engine::stats() const { return impl_->stats; }

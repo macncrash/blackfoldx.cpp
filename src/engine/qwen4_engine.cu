@@ -3255,80 +3255,59 @@ struct Qwen4Engine::Impl {
       return false;
     };
 
-    // L2-resident row tiling during prefill: keeps [tile, S*D] intermediates (d_normed, d_hc_up)
-    // inside GB10's 24 MiB L2 (~12 MiB working set for tile=256 vs ~100 MiB at rows=2048).
-    int tile = rows;
-    if (is_prefill && rows > 256 && W >= 4096) {
-      constexpr int kMiB = 1024 * 1024;
-      if (gpu_prof.l2_bytes > 0 && gpu_prof.l2_bytes <= 32 * kMiB) {
-        tile = 256;
-      } else if (gpu_prof.l2_bytes > 32 * kMiB && gpu_prof.l2_bytes <= 64 * kMiB && rows > 512) {
-        tile = 512;
-      }
-    }
-
-    const auto* h_base = static_cast<const uint16_t*>(d_h.ptr);
-    auto* mixed_base = static_cast<uint16_t*>(d_mixed.ptr);
-    auto* inj_base = static_cast<uint16_t*>(d_hc_inj.ptr);
-
-    for (int r0 = 0; r0 < rows; r0 += tile) {
-      const int sub = std::min(tile, rows - r0);
-      const uint16_t* h_ptr = h_base + static_cast<size_t>(r0) * W;
-      uint16_t* mixed_ptr = mixed_base + static_cast<size_t>(r0) * D;
-      uint16_t* inj_ptr = inj_base + static_cast<size_t>(r0) * S;
-
-      if (!check(qwen4::launch_hc_norm_streams(h_ptr, hc.norm_w,
-                                               static_cast<uint16_t*>(d_normed.ptr), sub, D, S, eps,
-                                               1, stream),
-                 "hc_norm_streams"))
-        return false;
-      if (!check(launch_linear(hc.down, static_cast<const uint16_t*>(d_normed.ptr),
-                               static_cast<uint16_t*>(d_hc_down.ptr), sub, LR, W, prefill_mxf4),
-                 "hc_down"))
-        return false;
-      if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_down.ptr),
-                                      static_cast<uint16_t*>(d_hc_low.ptr),
-                                      static_cast<long long>(sub) * LR, S, 0, stream),
-                 "hc_act_low"))
-        return false;
-      if (!check(launch_linear(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
-                               static_cast<uint16_t*>(d_hc_up.ptr), sub, W, LR, prefill_mxf4),
-                 "hc_up"))
-        return false;
-      if (!check(qwen4::launch_hc_mix_gated(static_cast<const uint16_t*>(d_normed.ptr),
-                                            static_cast<const uint16_t*>(d_hc_up.ptr),
-                                            mixed_ptr, sub, D, S, stream),
-                 "hc_mix_gated"))
-        return false;
-      if (hc.has_inject) {
-        if (is_prefill && sub >= 32 && S <= 8) {
-          if (!check(qwen4::launch_prefill_tiny_linear(
-                         hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
-                         static_cast<uint16_t*>(d_hc_inj_raw.ptr), sub, S, W, stream),
-                     "hc_inject_tiny"))
-            return false;
-          if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
-                                          inj_ptr, static_cast<long long>(sub) * S, S, 1, stream),
-                     "hc_act_inj"))
-            return false;
-        } else if (hc.inject.format == qwen4::WeightFormat::BF16) {
-          if (!check(qwen4::launch_hc_fused_inject_act(
-                         static_cast<const uint16_t*>(d_normed.ptr),
-                         static_cast<const uint16_t*>(hc.inject.weight),
-                         inj_ptr, sub, W, S, stream),
-                     "hc_fused_inject_act"))
-            return false;
-        } else {
-          if (!check(launch_linear(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
-                                   static_cast<uint16_t*>(d_hc_inj_raw.ptr), sub, S, W,
-                                   prefill_mxf4),
-                     "hc_inject"))
-            return false;
-          if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
-                                          inj_ptr, static_cast<long long>(sub) * S, S, 1, stream),
-                     "hc_act_inj"))
-            return false;
-        }
+    if (!check(qwen4::launch_hc_norm_streams(static_cast<const uint16_t*>(d_h.ptr), hc.norm_w,
+                                             static_cast<uint16_t*>(d_normed.ptr), rows, D, S, eps,
+                                             1, stream),
+               "hc_norm_streams"))
+      return false;
+    if (!check(launch_linear(hc.down, static_cast<const uint16_t*>(d_normed.ptr),
+                             static_cast<uint16_t*>(d_hc_down.ptr), rows, LR, W, prefill_mxf4),
+               "hc_down"))
+      return false;
+    if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_down.ptr),
+                                    static_cast<uint16_t*>(d_hc_low.ptr),
+                                    static_cast<long long>(rows) * LR, S, 0, stream),
+               "hc_act_low"))
+      return false;
+    if (!check(launch_linear(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
+                             static_cast<uint16_t*>(d_hc_up.ptr), rows, W, LR, prefill_mxf4),
+               "hc_up"))
+      return false;
+    if (!check(qwen4::launch_hc_mix_gated(static_cast<const uint16_t*>(d_normed.ptr),
+                                          static_cast<const uint16_t*>(d_hc_up.ptr),
+                                          static_cast<uint16_t*>(d_mixed.ptr), rows, D, S, stream),
+               "hc_mix_gated"))
+      return false;
+    if (hc.has_inject) {
+      if (is_prefill && rows >= 32 && S <= 8) {
+        if (!check(qwen4::launch_prefill_tiny_linear(
+                       hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
+                       static_cast<uint16_t*>(d_hc_inj_raw.ptr), rows, S, W, stream),
+                   "hc_inject_tiny"))
+          return false;
+        if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
+                                        static_cast<uint16_t*>(d_hc_inj.ptr),
+                                        static_cast<long long>(rows) * S, S, 1, stream),
+                   "hc_act_inj"))
+          return false;
+      } else if (hc.inject.format == qwen4::WeightFormat::BF16) {
+        if (!check(qwen4::launch_hc_fused_inject_act(
+                       static_cast<const uint16_t*>(d_normed.ptr),
+                       static_cast<const uint16_t*>(hc.inject.weight),
+                       static_cast<uint16_t*>(d_hc_inj.ptr), rows, W, S, stream),
+                   "hc_fused_inject_act"))
+          return false;
+      } else {
+        if (!check(launch_linear(hc.inject, static_cast<const uint16_t*>(d_normed.ptr),
+                                 static_cast<uint16_t*>(d_hc_inj_raw.ptr), rows, S, W,
+                                 prefill_mxf4),
+                   "hc_inject"))
+          return false;
+        if (!check(qwen4::launch_hc_act(static_cast<const uint16_t*>(d_hc_inj_raw.ptr),
+                                        static_cast<uint16_t*>(d_hc_inj.ptr),
+                                        static_cast<long long>(rows) * S, S, 1, stream),
+                   "hc_act_inj"))
+          return false;
       }
     }
     return true;

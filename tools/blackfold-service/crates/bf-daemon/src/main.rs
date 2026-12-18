@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
         seeder: seeder.clone(),
         model_cache: Arc::new(Mutex::new(ModelListCache::default())),
         load_locks: Mutex::new(HashMap::new()),
+        usage: std::sync::Mutex::new(HashMap::new()),
         proxy_http,
         started_at: Instant::now(),
         shutdown_tx: shutdown_tx.clone(),

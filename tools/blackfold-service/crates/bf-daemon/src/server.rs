@@ -2,7 +2,8 @@ use crate::supervisor::{enrich_ps_rss, wait_for_ready_unlocked, SharedSupervisor
 use anyhow::Result;
 use bf_common::config::Config;
 use bf_common::ipc::{
-    read_bounded_line, IpcRequest, IpcResponse, LoadedModelInfo, ServiceStatus, MAX_IPC_LINE_BYTES,
+    read_bounded_line, IpcRequest, IpcResponse, LoadedModelInfo, ModelUsageStats, ServiceStatus,
+    MAX_IPC_LINE_BYTES,
 };
 use bf_common::store::{ModelEntry, ModelStore};
 use bf_p2p::SeederEngine;
@@ -145,9 +146,63 @@ pub struct DaemonState {
     pub seeder: Arc<SeederEngine>,
     pub model_cache: Arc<Mutex<ModelListCache>>,
     pub load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub usage: std::sync::Mutex<HashMap<String, ModelUsageStats>>,
     pub proxy_http: reqwest::Client,
     pub started_at: Instant,
     pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl DaemonState {
+    pub fn record_request_start(&self, model: &str, endpoint: &str) {
+        if let Ok(mut map) = self.usage.lock() {
+            let entry = map.entry(model.to_string()).or_default();
+            entry.requests_total = entry.requests_total.saturating_add(1);
+            entry.requests_active = entry.requests_active.saturating_add(1);
+            entry.last_endpoint = endpoint.to_string();
+            entry.last_request_at = Some(chrono::Utc::now());
+        }
+    }
+
+    pub fn record_request_done(
+        &self,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        ttft_ms: Option<f64>,
+        latency_ms: f64,
+        had_error: bool,
+    ) {
+        if let Ok(mut map) = self.usage.lock() {
+            let entry = map.entry(model.to_string()).or_default();
+            entry.requests_active = entry.requests_active.saturating_sub(1);
+            if had_error {
+                entry.errors_total = entry.errors_total.saturating_add(1);
+            }
+            entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt_tokens);
+            entry.completion_tokens = entry.completion_tokens.saturating_add(completion_tokens);
+            if let Some(t) = ttft_ms {
+                if t.is_finite() && t >= 0.0 {
+                    entry.last_ttft_ms = t;
+                }
+            }
+            if latency_ms.is_finite() && latency_ms >= 0.0 {
+                entry.last_latency_ms = latency_ms;
+                if completion_tokens > 0 && latency_ms > 0.0 {
+                    // Decode window excludes TTFT when we got >1 token so tok/s reflects generation speed.
+                    let gen_ms = match ttft_ms {
+                        Some(t) if completion_tokens > 1 && latency_ms > t + 1.0 => latency_ms - t,
+                        _ => latency_ms,
+                    };
+                    entry.last_tok_per_sec = (completion_tokens as f64) / (gen_ms / 1000.0);
+                }
+            }
+            entry.last_request_at = Some(chrono::Utc::now());
+        }
+    }
+
+    pub fn usage_snapshot(&self) -> HashMap<String, ModelUsageStats> {
+        self.usage.lock().map(|m| m.clone()).unwrap_or_default()
+    }
 }
 
 /// Ensure a model is loaded and ready on its supervised loopback worker.
@@ -290,6 +345,7 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
                 .map(|v| v.len())
                 .unwrap_or(0);
             let p2p = state.seeder.status().await;
+            let usage = state.usage_snapshot();
             let status = ServiceStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
@@ -299,6 +355,7 @@ async fn dispatch(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
                 loaded_models: loaded,
                 installed_count,
                 p2p,
+                usage,
             };
             IpcResponse::ok_data(&status)
                 .unwrap_or_else(|e| IpcResponse::err("encode", e.to_string()))

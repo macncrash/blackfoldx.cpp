@@ -116,8 +116,79 @@ static bf_action_cb g_callback = NULL;
     }
     [self.menu addItem:[NSMenuItem separatorItem]];
 
-    // Running models section
+    // Quick Launch: Chat, Coding Sessions, Terminal, and TUI Monitors
     NSArray *loaded = dict[@"loaded"];
+    NSArray *installed = dict[@"installed"];
+    NSString *defaultChat = [dict[@"default_chat_model"] isKindOfClass:[NSString class]]
+                                ? dict[@"default_chat_model"]
+                                : @"";
+
+    if (defaultChat.length > 0) {
+        [self.menu addItem:[self makeActionItem:[NSString stringWithFormat:@"Open Chat (%@)…", defaultChat]
+                                         action:@"chat"
+                                            arg:defaultChat]];
+    } else {
+        [self.menu addItem:[self makeActionItem:@"Open Chat in Terminal…"
+                                         action:@"chat"
+                                            arg:@""]];
+    }
+
+    // Coding Sessions submenu bound to the active local blackfoldd model
+    NSArray *tools = dict[@"tools"];
+    NSUInteger toolCount = [tools isKindOfClass:[NSArray class]] ? tools.count : 0;
+    NSString *toolsTitle = defaultChat.length > 0
+        ? [NSString stringWithFormat:@"Coding Sessions → %@ (%lu)", defaultChat, (unsigned long)toolCount]
+        : [NSString stringWithFormat:@"Coding Sessions (%lu)", (unsigned long)toolCount];
+    NSMenuItem *toolsItem = [[NSMenuItem alloc] initWithTitle:toolsTitle
+                                                       action:nil
+                                                keyEquivalent:@""];
+    NSMenu *toolsSub = [[NSMenu alloc] init];
+    if ([tools isKindOfClass:[NSArray class]] && tools.count > 0) {
+        for (NSDictionary *t in tools) {
+            NSString *tid = t[@"id"] ?: @"";
+            NSString *tlabel = t[@"label"] ?: tid;
+            if (tid.length > 0) {
+                NSString *argVal = defaultChat.length > 0
+                    ? [NSString stringWithFormat:@"%@|%@", tid, defaultChat]
+                    : tid;
+                [toolsSub addItem:[self makeActionItem:tlabel action:@"tool" arg:argVal]];
+            }
+        }
+        [toolsSub addItem:[NSMenuItem separatorItem]];
+    } else {
+        NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:@"No local-compatible coding CLIs found"
+                                                      action:nil
+                                               keyEquivalent:@""];
+        none.enabled = NO;
+        [toolsSub addItem:none];
+        [toolsSub addItem:[NSMenuItem separatorItem]];
+    }
+    [toolsSub addItem:[self makeActionItem:@"New Terminal (Blackfold Env)…"
+                                    action:@"open_terminal"
+                                       arg:@""]];
+    toolsItem.submenu = toolsSub;
+    [self.menu addItem:toolsItem];
+
+    [self.menu addItem:[self makeActionItem:@"Monitor Local Service (blackfoldd)…"
+                                     action:@"open_monitor"
+                                        arg:@""]];
+    if (defaultChat.length > 0) {
+        [self.menu addItem:[self makeActionItem:[NSString stringWithFormat:@"Monitor Model Usage (%@)…", defaultChat]
+                                         action:@"open_monitor"
+                                            arg:defaultChat]];
+    }
+    if ([dict[@"has_tokenmaxxing"] boolValue]) {
+        [self.menu addItem:[self makeActionItem:@"Open Remote Fleet Monitor (tokenmaxxing)…"
+                                         action:@"open_tokenmaxxing"
+                                            arg:@""]];
+    }
+    [self.menu addItem:[self makeActionItem:@"Open Terminal (Blackfold Env)…"
+                                     action:@"open_terminal"
+                                        arg:@""]];
+
+    [self.menu addItem:[NSMenuItem separatorItem]];
+
+    // Running models section
     NSMenuItem *runHdr = [[NSMenuItem alloc] initWithTitle:@"Running Models" action:nil keyEquivalent:@""];
     runHdr.enabled = NO;
     [self.menu addItem:runHdr];
@@ -128,12 +199,29 @@ static bf_action_cb g_callback = NULL;
             NSString *label = m[@"label"] ?: name;
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label action:nil keyEquivalent:@""];
             NSMenu *sub = [[NSMenu alloc] init];
+            [sub addItem:[self makeActionItem:@"Open Chat in Terminal…" action:@"chat" arg:name]];
+            [sub addItem:[self makeActionItem:@"Monitor Model Usage…" action:@"open_monitor" arg:name]];
+            if ([tools isKindOfClass:[NSArray class]] && tools.count > 0) {
+                NSMenuItem *codeItem = [[NSMenuItem alloc] initWithTitle:@"Start Coding Session" action:nil keyEquivalent:@""];
+                NSMenu *codeSub = [[NSMenu alloc] init];
+                for (NSDictionary *t in tools) {
+                    NSString *tid = t[@"id"] ?: @"";
+                    NSString *tlabel = t[@"label"] ?: tid;
+                    if (tid.length > 0) {
+                        NSString *argVal = [NSString stringWithFormat:@"%@|%@", tid, name];
+                        [codeSub addItem:[self makeActionItem:tlabel action:@"tool" arg:argVal]];
+                    }
+                }
+                codeItem.submenu = codeSub;
+                [sub addItem:codeItem];
+            }
             NSString *endpoint = m[@"endpoint"] ?: @"";
             if (endpoint.length > 0) {
                 [sub addItem:[self makeActionItem:[NSString stringWithFormat:@"Copy Endpoint (%@)", endpoint]
                                            action:@"copy"
                                               arg:endpoint]];
             }
+            [sub addItem:[NSMenuItem separatorItem]];
             [sub addItem:[self makeActionItem:@"Unload Model" action:@"stop" arg:name]];
             item.submenu = sub;
             [self.menu addItem:item];
@@ -147,8 +235,7 @@ static bf_action_cb g_callback = NULL;
 
     [self.menu addItem:[NSMenuItem separatorItem]];
 
-    // Installed models submenu
-    NSArray *installed = dict[@"installed"];
+    // Installed models submenu (each model can be chatted, coded with, monitored, or loaded)
     NSMenuItem *instMenuItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Installed Models (%lu)",
                                                                   (unsigned long)([installed isKindOfClass:[NSArray class]] ? installed.count : 0)]
                                                           action:nil
@@ -158,7 +245,28 @@ static bf_action_cb g_callback = NULL;
         for (NSDictionary *m in installed) {
             NSString *name = m[@"name"] ?: @"model";
             NSString *label = m[@"label"] ?: name;
-            [instSub addItem:[self makeActionItem:label action:@"load" arg:name]];
+            NSMenuItem *mItem = [[NSMenuItem alloc] initWithTitle:label action:nil keyEquivalent:@""];
+            NSMenu *mSub = [[NSMenu alloc] init];
+            [mSub addItem:[self makeActionItem:@"Open Chat in Terminal…" action:@"chat" arg:name]];
+            [mSub addItem:[self makeActionItem:@"Monitor Model Usage…" action:@"open_monitor" arg:name]];
+            if ([tools isKindOfClass:[NSArray class]] && tools.count > 0) {
+                NSMenuItem *codeItem = [[NSMenuItem alloc] initWithTitle:@"Start Coding Session" action:nil keyEquivalent:@""];
+                NSMenu *codeSub = [[NSMenu alloc] init];
+                for (NSDictionary *t in tools) {
+                    NSString *tid = t[@"id"] ?: @"";
+                    NSString *tlabel = t[@"label"] ?: tid;
+                    if (tid.length > 0) {
+                        NSString *argVal = [NSString stringWithFormat:@"%@|%@", tid, name];
+                        [codeSub addItem:[self makeActionItem:tlabel action:@"tool" arg:argVal]];
+                    }
+                }
+                codeItem.submenu = codeSub;
+                [mSub addItem:codeItem];
+            }
+            [mSub addItem:[NSMenuItem separatorItem]];
+            [mSub addItem:[self makeActionItem:@"Load Model into Memory" action:@"load" arg:name]];
+            mItem.submenu = mSub;
+            [instSub addItem:mItem];
         }
     } else {
         NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"No models found" action:nil keyEquivalent:@""];

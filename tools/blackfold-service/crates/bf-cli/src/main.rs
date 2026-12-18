@@ -1,3 +1,5 @@
+mod monitor;
+
 use anyhow::{anyhow, bail, Context, Result};
 use bf_common::config::Config;
 use bf_common::hardware::{format_bytes, HardwareInfo};
@@ -180,6 +182,20 @@ enum Commands {
         json: bool,
     },
 
+    /// Interactive live TUI monitor for blackfoldd (GPU/CPU/RAM/Net, per-model tok/s & usage)
+    #[command(alias = "top")]
+    Monitor {
+        /// Refresh interval in seconds
+        #[arg(long, default_value_t = 1)]
+        interval: u64,
+        /// Focus on a specific model's one-off usage & telemetry
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// Render a single snapshot and exit
+        #[arg(long)]
+        once: bool,
+    },
+
     /// Gracefully stop the blackfoldd daemon and all managed workers
     Shutdown,
 }
@@ -280,6 +296,11 @@ async fn main() -> Result<()> {
         }
         Commands::Serve { foreground } => cmd_serve(foreground).await,
         Commands::Status { json } => cmd_status(json).await,
+        Commands::Monitor {
+            interval,
+            model,
+            once,
+        } => monitor::cmd_monitor(interval, model, once).await,
         Commands::Shutdown => cmd_shutdown().await,
     }
 }

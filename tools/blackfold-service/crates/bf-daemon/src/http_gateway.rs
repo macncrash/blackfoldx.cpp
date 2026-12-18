@@ -466,6 +466,29 @@ async fn dispatch_http<W: tokio::io::AsyncWrite + Unpin>(
             .await?;
             Ok(keep_alive)
         }
+        ("GET", "/v1/stats") | ("GET", "/api/stats") => {
+            let usage = state.usage_snapshot();
+            let loaded = {
+                let mut sup = state.supervisor.lock().await;
+                sup.ps_snapshot()
+            };
+            let loaded = enrich_ps_rss(loaded).await;
+            write_json_response(
+                writer,
+                200,
+                "OK",
+                &json!({
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "uptime_secs": state.started_at.elapsed().as_secs(),
+                    "loaded_models": loaded,
+                    "usage": usage,
+                }),
+                keep_alive,
+            )
+            .await?;
+            Ok(keep_alive)
+        }
         ("GET", "/api/version") => {
             write_json_response(
                 writer,
@@ -504,6 +527,9 @@ async fn dispatch_http<W: tokio::io::AsyncWrite + Unpin>(
         }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
             handle_openai_proxy(state, &req.path, &req.body, writer, keep_alive).await
+        }
+        ("POST", "/v1/messages") => {
+            handle_anthropic_messages(state, &req.body, writer, keep_alive).await
         }
         ("POST", "/api/embed") => {
             handle_ollama_embed(state, &req.body, writer, keep_alive).await?;
@@ -942,15 +968,29 @@ async fn handle_openai_proxy<W: tokio::io::AsyncWrite + Unpin>(
         }
     };
 
+    let t0 = Instant::now();
+    state.record_request_start(&loaded.name, path);
+
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".into(), json!(loaded.name));
         obj.remove("keep_alive");
+        if stream_req && !obj.contains_key("stream_options") {
+            obj.insert("stream_options".into(), json!({"include_usage": true}));
+        }
     }
 
     let url = format!("{}{}", loaded.endpoint, path);
     let resp = match state.proxy_http.post(&url).json(&payload).send().await {
         Ok(r) => r,
         Err(e) => {
+            state.record_request_done(
+                &loaded.name,
+                0,
+                0,
+                None,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                true,
+            );
             write_openai_error(
                 writer,
                 502,
@@ -984,9 +1024,53 @@ async fn handle_openai_proxy<W: tokio::io::AsyncWrite + Unpin>(
         )
         .await?;
         let mut byte_stream = resp.bytes_stream();
+        let mut sse_buf = String::new();
+        let mut ttft_ms: Option<f64> = None;
+        let mut prompt_tokens: u64 = 0;
+        let mut completion_tokens: u64 = 0;
+        let mut delta_chunks: u64 = 0;
+        let mut had_err = false;
         while let Some(chunk_res) = byte_stream.next().await {
             match chunk_res {
                 Ok(chunk) if !chunk.is_empty() => {
+                    if let Ok(s) = std::str::from_utf8(&chunk) {
+                        sse_buf.push_str(s);
+                        while let Some(pos) = sse_buf.find('\n') {
+                            let line = sse_buf[..pos].trim().to_string();
+                            sse_buf.drain(..=pos);
+                            if let Some(data) = line.strip_prefix("data:") {
+                                let d = data.trim();
+                                if d != "[DONE]" && !d.is_empty() {
+                                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                        if let Some(u) = v.get("usage") {
+                                            if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                                                prompt_tokens = p;
+                                            }
+                                            if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                                                completion_tokens = c;
+                                            }
+                                        }
+                                        let has_delta = v
+                                            .pointer("/choices/0/delta/content")
+                                            .and_then(|x| x.as_str())
+                                            .map(|s| !s.is_empty())
+                                            .unwrap_or(false)
+                                            || v.pointer("/choices/0/delta/tool_calls").is_some()
+                                            || v.pointer("/choices/0/text")
+                                                .and_then(|x| x.as_str())
+                                                .map(|s| !s.is_empty())
+                                                .unwrap_or(false);
+                                        if has_delta {
+                                            if ttft_ms.is_none() {
+                                                ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                            }
+                                            delta_chunks = delta_chunks.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if write_chunk(writer, &chunk).await.is_err() {
                         break;
                     }
@@ -994,11 +1078,25 @@ async fn handle_openai_proxy<W: tokio::io::AsyncWrite + Unpin>(
                 Ok(_) => {}
                 Err(e) => {
                     tracing::debug!("upstream SSE stream interrupted for '{}': {e}", loaded.name);
+                    had_err = true;
                     break;
                 }
             }
         }
         let _ = finish_chunked(writer).await;
+        let final_comp = if completion_tokens > 0 {
+            completion_tokens
+        } else {
+            delta_chunks
+        };
+        state.record_request_done(
+            &loaded.name,
+            prompt_tokens,
+            final_comp,
+            ttft_ms,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            had_err,
+        );
         if ka_policy == KeepAlivePolicy::UnloadNow {
             let _ = state.supervisor.lock().await.stop_model(&loaded.name).await;
         } else {
@@ -1008,6 +1106,22 @@ async fn handle_openai_proxy<W: tokio::io::AsyncWrite + Unpin>(
     }
 
     let bytes = resp.bytes().await.unwrap_or_default();
+    let (p_tok, c_tok) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .map(|v| {
+            let p = v.pointer("/usage/prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let c = v.pointer("/usage/completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            (p, c)
+        })
+        .unwrap_or((0, 0));
+    state.record_request_done(
+        &loaded.name,
+        p_tok,
+        c_tok,
+        None,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        !status.is_success(),
+    );
     if ka_policy == KeepAlivePolicy::UnloadNow {
         let _ = state.supervisor.lock().await.stop_model(&loaded.name).await;
     } else {
@@ -1019,6 +1133,642 @@ async fn handle_openai_proxy<W: tokio::io::AsyncWrite + Unpin>(
         status.canonical_reason().unwrap_or("OK"),
         &content_type,
         &bytes,
+        keep_alive,
+    )
+    .await?;
+    Ok(keep_alive)
+}
+
+fn anthropic_request_to_openai(body: &Value, canonical_model: &str, stream: bool) -> Value {
+    let mut oai_messages: Vec<Value> = Vec::new();
+
+    if let Some(sys) = body.get("system") {
+        let sys_text = match sys {
+            Value::String(s) => s.clone(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if !sys_text.trim().is_empty() {
+            oai_messages.push(json!({ "role": "system", "content": sys_text }));
+        }
+    }
+
+    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            match m.get("content") {
+                Some(Value::String(s)) => {
+                    oai_messages.push(json!({ "role": role, "content": s }));
+                }
+                Some(Value::Array(blocks)) => {
+                    let mut text_parts: Vec<String> = Vec::new();
+                    let mut tool_calls: Vec<Value> = Vec::new();
+                    let mut tool_results: Vec<Value> = Vec::new();
+                    for b in blocks {
+                        let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match btype {
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            "tool_use" => {
+                                let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("toolu_0");
+                                let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                                let args = b
+                                    .get("input")
+                                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+                                    .unwrap_or_else(|| "{}".into());
+                                tool_calls.push(json!({
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": args }
+                                }));
+                            }
+                            "tool_result" => {
+                                let id = b
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("toolu_0");
+                                let content_str = match b.get("content") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(Value::Array(arr)) => arr
+                                        .iter()
+                                        .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                    Some(other) => other.to_string(),
+                                    None => String::new(),
+                                };
+                                tool_results.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": id,
+                                    "content": content_str,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !tool_results.is_empty() {
+                        oai_messages.extend(tool_results);
+                        if !text_parts.is_empty() {
+                            oai_messages.push(json!({
+                                "role": role,
+                                "content": text_parts.join("\n"),
+                            }));
+                        }
+                    } else if !tool_calls.is_empty() {
+                        let mut msg_obj = Map::new();
+                        msg_obj.insert("role".into(), json!("assistant"));
+                        if !text_parts.is_empty() {
+                            msg_obj.insert("content".into(), json!(text_parts.join("\n")));
+                        } else {
+                            msg_obj.insert("content".into(), Value::Null);
+                        }
+                        msg_obj.insert("tool_calls".into(), Value::Array(tool_calls));
+                        oai_messages.push(Value::Object(msg_obj));
+                    } else {
+                        oai_messages.push(json!({
+                            "role": role,
+                            "content": text_parts.join("\n"),
+                        }));
+                    }
+                }
+                _ => {
+                    oai_messages.push(json!({ "role": role, "content": "" }));
+                }
+            }
+        }
+    }
+
+    let mut req = Map::new();
+    req.insert("model".into(), json!(canonical_model));
+    req.insert("messages".into(), Value::Array(oai_messages));
+    req.insert("stream".into(), json!(stream));
+    if stream {
+        req.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    if let Some(mt) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+        req.insert("max_tokens".into(), json!(mt));
+    }
+    if let Some(temp) = body.get("temperature").and_then(|v| v.as_f64()) {
+        req.insert("temperature".into(), json!(temp));
+    }
+    if let Some(tp) = body.get("top_p").and_then(|v| v.as_f64()) {
+        req.insert("top_p".into(), json!(tp));
+    }
+    if let Some(stops) = body.get("stop_sequences").and_then(|v| v.as_array()) {
+        if !stops.is_empty() {
+            req.insert("stop".into(), Value::Array(stops.clone()));
+        }
+    }
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        let oai_tools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t.get("name").and_then(|v| v.as_str())?;
+                let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let params = t
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                Some(json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": desc,
+                        "parameters": params,
+                    }
+                }))
+            })
+            .collect();
+        if !oai_tools.is_empty() {
+            req.insert("tools".into(), Value::Array(oai_tools));
+        }
+    }
+    if let Some(tc) = body.get("tool_choice") {
+        if let Some(kind) = tc.get("type").and_then(|v| v.as_str()) {
+            match kind {
+                "auto" => {
+                    req.insert("tool_choice".into(), json!("auto"));
+                }
+                "any" => {
+                    req.insert("tool_choice".into(), json!("required"));
+                }
+                "none" => {
+                    req.insert("tool_choice".into(), json!("none"));
+                }
+                "tool" => {
+                    if let Some(name) = tc.get("name").and_then(|v| v.as_str()) {
+                        req.insert(
+                            "tool_choice".into(),
+                            json!({"type": "function", "function": {"name": name}}),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Value::Object(req)
+}
+
+fn map_finish_reason_to_anthropic(reason: Option<&str>, has_tool_use: bool) -> &'static str {
+    if has_tool_use {
+        return "tool_use";
+    }
+    match reason.unwrap_or("stop") {
+        "length" => "max_tokens",
+        "tool_calls" => "tool_use",
+        "stop" => "end_turn",
+        _ => "end_turn",
+    }
+}
+
+async fn write_anthropic_sse<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    event: &str,
+    data: &Value,
+) -> Result<()> {
+    let payload = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(data)?);
+    write_chunk(writer, payload.as_bytes()).await
+}
+
+/// Native Anthropic Messages API (`POST /v1/messages`) translated to local OpenAI worker
+/// so Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:11434 claude --model <model>`) works out-of-the-box.
+async fn handle_anthropic_messages<W: tokio::io::AsyncWrite + Unpin>(
+    state: &Arc<DaemonState>,
+    body: &[u8],
+    writer: &mut W,
+    keep_alive: bool,
+) -> Result<bool> {
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                writer,
+                400,
+                "Bad Request",
+                &json!({
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "message": format!("invalid JSON: {e}") }
+                }),
+                keep_alive,
+            )
+            .await?;
+            return Ok(keep_alive);
+        }
+    };
+
+    let req_model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    if req_model.is_empty() {
+        write_json_response(
+            writer,
+            400,
+            "Bad Request",
+            &json!({
+                "type": "error",
+                "error": { "type": "invalid_request_error", "message": "missing required field 'model'" }
+            }),
+            keep_alive,
+        )
+        .await?;
+        return Ok(keep_alive);
+    }
+
+    let stream_req = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let loaded = match ensure_model_loaded(state, &req_model, None, None).await {
+        Ok(info) => info,
+        Err((code, msg)) => {
+            let status = if code == "not_found" { 404 } else { 500 };
+            write_json_response(
+                writer,
+                status,
+                if status == 404 { "Not Found" } else { "Internal Server Error" },
+                &json!({
+                    "type": "error",
+                    "error": { "type": if status == 404 { "not_found_error" } else { "api_error" }, "message": msg }
+                }),
+                keep_alive,
+            )
+            .await?;
+            return Ok(keep_alive);
+        }
+    };
+
+    let t0 = Instant::now();
+    state.record_request_start(&loaded.name, "/v1/messages");
+
+    let oai_body = anthropic_request_to_openai(&payload, &loaded.name, stream_req);
+    let url = format!("{}/v1/chat/completions", loaded.endpoint);
+    let resp = match state.proxy_http.post(&url).json(&oai_body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            state.record_request_done(
+                &loaded.name,
+                0,
+                0,
+                None,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                true,
+            );
+            write_json_response(
+                writer,
+                502,
+                "Bad Gateway",
+                &json!({
+                    "type": "error",
+                    "error": { "type": "api_error", "message": format!("upstream worker error: {e}") }
+                }),
+                keep_alive,
+            )
+            .await?;
+            return Ok(keep_alive);
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        state.record_request_done(
+            &loaded.name,
+            0,
+            0,
+            None,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        write_json_response(
+            writer,
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Error"),
+            &json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": err_text }
+            }),
+            keep_alive,
+        )
+        .await?;
+        return Ok(keep_alive);
+    }
+
+    let msg_id = format!("msg_bf_{}", Utc::now().timestamp_millis());
+
+    if stream_req {
+        write_chunked_headers(writer, 200, "OK", "text/event-stream; charset=utf-8").await?;
+        let _ = write_anthropic_sse(
+            writer,
+            "message_start",
+            &json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": loaded.name,
+                    "content": [],
+                    "stop_reason": Value::Null,
+                    "stop_sequence": Value::Null,
+                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                }
+            }),
+        )
+        .await;
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut sse_buf = String::new();
+        let mut text_block_idx: Option<usize> = None;
+        let mut next_block_idx: usize = 0;
+        let mut tool_block_indices: HashMap<usize, usize> = HashMap::new();
+        let mut finish_reason: Option<String> = None;
+        let mut input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut delta_chunks: u64 = 0;
+        let mut ttft_ms: Option<f64> = None;
+        let mut had_err = false;
+
+        while let Some(chunk_res) = byte_stream.next().await {
+            match chunk_res {
+                Ok(chunk) if !chunk.is_empty() => {
+                    sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(pos) = sse_buf.find('\n') {
+                        let line = sse_buf[..pos].trim().to_string();
+                        sse_buf.drain(..=pos);
+                        let Some(data) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let d = data.trim();
+                        if d.is_empty() || d == "[DONE]" {
+                            continue;
+                        }
+                        let Ok(v) = serde_json::from_str::<Value>(d) else {
+                            continue;
+                        };
+                        if let Some(u) = v.get("usage") {
+                            if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                                input_tokens = p;
+                            }
+                            if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                                output_tokens = c;
+                            }
+                        }
+                        if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) {
+                            finish_reason = Some(fr.to_string());
+                        }
+                        if let Some(text) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
+                            if !text.is_empty() {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                delta_chunks = delta_chunks.saturating_add(1);
+                                let idx = match text_block_idx {
+                                    Some(i) => i,
+                                    None => {
+                                        let i = next_block_idx;
+                                        next_block_idx += 1;
+                                        text_block_idx = Some(i);
+                                        let _ = write_anthropic_sse(
+                                            writer,
+                                            "content_block_start",
+                                            &json!({
+                                                "type": "content_block_start",
+                                                "index": i,
+                                                "content_block": { "type": "text", "text": "" }
+                                            }),
+                                        )
+                                        .await;
+                                        i
+                                    }
+                                };
+                                let _ = write_anthropic_sse(
+                                    writer,
+                                    "content_block_delta",
+                                    &json!({
+                                        "type": "content_block_delta",
+                                        "index": idx,
+                                        "delta": { "type": "text_delta", "text": text }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(|x| x.as_array()) {
+                            for tc in tcs {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                delta_chunks = delta_chunks.saturating_add(1);
+                                let tc_idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                let block_idx = if let Some(&existing) = tool_block_indices.get(&tc_idx) {
+                                    existing
+                                } else {
+                                    if let Some(ti) = text_block_idx.take() {
+                                        let _ = write_anthropic_sse(
+                                            writer,
+                                            "content_block_stop",
+                                            &json!({ "type": "content_block_stop", "index": ti }),
+                                        )
+                                        .await;
+                                    }
+                                    let bi = next_block_idx;
+                                    next_block_idx += 1;
+                                    tool_block_indices.insert(tc_idx, bi);
+                                    let id = tc
+                                        .get("id")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("toolu_bf_{tc_idx}"));
+                                    let name = tc
+                                        .pointer("/function/name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("tool");
+                                    let _ = write_anthropic_sse(
+                                        writer,
+                                        "content_block_start",
+                                        &json!({
+                                            "type": "content_block_start",
+                                            "index": bi,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": id,
+                                                "name": name,
+                                                "input": {}
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                    bi
+                                };
+                                if let Some(args) = tc.pointer("/function/arguments").and_then(|x| x.as_str()) {
+                                    if !args.is_empty() {
+                                        let _ = write_anthropic_sse(
+                                            writer,
+                                            "content_block_delta",
+                                            &json!({
+                                                "type": "content_block_delta",
+                                                "index": block_idx,
+                                                "delta": { "type": "input_json_delta", "partial_json": args }
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    had_err = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(ti) = text_block_idx.take() {
+            let _ = write_anthropic_sse(
+                writer,
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": ti }),
+            )
+            .await;
+        }
+        let mut tool_idxs: Vec<usize> = tool_block_indices.values().copied().collect();
+        tool_idxs.sort_unstable();
+        for bi in tool_idxs {
+            let _ = write_anthropic_sse(
+                writer,
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": bi }),
+            )
+            .await;
+        }
+
+        let final_out = if output_tokens > 0 { output_tokens } else { delta_chunks };
+        let stop_reason = map_finish_reason_to_anthropic(
+            finish_reason.as_deref(),
+            !tool_block_indices.is_empty(),
+        );
+        let _ = write_anthropic_sse(
+            writer,
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
+                "usage": { "output_tokens": final_out }
+            }),
+        )
+        .await;
+        let _ = write_anthropic_sse(writer, "message_stop", &json!({ "type": "message_stop" })).await;
+        let _ = finish_chunked(writer).await;
+
+        state.record_request_done(
+            &loaded.name,
+            input_tokens,
+            final_out,
+            ttft_ms,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            had_err,
+        );
+        touch_model(state, &loaded.name).await;
+        return Ok(false);
+    }
+
+    // Non-streaming Anthropic JSON response
+    let oai_resp: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let mut content_blocks: Vec<Value> = Vec::new();
+    if let Some(text) = oai_resp
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        if !text.is_empty() {
+            content_blocks.push(json!({ "type": "text", "text": text }));
+        }
+    }
+    let mut has_tools = false;
+    if let Some(tcs) = oai_resp
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(|v| v.as_array())
+    {
+        for (i, tc) in tcs.iter().enumerate() {
+            has_tools = true;
+            let id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("toolu_bf_{i}"));
+            let name = tc
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let input: Value = tc
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            content_blocks.push(json!({
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": input,
+            }));
+        }
+    }
+    let input_tokens = oai_resp
+        .pointer("/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = oai_resp
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let stop_reason = map_finish_reason_to_anthropic(
+        oai_resp
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str()),
+        has_tools,
+    );
+
+    state.record_request_done(
+        &loaded.name,
+        input_tokens,
+        output_tokens,
+        None,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        false,
+    );
+    touch_model(state, &loaded.name).await;
+
+    write_json_response(
+        writer,
+        200,
+        "OK",
+        &json!({
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": loaded.name,
+            "content": content_blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": Value::Null,
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+            }
+        }),
         keep_alive,
     )
     .await?;

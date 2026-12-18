@@ -90,6 +90,22 @@ pub struct P2pStatusInfo {
     pub active_torrents: Vec<P2pTorrentStatus>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelUsageStats {
+    pub requests_total: u64,
+    pub requests_active: u64,
+    pub errors_total: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub last_tok_per_sec: f64,
+    pub last_ttft_ms: f64,
+    pub last_latency_ms: f64,
+    #[serde(default)]
+    pub last_endpoint: String,
+    #[serde(default)]
+    pub last_request_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub version: String,
@@ -100,6 +116,8 @@ pub struct ServiceStatus {
     pub loaded_models: Vec<LoadedModelInfo>,
     pub installed_count: usize,
     pub p2p: P2pStatusInfo,
+    #[serde(default)]
+    pub usage: std::collections::HashMap<String, ModelUsageStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,6 +7,7 @@
 
 #include "blackfold/dsv41_aot.hpp"
 #include "blackfold/dsv41_config.hpp"
+#include "blackfold/dsv41_ops.hpp"
 
 #ifdef BLACKFOLD_HAS_CUDA
 #include <cuda_runtime.h>
@@ -79,6 +80,13 @@ inline bool hc_pre(const Ctx& t, uint64_t h, uint64_t fn_w, uint64_t scale, uint
 
 inline bool hc_post(const Ctx& t, uint64_t gathered, uint64_t h, uint64_t post, uint64_t comb,
                     uint64_t out, size_t world, size_t rows, size_t d, std::string& err) {
+  if (world != 2) {
+    if (launch_hc_post_world(gathered, h, post, comb, out, world, rows, d, t.stream) != 0) {
+      err = "launch_hc_post_world failed";
+      return false;
+    }
+    return true;
+  }
   AotArg a[] = {AotArg::ptr("G", "*fp32", gathered), AotArg::i32("RS", static_cast<int32_t>(rows * d)),
                 AotArg::ptr("X", "*bf16", h),        AotArg::ptr("XOUT", "*bf16", out),
                 AotArg::ptr("POST", "*fp32", post),  AotArg::ptr("COMB", "*fp32", comb)};
@@ -179,6 +187,15 @@ inline bool hc_mix_part(const Ctx& t, uint64_t x, const Posted& ps, uint64_t pos
                         uint64_t fn_w, uint64_t part, size_t rows, size_t d, std::string& err) {
   const size_t rb = hc_rb_for(rows);
   const uint32_t gx = cdiv(rows, rb);
+  if (ps.active && ps.world != 2) {
+    if (launch_hc_post_world(ps.gathered, x, post, comb, ps.h_out, ps.world, rows, d, t.stream) !=
+        0) {
+      err = "launch_hc_post_world (hc_mix_part) failed";
+      return false;
+    }
+    Posted no_ps{};
+    return hc_mix_part(t, ps.h_out, no_ps, post, comb, fn_w, part, rows, d, err);
+  }
   if (ps.active) {
     AotArg a[] = {AotArg::ptr("X", "*bf16", x),
                   AotArg::ptr("XO", "*bf16", ps.h_out),
@@ -249,16 +266,24 @@ inline bool hc_pre2(const Ctx& t, uint64_t h, uint64_t fn_w, uint64_t scale, uin
                     std::string& err) {
   const bool defer_on = (d % 1024 == 0);
   if (sk.active && ps.active && defer_on) {
-    AotArg a[] = {AotArg::ptr("X", "*bf16", h),
-                  AotArg::ptr("XO", "*bf16", ps.h_out),
-                  AotArg::ptr("G", "*fp32", ps.gathered),
-                  AotArg::i32("RS", static_cast<int32_t>(rows * d)),
-                  AotArg::ptr("POST", "*fp32", post),
-                  AotArg::ptr("COMB", "*fp32", comb)};
-    AotConst c[] = {AotConst::ci("WIDE", 4 * d), AotConst::ci("D", d),
-                    AotConst::ci("KB", 4 * d / kHcBlocks), AotConst::ci("WORLD", ps.world),
-                    t.pdl_const()};
-    if (!t.run("_hc_post_only", u32(rows), u32(kHcBlocks), 1, a, 6, c, 5, err)) return false;
+    if (ps.world != 2) {
+      if (launch_hc_post_world(ps.gathered, h, post, comb, ps.h_out, ps.world, rows, d, t.stream) !=
+          0) {
+        err = "launch_hc_post_world (hc_pre2) failed";
+        return false;
+      }
+    } else {
+      AotArg a[] = {AotArg::ptr("X", "*bf16", h),
+                    AotArg::ptr("XO", "*bf16", ps.h_out),
+                    AotArg::ptr("G", "*fp32", ps.gathered),
+                    AotArg::i32("RS", static_cast<int32_t>(rows * d)),
+                    AotArg::ptr("POST", "*fp32", post),
+                    AotArg::ptr("COMB", "*fp32", comb)};
+      AotConst c[] = {AotConst::ci("WIDE", 4 * d), AotConst::ci("D", d),
+                      AotConst::ci("KB", 4 * d / kHcBlocks), AotConst::ci("WORLD", ps.world),
+                      t.pdl_const()};
+      if (!t.run("_hc_post_only", u32(rows), u32(kHcBlocks), 1, a, 6, c, 5, err)) return false;
+    }
     if (!hc_finish_split(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb,
                          eps, hc_eps, iters, true, rows, d, err))
       return false;
@@ -304,7 +329,16 @@ inline bool hc_pre_pf(const Ctx& t, uint64_t h, uint64_t fn_w, uint64_t scale, u
                       std::string& err) {
   const size_t rb = std::max<size_t>(1, std::min(kHcPfRb, rows));
   const uint32_t gx = cdiv(rows, rb) * u32(kHcBlocks);
-  if (ps.active) {
+  if (ps.active && ps.world != 2) {
+    if (launch_hc_post_world(ps.gathered, h, post, comb, ps.h_out, ps.world, rows, d, t.stream) !=
+        0) {
+      err = "launch_hc_post_world (hc_pre_pf) failed";
+      return false;
+    }
+    src_out = ps.h_out;
+    return hc_pre(t, ps.h_out, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out,
+                  post, comb, part, rows, d, err);
+  } else if (ps.active) {
     AotArg a[] = {AotArg::ptr("X", "*bf16", h),
                   AotArg::ptr("XO", "*bf16", ps.h_out),
                   AotArg::ptr("G", "*fp32", ps.gathered),
@@ -431,11 +465,12 @@ inline bool kv_norm_rope(const Ctx& t, uint64_t y, uint64_t w, uint64_t cos, uin
 
 inline bool rope_heads(const Ctx& t, uint64_t x, uint64_t cos, uint64_t sin, uint64_t pos,
                        size_t rd, bool inverse, size_t rows, size_t h, size_t hd,
-                       std::string& err) {
+                       std::string& err, size_t h_stride = 0) {
   const size_t hb = std::min<size_t>(h, 16);
+  const size_t hk = (h_stride > 0) ? h_stride : h;
   AotArg a[] = {AotArg::ptr("X", "*bf16", x), AotArg::ptr("COS", "*fp32", cos),
                 AotArg::ptr("SIN", "*fp32", sin), AotArg::ptr("POS", "*i64", pos)};
-  AotConst c[] = {AotConst::ci("H", h),   AotConst::ci("HD", hd), AotConst::ci("RD", rd),
+  AotConst c[] = {AotConst::ci("H", hk),  AotConst::ci("HD", hd), AotConst::ci("RD", rd),
                   AotConst::ci("INV", inverse ? 1 : 0), AotConst::ci("HB", hb), t.pdl_const()};
   return t.run("_rope_heads", u32(rows), u32(h / hb), 1, a, 4, c, 6, err);
 }
@@ -553,6 +588,7 @@ struct AttnParams {
   uint64_t out = 0;
   size_t rows = 0;
   size_t h = 0;
+  size_t h_stride = 0;  // if > 0, Q/O/PM/PL/PO use h_stride heads while computing only h heads
   size_t hd = 0;
   uint64_t sink = 0;
   uint64_t wsrc = 0;
@@ -618,7 +654,8 @@ inline bool sparse_attn(const Ctx& t, const AttnParams& a, std::string& err) {
                    AotArg::ptr("CBASE", "*i64", cbase),
                    AotArg::i32("ring_size", static_cast<int32_t>(ring_size)),
                    AotArg::i32("n_idx", static_cast<int32_t>(n_idx))};
-  AotConst consts[] = {AotConst::ci("H", a.h),
+  const size_t h_kern = (a.h_stride > 0) ? a.h_stride : a.h;
+  AotConst consts[] = {AotConst::ci("H", h_kern),
                        AotConst::ci("HD", a.hd),
                        AotConst::ci("HB", hb),
                        AotConst::ci("WIN", a.window),
@@ -650,7 +687,7 @@ inline bool sparse_attn(const Ctx& t, const AttnParams& a, std::string& err) {
                    AotArg::ptr("SUH", "*fp16", a.rot.suh),
                    AotArg::ptr("XH", "*fp16", a.rot.xh),
                    AotArg::i32("rows", static_cast<int32_t>(a.rows))};
-    AotConst mc[] = {AotConst::ci("H", a.h),
+    AotConst mc[] = {AotConst::ci("H", h_kern),
                      AotConst::ci("HD", a.hd),
                      AotConst::ci("HB", hb),
                      AotConst::ci("SPLITS", sp),
@@ -663,7 +700,7 @@ inline bool sparse_attn(const Ctx& t, const AttnParams& a, std::string& err) {
   AotArg ma[] = {AotArg::ptr("PM", "*fp32", pm),   AotArg::ptr("PL", "*fp32", pl),
                  AotArg::ptr("PO", "*fp32", po),   AotArg::ptr("SINK", "*fp32", a.sink),
                  AotArg::ptr("OUT", "*bf16", a.out)};
-  AotConst mc[] = {AotConst::ci("H", a.h), AotConst::ci("HD", a.hd), AotConst::ci("HB", hb),
+  AotConst mc[] = {AotConst::ci("H", h_kern), AotConst::ci("HD", a.hd), AotConst::ci("HB", hb),
                    AotConst::ci("SPLITS", sp), t.pdl_const()};
   return t.run("_sparse_attn_merge", u32(a.rows), u32(groups), 1, ma, 5, mc, 5, err);
 }
@@ -913,7 +950,7 @@ struct Markov {
     b_tiles = cdiv(n_cols, kMarkovBn * kMarkovSub);
     s_tiles = cdiv(n_cols, kMarkovBc);
     n_part = s_tiles * segs;
-    bp = ceil_pow2(n_part);
+    bp = std::max<size_t>(64, ceil_pow2(n_part));
   }
 
   bool bias(const Ctx& t, uint64_t tok, size_t t_stride, uint64_t slot_buf, uint64_t out,
@@ -983,6 +1020,13 @@ struct Markov {
 
   bool pick(const Ctx& t, uint64_t g, uint64_t out, size_t ts, size_t n, size_t step_i,
             std::string& err) const {
+    if (world != 2) {
+      if (launch_pick_world(g, n, world, out + 8 * (step_i + 1), ts, t.stream) != 0) {
+        err = "launch_pick_world failed";
+        return false;
+      }
+      return true;
+    }
     AotArg a[] = {AotArg::ptr("G", "*fp32", g),
                   AotArg::i32("n_rows", static_cast<int32_t>(n)),
                   AotArg::ptr("OUT", "*i64", out + 8 * (step_i + 1)),

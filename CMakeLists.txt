@@ -56,6 +56,7 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/dflash2_kernels.cu
         kernels/cuda/dsv41_rdma.cu
         kernels/cuda/dsv41_ops.cu
+        kernels/cuda/dsv41_mxfp4.cu
         kernels/cuda/inkling2/ops.cu
         kernels/cuda/inkling2/rows.cu
         kernels/cuda/inkling2/attention.cu
@@ -122,6 +123,9 @@ if(BLACKFOLD_ENABLE_CUDA)
     add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
     target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)
     target_compile_options(blackfold-dsv41-smoke PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold_dsv41_mxfp4_test tests/dsv41_mxfp4_test.cu)
+    target_link_libraries(blackfold_dsv41_mxfp4_test PRIVATE blackfold_cuda CUDA::cublas)
 elseif(BLACKFOLD_ENABLE_XPU)
     add_library(blackfold_xpu STATIC
         backends/xpu/ze_runtime.cpp
@@ -192,6 +196,12 @@ add_executable(blackfold-requant-inkling2-nf3
 )
 target_link_libraries(blackfold-requant-inkling2-nf3 PRIVATE Threads::Threads)
 target_compile_options(blackfold-requant-inkling2-nf3 PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(build_dsv41_mxfp4_cache
+    tools/build_dsv41_mxfp4_cache.cpp
+)
+target_link_libraries(build_dsv41_mxfp4_cache PRIVATE blackfold_core Threads::Threads)
+target_compile_options(build_dsv41_mxfp4_cache PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BLACKFOLD_BUILD_TESTS)
     enable_testing()

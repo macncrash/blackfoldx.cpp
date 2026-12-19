@@ -21,6 +21,7 @@
 #include "blackfold/dsv41_aot.hpp"
 #include "blackfold/dsv41_engram.hpp"
 #include "blackfold/dsv41_exl3.hpp"
+#include "blackfold/dsv41_mxfp4.hpp"
 #include "blackfold/dsv41_ops.hpp"
 #include "blackfold/dsv41_rank_cache.hpp"
 #include "blackfold/dsv41_rdma.hpp"
@@ -125,12 +126,13 @@ inline int64_t mod_pos(int64_t a, int64_t b) {
   return (r < 0) ? (r + b) : r;
 }
 
-// Lockstep protocol opcodes between Rank 0 and Rank 1
+// Lockstep protocol opcodes between Rank 0 and Followers
 enum : uint32_t {
   kCmdFillPrompt = 1,
   kCmdVerifyRound = 2,
   kCmdDraftPass = 3,
   kCmdShutdown = 4,
+  kCmdDumpHiddens = 5,
 };
 
 struct ByteBuf {
@@ -426,9 +428,16 @@ struct DeepSeekV41Engine::Impl {
   Dsv41Weights w;
   Dsv41AotSet aot;
   Dsv41Exl3Kernels exl3;
+  Dsv41NativeKernels native;
   Dsv41Engram engram;
   Dsv41Link link;
+  Dsv41MeshLink mesh_link;
   Dsv41RdmaRing rdma;
+  uint64_t native_moe_scratch = 0;
+  uint64_t native_dr_moe_scratch = 0;
+  uint64_t hid_tmp_bf16 = 0;
+  uint64_t hid_layers_f32 = 0;
+  uint64_t hid_final_f32 = 0;
 
   cudaStream_t stream = nullptr;
   cublasHandle_t blas = nullptr;
@@ -627,6 +636,29 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
+  bool use_mesh() const { return split.world > 2; }
+
+  bool send_ctrl_msg(const void* data, size_t len, std::string& err) {
+    if (use_mesh()) {
+      uint32_t sz = static_cast<uint32_t>(len);
+      if (!mesh_link.broadcast(&sz, sizeof(sz), err)) return false;
+      if (sz > 0 && !mesh_link.broadcast(const_cast<void*>(data), sz, err)) return false;
+      return true;
+    }
+    return link.send_msg(data, len, err);
+  }
+
+  bool recv_ctrl_msg(std::vector<uint8_t>& out, std::string& err) {
+    if (use_mesh()) {
+      uint32_t sz = 0;
+      if (!mesh_link.broadcast(&sz, sizeof(sz), err)) return false;
+      out.resize(sz);
+      if (sz > 0 && !mesh_link.broadcast(out.data(), sz, err)) return false;
+      return true;
+    }
+    return link.recv_msg(out, err);
+  }
+
   bool gather_f32(uint64_t src, uint64_t dst, size_t count_f32, std::string& err) {
     return rdma.all_gather_f32(src, dst, count_f32, cu_stream(), err);
   }
@@ -644,6 +676,14 @@ struct DeepSeekV41Engine::Impl {
   bool grouped(size_t m, const Dsv41Linear* ls, const uint64_t* xs, const size_t* ldxs,
                const uint64_t* outs, const size_t* ldos, const Exl3DType* types, size_t ncalls,
                std::string& err) const {
+    if (w.is_native) {
+      for (size_t i = 0; i < ncalls; ++i) {
+        if (!native.linear(cu_stream(), ls[i], xs[i], ldxs[i], outs[i], ldos[i], types[i], m,
+                           ch.ws_w, nullptr, err))
+          return false;
+      }
+      return true;
+    }
     Exl3Call calls[8]{};
     size_t off = 0;
     for (size_t i = 0; i < ncalls; ++i) {
@@ -673,6 +713,10 @@ struct DeepSeekV41Engine::Impl {
 
   bool mm_rows(size_t m, const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
                size_t os, std::string& err) const {
+    if (w.is_native) {
+      return native.linear(cu_stream(), l, x, ldx, out, os,
+                           out_fp32 ? Exl3DType::F32 : Exl3DType::BF16, m, ch.ws_w, nullptr, err);
+    }
     if (m > 128) {
       if (!exl3.rot_in(cu_stream(), x, Exl3DType::BF16, ldx, l.suh, ch.ws_xh, m, l.k, err))
         return false;
@@ -811,11 +855,18 @@ struct DeepSeekV41Engine::Impl {
     if (rope_dev) { cudaFree(rope_dev); rope_dev = nullptr; }
     arena.free_all();
     rdma.shutdown();
+    mesh_link.close();
     link.close();
     engram.shutdown();
+    native.shutdown();
     exl3.unload();
     aot.unload();
     w.free_all();
+    native_moe_scratch = 0;
+    native_dr_moe_scratch = 0;
+    hid_tmp_bf16 = 0;
+    hid_layers_f32 = 0;
+    hid_final_f32 = 0;
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     loaded = false;
   }
@@ -1035,14 +1086,23 @@ struct DeepSeekV41Engine::Impl {
     if (!load_dsv41_weights(o.cache_dir, cfg, split, o.use_dspark, w, err)) return false;
 
     // 2. Open TCP control link + pure libibverbs RoCEv2 RDMA ring (zero NCCL!)
-    if (!link.open(o.master_host, o.master_port, o.rank, err)) return false;
     RdmaSettings rcfg;
     rcfg.devices = o.rdma_devices;
-    if (!rdma.init_and_connect(link, o.rank, o.world, rcfg, err)) return false;
+    if (use_mesh()) {
+      if (!mesh_link.open(o.master_host, o.master_port, o.rank, o.world, err)) return false;
+      if (!rdma.init_and_connect_mesh(mesh_link, o.rank, o.world, rcfg, err)) return false;
+    } else {
+      if (!link.open(o.master_host, o.master_port, o.rank, err)) return false;
+      if (!rdma.init_and_connect(link, o.rank, o.world, rcfg, err)) return false;
+    }
 
-    // 3. Load Triton AOT (197 cubins) + EXL3 (4 cubins) + Engram NVMe reader
+    // 3. Load Triton AOT (197 cubins) + Native/EXL3 kernels + Engram NVMe reader
     if (!aot.load(o.kit_dir + "/aot", err)) return false;
-    if (!exl3.load(o.kit_dir, err)) return false;
+    if (w.is_native) {
+      if (!native.init(err)) return false;
+    } else {
+      if (!exl3.load(o.kit_dir, err)) return false;
+    }
     if (!cfg.engram_layers.empty()) {
       if (!engram.init(cfg, split, o.kit_dir, o.engram_dir, o.token_map_path, err)) return false;
     }
@@ -1091,6 +1151,7 @@ struct DeepSeekV41Engine::Impl {
     const size_t hc = cfg.hc;
     const size_t hd = cfg.head_dim;
     const size_t hl = split.heads(cfg);
+    const size_t hl_stride = std::max<size_t>(hl, 32);
     const size_t sl = cfg.top_k + 1;
     const auto& l0 = w.layers[0];
     const size_t groups = l0.groups;
@@ -1116,19 +1177,19 @@ struct DeepSeekV41Engine::Impl {
     ch.qa = take(cap * l0.wq_a.n * 2);
     ch.y = take(cap * hd * 2);
     ch.qr = take(cap * l0.wq_a.n * 2);
-    ch.q = take(cap * hl * hd * 2);
+    ch.q = take(cap * hl_stride * hd * 2);
     ch.wsrc = take((cfg.window - 1 + cap) * hd * 2);
     ch.wlo = take(8);
-    ch.o = take(cap * hl * hd * 2);
+    ch.o = take(cap * hl_stride * hd * 2);
     ch.u = take(cap * groups * o_lora * 2);
     ch.pa = take(cap * d * 4);
     ch.ga = take(split.world * cap * d * 4);
     ch.neg = take(cap * 8);
     ch.ring_idx = take((cfg.window + kRingExtra) * 8);
     ch.rslot = take(kRingExtra * 8);
-    ch.pm_ = take(kRingExtra * hl * tri::kAttnSplits * 4);
-    ch.pl_ = take(kRingExtra * hl * tri::kAttnSplits * 4);
-    ch.po_ = take(kRingExtra * hl * tri::kAttnSplits * hd * 4);
+    ch.pm_ = take(kRingExtra * hl_stride * tri::kAttnSplits * 4);
+    ch.pl_ = take(kRingExtra * hl_stride * tri::kAttnSplits * 4);
+    ch.po_ = take(kRingExtra * hl_stride * tri::kAttnSplits * hd * 4);
     ch.xf = take(cap * d * 4);
     ch.gate_f = take(cfg.experts * d * 4);
     ch.logits = take(cap * cfg.experts * 4);
@@ -1195,7 +1256,11 @@ struct DeepSeekV41Engine::Impl {
     }
 
     // Prompt experts scratch + decode experts scratch
-    {
+    if (w.is_native) {
+      const auto& ex = l0.experts;
+      native_moe_scratch = take(cap * sl * ex.width * 2);
+      if (!native_moe_scratch) return false;
+    } else {
       const auto& ex = l0.experts;
       const size_t p = cap * sl;
       const size_t maxu = std::min<size_t>(p, ex.count);
@@ -1242,6 +1307,9 @@ struct DeepSeekV41Engine::Impl {
         max_kn = std::max<size_t>(max_kn, size_t(l.k) * l.n);
       }
     }
+    if (opts.use_dspark && w.dspark.present() && w.dspark.main_proj.present()) {
+      max_kn = std::max<size_t>(max_kn, size_t(w.dspark.main_proj.k) * w.dspark.main_proj.n);
+    }
     ch.ws_xh = take(cap * max_xk * 2);
     ch.ws_w = take(max_kn * 2);
     ch.ws_h = take(128 * 128 * 2);
@@ -1252,17 +1320,22 @@ struct DeepSeekV41Engine::Impl {
     if (!upload(ch.ws_h, had, sizeof(had), err)) return false;
     if (!memset8(ch.neg, 0xff, cap * 8, err)) return false;
 
-    // Split-K counters & grouped linear workspace
+    // Split-K counters & grouped linear workspace (EXL3 only)
     size_t max_gk = 0, max_gz = 0;
-    for (const auto& lay : w.layers) {
-      if (!add_layer_linears(lay, max_gk, max_gz, err)) return false;
+    if (!w.is_native) {
+      for (const auto& lay : w.layers) {
+        if (!add_layer_linears(lay, max_gk, max_gz, err)) return false;
+      }
+      if (!add_linear_counter(w.head, max_gk, max_gz, err)) return false;
     }
-    if (!add_linear_counter(w.head, max_gk, max_gz, err)) return false;
     ch.head_x = take(d * 2);
     ch.head_l = take(w.head.n * 4);
     ch.head_g = take(split.world * w.head.n * 4);
+    hid_tmp_bf16 = take(d * 2);
+    hid_layers_f32 = take(static_cast<size_t>(cfg.layers) * d * 4);
+    hid_final_f32 = take(d * 4);
 
-    if (opts.use_dspark && w.dspark.present()) {
+    if (!w.is_native && opts.use_dspark && w.dspark.present()) {
       size_t kv_k = 0;
       std::vector<Dsv41Linear> kvs;
       for (const auto& lay : w.dspark.blocks) {
@@ -1275,8 +1348,10 @@ struct DeepSeekV41Engine::Impl {
       if (!add_linear_counter(w.dspark.main_proj, max_gk, max_gz, err)) return false;
     }
     ch.taps = take(std::max<size_t>(cfg.dspark_taps.size(), 1) * cap * d * 2);
-    ch.gxh = take(128 * max_gk * 2);
-    ch.gz = take(std::max<size_t>(max_gz, 1) * 4);
+    if (!w.is_native) {
+      ch.gxh = take(128 * max_gk * 2);
+      ch.gz = take(std::max<size_t>(max_gz, 1) * 4);
+    }
 
     // cuBLAS handle
     if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
@@ -1336,7 +1411,7 @@ struct DeepSeekV41Engine::Impl {
       rd.qr = take(R * cfg.q_lora * 2);
       rd.kout = take(R * hd * 2);
       rd.xhq = take(2 * R * cfg.q_lora * 2);
-      rd.q = take(R * hl * hd * 2);
+      rd.q = take(R * hl_stride * hd * 2);
       rd.iq = take(R * cfg.index_heads * cfg.index_head_dim * 2);
       rd.iq4 = take(R * cfg.index_heads * cfg.index_head_dim * 2);
       rd.iw = take(R * cfg.index_heads * 2);
@@ -1360,10 +1435,10 @@ struct DeepSeekV41Engine::Impl {
       rd.lat = take(R * hd * 2);
       rd.ikp = take(R * cfg.index_head_dim * 2);
       rd.ik = take(R * cfg.index_head_dim * 2);
-      rd.o = take(R * hl * hd * 2);
-      rd.pm_ = take(R * hl * tri::kAttnSplits * 4);
-      rd.pl_ = take(R * hl * tri::kAttnSplits * 4);
-      rd.po_ = take(R * hl * tri::kAttnSplits * hd * 4);
+      rd.o = take(R * hl_stride * hd * 2);
+      rd.pm_ = take(R * hl_stride * tri::kAttnSplits * 4);
+      rd.pl_ = take(R * hl_stride * tri::kAttnSplits * 4);
+      rd.po_ = take(R * hl_stride * tri::kAttnSplits * hd * 4);
       size_t wo_k = 0;
       for (uint32_t g = 0; g < groups; ++g) wo_k += l0.wo_a[g].k;
       rd.xhwo = take(R * wo_k * 2);
@@ -1391,19 +1466,21 @@ struct DeepSeekV41Engine::Impl {
       rd.taps = take(R * std::max<size_t>(cfg.dspark_taps.size(), 1) * d * 2);
 
       rd.wo_suh.resize(cfg.layers);
-      for (int li = 0; li < cfg.layers; ++li) {
-        size_t wk = 0;
-        for (uint32_t g = 0; g < w.layers[li].groups; ++g) wk += w.layers[li].wo_a[g].k;
-        uint64_t dst = take(wk * 2);
-        size_t off = 0;
-        for (uint32_t g = 0; g < w.layers[li].groups; ++g) {
-          const auto& wo = w.layers[li].wo_a[g];
-          cudaMemcpyAsync(reinterpret_cast<void*>(dst + off * 2),
-                          reinterpret_cast<const void*>(wo.suh), wo.k * 2,
-                          cudaMemcpyDeviceToDevice, stream);
-          off += wo.k;
+      if (!w.is_native) {
+        for (int li = 0; li < cfg.layers; ++li) {
+          size_t wk = 0;
+          for (uint32_t g = 0; g < w.layers[li].groups; ++g) wk += w.layers[li].wo_a[g].k;
+          uint64_t dst = take(wk * 2);
+          size_t off = 0;
+          for (uint32_t g = 0; g < w.layers[li].groups; ++g) {
+            const auto& wo = w.layers[li].wo_a[g];
+            cudaMemcpyAsync(reinterpret_cast<void*>(dst + off * 2),
+                            reinterpret_cast<const void*>(wo.suh), wo.k * 2,
+                            cudaMemcpyDeviceToDevice, stream);
+            off += wo.k;
+          }
+          rd.wo_suh[li] = dst;
         }
-        rd.wo_suh[li] = dst;
       }
 
       if (cudaEventCreateWithFlags(&rd.fork_ev, cudaEventDisableTiming) != cudaSuccess ||
@@ -1437,6 +1514,7 @@ struct DeepSeekV41Engine::Impl {
 
       const auto& b0 = ds.blocks[0];
       const size_t dhl = b0.wq_b.n / hd;
+      const size_t dhl_stride = std::max<size_t>(dhl, 32);
       const size_t DR = dr.max_rows;
       dr.n = cfg.dspark_block;
       dr.noise = cfg.dspark_noise;
@@ -1461,12 +1539,12 @@ struct DeepSeekV41Engine::Impl {
       dr.ykv = take(DR * hd * 2);
       dr.qr = take(DR * b0.wq_a.n * 2);
       dr.xhq = take(DR * b0.wq_b.k * 2);
-      dr.q = take(DR * dhl * hd * 2);
+      dr.q = take(DR * dhl_stride * hd * 2);
       dr.kvb = take(DR * hd * 2);
-      dr.o = take(DR * dhl * hd * 2);
-      dr.pm_ = take(DR * dhl * tri::kAttnSplits * 4);
-      dr.pl_ = take(DR * dhl * tri::kAttnSplits * 4);
-      dr.po_ = take(DR * dhl * tri::kAttnSplits * hd * 4);
+      dr.o = take(DR * dhl_stride * hd * 2);
+      dr.pm_ = take(DR * dhl_stride * tri::kAttnSplits * 4);
+      dr.pl_ = take(DR * dhl_stride * tri::kAttnSplits * 4);
+      dr.po_ = take(DR * dhl_stride * tri::kAttnSplits * hd * 4);
       dr.u = take(DR * b0.groups * b0.wo_a[0].n * 2);
       dr.xb = take(DR * b0.wo_b.k * 2);
       dr.pa = take(DR * d * 4);
@@ -1482,7 +1560,12 @@ struct DeepSeekV41Engine::Impl {
       dr.mw = take(DR * dr.slots_moe * 4);
       dr.pm = take(DR * d * 4);
       dr.gm = take(split.world * DR * d * 4);
-      if (!alloc_decode_scratch(b0.experts, dr.slots_moe, dr.xsd, err)) return false;
+      if (w.is_native) {
+        native_dr_moe_scratch = take(DR * dr.slots_moe * b0.experts.width * 2);
+        if (!native_dr_moe_scratch) return false;
+      } else {
+        if (!alloc_decode_scratch(b0.experts, dr.slots_moe, dr.xsd, err)) return false;
+      }
 
       dr.xc = take(DR * d * 2);
       dr.xn = take(DR * d * 2);
@@ -1505,8 +1588,9 @@ struct DeepSeekV41Engine::Impl {
       if (!upload(slot_dev, slot_host.data(), cfg.vocab * 4, err)) return false;
       if (!dr.mk.fill(tctx(), tok_dev, kMkCache, cache_dev, slot_dev, err)) return false;
 
-      dr.msc.pv = take(4 * dr.mk.n_part * 4);
-      dr.msc.pi = take(4 * dr.mk.n_part * 4);
+      const size_t mk_p = std::max(dr.mk.n_part, dr.mk.bp);
+      dr.msc.pv = take(4 * mk_p * 4);
+      dr.msc.pi = take(4 * mk_p * 4);
       dr.msc.send = take(4 * 4 * 4);
       dr.msc.stage = take(4 * dr.mk.cols * 2);
       if (!memset8(dr.msc.send, 0, 4 * 4 * 4, err)) return false;
@@ -1726,6 +1810,7 @@ struct DeepSeekV41Engine::Impl {
     const auto& lay = w.layers[li];
     const size_t n = ch.n, start = ch.start, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
     const size_t hl = split.heads(cfg);
+    const size_t hl_stride = std::max<size_t>(hl, 32);
     const RopePair rope = (lay.ratio != 0) ? comp_rope : plain_rope;
     const size_t ring_rows = cfg.window + kRingExtra;
     const uint64_t ring = rings[li];
@@ -1754,8 +1839,9 @@ struct DeepSeekV41Engine::Impl {
     if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, n,
                       lay.wq_a.n, err))
       return false;
-    if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl * hd, err)) return false;
-    if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd, err))
+    if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err)) return false;
+    if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd, err,
+                         hl_stride))
       return false;
 
     const size_t win_lo = (start >= size_t(cfg.window - 1)) ? (start - (cfg.window - 1)) : 0;
@@ -1818,6 +1904,7 @@ struct DeepSeekV41Engine::Impl {
     ap.out = ch.o;
     ap.rows = n;
     ap.h = hl;
+    ap.h_stride = hl_stride;
     ap.hd = hd;
     ap.sink = lay.sink;
     ap.wsrc = ring_mode ? ring : ch.wsrc;
@@ -1835,7 +1922,8 @@ struct DeepSeekV41Engine::Impl {
     ap.window = cfg.window;
     ap.one_split = one_split;
     if (!tri::sparse_attn(tctx(), ap, err)) return false;
-    if (!tri::rope_heads(tctx(), ch.o, rope.cos, rope.sin, ch.pos, rd_dim, true, n, hl, hd, err))
+    if (!tri::rope_heads(tctx(), ch.o, rope.cos, rope.sin, ch.pos, rd_dim, true, n, hl, hd, err,
+                         hl_stride))
       return false;
 
     const size_t keep = ring_mode ? 0 : std::min(n, ring_rows);
@@ -1853,13 +1941,14 @@ struct DeepSeekV41Engine::Impl {
     if (n > 128) {
       size_t col = 0;
       for (size_t g = 0; g < groups; ++g) {
-        if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl * hd, ch.u + col * 2, false, uw, err))
+        if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2, false, uw,
+                      err))
           return false;
         col += lay.wo_a[g].n;
       }
     } else {
       uint64_t xs[4], outs[4];
-      size_t lds[4] = {hl * hd, hl * hd, hl * hd, hl * hd};
+      size_t lds[4] = {hl_stride * hd, hl_stride * hd, hl_stride * hd, hl_stride * hd};
       size_t oss[4] = {uw, uw, uw, uw};
       Exl3DType dts[4] = {Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16};
       size_t col = 0;
@@ -1889,7 +1978,11 @@ struct DeepSeekV41Engine::Impl {
       return false;
     const size_t en = lay.engram_wkv.n;
     if (!gather_f32(ch.ek, ch.ekg, n * en, err)) return false;
-    launch_add2_bf16(ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en, cu_stream());
+    if (split.world == 2) {
+      launch_add2_bf16(ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en, cu_stream());
+    } else {
+      launch_sum_world_bf16(ch.ekg, ch.kv, n * en, split.world, cu_stream());
+    }
     if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, n, cfg.hidden,
                           err))
       return false;
@@ -1923,7 +2016,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
-                         bool& reached_head, std::string& err) {
+                         bool& reached_head, std::string& err, bool capture_hiddens = false) {
     reached_head = false;
     ch.n = n;
     ch.start = start;
@@ -2000,7 +2093,11 @@ struct DeepSeekV41Engine::Impl {
                           shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
             return false;
         }
-        if (ch.n < kExactRows) {
+        if (lay.experts.is_native) {
+          if (!native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick, ch.wts, ch.pm,
+                              native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err))
+            return false;
+        } else if (ch.n < kExactRows) {
           if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden, ch.pick,
                                    ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err))
             return false;
@@ -2011,8 +2108,20 @@ struct DeepSeekV41Engine::Impl {
         }
       }
       if (!gather_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err)) return false;
-      ch.pending = true;
       std::swap(ch.pre, ch.pre_f);
+      if (capture_hiddens) {
+        if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, split.world, ch.n,
+                          cfg.hidden, err))
+          return false;
+        ch.pending = false;
+        const uint64_t lh = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
+        const uint64_t lp = ch.pre + (ch.n - 1) * cfg.hc * 4;
+        if (!tri::collapse(tctx(), lh, lp, hid_tmp_bf16, 1, cfg.hidden, err)) return false;
+        launch_bf16_to_f32(hid_tmp_bf16, hid_layers_f32 + static_cast<size_t>(li) * cfg.hidden * 4,
+                           cfg.hidden, cu_stream());
+      } else {
+        ch.pending = true;
+      }
     }
 
     // Final head on last row
@@ -2027,6 +2136,11 @@ struct DeepSeekV41Engine::Impl {
     if (!tri::collapse_norm(tctx(), last_h, last_pre, w.norm, ch.head_x, cfg.eps, 1, cfg.hidden,
                             err))
       return false;
+    if (capture_hiddens) {
+      launch_bf16_to_f32(ch.head_x, hid_final_f32, cfg.hidden, cu_stream());
+      reached_head = true;
+      return true;
+    }
     if (!mm_rows(1, w.head, ch.head_x, cfg.hidden, ch.head_l, true, w.head.n, err)) return false;
     if (!gather_f32(ch.head_l, ch.head_g, w.head.n, err)) return false;
 
@@ -2111,7 +2225,13 @@ struct DeepSeekV41Engine::Impl {
         }
         if (split.world > 1) {
           uint32_t flag = cancelled ? 1u : 0u;
-          if (split.rank == 0) {
+          if (use_mesh()) {
+            if (!mesh_link.broadcast(&flag, sizeof(flag), err)) {
+              prefix_cache.clear();
+              return false;
+            }
+            cancelled = (flag != 0u);
+          } else if (split.rank == 0) {
             if (!link.send_all(&flag, sizeof(flag), err)) {
               prefix_cache.clear();
               return false;
@@ -2144,6 +2264,9 @@ struct DeepSeekV41Engine::Impl {
 
   static std::pair<uint64_t, uint64_t> linear_range(const Dsv41Linear& l) {
     if (!l.present()) return {0, 0};
+    if (l.is_native()) {
+      return {l.words, static_cast<uint64_t>(l.k) * l.n * (l.fmt == 2 ? 2ull : 1ull)};
+    }
     return {l.words, static_cast<uint64_t>(l.k) * l.n * l.k2 / 16};
   }
 
@@ -2222,6 +2345,7 @@ struct DeepSeekV41Engine::Impl {
   bool round_attention(int li, PromptShared& sh, std::string& err) {
     const auto& lay = w.layers[li];
     const size_t R = rd.r, hd = cfg.head_dim, rd_dim = cfg.rope_dim, hl = split.heads(cfg);
+    const size_t hl_stride = std::max<size_t>(hl, 32);
     const size_t ratio = lay.ratio;
     const RopePair rope = (ratio != 0) ? comp_rope : plain_rope;
     const uint64_t ring = rings[li];
@@ -2264,7 +2388,24 @@ struct DeepSeekV41Engine::Impl {
     const bool need_iq = has_idx && !idx_all;
 
     // 2. q_kv_norm + wq_b (+ idx_wq_b)
-    {
+    if (w.is_native) {
+      if (!tri::rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, cfg.eps, R,
+                        lay.wq_a.n, err))
+        return false;
+      if (!tri::kv_norm_rope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows,
+                             rd.g(kWslot), cfg.eps, true, rd_dim, rd.kout, R, hd, err))
+        return false;
+      Exl3RopeOut qrope{rope.cos, rope.sin, pos, static_cast<uint32_t>(hd),
+                        static_cast<uint32_t>(rd_dim), true};
+      if (!native.linear(cu_stream(), lay.wq_b, rd.qr, lay.wq_a.n, rd.q, hl_stride * hd,
+                         Exl3DType::BF16, R, ch.ws_w, &qrope, err))
+        return false;
+      if (need_iq) {
+        if (!native.linear(cu_stream(), lay.idx_wq_b, rd.qr, lay.wq_a.n, rd.iq, lay.idx_wq_b.n,
+                           Exl3DType::BF16, R, ch.ws_w, nullptr, err))
+          return false;
+      }
+    } else {
       tri::NormRot rot[2]{};
       Exl3Call calls[2]{};
       size_t nc = 0;
@@ -2430,12 +2571,13 @@ struct DeepSeekV41Engine::Impl {
       comp.scales = caches.comp_scales[src];
     }
 
-    // 4. Sparse attention with fused inv-RoPE + wo_a rotation
+    // 4. Sparse attention
     tri::AttnParams ap{};
     ap.q = rd.q;
     ap.out = rd.o;
     ap.rows = R;
     ap.h = hl;
+    ap.h_stride = hl_stride;
     ap.hd = hd;
     ap.sink = lay.sink;
     ap.wsrc = ring;
@@ -2452,38 +2594,58 @@ struct DeepSeekV41Engine::Impl {
     ap.cbase = cbase;
     ap.has_base = true;
     ap.ring_rows = ring_rows;
-    ap.rot = {rope.cos, rope.sin, rd_dim, rd.wo_suh[li], rd.xhwo, lay.wo_a[0].k / hd, true};
+    if (!w.is_native) {
+      ap.rot = {rope.cos, rope.sin, rd_dim, rd.wo_suh[li], rd.xhwo, lay.wo_a[0].k / hd, true};
+    }
     ap.pm = rd.pm_;
     ap.pl = rd.pl_;
     ap.po = rd.po_;
     if (!tri::sparse_attn(t, ap, err)) return false;
 
-    // 5. wo_a (fused wo_b rot) -> wo_b
-    Exl3Call wcalls[4]{};
-    const size_t uw = lay.groups * lay.wo_a[0].n;
-    size_t col = 0, off = 0;
-    for (uint32_t g = 0; g < lay.groups; ++g) {
-      wcalls[g].layer = lay.wo_a[g];
-      wcalls[g].x_dtype = Exl3DType::BF16;
-      wcalls[g].xh = rd.xhwo + off * 2;
-      wcalls[g].y = rd.u + col * 2;
-      wcalls[g].ldy = static_cast<int64_t>(uw);
-      wcalls[g].y_dtype = Exl3DType::BF16;
-      wcalls[g].rot = {lay.wo_b.suh, rd.xb, static_cast<int64_t>(lay.wo_b.k),
-                       static_cast<uint32_t>(col), true};
-      col += lay.wo_a[g].n;
-      off += R * lay.wo_a[g].k;
-    }
-    if (!grouped_rotated(R, wcalls, lay.groups, err)) return false;
+    // 5. wo_a -> wo_b
+    if (w.is_native) {
+      if (!tri::rope_heads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd, err,
+                           hl_stride))
+        return false;
+      const size_t uw = lay.groups * lay.wo_a[0].n;
+      const size_t gk = hl * hd / lay.groups;
+      size_t col = 0;
+      for (uint32_t g = 0; g < lay.groups; ++g) {
+        if (!native.linear(cu_stream(), lay.wo_a[g], rd.o + g * gk * 2, hl_stride * hd,
+                           rd.u + col * 2, uw, Exl3DType::BF16, R, ch.ws_w, nullptr, err))
+          return false;
+        col += lay.wo_a[g].n;
+      }
+      if (!native.linear(cu_stream(), lay.wo_b, rd.u, uw, rd.pa, lay.wo_b.n, Exl3DType::F32, R,
+                         ch.ws_w, nullptr, err))
+        return false;
+    } else {
+      Exl3Call wcalls[4]{};
+      const size_t uw = lay.groups * lay.wo_a[0].n;
+      size_t col = 0, off = 0;
+      for (uint32_t g = 0; g < lay.groups; ++g) {
+        wcalls[g].layer = lay.wo_a[g];
+        wcalls[g].x_dtype = Exl3DType::BF16;
+        wcalls[g].xh = rd.xhwo + off * 2;
+        wcalls[g].y = rd.u + col * 2;
+        wcalls[g].ldy = static_cast<int64_t>(uw);
+        wcalls[g].y_dtype = Exl3DType::BF16;
+        wcalls[g].rot = {lay.wo_b.suh, rd.xb, static_cast<int64_t>(lay.wo_b.k),
+                         static_cast<uint32_t>(col), true};
+        col += lay.wo_a[g].n;
+        off += R * lay.wo_a[g].k;
+      }
+      if (!grouped_rotated(R, wcalls, lay.groups, err)) return false;
 
-    Exl3Call bcall{};
-    bcall.layer = lay.wo_b;
-    bcall.x_dtype = Exl3DType::BF16;
-    bcall.xh = rd.xb;
-    bcall.y = rd.pa;
-    bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
-    bcall.y_dtype = Exl3DType::F32;
-    if (!grouped_rotated(R, &bcall, 1, err)) return false;
+      Exl3Call bcall{};
+      bcall.layer = lay.wo_b;
+      bcall.x_dtype = Exl3DType::BF16;
+      bcall.xh = rd.xb;
+      bcall.y = rd.pa;
+      bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
+      bcall.y_dtype = Exl3DType::F32;
+      if (!grouped_rotated(R, &bcall, 1, err)) return false;
+    }
 
     // Paced L2 prefetch behind wo_b: ffn mix, router, shared expert (8 MiB budget)
     {
@@ -2526,7 +2688,11 @@ struct DeepSeekV41Engine::Impl {
         if (!grouped(R, &lay.engram_wkv, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
         const size_t en = lay.engram_wkv.n;
         if (!gather_f32(rd.ek, rd.ekg, R * en, err)) return false;
-        launch_add2_bf16(rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en, cu_stream());
+        if (split.world == 2) {
+          launch_add2_bf16(rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en, cu_stream());
+        } else {
+          launch_sum_world_bf16(rd.ekg, rd.ekv, R * en, split.world, cu_stream());
+        }
         if (!tri::engram_gate(t, h, rd.ekv, lay.engram_qk, spare, cfg.eps, R, d, err)) return false;
         std::swap(h, spare);
       }
@@ -2554,9 +2720,15 @@ struct DeepSeekV41Engine::Impl {
         if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
                         lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
           return false;
-        if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, rd.x, d, rd.pick, rd.mw, rd.pm,
-                                 R, cfg.swiglu_limit, err))
-          return false;
+        if (lay.experts.is_native) {
+          if (!native.experts(cu_stream(), lay.experts, rd.x, d, rd.pick, rd.mw, rd.pm,
+                              native_moe_scratch, R, sl, cfg.swiglu_limit, err))
+            return false;
+        } else {
+          if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, rd.x, d, rd.pick, rd.mw, rd.pm,
+                                   R, cfg.swiglu_limit, err))
+            return false;
+        }
         // Paced L2 prefetch behind experts: next layer's attention input linears (16 MiB) or Engram (4 MiB)
         if (l + 1 < cfg.layers) {
           const auto& nx = w.layers[l + 1];
@@ -2854,6 +3026,7 @@ struct DeepSeekV41Engine::Impl {
       // Drafter stage attention
       {
         const size_t hl = lay.wq_b.n / hd;
+        const size_t hl_stride = std::max<size_t>(hl, 32);
         const uint64_t pos = dr.row(1);
         Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
         uint64_t xs[2] = {dr.x, dr.x};
@@ -2863,20 +3036,31 @@ struct DeepSeekV41Engine::Impl {
         Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
         if (!grouped(R, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
 
-        tri::NormRot nrot = {lay.wq_b.suh, dr.xhq};
-        if (!tri::rmsnorm_rot(t, dr.qa, lay.wq_a.n, lay.q_norm, cfg.eps, &nrot, 1, dr.qr,
-                              lay.wq_a.n, R, lay.wq_a.n, err))
-          return false;
-        Exl3Call qc{};
-        qc.layer = lay.wq_b;
-        qc.x_dtype = Exl3DType::BF16;
-        qc.xh = dr.xhq;
-        qc.y = dr.q;
-        qc.ldy = static_cast<int64_t>(lay.wq_b.n);
-        qc.y_dtype = Exl3DType::BF16;
-        qc.rope = {plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
-                   static_cast<uint32_t>(rd_dim), true};
-        if (!grouped_rotated(R, &qc, 1, err)) return false;
+        if (w.is_native) {
+          if (!tri::rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, cfg.eps, R,
+                            lay.wq_a.n, err))
+            return false;
+          Exl3RopeOut qrope{plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
+                            static_cast<uint32_t>(rd_dim), true};
+          if (!native.linear(cu_stream(), lay.wq_b, dr.qr, lay.wq_a.n, dr.q, hl_stride * hd,
+                             Exl3DType::BF16, R, ch.ws_w, &qrope, err))
+            return false;
+        } else {
+          tri::NormRot nrot = {lay.wq_b.suh, dr.xhq};
+          if (!tri::rmsnorm_rot(t, dr.qa, lay.wq_a.n, lay.q_norm, cfg.eps, &nrot, 1, dr.qr,
+                                lay.wq_a.n, R, lay.wq_a.n, err))
+            return false;
+          Exl3Call qc{};
+          qc.layer = lay.wq_b;
+          qc.x_dtype = Exl3DType::BF16;
+          qc.xh = dr.xhq;
+          qc.y = dr.q;
+          qc.ldy = static_cast<int64_t>(lay.wq_b.n);
+          qc.y_dtype = Exl3DType::BF16;
+          qc.rope = {plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
+                     static_cast<uint32_t>(rd_dim), true};
+          if (!grouped_rotated(R, &qc, 1, err)) return false;
+        }
 
         if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
                                dpool.rings[j], dpool.ring, dr.row(5), cfg.eps, true, rd_dim, dr.kvb,
@@ -2888,6 +3072,7 @@ struct DeepSeekV41Engine::Impl {
         ap.out = dr.o;
         ap.rows = R;
         ap.h = hl;
+        ap.h_stride = hl_stride;
         ap.hd = hd;
         ap.sink = lay.sink;
         ap.wsrc = dpool.rings[j];
@@ -2910,40 +3095,53 @@ struct DeepSeekV41Engine::Impl {
         ap.po = dr.po_;
         if (!tri::sparse_attn(t, ap, err)) return false;
         if (!tri::rope_heads(t, dr.o, plain_rope.cos, plain_rope.sin, pos, rd_dim, true, R, hl, hd,
-                             err))
+                             err, hl_stride))
           return false;
 
-        Exl3Call wcalls[4]{};
         const size_t uw = lay.groups * lay.wo_a[0].n;
         const size_t gw = hl * hd / lay.groups;
-        size_t col = 0, off = 0;
-        for (uint32_t g = 0; g < lay.groups; ++g) {
-          uint64_t cnt = 0;
-          if (!counter_of(lay.wo_a[g], cnt, err)) return false;
-          wcalls[g].layer = lay.wo_a[g];
-          wcalls[g].x = dr.o + g * gw * 2;
-          wcalls[g].ldx = static_cast<int64_t>(hl * hd);
-          wcalls[g].x_dtype = Exl3DType::BF16;
-          wcalls[g].xh = ch.gxh + off * 2;
-          wcalls[g].y = dr.u + col * 2;
-          wcalls[g].ldy = static_cast<int64_t>(uw);
-          wcalls[g].y_dtype = Exl3DType::BF16;
-          wcalls[g].counters = cnt;
-          wcalls[g].rot = {lay.wo_b.suh, dr.xb, static_cast<int64_t>(lay.wo_b.k),
-                           static_cast<uint32_t>(col), true};
-          col += lay.wo_a[g].n;
-          off += R * lay.wo_a[g].k;
+        if (w.is_native) {
+          size_t col = 0;
+          for (uint32_t g = 0; g < lay.groups; ++g) {
+            if (!native.linear(cu_stream(), lay.wo_a[g], dr.o + g * gw * 2, hl_stride * hd,
+                               dr.u + col * 2, uw, Exl3DType::BF16, R, ch.ws_w, nullptr, err))
+              return false;
+            col += lay.wo_a[g].n;
+          }
+          if (!native.linear(cu_stream(), lay.wo_b, dr.u, uw, dr.pa, lay.wo_b.n, Exl3DType::F32, R,
+                             ch.ws_w, nullptr, err))
+            return false;
+        } else {
+          Exl3Call wcalls[4]{};
+          size_t col = 0, off = 0;
+          for (uint32_t g = 0; g < lay.groups; ++g) {
+            uint64_t cnt = 0;
+            if (!counter_of(lay.wo_a[g], cnt, err)) return false;
+            wcalls[g].layer = lay.wo_a[g];
+            wcalls[g].x = dr.o + g * gw * 2;
+            wcalls[g].ldx = static_cast<int64_t>(hl * hd);
+            wcalls[g].x_dtype = Exl3DType::BF16;
+            wcalls[g].xh = ch.gxh + off * 2;
+            wcalls[g].y = dr.u + col * 2;
+            wcalls[g].ldy = static_cast<int64_t>(uw);
+            wcalls[g].y_dtype = Exl3DType::BF16;
+            wcalls[g].counters = cnt;
+            wcalls[g].rot = {lay.wo_b.suh, dr.xb, static_cast<int64_t>(lay.wo_b.k),
+                             static_cast<uint32_t>(col), true};
+            col += lay.wo_a[g].n;
+            off += R * lay.wo_a[g].k;
+          }
+          if (!exl3.rot_many(cu_stream(), wcalls, lay.groups, R, true, err)) return false;
+          if (!exl3.glinear(cu_stream(), wcalls, lay.groups, R, ch.gz, true, true, err)) return false;
+          Exl3Call bcall{};
+          bcall.layer = lay.wo_b;
+          bcall.x_dtype = Exl3DType::BF16;
+          bcall.xh = dr.xb;
+          bcall.y = dr.pa;
+          bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
+          bcall.y_dtype = Exl3DType::F32;
+          if (!grouped_rotated(R, &bcall, 1, err)) return false;
         }
-        if (!exl3.rot_many(cu_stream(), wcalls, lay.groups, R, true, err)) return false;
-        if (!exl3.glinear(cu_stream(), wcalls, lay.groups, R, ch.gz, true, true, err)) return false;
-        Exl3Call bcall{};
-        bcall.layer = lay.wo_b;
-        bcall.x_dtype = Exl3DType::BF16;
-        bcall.xh = dr.xb;
-        bcall.y = dr.pa;
-        bcall.ldy = static_cast<int64_t>(lay.wo_b.n);
-        bcall.y_dtype = Exl3DType::F32;
-        if (!grouped_rotated(R, &bcall, 1, err)) return false;
       }
       if (!gather_f32(dr.pa, dr.ga, R * d, err)) return false;
       pending = dr.ga;
@@ -2967,9 +3165,15 @@ struct DeepSeekV41Engine::Impl {
         if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
                         R, ne, dr.slots_moe, err))
           return false;
-        if (!exl3.experts_decode(cu_stream(), lay.experts, dr.xsd, dr.x, d, dr.pick, dr.mw, dr.pm,
-                                 R, cfg.swiglu_limit, err))
-          return false;
+        if (lay.experts.is_native) {
+          if (!native.experts(cu_stream(), lay.experts, dr.x, d, dr.pick, dr.mw, dr.pm,
+                              native_dr_moe_scratch, R, dr.slots_moe, cfg.swiglu_limit, err))
+            return false;
+        } else {
+          if (!exl3.experts_decode(cu_stream(), lay.experts, dr.xsd, dr.x, d, dr.pick, dr.mw, dr.pm,
+                                   R, cfg.swiglu_limit, err))
+            return false;
+        }
       }
       if (!gather_f32(dr.pm, dr.gm, R * d, err)) return false;
       pending = dr.gm;
@@ -3075,12 +3279,14 @@ struct DeepSeekV41Engine::Impl {
     }
 
     if (!readback_host) return true;
-    if (cudaMemcpyAsync(ho, reinterpret_cast<const void*>(dr.out), ts * 8, cudaMemcpyDeviceToHost,
-                        stream) != cudaSuccess ||
-        cudaMemcpyAsync(pin_dr_conf, reinterpret_cast<const void*>(dr.conf), steps * 4,
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaStreamSynchronize(stream) != cudaSuccess) {
-      err = "cudaMemcpyAsync(draft out) failed";
+    cudaError_t ce1 = cudaMemcpyAsync(ho, reinterpret_cast<const void*>(dr.out), ts * 8,
+                                      cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce2 = cudaMemcpyAsync(pin_dr_conf, reinterpret_cast<const void*>(dr.conf), steps * 4,
+                                      cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce3 = cudaStreamSynchronize(stream);
+    if (ce1 != cudaSuccess || ce2 != cudaSuccess || ce3 != cudaSuccess) {
+      err = std::string("cudaMemcpyAsync(draft out) failed: ce1=") + cudaGetErrorString(ce1) +
+            " ce2=" + cudaGetErrorString(ce2) + " ce3=" + cudaGetErrorString(ce3);
       return false;
     }
     for (size_t j = 0; j < steps; ++j) {
@@ -3166,7 +3372,7 @@ struct DeepSeekV41Engine::Impl {
     buf.put<uint32_t>(plan.end_slot);
     buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
     buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
-    return link.send_msg(buf.data.data(), buf.data.size(), err);
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
   bool send_verify_cmd(const std::vector<int32_t>& seq, const int64_t* rids, const int64_t* rpos,
@@ -3178,7 +3384,7 @@ struct DeepSeekV41Engine::Impl {
     buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
     buf.put_bytes(rids, R * sizeof(int64_t));
     buf.put_bytes(rpos, R * sizeof(int64_t));
-    return link.send_msg(buf.data.data(), buf.data.size(), err);
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
   bool send_draft_cmd(int64_t token, int64_t q0, size_t steps, std::string& err) {
@@ -3187,7 +3393,146 @@ struct DeepSeekV41Engine::Impl {
     buf.put<int64_t>(token);
     buf.put<int64_t>(q0);
     buf.put<uint32_t>(static_cast<uint32_t>(steps));
-    return link.send_msg(buf.data.data(), buf.data.size(), err);
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_dump_hiddens_cmd(const std::vector<int32_t>& seq, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdDumpHiddens);
+    buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
+    buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool run_dump_hiddens_local(const int32_t* seq, size_t seq_len,
+                              std::vector<float>* out_layers, std::vector<float>* out_final,
+                              std::string& err) {
+    if (seq_len == 0 || seq_len > opts.pool_cap) {
+      err = "dump_prompt_hiddens length out of bounds";
+      return false;
+    }
+    prefix_cache.clear();
+    if (!clear_state_caches(false, err)) return false;
+    dirty_pos = seq_len;
+    for (size_t start = 0; start < seq_len;) {
+      const size_t n = std::min(kChunkRows, seq_len - start);
+      const bool last_chunk = (start + n == seq_len);
+      bool reached = false;
+      if (!prompt_fill_chunk(seq, seq_len, start, n, 0, reached, err, last_chunk)) return false;
+      start += n;
+    }
+    if (out_layers && out_final) {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after dump_prompt_hiddens failed";
+        return false;
+      }
+      out_layers->resize(static_cast<size_t>(cfg.layers) * cfg.hidden);
+      out_final->resize(cfg.hidden);
+      if (cudaMemcpy(out_layers->data(), reinterpret_cast<const void*>(hid_layers_f32),
+                     out_layers->size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+          cudaMemcpy(out_final->data(), reinterpret_cast<const void*>(hid_final_f32),
+                     out_final->size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "D2H copy failed in dump_prompt_hiddens";
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                           std::vector<float>& out_layer_hiddens,
+                           std::vector<float>& out_final_hidden, std::string& err) {
+    if (split.rank != 0) {
+      err = "dump_prompt_hiddens must be called on rank 0";
+      return false;
+    }
+    if (!send_dump_hiddens_cmd(prompt_ids, err)) return false;
+    return run_dump_hiddens_local(prompt_ids.data(), prompt_ids.size(), &out_layer_hiddens,
+                                  &out_final_hidden, err);
+  }
+
+  bool eval_teacher_forced_logits(const std::vector<int32_t>& tokens, size_t prompt_len,
+                                  uint32_t topk, std::vector<int32_t>& out_ids,
+                                  std::vector<float>& out_vals, std::vector<float>& out_logsumexp,
+                                  std::vector<float>& out_target_logprob, std::string& err) {
+    if (split.rank != 0) {
+      err = "eval_teacher_forced_logits must be called on rank 0";
+      return false;
+    }
+    if (prompt_len == 0 || prompt_len >= tokens.size() || tokens.size() + 8 > opts.pool_cap) {
+      err = "eval_teacher_forced_logits invalid prompt_len / length";
+      return false;
+    }
+    const size_t n_eval = tokens.size() - prompt_len;
+    const size_t K = std::min<size_t>(topk, static_cast<size_t>(cfg.vocab));
+    out_ids.assign(n_eval * K, 0);
+    out_vals.assign(n_eval * K, 0.0f);
+    out_logsumexp.assign(n_eval, 0.0f);
+    out_target_logprob.assign(n_eval, 0.0f);
+
+    auto record_row = [&](size_t eval_idx, const float* row_logits, int32_t target_tok) {
+      const int V = cfg.vocab;
+      float max_v = row_logits[0];
+      for (int i = 1; i < V; ++i)
+        if (row_logits[i] > max_v) max_v = row_logits[i];
+      double sum_exp = 0.0;
+      for (int i = 0; i < V; ++i) sum_exp += std::exp(static_cast<double>(row_logits[i] - max_v));
+      const float lse = static_cast<float>(max_v + std::log(sum_exp));
+      out_logsumexp[eval_idx] = lse;
+      out_target_logprob[eval_idx] =
+          (target_tok >= 0 && target_tok < V) ? (row_logits[target_tok] - lse) : -100.0f;
+
+      std::vector<std::pair<float, int32_t>> top;
+      top.reserve(V);
+      for (int i = 0; i < V; ++i) top.emplace_back(row_logits[i], i);
+      std::partial_sort(top.begin(), top.begin() + K, top.end(),
+                        [](const auto& a, const auto& b) { return a.first > b.first; });
+      for (size_t k = 0; k < K; ++k) {
+        out_ids[eval_idx * K + k] = top[k].second;
+        out_vals[eval_idx * K + k] = top[k].first;
+      }
+    };
+
+    // 1. Cold prefill on tokens[0 .. prompt_len) -> logits for position 0 (target tokens[prompt_len])
+    std::vector<int32_t> seq(tokens.begin(), tokens.begin() + prompt_len);
+    FillPlan plan{};
+    if (!send_fill_cmd(seq, plan, err)) return false;
+    if (!fill_prompt(seq.data(), seq.size(), plan, err)) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "sync after eval prefill failed";
+      return false;
+    }
+    cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(ch.head_g),
+               cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+    record_row(0, host_logits.data(), tokens[prompt_len]);
+
+    // 2. Teacher-forced verify rounds in chunks of up to kRoundMaxRows (16)
+    size_t pos = prompt_len;
+    while (pos + 1 < tokens.size()) {
+      const size_t R = std::min<size_t>(kRoundMaxRows, (tokens.size() - 1) - pos);
+      int64_t rids[kRoundMaxRows]{};
+      int64_t rpos[kRoundMaxRows]{};
+      for (size_t j = 0; j < R; ++j) {
+        rids[j] = tokens[pos + j];
+        rpos[j] = static_cast<int64_t>(pos + j);
+        seq.push_back(tokens[pos + j]);
+      }
+      if (!send_verify_cmd(seq, rids, rpos, R, err)) return false;
+      if (!verify_round(seq.data(), seq.size(), rids, rpos, R, err)) return false;
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after eval verify_round failed";
+        return false;
+      }
+      cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(rd.logits),
+                 R * cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+      for (size_t j = 0; j < R; ++j) {
+        const size_t eval_idx = (pos - prompt_len) + 1 + j;
+        record_row(eval_idx, host_logits.data() + j * cfg.vocab, tokens[pos + j + 1]);
+      }
+      pos += R;
+    }
+    prefix_cache.clear();
+    return true;
   }
 
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
@@ -3409,7 +3754,7 @@ struct DeepSeekV41Engine::Impl {
   bool run_follower_loop(std::string& err) {
     std::vector<uint8_t> msg;
     while (true) {
-      if (!link.recv_msg(msg, err)) return false;
+      if (!recv_ctrl_msg(msg, err)) return false;
       ByteReader r{msg.data(), msg.size(), 0};
       uint32_t cmd = 0;
       if (!r.get(cmd)) {
@@ -3444,6 +3789,12 @@ struct DeepSeekV41Engine::Impl {
         int64_t drafts[kMaxDraftBlock]{};
         float confs[kMaxDraftBlock]{};
         if (!draft_pass(tok, q0, steps, drafts, confs, false, err)) return false;
+      } else if (cmd == kCmdDumpHiddens) {
+        uint32_t n = 0;
+        if (!r.get(n)) return false;
+        std::vector<int32_t> seq(n);
+        if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
+        if (!run_dump_hiddens_local(seq.data(), seq.size(), nullptr, nullptr, err)) return false;
       } else {
         err = "unknown follower cmd: " + std::to_string(cmd);
         return false;
@@ -3452,11 +3803,11 @@ struct DeepSeekV41Engine::Impl {
   }
 
   void send_shutdown() {
-    if (split.rank == 0 && link.is_open()) {
+    if (split.rank == 0 && (use_mesh() ? mesh_link.is_open() : link.is_open())) {
       ByteBuf buf;
       buf.put<uint32_t>(kCmdShutdown);
       std::string ignored;
-      link.send_msg(buf.data.data(), buf.data.size(), ignored);
+      send_ctrl_msg(buf.data.data(), buf.data.size(), ignored);
     }
   }
 };
@@ -3476,6 +3827,17 @@ struct DeepSeekV41Engine::Impl {
   bool generate(const std::vector<int32_t>&, const Dsv41GenerateParams&, std::vector<int32_t>&,
                 Dsv41GenerateStats&, const TokenCallback&, std::string& err,
                 const TickCallback& = nullptr) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  bool dump_prompt_hiddens(const std::vector<int32_t>&, std::vector<float>&, std::vector<float>&,
+                           std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  bool eval_teacher_forced_logits(const std::vector<int32_t>&, size_t, uint32_t,
+                                  std::vector<int32_t>&, std::vector<float>&, std::vector<float>&,
+                                  std::vector<float>&, std::string& err) {
     err = "DeepSeekV41Engine requires CUDA build";
     return false;
   }
@@ -3505,6 +3867,22 @@ bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                  const TokenCallback& on_token, std::string& err,
                                  const TickCallback& on_tick) {
   return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err, on_tick);
+}
+bool DeepSeekV41Engine::dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                                            std::vector<float>& out_layer_hiddens,
+                                            std::vector<float>& out_final_hidden,
+                                            std::string& err) {
+  return impl_->dump_prompt_hiddens(prompt_ids, out_layer_hiddens, out_final_hidden, err);
+}
+bool DeepSeekV41Engine::eval_teacher_forced_logits(const std::vector<int32_t>& tokens,
+                                                   size_t prompt_len, uint32_t topk,
+                                                   std::vector<int32_t>& out_ids,
+                                                   std::vector<float>& out_vals,
+                                                   std::vector<float>& out_logsumexp,
+                                                   std::vector<float>& out_target_logprob,
+                                                   std::string& err) {
+  return impl_->eval_teacher_forced_logits(tokens, prompt_len, topk, out_ids, out_vals,
+                                           out_logsumexp, out_target_logprob, err);
 }
 bool DeepSeekV41Engine::run_follower_loop(std::string& err) {
   return impl_->run_follower_loop(err);

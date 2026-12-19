@@ -58,4 +58,13 @@ struct L2PrefetchArgs {
 
 int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream);
 
+// Multi-rank WORLD-agnostic TP=2/4/8 native CUDA helpers (avoiding WORLD=2 Triton AOT lock)
+int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
+                         uint64_t comb_f32, uint64_t out_bf16, size_t world, size_t rows,
+                         size_t d, Stream stream);
+int launch_sum_world_bf16(uint64_t gathered_f32, uint64_t out_bf16, size_t count, size_t world,
+                          Stream stream);
+int launch_pick_world(uint64_t gathered_f32, size_t n_rows, size_t world, uint64_t out_i64,
+                      size_t o_stride, Stream stream);
+
 }  // namespace bf::dsv41

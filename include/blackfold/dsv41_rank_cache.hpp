@@ -12,14 +12,17 @@
 namespace bf::dsv41 {
 
 struct Dsv41Linear {
-  uint64_t words = 0;  // EXL3 strips int32 [N/128, K/16, 8, 8*bits]
-  uint64_t suh = 0;    // fp16 [K]
-  uint64_t svh = 0;    // fp16 [N]
+  uint64_t words = 0;   // EXL3 strips, or native FP8 [N, K] / BF16 [N, K]
+  uint64_t scales = 0;  // native FP8 F8_E8M0 [N/32, K/32]
+  uint64_t suh = 0;     // fp16 [K] (EXL3 only)
+  uint64_t svh = 0;     // fp16 [N] (EXL3 only)
   uint32_t k = 0;
   uint32_t n = 0;
   uint32_t k2 = 0;
   uint32_t plan_n = 0;
+  uint8_t fmt = 0;      // 0 = EXL3, 1 = FP8_32x32_UE8M0, 2 = BF16
   bool present() const { return words != 0; }
+  bool is_native() const { return fmt != 0; }
 };
 
 struct Dsv41Experts {
@@ -46,6 +49,17 @@ struct Dsv41Experts {
   uint64_t shared_gate[2]{0, 0};
   uint64_t shared_up[2]{0, 0};
   uint64_t shared_down[2]{0, 0};
+  // Native lossless MXFP4 routed experts + FP8 32x32 shared expert:
+  bool is_native = false;
+  uint64_t mxfp4_w1 = 0;  // [E_routed, width, dims/2] I8
+  uint64_t mxfp4_s1 = 0;  // [E_routed, width, dims/32] F8_E8M0
+  uint64_t mxfp4_w3 = 0;  // [E_routed, width, dims/2] I8
+  uint64_t mxfp4_s3 = 0;  // [E_routed, width, dims/32] F8_E8M0
+  uint64_t mxfp4_w2 = 0;  // [E_routed, dims, width/2] I8
+  uint64_t mxfp4_s2 = 0;  // [E_routed, dims, width/32] F8_E8M0
+  Dsv41Linear sh_w1;
+  Dsv41Linear sh_w3;
+  Dsv41Linear sh_w2;
 };
 
 struct Dsv41LayerWeights {
@@ -91,6 +105,7 @@ struct Dsv41DSparkWeights {
 };
 
 struct Dsv41Weights {
+  bool is_native = false;  // true for lossless TFDSMX01 (MXFP4 + FP8 32x32 + BF16)
   uint64_t embed = 0;
   uint64_t norm = 0;
   Dsv41Linear head;

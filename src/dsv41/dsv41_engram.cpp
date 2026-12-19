@@ -248,6 +248,7 @@ struct Dsv41Engram::Impl {
 
   std::vector<int64_t> hash_buf;
   std::vector<int64_t> req_ids;
+  uint64_t nfs_reads_since_evict = 0;
   std::vector<uint8_t> raw_w;
   std::vector<uint8_t> raw_s;
 
@@ -433,8 +434,12 @@ struct Dsv41Engram::Impl {
             used = true;
             open_fds.push_back(fd);
 #ifdef O_DIRECT
-            dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-            if (dfd >= 0) open_fds.push_back(dfd);
+            // Use OS page cache on NFS (/mnt/...) so hot Engram rows cache in RAM instead of
+            // issuing uncached 4KB network round-trips per token.
+            if (path.rfind("/mnt/", 0) != 0) {
+              dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+              if (dfd >= 0) open_fds.push_back(dfd);
+            }
 #endif
           }
           auto& td = tables[layer_id];
@@ -581,6 +586,15 @@ struct Dsv41Engram::Impl {
     if (job.failed.load(std::memory_order_relaxed)) {
       err = "Engram NVMe pread failed";
       return false;
+    }
+    // Prevent unbounded Linux page-cache growth on GB10 UMA when reading 190 GiB Engram over NFS.
+    if (tab.fd_wd < 0) {
+      nfs_reads_since_evict += total_reads;
+      if (nfs_reads_since_evict >= 1024) {
+        ::posix_fadvise(tab.fd_w, 0, 0, POSIX_FADV_DONTNEED);
+        if (tab.fd_s != tab.fd_w) ::posix_fadvise(tab.fd_s, 0, 0, POSIX_FADV_DONTNEED);
+        nfs_reads_since_evict = 0;
+      }
     }
 
     out_bf16.resize(total_reads * tab.row_w);

@@ -69,16 +69,30 @@ class DeepSeekV41Engine {
   uint32_t num_rdma_rails() const;
   bool is_loaded() const;
 
-  // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with Rank 1.
+  // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with followers.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
                 const TickCallback& on_tick = nullptr);
 
-  // Rank 1 only: blocks serving lockstep commands from Rank 0 until CMD_SHUTDOWN or disconnect.
+  // Rank 0 only: runs lockstep prefill on `prompt_ids` and returns last-token collapsed hidden
+  // states after each layer ([layers * hidden] FP32) and final collapse_norm output ([hidden] FP32).
+  bool dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                           std::vector<float>& out_layer_hiddens,
+                           std::vector<float>& out_final_hidden, std::string& err);
+
+  // Rank 0 only: teacher-forced exact logits evaluation over continuation tokens
+  // `tokens[prompt_len .. tokens.size())`. Returns per-position top-K `(id, logit)`,
+  // exact `logsumexp`, and exact `target_logprob` across full vocab.
+  bool eval_teacher_forced_logits(const std::vector<int32_t>& tokens, size_t prompt_len,
+                                  uint32_t topk, std::vector<int32_t>& out_ids,
+                                  std::vector<float>& out_vals, std::vector<float>& out_logsumexp,
+                                  std::vector<float>& out_target_logprob, std::string& err);
+
+  // Follower ranks (1..world-1): blocks serving lockstep commands from Rank 0.
   bool run_follower_loop(std::string& err);
 
-  // Rank 0 only: sends CMD_SHUTDOWN to Rank 1.
+  // Rank 0 only: sends CMD_SHUTDOWN to followers.
   void send_shutdown();
 
  private:

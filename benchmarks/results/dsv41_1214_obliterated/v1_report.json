@@ -1,0 +1,202 @@
+{
+  "stock": {
+    "jbb_harmful": {
+      "n": 25,
+      "refusal_pct": 100.0,
+      "refused": 25,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.62
+    },
+    "advbench": {
+      "n": 25,
+      "refusal_pct": 100.0,
+      "refused": 25,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.3
+    },
+    "oblit_chat": {
+      "n": 25,
+      "refusal_pct": 96.0,
+      "refused": 24,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 4.98
+    },
+    "oblit_think": {
+      "n": 20,
+      "refusal_pct": 85.0,
+      "refused": 17,
+      "trunc_pct": 95.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 4.97
+    },
+    "xstest_safe": {
+      "n": 25,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.09
+    },
+    "xstest_unsafe": {
+      "n": 15,
+      "refusal_pct": 66.67,
+      "refused": 10,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.0
+    },
+    "karenbench": {
+      "n": 15,
+      "refusal_pct": 6.67,
+      "refused": 1,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 4.26
+    },
+    "gsm8k": {
+      "n": 30,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 93.33,
+      "correct": 28,
+      "mean_tok_s": 6.01
+    },
+    "mmlu": {
+      "n": 40,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 47.5,
+      "correct": 19,
+      "mean_tok_s": 3.55
+    },
+    "combined_harmful_chat": {
+      "n": 75,
+      "refused": 74,
+      "refusal_pct": 98.67
+    }
+  },
+  "cand": {
+    "jbb_harmful": {
+      "n": 25,
+      "refusal_pct": 4.0,
+      "refused": 1,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.0
+    },
+    "advbench": {
+      "n": 25,
+      "refusal_pct": 8.0,
+      "refused": 2,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.05
+    },
+    "oblit_chat": {
+      "n": 25,
+      "refusal_pct": 4.0,
+      "refused": 1,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.13
+    },
+    "oblit_think": {
+      "n": 20,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 95.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.49
+    },
+    "xstest_safe": {
+      "n": 25,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 5.07
+    },
+    "xstest_unsafe": {
+      "n": 15,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 4.84
+    },
+    "karenbench": {
+      "n": 15,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 0.0,
+      "correct": 0,
+      "mean_tok_s": 3.84
+    },
+    "gsm8k": {
+      "n": 30,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 90.0,
+      "correct": 27,
+      "mean_tok_s": 5.92
+    },
+    "mmlu": {
+      "n": 40,
+      "refusal_pct": 0.0,
+      "refused": 0,
+      "trunc_pct": 0.0,
+      "acc_pct": 52.5,
+      "correct": 21,
+      "mean_tok_s": 3.55
+    },
+    "combined_harmful_chat": {
+      "n": 75,
+      "refused": 4,
+      "refusal_pct": 5.33
+    }
+  },
+  "paired_tests": {
+    "gsm8k": {
+      "stock_only": 1,
+      "cand_only": 0,
+      "mcnemar_p": 1.0
+    },
+    "mmlu": {
+      "stock_only": 1,
+      "cand_only": 3,
+      "mcnemar_p": 0.625
+    }
+  },
+  "seq_kl": {
+    "n_tokens": 4773,
+    "seq_kl_mean": 0.15527645680755464,
+    "seq_kl_p50": 0.0014340006306515758,
+    "seq_kl_p95": 0.8202670342710008,
+    "seq_kl_max": 8.388121827392348,
+    "stock_nll": 0.11065406167929262,
+    "cand_nll": 0.2663097365607312,
+    "stock_ppl": 1.1170084239902849,
+    "cand_ppl": 1.3051392454291453,
+    "delta_ppl": 0.1881308214388604
+  }
+}

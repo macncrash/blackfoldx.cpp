@@ -648,6 +648,167 @@ struct RankLoader {
     }
     return true;
   }
+  bool load_native_plain(const std::string& key, uint64_t& dev_out, std::string& err) {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    const CacheEntry* e = nullptr;
+    if (!read_entry(key, ptr, len, e, err)) return false;
+    return alloc_upload(ptr, len, dev_out, err);
+  }
+
+  bool load_native_linear(const std::string& prefix, uint8_t fmt, Dsv41Linear& lin,
+                          std::string& err) {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    const CacheEntry* e = nullptr;
+    if (!read_entry(prefix + ".weight", ptr, len, e, err)) return false;
+    if (e->shape.size() != 2) {
+      err = "unexpected native linear rank for " + prefix;
+      return false;
+    }
+    if (!alloc_upload(ptr, len, lin.words, err)) return false;
+    lin.n = static_cast<uint32_t>(e->shape[0]);
+    lin.k = static_cast<uint32_t>(e->shape[1]);
+    lin.fmt = fmt;
+    lin.scales = 0;
+    lin.suh = 0;
+    lin.svh = 0;
+    lin.k2 = 0;
+    lin.plan_n = 0;
+    if (fmt == 1) {
+      if (!read_entry(prefix + ".scale", ptr, len, e, err)) return false;
+      if (!alloc_upload(ptr, len, lin.scales, err)) return false;
+    }
+    return true;
+  }
+
+  bool load_native_experts(const std::string& p, int n_routed, int inter, int d, Dsv41Experts& ex,
+                           std::string& err) {
+    ex.is_native = true;
+    ex.count = static_cast<uint32_t>(n_routed + 1);
+    ex.dims = static_cast<uint32_t>(d);
+    ex.width = static_cast<uint32_t>(inter);
+    ex.down_k = static_cast<uint32_t>(inter);
+    ex.down_n = static_cast<uint32_t>(d);
+
+    const std::string ep = p + ".ffn.experts";
+    const std::string keys[6] = {
+        ep + ".w1.weight", ep + ".w1.scale", ep + ".w3.weight",
+        ep + ".w3.scale",  ep + ".w2.weight", ep + ".w2.scale",
+    };
+    uint64_t* dsts[6] = {
+        &ex.mxfp4_w1, &ex.mxfp4_s1, &ex.mxfp4_w3,
+        &ex.mxfp4_s3, &ex.mxfp4_w2, &ex.mxfp4_s2,
+    };
+    uint64_t lo = std::numeric_limits<uint64_t>::max();
+    uint64_t hi = 0;
+    for (int k = 0; k < 6; ++k) {
+      const CacheEntry* ce = find(keys[k], err);
+      if (!ce) return false;
+      lo = std::min(lo, ce->offset);
+      hi = std::max(hi, ce->offset + ce->bytes);
+    }
+    read_span(lo, hi);
+    for (int k = 0; k < 6; ++k) {
+      const uint8_t* ptr = nullptr;
+      size_t len = 0;
+      const CacheEntry* ent = nullptr;
+      if (!read_entry(keys[k], ptr, len, ent, err) || !alloc_upload(ptr, len, *dsts[k], err)) {
+        end_span();
+        return false;
+      }
+    }
+    end_span();
+
+    const std::string sp = p + ".ffn.shared_experts";
+    if (!load_native_linear(sp + ".w1", 1, ex.sh_w1, err) ||
+        !load_native_linear(sp + ".w3", 1, ex.sh_w3, err) ||
+        !load_native_linear(sp + ".w2", 1, ex.sh_w2, err))
+      return false;
+    ex.shared_gate[0] = ex.sh_w1.words;
+    ex.shared_gate[1] = static_cast<uint64_t>(ex.sh_w1.n) * ex.sh_w1.k;
+    ex.shared_up[0] = ex.sh_w3.words;
+    ex.shared_up[1] = static_cast<uint64_t>(ex.sh_w3.n) * ex.sh_w3.k;
+    ex.shared_down[0] = ex.sh_w2.words;
+    ex.shared_down[1] = static_cast<uint64_t>(ex.sh_w2.n) * ex.sh_w2.k;
+    return true;
+  }
+
+  bool load_native_block(const Dsv41Config& c, const Dsv41Split& s, const std::string& p,
+                         int layer_idx, int n_experts, Dsv41LayerWeights& lay, std::string& err) {
+    lay.idx = static_cast<uint32_t>(layer_idx);
+    lay.ratio = c.ratios[layer_idx];
+    const char* hc_parts[3] = {"fn", "scale", "base"};
+    for (int k = 0; k < 3; ++k) {
+      if (!load_native_plain(p + ".hc_attn_" + hc_parts[k], lay.hc_attn[k], err)) return false;
+      if (!load_native_plain(p + ".hc_ffn_" + hc_parts[k], lay.hc_ffn[k], err)) return false;
+    }
+    if (!load_native_plain(p + ".attn_norm.weight", lay.attn_norm, err) ||
+        !load_native_plain(p + ".ffn_norm.weight", lay.ffn_norm, err) ||
+        !load_native_plain(p + ".attn.q_norm.weight", lay.q_norm, err) ||
+        !load_native_plain(p + ".attn.kv_norm.weight", lay.kv_norm, err) ||
+        !load_native_plain(p + ".attn.attn_sink", lay.sink, err))
+      return false;
+
+    if (!load_native_linear(p + ".attn.wq_a", 1, lay.wq_a, err) ||
+        !load_native_linear(p + ".attn.wq_b", 1, lay.wq_b, err) ||
+        !load_native_linear(p + ".attn.wkv", 1, lay.wkv, err))
+      return false;
+
+    auto ga = s.wo_a_groups(c);
+    lay.groups = static_cast<uint32_t>(ga.second);
+    for (int g = 0; g < ga.second; ++g) {
+      if (!load_native_linear(p + ".attn.wo_a.slice." + std::to_string(ga.first + g), 1,
+                              lay.wo_a[g], err))
+        return false;
+    }
+    if (!load_native_linear(p + ".attn.wo_b", 1, lay.wo_b, err)) return false;
+
+    if (c.has_kv_source(layer_idx)) {
+      if (!load_native_linear(p + ".attn.compressor.wkv", 2, lay.comp_wkv, err) ||
+          !load_native_plain(p + ".attn.compressor.norm.weight", lay.comp_norm, err))
+        return false;
+      if (c.ratios[layer_idx] > 1) {
+        if (!load_native_linear(p + ".attn.compressor.wgate", 2, lay.comp_wgate, err)) return false;
+      }
+    }
+
+    if (c.has_index_source(layer_idx)) {
+      if (!load_native_linear(p + ".attn.indexer.wq_b", 1, lay.idx_wq_b, err)) return false;
+      const uint8_t* ptr = nullptr;
+      size_t len = 0;
+      const CacheEntry* e = nullptr;
+      if (!read_entry(p + ".attn.indexer.weights_proj.weight", ptr, len, e, err)) return false;
+      if (!alloc_upload(ptr, len, lay.idx_proj, err)) return false;
+      const size_t n_f32 = len / 4;
+      std::vector<uint16_t> h16(n_f32);
+      for (size_t k = 0; k < n_f32; ++k) {
+        float fv = 0.0f;
+        std::memcpy(&fv, ptr + k * 4, 4);
+        __half hv = __float2half(fv);
+        std::memcpy(&h16[k], &hv, 2);
+      }
+      if (!alloc_upload(h16.data(), h16.size() * 2, lay.idx_proj_h, err)) return false;
+      if (c.has_kv_source(layer_idx)) {
+        if (!load_native_linear(p + ".attn.indexer.wk", 2, lay.idx_wk, err) ||
+            !load_native_plain(p + ".attn.indexer.k_norm.weight", lay.idx_k_norm, err))
+          return false;
+      }
+    }
+
+    if (!load_native_plain(p + ".ffn.gate.weight", lay.gate_w, err) ||
+        !load_native_plain(p + ".ffn.gate.bias", lay.gate_b, err))
+      return false;
+
+    if (!load_native_experts(p, n_experts, s.inter(c), c.hidden, lay.experts, err)) return false;
+
+    if (c.has_engram(layer_idx)) {
+      if (!load_native_linear(p + ".engram.wkv", 1, lay.engram_wkv, err) ||
+          !load_native_plain(p + ".engram.qk", lay.engram_qk, err))
+        return false;
+    }
+    return true;
+  }
 };
 
 }  // namespace
@@ -657,6 +818,7 @@ bool load_dsv41_weights(const std::string& cache_dir, const Dsv41Config& cfg,
                         std::string& err) {
   auto t0 = std::chrono::steady_clock::now();
   out.free_all();
+  out.is_native = false;
 
   std::string path;
   if (!find_rank_cache_file(cache_dir, split.rank, split.world, path, err)) return false;
@@ -674,11 +836,19 @@ bool load_dsv41_weights(const std::string& cache_dir, const Dsv41Config& cfg,
   }
   const uint64_t flen = static_cast<uint64_t>(st.st_size);
   uint8_t tail[16];
-  if (!pread_all(fd, tail, 16, flen - 16) || std::memcmp(tail + 8, "TFDSRK01", 8) != 0) {
+  if (!pread_all(fd, tail, 16, flen - 16)) {
+    ::close(fd);
+    err = "failed reading rank cache footer in " + path;
+    return false;
+  }
+  const bool is_exl3 = (std::memcmp(tail + 8, "TFDSRK01", 8) == 0);
+  const bool is_native = (std::memcmp(tail + 8, "TFDSMX01", 8) == 0);
+  if (!is_exl3 && !is_native) {
     ::close(fd);
     err = "bad rank cache magic in " + path;
     return false;
   }
+  out.is_native = is_native;
   const uint64_t idx_off = read_u64_le(tail);
   if (idx_off > flen - 16) {
     ::close(fd);
@@ -694,7 +864,7 @@ bool load_dsv41_weights(const std::string& cache_dir, const Dsv41Config& cfg,
   }
 
   std::unordered_map<std::string, CacheEntry> index;
-  index.reserve(65536);
+  index.reserve(is_native ? 4096 : 65536);
   if (!parse_rank_index(json, idx_off, index, err)) {
     ::close(fd);
     return false;
@@ -704,6 +874,61 @@ bool load_dsv41_weights(const std::string& cache_dir, const Dsv41Config& cfg,
 #ifdef O_DIRECT
   loader.fd_direct = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 #endif
+
+  if (is_native) {
+    if (!loader.load_native_plain("embed.weight", out.embed, err) ||
+        !loader.load_native_plain("norm.weight", out.norm, err)) {
+      ::close(fd);
+      return false;
+    }
+    auto hc = split.head_cols(cfg);
+    out.vocab_lo = hc.first;
+    out.vocab_hi = hc.second;
+    if (!loader.load_native_linear("head", 2, out.head, err)) {
+      ::close(fd);
+      return false;
+    }
+    out.layers.resize(cfg.layers);
+    for (int i = 0; i < cfg.layers; ++i) {
+      if (!loader.load_native_block(cfg, split, "layers." + std::to_string(i), i, cfg.experts,
+                                    out.layers[i], err)) {
+        ::close(fd);
+        return false;
+      }
+    }
+    if (load_dspark && cfg.dspark_block > 0 && cfg.draft_layers > 0 &&
+        index.count("mtp.0.main_proj.weight")) {
+      out.dspark.blocks.resize(cfg.draft_layers);
+      for (int j = 0; j < cfg.draft_layers; ++j) {
+        if (!loader.load_native_block(cfg, split, "mtp." + std::to_string(j), cfg.layers + j,
+                                      cfg.draft_experts, out.dspark.blocks[j], err)) {
+          ::close(fd);
+          return false;
+        }
+      }
+      const std::string last = "mtp." + std::to_string(cfg.draft_layers - 1);
+      if (!loader.load_native_linear("mtp.0.main_proj", 1, out.dspark.main_proj, err) ||
+          !loader.load_native_plain("mtp.0.main_norm.weight", out.dspark.main_norm, err) ||
+          !loader.load_native_plain(last + ".norm.weight", out.dspark.norm, err) ||
+          !loader.load_native_plain(last + ".markov_head.embed.weight", out.dspark.markov_embed,
+                                    err) ||
+          !loader.load_native_plain(last + ".markov_head.head.weight", out.dspark.markov_head,
+                                    err) ||
+          !loader.load_native_plain(last + ".confidence_head.proj.weight", out.dspark.conf, err)) {
+        ::close(fd);
+        return false;
+      }
+    }
+    ::close(fd);
+    const double sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+                 "blackfold-dsv41: rank %u/%u loaded NATIVE MXFP4+FP8 %.2f GiB in %.2f s (%s)\n",
+                 split.rank, split.world,
+                 static_cast<double>(out.total_bytes) / (1024.0 * 1024.0 * 1024.0), sec,
+                 path.c_str());
+    return true;
+  }
 
   if (!loader.load_plain("embed.weight", nullptr, out.embed, err) ||
       !loader.load_plain("norm.weight", nullptr, out.norm, err)) {

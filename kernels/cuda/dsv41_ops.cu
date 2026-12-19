@@ -728,4 +728,98 @@ int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream) {
   return static_cast<int>(cudaGetLastError());
 }
 
+// ============================================================================
+// Multi-rank WORLD-agnostic TP=2/4/8 CUDA kernels (for native TP=4 support)
+// ============================================================================
+
+__global__ void __launch_bounds__(256)
+k_hc_post_world(const float* __restrict__ G, size_t rs, const __nv_bfloat16* __restrict__ X,
+                __nv_bfloat16* __restrict__ XOUT, const float* __restrict__ POST,
+                const float* __restrict__ COMB, int world, int rows, int d) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows || j >= d) return;
+
+  float sum_g = 0.0f;
+  const size_t base_g = static_cast<size_t>(r) * d + j;
+  for (int w = 0; w < world; ++w) {
+    sum_g += G[static_cast<size_t>(w) * rs + base_g];
+  }
+
+  const size_t base_x = static_cast<size_t>(r) * 4 * d + j;
+  const float x0 = __bfloat162float(X[base_x + 0 * d]);
+  const float x1 = __bfloat162float(X[base_x + 1 * d]);
+  const float x2 = __bfloat162float(X[base_x + 2 * d]);
+  const float x3 = __bfloat162float(X[base_x + 3 * d]);
+
+  const float* p = POST + static_cast<size_t>(r) * 4;
+  const float* c = COMB + static_cast<size_t>(r) * 16;  // [hc_in, hc_out]
+  // Exact match to model.py: y[hc_out] = post[hc_out]*sum_g + sum_{hc_in} comb[hc_in, hc_out]*x[hc_in]
+#pragma unroll
+  for (int o = 0; o < 4; ++o) {
+    const float y = p[o] * sum_g + c[0 * 4 + o] * x0 + c[1 * 4 + o] * x1 + c[2 * 4 + o] * x2 +
+                    c[3 * 4 + o] * x3;
+    XOUT[base_x + o * d] = __float2bfloat16_rn(y);
+  }
+}
+
+int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
+                         uint64_t comb_f32, uint64_t out_bf16, size_t world, size_t rows,
+                         size_t d, Stream stream) {
+  dim3 grid(static_cast<uint32_t>((d + 255) / 256), static_cast<uint32_t>(rows));
+  k_hc_post_world<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const float*>(gathered_f32), rows * d,
+      reinterpret_cast<const __nv_bfloat16*>(h_bf16),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), reinterpret_cast<const float*>(post_f32),
+      reinterpret_cast<const float*>(comb_f32), static_cast<int>(world), static_cast<int>(rows),
+      static_cast<int>(d));
+  return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
+k_sum_world_bf16(const float* __restrict__ G, __nv_bfloat16* __restrict__ out, uint64_t count,
+                 int world) {
+  for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+    float s = 0.0f;
+    for (int w = 0; w < world; ++w) s += G[static_cast<uint64_t>(w) * count + i];
+    out[i] = __float2bfloat16_rn(s);
+  }
+}
+
+int launch_sum_world_bf16(uint64_t gathered_f32, uint64_t out_bf16, size_t count, size_t world,
+                          Stream stream) {
+  k_sum_world_bf16<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(gathered_f32), reinterpret_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<uint64_t>(count), static_cast<int>(world));
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Each rank w sends [n_rows, 4] floats (value, float(token_id), pad, pad) in gathered_f32.
+__global__ void k_pick_world(const float* __restrict__ G, int n_rows, int world,
+                             int64_t* __restrict__ out, int o_stride) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= n_rows || threadIdx.x != 0) return;
+  float best_v = -1e38f;
+  int32_t best_id = 0;
+  for (int w = 0; w < world; ++w) {
+    const int off = (w * n_rows + r) * 4;
+    const float v = G[off];
+    const int32_t id = static_cast<int32_t>(G[off + 1]);
+    if (w == 0 || v > best_v || (v == best_v && id < best_id)) {
+      best_v = v;
+      best_id = id;
+    }
+  }
+  out[static_cast<size_t>(r) * o_stride] = static_cast<int64_t>(best_id);
+}
+
+int launch_pick_world(uint64_t gathered_f32, size_t n_rows, size_t world, uint64_t out_i64,
+                      size_t o_stride, Stream stream) {
+  k_pick_world<<<static_cast<uint32_t>(n_rows), 1, 0, stream>>>(
+      reinterpret_cast<const float*>(gathered_f32), static_cast<int>(n_rows),
+      static_cast<int>(world), reinterpret_cast<int64_t*>(out_i64), static_cast<int>(o_stride));
+  return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace bf::dsv41

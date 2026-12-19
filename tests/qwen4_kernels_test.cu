@@ -1539,6 +1539,141 @@ static void bench_bandwidth(int iters) {
   }
 }
 
+static void test_gemv_multi() {
+  std::printf("[gemv multi-output]\n");
+  Rng g(1041);
+  const int K = 256;
+  const int rows = 13;
+  const std::vector<uint16_t> x = rand_bf16(g, size_t(rows) * K, -1.5, 1.5);
+  DevBuf<uint16_t> dx(x);
+
+  // 1. All-same-format 4-output group (QSA-like: big + medium + small + odd-N) for all 4 formats.
+  const int ns[4] = {128, 64, 32, 37};
+  for (WeightFormat fmt : {WeightFormat::BF16, WeightFormat::W8A16, WeightFormat::MXFP8, WeightFormat::NVFP4}) {
+    HostWeight hw0 = make_weight(g, fmt, ns[0], K, 0.25);
+    HostWeight hw1 = make_weight(g, fmt, ns[1], K, 0.25);
+    HostWeight hw2 = make_weight(g, fmt, ns[2], K, 0.25);
+    HostWeight hw3 = make_weight(g, fmt, ns[3], K, 0.25);
+    DevWeight dw0(hw0), dw1(hw1), dw2(hw2), dw3(hw3);
+    DevBuf<uint16_t> ym0(size_t(rows) * ns[0]), ym1(size_t(rows) * ns[1]), ym2(size_t(rows) * ns[2]),
+        ym3(size_t(rows) * ns[3]);
+    DevBuf<uint16_t> yr0(size_t(rows) * ns[0]), yr1(size_t(rows) * ns[1]), yr2(size_t(rows) * ns[2]),
+        yr3(size_t(rows) * ns[3]);
+    const Weight w0 = dw0.view, w1 = dw1.view, w2 = dw2.view, w3 = dw3.view;
+    const MultiGemvOutput outs[4] = {{&w0, ym0.p, ns[0]}, {&w1, ym1.p, ns[1]}, {&w2, ym2.p, ns[2]}, {&w3, ym3.p, ns[3]}};
+    LAUNCH_OK(launch_gemv_multi(dx.p, outs, 4, rows, K, nullptr));
+    LAUNCH_OK(launch_gemv(w0, dx.p, yr0.p, nullptr, rows, ns[0], K, nullptr));
+    LAUNCH_OK(launch_gemv(w1, dx.p, yr1.p, nullptr, rows, ns[1], K, nullptr));
+    LAUNCH_OK(launch_gemv(w2, dx.p, yr2.p, nullptr, rows, ns[2], K, nullptr));
+    LAUNCH_OK(launch_gemv(w3, dx.p, yr3.p, nullptr, rows, ns[3], K, nullptr));
+    SYNC_OK();
+    char nm[96];
+    std::snprintf(nm, sizeof nm, "gemv_multi fmt=%d out0 == launch_gemv", int(fmt));
+    check_bits(nm, ym0.get(), yr0.get());
+    std::snprintf(nm, sizeof nm, "gemv_multi fmt=%d out1 == launch_gemv", int(fmt));
+    check_bits(nm, ym1.get(), yr1.get());
+    std::snprintf(nm, sizeof nm, "gemv_multi fmt=%d out2 == launch_gemv", int(fmt));
+    check_bits(nm, ym2.get(), yr2.get());
+    std::snprintf(nm, sizeof nm, "gemv_multi fmt=%d out3 == launch_gemv", int(fmt));
+    check_bits(nm, ym3.get(), yr3.get());
+  }
+
+  // 2. Mixed-format GDN-like group: {NVFP4, NVFP4, BF16, BF16} + batch invariance (rows=13 vs 13x1).
+  {
+    HostWeight hw0 = make_weight(g, WeightFormat::NVFP4, 256, K, 0.25);
+    HostWeight hw1 = make_weight(g, WeightFormat::NVFP4, 128, K, 0.25);
+    HostWeight hw2 = make_weight(g, WeightFormat::BF16, 32, K, 0.25);
+    HostWeight hw3 = make_weight(g, WeightFormat::BF16, 32, K, 0.25);
+    DevWeight dw0(hw0), dw1(hw1), dw2(hw2), dw3(hw3);
+    const Weight w0 = dw0.view, w1 = dw1.view, w2 = dw2.view, w3 = dw3.view;
+    DevBuf<uint16_t> ym0(size_t(rows) * 256), ym1(size_t(rows) * 128), ym2(size_t(rows) * 32), ym3(size_t(rows) * 32);
+    DevBuf<uint16_t> ys0(size_t(rows) * 256), ys1(size_t(rows) * 128), ys2(size_t(rows) * 32), ys3(size_t(rows) * 32);
+    const MultiGemvOutput outs[4] = {{&w0, ym0.p, 256}, {&w1, ym1.p, 128}, {&w2, ym2.p, 32}, {&w3, ym3.p, 32}};
+    LAUNCH_OK(launch_gemv_multi(dx.p, outs, 4, rows, K, nullptr));
+    for (int r = 0; r < rows; ++r) {
+      const MultiGemvOutput o1[4] = {{&w0, ys0.p + size_t(r) * 256, 256},
+                                     {&w1, ys1.p + size_t(r) * 128, 128},
+                                     {&w2, ys2.p + size_t(r) * 32, 32},
+                                     {&w3, ys3.p + size_t(r) * 32, 32}};
+      LAUNCH_OK(launch_gemv_multi(dx.p + size_t(r) * K, o1, 4, 1, K, nullptr));
+    }
+    SYNC_OK();
+    check_bits("gemv_multi mixed NVFP4/BF16 out0 rows=13 == 13x1", ym0.get(), ys0.get());
+    check_bits("gemv_multi mixed NVFP4/BF16 out1 rows=13 == 13x1", ym1.get(), ys1.get());
+    check_bits("gemv_multi mixed NVFP4/BF16 out2 rows=13 == 13x1", ym2.get(), ys2.get());
+    check_bits("gemv_multi mixed NVFP4/BF16 out3 rows=13 == 13x1", ym3.get(), ys3.get());
+  }
+
+  // 3. Large-K (K=4096) tiny-N BF16 pair exercising U==4 and cluster split-K (sk > 1).
+  {
+    const int Kbig = 4096, rbig = 5;
+    const std::vector<uint16_t> xb = rand_bf16(g, size_t(rbig) * Kbig, -1.0, 1.0);
+    DevBuf<uint16_t> dxb(xb);
+    HostWeight hw0 = make_weight(g, WeightFormat::BF16, 32, Kbig, 0.15);
+    HostWeight hw1 = make_weight(g, WeightFormat::BF16, 32, Kbig, 0.15);
+    DevWeight dw0(hw0), dw1(hw1);
+    const Weight w0 = dw0.view, w1 = dw1.view;
+    DevBuf<uint16_t> ym0(size_t(rbig) * 32), ym1(size_t(rbig) * 32);
+    DevBuf<uint16_t> yr0(size_t(rbig) * 32), yr1(size_t(rbig) * 32);
+    const MultiGemvOutput outs[2] = {{&w0, ym0.p, 32}, {&w1, ym1.p, 32}};
+    LAUNCH_OK(launch_gemv_multi(dxb.p, outs, 2, rbig, Kbig, nullptr));
+    LAUNCH_OK(launch_gemv(w0, dxb.p, yr0.p, nullptr, rbig, 32, Kbig, nullptr));
+    LAUNCH_OK(launch_gemv(w1, dxb.p, yr1.p, nullptr, rbig, 32, Kbig, nullptr));
+    SYNC_OK();
+    std::vector<double> r0d(size_t(rbig) * 32), r1d(size_t(rbig) * 32);
+    const std::vector<uint16_t> gr0 = yr0.get(), gr1 = yr1.get();
+    for (size_t i = 0; i < r0d.size(); ++i) {
+      r0d[i] = h_bf2f(gr0[i]);
+      r1d[i] = h_bf2f(gr1[i]);
+    }
+    check_close("gemv_multi K=4096 cluster split-K out0 == launch_gemv", to_f(ym0.get()), r0d, 1e-2, 1e-2);
+    check_close("gemv_multi K=4096 cluster split-K out1 == launch_gemv", to_f(ym1.get()), r1d, 1e-2, 1e-2);
+  }
+}
+
+static void test_hc_up_mix_gated() {
+  std::printf("[hc_up_mix_gated fused]\n");
+  Rng g(1042);
+  const int S = 4, LR = 256;
+  for (int D : {256, 269}) {
+    for (WeightFormat fmt : {WeightFormat::BF16, WeightFormat::W8A16, WeightFormat::MXFP8, WeightFormat::NVFP4}) {
+      HostWeight hw = make_weight(g, fmt, S * D, LR, 0.25);
+      DevWeight dw(hw);
+      const Weight w = dw.view;
+      BF_REQUIRE(can_hc_up_mix_gated(w, LR), "can_hc_up_mix_gated fmt=%d should be true", int(fmt));
+      const std::vector<int> row_cases = (D == 256) ? std::vector<int>{1, 8, 16, 48, 137} : std::vector<int>{1, 13};
+      for (int rows : row_cases) {
+        const std::vector<uint16_t> hc_low = rand_bf16(g, size_t(rows) * LR, -1.5, 1.5);
+        const std::vector<uint16_t> normed = rand_bf16(g, size_t(rows) * S * D, -2.0, 2.0);
+        DevBuf<uint16_t> dlow(hc_low), dnorm(normed);
+        DevBuf<uint16_t> dfused(size_t(rows) * D), dup(size_t(rows) * S * D), dref(size_t(rows) * D);
+        LAUNCH_OK(launch_hc_up_mix_gated(w, dlow.p, dnorm.p, dfused.p, rows, D, S, LR, nullptr));
+        LAUNCH_OK(launch_gemv(w, dlow.p, dup.p, nullptr, rows, S * D, LR, nullptr));
+        LAUNCH_OK(launch_hc_mix_gated(dnorm.p, dup.p, dref.p, rows, D, S, nullptr));
+        SYNC_OK();
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "hc_up_mix_gated D=%d fmt=%d rows=%d == gemv+mix_gated", D, int(fmt), rows);
+        const std::vector<uint16_t> got = dfused.get(), ref = dref.get();
+        std::vector<double> ref_d(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) ref_d[i] = h_bf2f(ref[i]);
+        check_close(nm, to_f(got), ref_d, 1e-3, 1e-2);
+
+        // Batch invariance check on rows=48 (verifies 1-warp vs 4-warp CTA produces identical bits!).
+        if (D == 256 && rows == 48) {
+          DevBuf<uint16_t> d1(size_t(rows) * D);
+          for (int r = 0; r < rows; ++r) {
+            LAUNCH_OK(launch_hc_up_mix_gated(w, dlow.p + size_t(r) * LR, dnorm.p + size_t(r) * S * D,
+                                             d1.p + size_t(r) * D, 1, D, S, LR, nullptr));
+          }
+          SYNC_OK();
+          std::snprintf(nm, sizeof nm, "hc_up_mix_gated fmt=%d rows=48 == 48 x rows=1", int(fmt));
+          check_bits(nm, got, d1.get());
+        }
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   bool bench = false;
   for (int i = 1; i < argc; ++i)
@@ -1551,8 +1686,10 @@ int main(int argc, char** argv) {
   if (prop.major < 12) std::printf("  note: kernels target sm_120a / sm_121a; running on an older device\n");
 
   test_gemv();
+  test_gemv_multi();
   test_embed();
   test_hc();
+  test_hc_up_mix_gated();
   test_gdn();
   test_qsa();
   test_decode_state();

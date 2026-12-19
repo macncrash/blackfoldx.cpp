@@ -283,7 +283,7 @@ int tc_max_cluster() {
 template <int FMT>
 int tc_split(int n, int k) {
   const int batch = kTcWarps * tc_unroll<FMT>(k);  // segments per CTA per load batch
-  const long long tiles = (n + 15) / 16;
+  const long long tiles = (static_cast<long long>(n) + 15) / 16;
   const int nseg = (k + TcGeom<FMT>::seg_k - 1) / TcGeom<FMT>::seg_k;
   if (nseg <= 2 * batch) return 1;
   const int sms = sm_count();
@@ -332,6 +332,292 @@ int gemv_dispatch(const uint16_t* x, const uint8_t* w, const uint8_t* s, const f
   else if (rows == 1) err = gemv_launch<FMT, 1>(x, w, s, rs, gs, y, yf, rows, n, k, stream);
   else if (rows <= 4) err = gemv_launch<FMT, 4>(x, w, s, rs, gs, y, yf, rows, n, k, stream);
   else err = gemv_launch<FMT, 8>(x, w, s, rs, gs, y, yf, rows, n, k, stream);
+  return err ? err : static_cast<int>(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused Multi-Output Tensor-Core GEMV (up to 4 outputs sharing x [rows, K]).
+// ---------------------------------------------------------------------------------------------
+constexpr int kMaxMultiGemv = 4;
+
+struct MultiGemvDesc {
+  const uint8_t* w;
+  const uint8_t* s;
+  const float* row_scale;
+  float global_scale;
+  uint16_t* y;
+  int N;
+  int tile_start;
+};
+
+struct MultiGemvArgs {
+  MultiGemvDesc desc[kMaxMultiGemv];
+  int count;
+};
+
+template <int FMT, int U>
+__global__ void __launch_bounds__(kTcThreads)
+    gemv_tc_multi_kernel(const uint16_t* __restrict__ x, MultiGemvArgs args, int rows, int K) {
+  using G = TcGeom<FMT>;
+  __shared__ float red[kTcWarps * 4 * kWarp];
+  __shared__ float cl[4 * kWarp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int tile = static_cast<int>(blockIdx.x);
+  int o = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMultiGemv; ++i) {
+    if (i < args.count && tile >= args.desc[i].tile_start) o = i;
+  }
+  const MultiGemvDesc& d = args.desc[o];
+  const int n0 = (tile - d.tile_start) * 16;
+  const int N = d.N;
+  const int sk = static_cast<int>(gridDim.y), rank = blockIdx.y;
+  const int r0 = blockIdx.z * kTcRows;
+  const long long wrow = weight_row_bytes(FMT, K), srow = scale_row_bytes(FMT, K);
+  TcRows<1> rw;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int n = n0 + g + 8 * h;
+    rw.w[0][h] = n < N ? d.w + static_cast<long long>(n) * wrow : nullptr;
+    rw.s[0][h] = (n < N && d.s) ? d.s + static_cast<long long>(n) * srow : nullptr;
+  }
+  const int seg0 = rank * kTcWarps + warp, sstep = sk * kTcWarps;
+
+  {
+    const int nseg = (K + G::seg_k - 1) / G::seg_k;
+    for (int seg = seg0, i = 0; seg < nseg && i < 16; seg += sstep, ++i) {
+      const int kc = seg * G::seg_k + t * G::lane_k;
+      if (kc >= K) continue;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        if (rw.w[0][h]) prefetch_l2(rw.w[0][h] + G::wbytes(kc));
+        if (FMT == kMXFP8 || FMT == kNVFP4) {
+          if (t == 0 && rw.s[0][h]) prefetch_l2(rw.s[0][h] + (FMT == kMXFP8 ? kc >> 5 : kc >> 4));
+        }
+      }
+    }
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  const int r = r0 + g;
+  const uint16_t* xrow = r < rows ? x + static_cast<long long>(r) * K : nullptr;
+  float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  tc_tile_dot<FMT, 1, U>(rw, xrow, aligned_to(x, 16), K, seg0, sstep, t, acc);
+  float v[4] = {acc[0][0], acc[0][1], acc[0][2], acc[0][3]};
+  tc_reduce_warps<4>(v, red, warp, lane, kTcWarps);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (sk > 1) {
+    cg::cluster_group cluster = cg::this_cluster();
+    if (warp == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cl[i * kWarp + lane] = v[i];
+    }
+    cluster.sync();
+    if (rank == 0 && warp == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        float sum = cl[i * kWarp + lane];
+        for (int q = 1; q < sk; ++q) sum = __fadd_rn(sum, cluster.map_shared_rank(cl, q)[i * kWarp + lane]);
+        v[i] = sum;
+      }
+    }
+    cluster.sync();
+  }
+#else
+  (void)cl;
+#endif
+  if (rank != 0 || warp != 0) return;
+
+  uint16_t* y = d.y;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int n = n0 + g + 8 * (i >> 1);
+    const int rr = r0 + 2 * t + (i & 1);
+    if (n < N && rr < rows) {
+      float val = v[i];
+      if constexpr (FMT == kNVFP4) {
+        val = __fmul_rn(val, d.global_scale);
+      } else if constexpr (FMT == kW8A16) {
+        val = __fmul_rn(val, __ldg(d.row_scale + n));
+      }
+      y[static_cast<long long>(rr) * N + n] = f2bf(val);
+    }
+  }
+}
+
+template <int FMT>
+int gemv_tc_multi_launch(const uint16_t* x, const MultiGemvOutput* outs, const int* idxs, int gcount, int rows, int k,
+                         Stream stream) {
+  // Pass 1: validate all descriptors up front before launching or falling back.
+  bool all_tc = true;
+  for (int i = 0; i < gcount; ++i) {
+    const MultiGemvOutput& mo = outs[idxs[i]];
+    const Weight& w = *mo.w;
+    if (!mo.y || !w.weight || mo.n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (FMT == kMXFP8 && ((k % 32) != 0 || !w.scale)) return static_cast<int>(cudaErrorInvalidValue);
+    if (FMT == kNVFP4 && ((k % 16) != 0 || !w.scale)) return static_cast<int>(cudaErrorInvalidValue);
+    if (FMT == kW8A16 && !w.row_scale) return static_cast<int>(cudaErrorInvalidValue);
+    if (!tc_supported<FMT>(static_cast<const uint8_t*>(w.weight), k)) all_tc = false;
+  }
+  if (!all_tc) {
+    for (int j = 0; j < gcount; ++j) {
+      const MultiGemvOutput& mj = outs[idxs[j]];
+      const int rc = launch_gemv(*mj.w, x, mj.y, nullptr, rows, mj.n, k, stream);
+      if (rc != 0) return rc;
+    }
+    return 0;
+  }
+
+  MultiGemvArgs args{};
+  args.count = gcount;
+  long long total_tiles = 0;
+  for (int i = 0; i < gcount; ++i) {
+    const MultiGemvOutput& mo = outs[idxs[i]];
+    const Weight& w = *mo.w;
+    const long long tcnt = (static_cast<long long>(mo.n) + 15) / 16;
+    if (total_tiles + tcnt > 0x7fffffffLL) return static_cast<int>(cudaErrorInvalidValue);
+    args.desc[i].w = static_cast<const uint8_t*>(w.weight);
+    args.desc[i].s = w.scale;
+    args.desc[i].row_scale = w.row_scale;
+    args.desc[i].global_scale = w.global_scale;
+    args.desc[i].y = mo.y;
+    args.desc[i].N = mo.n;
+    args.desc[i].tile_start = static_cast<int>(total_tiles);
+    total_tiles += tcnt;
+  }
+  const long long zb = (static_cast<long long>(rows) + kTcRows - 1) / kTcRows;
+  if (zb > 65535) return static_cast<int>(cudaErrorInvalidValue);
+  const int n_eff = total_tiles > (0x7ffffff0LL / 16) ? 0x7ffffff0 : static_cast<int>(total_tiles * 16);
+  const int sk = tc_split<FMT>(n_eff, k);
+  const dim3 grid(static_cast<unsigned>(total_tiles), static_cast<unsigned>(sk), static_cast<unsigned>(zb));
+  void (*kernel)(const uint16_t*, MultiGemvArgs, int, int) = gemv_tc_multi_kernel<FMT, 2>;
+  if constexpr (FMT != kNVFP4) {
+    if (tc_unroll<FMT>(k) == 4) kernel = gemv_tc_multi_kernel<FMT, 4>;
+  }
+  const int err = static_cast<int>(launch_cluster_maybe_pdl(kernel, grid, dim3(kTcThreads), static_cast<unsigned>(sk),
+                                                            stream, x, args, rows, k));
+  return err ? err : static_cast<int>(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused HC Up-Projection + Gated Stream Pre-Mix (eliminates [rows, streams*hidden] d_hc_up).
+// One warp computes all `streams` dots for a 16-column d-tile x 8 activation rows using
+// mma.sync.m16n8k16 with zero K-split, zero inter-warp sync, and zero shared memory.
+// Batch invariant: every warp executes identical seg0=0, sstep=1 dot accumulation regardless of rows.
+// ---------------------------------------------------------------------------------------------
+template <int FMT>
+__global__ void __launch_bounds__(128)
+    hc_up_mix_gated_tc_kernel(const uint16_t* __restrict__ hc_low, const uint8_t* __restrict__ w,
+                              const uint8_t* __restrict__ s_ptr, const float* __restrict__ row_scale,
+                              float global_scale, const uint16_t* __restrict__ normed, uint16_t* __restrict__ out,
+                              int rows, int hidden, int streams, int lr) {
+  using G = TcGeom<FMT>;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int d0 = static_cast<int>(blockIdx.x) * 16;
+  const int warps_per_cta = static_cast<int>(blockDim.x >> 5);
+  const int r0 = (static_cast<int>(blockIdx.y) * warps_per_cta + warp) * kTcRows;
+  const long long wrow = weight_row_bytes(FMT, lr), srow = scale_row_bytes(FMT, lr);
+
+  // Prefetch stream 0 (and stream 1) weight rows to L2 while upstream hc_act_low drains.
+  if (warp == 0) {
+    const int nseg = (lr + G::seg_k - 1) / G::seg_k;
+    const int pref_s = streams < 2 ? streams : 2;
+    for (int s = 0; s < pref_s; ++s) {
+      const long long s_off = static_cast<long long>(s) * hidden;
+      for (int seg = 0; seg < nseg && seg < 8; ++seg) {
+        const int kc = seg * G::seg_k + t * G::lane_k;
+        if (kc >= lr) continue;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int d = d0 + g + 8 * h;
+          if (d < hidden) {
+            const long long row_idx = s_off + d;
+            prefetch_l2(w + row_idx * wrow + G::wbytes(kc));
+            if ((FMT == kMXFP8 || FMT == kNVFP4) && t == 0 && s_ptr) {
+              prefetch_l2(s_ptr + row_idx * srow + (FMT == kMXFP8 ? kc >> 5 : kc >> 4));
+            }
+          }
+        }
+      }
+    }
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  if (r0 >= rows) return;
+
+  const int r = r0 + g;
+  const uint16_t* xrow = r < rows ? hc_low + static_cast<long long>(r) * lr : nullptr;
+  const bool xvec = aligned_to(hc_low, 16);
+
+  float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int s = 0; s < streams; ++s) {
+    const long long s_off = static_cast<long long>(s) * hidden;
+    TcRows<1> rw;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int d = d0 + g + 8 * h;
+      const long long row_idx = s_off + d;
+      rw.w[0][h] = d < hidden ? w + row_idx * wrow : nullptr;
+      rw.s[0][h] = (d < hidden && s_ptr) ? s_ptr + row_idx * srow : nullptr;
+    }
+    float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    tc_tile_dot<FMT, 1, 2>(rw, xrow, xvec, lr, /*seg0=*/0, /*sstep=*/1, t, acc);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = d0 + g + 8 * (i >> 1);
+      const int rr = r0 + 2 * t + (i & 1);
+      if (d < hidden && rr < rows) {
+        float val = acc[0][i];
+        if constexpr (FMT == kNVFP4) {
+          val = __fmul_rn(val, global_scale);
+        } else if constexpr (FMT == kW8A16) {
+          val = __fmul_rn(val, __ldg(row_scale + s_off + d));
+        }
+        const float up_bf = rbf(val);
+        const float nv = bf2f(__ldg(normed + (static_cast<long long>(rr) * streams + s) * hidden + d));
+        total[i] = __fadd_rn(total[i], rbf(__fmul_rn(rbf(hc_sigmoid(up_bf)), nv)));
+      }
+    }
+  }
+
+  const float fstreams = static_cast<float>(streams);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int d = d0 + g + 8 * (i >> 1);
+    const int rr = r0 + 2 * t + (i & 1);
+    if (d < hidden && rr < rows) {
+      out[static_cast<long long>(rr) * hidden + d] = f2bf(rbf(__fdiv_rn(total[i], fstreams)));
+    }
+  }
+}
+
+template <int FMT>
+int hc_up_mix_gated_dispatch(const Weight& hc_up, const uint16_t* hc_low, const uint16_t* normed, uint16_t* out,
+                             int rows, int hidden, int streams, int lr, Stream stream) {
+  const auto* wp = static_cast<const uint8_t*>(hc_up.weight);
+  if (!wp || !hc_low || !normed || !out || rows <= 0 || hidden <= 0 || streams <= 0 || lr <= 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  if (FMT == kMXFP8 && !hc_up.scale) return static_cast<int>(cudaErrorInvalidValue);
+  if (FMT == kNVFP4 && !hc_up.scale) return static_cast<int>(cudaErrorInvalidValue);
+  if (FMT == kW8A16 && !hc_up.row_scale) return static_cast<int>(cudaErrorInvalidValue);
+  if (!tc_supported<FMT>(wp, lr)) return static_cast<int>(cudaErrorNotSupported);
+
+  const int w_cta = (rows <= 8) ? 1 : (rows <= 16 ? 2 : 4);
+  const long long gx = (static_cast<long long>(hidden) + 15) / 16;
+  const long long gy = (static_cast<long long>(rows) + static_cast<long long>(w_cta) * kTcRows - 1) /
+                       (static_cast<long long>(w_cta) * kTcRows);
+  if (gx > 0x7fffffffLL || gy > 65535) return static_cast<int>(cudaErrorInvalidValue);
+
+  const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+  const dim3 block(static_cast<unsigned>(w_cta * kWarp));
+  const int err = static_cast<int>(launch_maybe_pdl(hc_up_mix_gated_tc_kernel<FMT>, grid, block, 0, stream, hc_low, wp,
+                                                    hc_up.scale, hc_up.row_scale, hc_up.global_scale, normed, out, rows,
+                                                    hidden, streams, lr));
   return err ? err : static_cast<int>(cudaGetLastError());
 }
 
@@ -638,6 +924,98 @@ int launch_gemv(const Weight& w, const uint16_t* x, uint16_t* y, float* y_f32, i
                                k, stream);
     case WeightFormat::W8A16:
       return launch_gemv_w8a16(x, static_cast<const int8_t*>(w.weight), w.row_scale, y, y_f32, rows, n, k, stream);
+  }
+  return static_cast<int>(cudaErrorInvalidValue);
+}
+
+int launch_gemv_multi(const uint16_t* x, const MultiGemvOutput* outs, int count, int rows, int k, Stream stream) {
+  if (!x || !outs || count <= 0 || count > kMaxMultiGemv || rows <= 0 || k <= 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  for (int i = 0; i < count; ++i) {
+    if (!outs[i].w || !outs[i].y || outs[i].n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+  }
+  static const bool disable_multi = [] {
+    const char* env = std::getenv("BLACKFOLD_NO_MULTI_GEMV");
+    return env && env[0] == '1';
+  }();
+  if (count == 1 || disable_multi || !tc_enabled()) {
+    for (int i = 0; i < count; ++i) {
+      const int rc = launch_gemv(*outs[i].w, x, outs[i].y, nullptr, rows, outs[i].n, k, stream);
+      if (rc != 0) return rc;
+    }
+    return 0;
+  }
+
+  // Group outputs sharing the same WeightFormat into one fused tensor-core launch each.
+  bool handled[kMaxMultiGemv] = {false, false, false, false};
+  for (int i = 0; i < count; ++i) {
+    if (handled[i]) continue;
+    const WeightFormat fmt = outs[i].w->format;
+    int group[kMaxMultiGemv];
+    int gcount = 0;
+    for (int j = i; j < count; ++j) {
+      if (!handled[j] && outs[j].w->format == fmt) {
+        group[gcount++] = j;
+        handled[j] = true;
+      }
+    }
+    if (gcount == 1) {
+      const MultiGemvOutput& mo = outs[group[0]];
+      const int rc = launch_gemv(*mo.w, x, mo.y, nullptr, rows, mo.n, k, stream);
+      if (rc != 0) return rc;
+      continue;
+    }
+    int rc = static_cast<int>(cudaErrorInvalidValue);
+    switch (fmt) {
+      case WeightFormat::BF16:
+        rc = gemv_tc_multi_launch<kBF16>(x, outs, group, gcount, rows, k, stream);
+        break;
+      case WeightFormat::MXFP8:
+        rc = gemv_tc_multi_launch<kMXFP8>(x, outs, group, gcount, rows, k, stream);
+        break;
+      case WeightFormat::NVFP4:
+        rc = gemv_tc_multi_launch<kNVFP4>(x, outs, group, gcount, rows, k, stream);
+        break;
+      case WeightFormat::W8A16:
+        rc = gemv_tc_multi_launch<kW8A16>(x, outs, group, gcount, rows, k, stream);
+        break;
+    }
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+bool can_hc_up_mix_gated(const Weight& hc_up, int lr) {
+  static const bool disable_fuse_hc = [] {
+    const char* env = std::getenv("BLACKFOLD_NO_FUSE_HC");
+    return env && env[0] == '1';
+  }();
+  if (disable_fuse_hc || !hc_up.weight || lr <= 0) return false;
+  const auto* wp = static_cast<const uint8_t*>(hc_up.weight);
+  switch (hc_up.format) {
+    case WeightFormat::BF16:
+      return tc_supported<kBF16>(wp, lr);
+    case WeightFormat::MXFP8:
+      return hc_up.scale != nullptr && tc_supported<kMXFP8>(wp, lr);
+    case WeightFormat::NVFP4:
+      return hc_up.scale != nullptr && tc_supported<kNVFP4>(wp, lr);
+    case WeightFormat::W8A16:
+      return hc_up.row_scale != nullptr && tc_supported<kW8A16>(wp, lr);
+  }
+  return false;
+}
+
+int launch_hc_up_mix_gated(const Weight& hc_up, const uint16_t* hc_low, const uint16_t* normed, uint16_t* out,
+                           int rows, int hidden, int streams, int lr, Stream stream) {
+  switch (hc_up.format) {
+    case WeightFormat::BF16:
+      return hc_up_mix_gated_dispatch<kBF16>(hc_up, hc_low, normed, out, rows, hidden, streams, lr, stream);
+    case WeightFormat::MXFP8:
+      return hc_up_mix_gated_dispatch<kMXFP8>(hc_up, hc_low, normed, out, rows, hidden, streams, lr, stream);
+    case WeightFormat::NVFP4:
+      return hc_up_mix_gated_dispatch<kNVFP4>(hc_up, hc_low, normed, out, rows, hidden, streams, lr, stream);
+    case WeightFormat::W8A16:
+      return hc_up_mix_gated_dispatch<kW8A16>(hc_up, hc_low, normed, out, rows, hidden, streams, lr, stream);
   }
   return static_cast<int>(cudaErrorInvalidValue);
 }

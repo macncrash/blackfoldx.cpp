@@ -19,6 +19,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "blackfold/dflash2.hpp"
@@ -430,11 +431,18 @@ struct SessionSlot {
   std::vector<QsaState> qsa_states;
   PleState ple_state;
   DevAlloc d_gen_seen;
+  DevAlloc d_router_nonfinite;  // isolated per-slot [1] uint32 router quarantine flag
   int pos = 0;
   int32_t ple_hist[2] = {0, 0};
   uint64_t step_idx = 0;
   int snap_target = -1;
   bool owns_storage = false;
+  // Cross-slot GPU prefix sharing metadata (tracks intact, quarantine-verified QSA KV in this slot).
+  std::vector<int32_t> qsa_kv_tokens;
+  int qsa_kv_verified_len = 0;
+  uint64_t qsa_kv_aux = 0;
+  int pool_ckpt_targets[2] = {-1, -1};
+  bool prefill_poisoned = false;
 };
 
 struct DFlash2LayerWeights {
@@ -540,6 +548,29 @@ struct Qwen4Engine::Impl {
   cudaGraph_t spec_graph_w4 = nullptr;
   cudaGraphExec_t spec_graph_exec_w4 = nullptr;
 
+  // Lazy-captured per-(B, qsa_bucket, sampled, steered) CUDA Graphs for batched decode.
+  struct BatchedDecodeGraph {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    uint64_t last_use = 0;
+    uint32_t hits = 0;
+    bool capture_failed = false;
+  };
+  static constexpr size_t kMaxBatDecodeGraphs = 64;
+  std::unordered_map<int, BatchedDecodeGraph> bat_decode_graphs;
+  uint64_t bat_graph_lru_clock = 0;
+
+  void destroy_bat_decode_graphs() {
+    if (stream && !bat_decode_graphs.empty()) {
+      (void)cudaStreamSynchronize(stream);
+    }
+    for (auto& kv : bat_decode_graphs) {
+      if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+      if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
+    }
+    bat_decode_graphs.clear();
+  }
+
   const uint16_t* embed_w = nullptr;
   qwen4::Weight lm_head;
   HcWeights readout_hc;
@@ -596,6 +627,7 @@ struct Qwen4Engine::Impl {
   DevAlloc d_bat_steer_scale;                  // [allocated_slots] FP32 per-row steering scale
   float* h_bat_steer_scale = nullptr;
   DevAlloc d_router_nonfinite;                 // [1] uint32 warp-wide non-finite router quarantine flag
+  DevAlloc d_bat_router_nonfinite;             // [1] uint32 isolated decode_batch router flag (no slot race)
   uint32_t* h_router_nonfinite = nullptr;      // pinned host mirror read alongside h_tok_out (0 extra syncs)
 
   // Track 2: shared pre-quantized NVFP4 activation buffers [R, max(D, NV*128)]
@@ -653,6 +685,18 @@ struct Qwen4Engine::Impl {
   KvPrefixTracker<Qwen4RecurrentCkpt> live_kv_tracker{4};
   bool pending_reset = false;
   bool live_df_valid = false;
+  // Cross-slot GPU-to-GPU shared prefix pool (for multi-slot continuous batching on e.g. x42).
+  // Stores bounded recurrent-only checkpoints (~60 MiB each); QSA KV lives in donor slots' VRAM
+  // and is reused 0-copy (same slot) or via async GDDR7 D2D copy (~0.05 ms for 4K tokens).
+  struct SlotPrefixEntry {
+    std::vector<int32_t> tokens;
+    uint64_t aux_digest = 0;
+    uint64_t last_use = 0;
+    Qwen4RecurrentCkpt payload;
+  };
+  static constexpr size_t kMaxSlotPrefixEntries = 16;
+  std::vector<SlotPrefixEntry> slot_prefix_pool;
+  uint64_t slot_prefix_lru_clock = 0;
   std::unique_ptr<PrefixSnapshotStore> snap_store;
   SnapshotCompatKey snap_compat_key;
   static constexpr size_t kSnapStageBytes = 8ull * 1024ull * 1024ull;  // 2 x 8 MiB double-buffered PCIe DMA
@@ -723,6 +767,7 @@ struct Qwen4Engine::Impl {
   qwen4::QsaConfig qsa_cfg;
 
   ~Impl() {
+    destroy_bat_decode_graphs();
     if (spec_graph_exec_w4) cudaGraphExecDestroy(spec_graph_exec_w4);
     if (spec_graph_w4) cudaGraphDestroy(spec_graph_w4);
     if (spec_graph_exec) cudaGraphExecDestroy(spec_graph_exec);
@@ -1469,8 +1514,11 @@ struct Qwen4Engine::Impl {
     return k;
   }
 
-  SnapshotCompatKey active_compat_key() const {
+  SnapshotCompatKey active_compat_key(bool include_dflash2 = true) const {
     SnapshotCompatKey k = snap_compat_key;
+    if (!include_dflash2) {
+      k.flags &= ~snapshot_flags::kHasDflash2;
+    }
     if (active_steering_scale != 0.0f && stats.steering_layers_loaded > 0) {
       uint32_t sbits = 0;
       std::memcpy(&sbits, &active_steering_scale, sizeof(sbits));
@@ -1520,7 +1568,8 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  bool restore_prefix_snapshot(const PrefixSnapshotStore::RestoredView& view, std::string& err) {
+  bool restore_prefix_snapshot(const PrefixSnapshotStore::RestoredView& view, std::string& err,
+                               bool include_dflash2 = true) {
     const int P = view.matched_tokens;
     if (P <= 0 || P >= opts.max_ctx) return false;
 
@@ -1553,7 +1602,7 @@ struct Qwen4Engine::Impl {
     const size_t exp_qsa_kv = n_qsa * exp_qsa_kv_layer;
     const size_t exp_qsa_ik = n_qsa * p_sz * idx_dim * sizeof(uint16_t);
     size_t exp_df_ring = 0;
-    if (dflash2_ready) {
+    if (include_dflash2 && dflash2_ready) {
       for (const auto& st : df_states) {
         exp_df_ring += st.k_ring.bytes + st.v_ring.bytes;
       }
@@ -1616,11 +1665,12 @@ struct Qwen4Engine::Impl {
       return true;
     };
 
+    bool ok = true;
     size_t off_gdn_st = 0;
     size_t off_gdn_ct = 0;
     size_t off_qsa_kv = 0;
     size_t off_qsa_ik = 0;
-    for (int i = 0; i < L; ++i) {
+    for (int i = 0; i < L && ok; ++i) {
       if (layers[i].is_qsa) {
         auto& qs = qsa_states[i];
         if (use_fp8_kv) {
@@ -1632,28 +1682,28 @@ struct Qwen4Engine::Impl {
           auto* v_dst = static_cast<uint8_t*>(qs.v_cache_fp8.ptr);
           auto* ks_dst = static_cast<uint8_t*>(qs.k_scale.ptr);
           auto* vs_dst = static_cast<uint8_t*>(qs.v_scale.ptr);
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(k_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
                      "qsa_k_fp8"))
-              return false;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(v_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
                      "qsa_v_fp8"))
-              return false;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(ks_dst + h * head_sc_stride, view.qsa_kv.data() + off_qsa_kv, head_sc_bytes,
                      "qsa_k_scale"))
-              return false;
+              ok = false;
             off_qsa_kv += head_sc_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(vs_dst + h * head_sc_stride, view.qsa_kv.data() + off_qsa_kv, head_sc_bytes,
                      "qsa_v_scale"))
-              return false;
+              ok = false;
             off_qsa_kv += head_sc_bytes;
           }
         } else {
@@ -1661,50 +1711,62 @@ struct Qwen4Engine::Impl {
           const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint16_t);
           auto* k_dst = static_cast<uint8_t*>(qs.k_cache.ptr);
           auto* v_dst = static_cast<uint8_t*>(qs.v_cache.ptr);
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(k_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
                      "qsa_k"))
-              return false;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!h2d(v_dst + h * head_kv_stride, view.qsa_kv.data() + off_qsa_kv, head_kv_bytes,
                      "qsa_v"))
-              return false;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
         }
         const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
-        if (!h2d(qs.idx_k_cache.ptr, view.qsa_idx_k.data() + off_qsa_ik, ik_bytes, "qsa_idx_k"))
-          return false;
+        if (ok && !h2d(qs.idx_k_cache.ptr, view.qsa_idx_k.data() + off_qsa_ik, ik_bytes,
+                       "qsa_idx_k"))
+          ok = false;
         off_qsa_ik += ik_bytes;
       } else {
         auto& gs = gdn_states[i];
         if (!h2d(gs.state.ptr, view.gdn_state.data() + off_gdn_st, gdn_st_each, "gdn_state"))
-          return false;
+          ok = false;
         off_gdn_st += gdn_st_each;
-        if (!h2d(gs.conv_tail.ptr, view.gdn_conv_tail.data() + off_gdn_ct, gdn_ct_each,
-                 "gdn_conv_tail"))
-          return false;
+        if (ok && !h2d(gs.conv_tail.ptr, view.gdn_conv_tail.data() + off_gdn_ct, gdn_ct_each,
+                       "gdn_conv_tail"))
+          ok = false;
         off_gdn_ct += gdn_ct_each;
       }
     }
 
-    if (ple_layer >= 0 && exp_ple_ct > 0) {
+    if (ok && ple_layer >= 0 && exp_ple_ct > 0) {
       if (!h2d(ple_state.conv_tail.ptr, view.ple_conv_tail.data(), exp_ple_ct, "ple_conv_tail"))
-        return false;
+        ok = false;
     }
 
-    if (dflash2_ready && exp_df_ring > 0) {
+    if (ok && include_dflash2 && dflash2_ready && exp_df_ring > 0) {
       size_t off_df = 0;
       for (auto& st : df_states) {
-        if (!h2d(st.k_ring.ptr, view.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring"))
-          return false;
+        if (!h2d(st.k_ring.ptr, view.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring")) {
+          ok = false;
+          break;
+        }
         off_df += st.k_ring.bytes;
-        if (!h2d(st.v_ring.ptr, view.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring"))
-          return false;
+        if (!h2d(st.v_ring.ptr, view.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring")) {
+          ok = false;
+          break;
+        }
         off_df += st.v_ring.bytes;
       }
+    }
+
+    if (!ok) {
+      // Drain any already-enqueued async H2D transfers before returning so host buffers/staging stay safe.
+      (void)cudaStreamSynchronize(stream);
+      (void)cudaGetLastError();
+      return false;
     }
 
     pos = P;
@@ -1722,7 +1784,8 @@ struct Qwen4Engine::Impl {
   }
 
   // Returns false if router non-finite quarantine tripped (callers must discard Tier-1 cache).
-  bool capture_and_enqueue_snapshot(const std::vector<int32_t>& i32_tokens) {
+  bool capture_and_enqueue_snapshot(const std::vector<int32_t>& i32_tokens,
+                                    bool include_dflash2 = true) {
     if (!snap_store) return true;
     const int P = static_cast<int>(i32_tokens.size());
     if (P <= 0 || P != pos || P > opts.max_ctx) return true;
@@ -1758,7 +1821,7 @@ struct Qwen4Engine::Impl {
     const size_t sz_qsa_kv = n_qsa * qsa_kv_layer;
     const size_t sz_qsa_ik = n_qsa * p_sz * idx_dim * sizeof(uint16_t);
     size_t sz_df_ring = 0;
-    if (dflash2_ready) {
+    if (include_dflash2 && dflash2_ready) {
       for (const auto& st : df_states) sz_df_ring += st.k_ring.bytes + st.v_ring.bytes;
     }
     const size_t est_bytes =
@@ -1838,11 +1901,12 @@ struct Qwen4Engine::Impl {
       return true;
     };
 
+    bool ok = true;
     size_t off_gdn_st = 0;
     size_t off_gdn_ct = 0;
     size_t off_qsa_kv = 0;
     size_t off_qsa_ik = 0;
-    for (int i = 0; i < L; ++i) {
+    for (int i = 0; i < L && ok; ++i) {
       if (layers[i].is_qsa) {
         const auto& qs = qsa_states[i];
         if (use_fp8_kv) {
@@ -1854,24 +1918,24 @@ struct Qwen4Engine::Impl {
           const auto* v_src = static_cast<const uint8_t*>(qs.v_cache_fp8.ptr);
           const auto* ks_src = static_cast<const uint8_t*>(qs.k_scale.ptr);
           const auto* vs_src = static_cast<const uint8_t*>(qs.v_scale.ptr);
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, ks_src + h * head_sc_stride, head_sc_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_sc_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, vs_src + h * head_sc_stride, head_sc_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_sc_bytes;
           }
         } else {
@@ -1879,66 +1943,80 @@ struct Qwen4Engine::Impl {
           const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint16_t);
           const auto* k_src = static_cast<const uint8_t*>(qs.k_cache.ptr);
           const auto* v_src = static_cast<const uint8_t*>(qs.v_cache.ptr);
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, k_src + h * head_kv_stride, head_kv_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
-          for (size_t h = 0; h < kv_heads; ++h) {
+          for (size_t h = 0; h < kv_heads && ok; ++h) {
             if (!d2h(blob->qsa_kv.data() + off_qsa_kv, v_src + h * head_kv_stride, head_kv_bytes))
-              return true;
+              ok = false;
             off_qsa_kv += head_kv_bytes;
           }
         }
         const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
-        if (!d2h(blob->qsa_idx_k.data() + off_qsa_ik, qs.idx_k_cache.ptr, ik_bytes)) return true;
+        if (ok && !d2h(blob->qsa_idx_k.data() + off_qsa_ik, qs.idx_k_cache.ptr, ik_bytes))
+          ok = false;
         off_qsa_ik += ik_bytes;
       } else {
         const auto& gs = gdn_states[i];
-        if (!d2h(blob->gdn_state.data() + off_gdn_st, gs.state.ptr, gdn_st_each)) return true;
+        if (!d2h(blob->gdn_state.data() + off_gdn_st, gs.state.ptr, gdn_st_each)) ok = false;
         off_gdn_st += gdn_st_each;
-        if (!d2h(blob->gdn_conv_tail.data() + off_gdn_ct, gs.conv_tail.ptr, gdn_ct_each))
-          return true;
+        if (ok && !d2h(blob->gdn_conv_tail.data() + off_gdn_ct, gs.conv_tail.ptr, gdn_ct_each))
+          ok = false;
         off_gdn_ct += gdn_ct_each;
       }
     }
 
-    if (ple_layer >= 0 && !blob->ple_conv_tail.empty()) {
+    if (ok && ple_layer >= 0 && !blob->ple_conv_tail.empty()) {
       if (!d2h(blob->ple_conv_tail.data(), ple_state.conv_tail.ptr, blob->ple_conv_tail.size()))
-        return true;
+        ok = false;
     }
 
-    if (dflash2_ready && !blob->dflash2_ring.empty()) {
+    if (ok && include_dflash2 && dflash2_ready && !blob->dflash2_ring.empty()) {
       size_t off_df = 0;
       for (const auto& st : df_states) {
-        if (!d2h(blob->dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) return true;
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.k_ring.ptr, st.k_ring.bytes)) {
+          ok = false;
+          break;
+        }
         off_df += st.k_ring.bytes;
-        if (!d2h(blob->dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) return true;
+        if (!d2h(blob->dflash2_ring.data() + off_df, st.v_ring.ptr, st.v_ring.bytes)) {
+          ok = false;
+          break;
+        }
         off_df += st.v_ring.bytes;
       }
     }
 
-    // Must finish all D2H copies before handing host buffers to async background writer thread.
-    if (use_pinned) {
-      if (stage_used > 0) {
-        if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) return true;
-        stage_armed[stage_slot] = true;
+    // Must finish all D2H copies before freeing/handing off host buffers (even on error!).
+    if (ok) {
+      if (use_pinned) {
+        if (stage_used > 0) {
+          if (cudaEventRecord(ev_snap_stage[stage_slot], stream) != cudaSuccess) ok = false;
+          stage_armed[stage_slot] = true;
+        }
+        if (ok && (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot))) ok = false;
+      } else {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
       }
-      if (!drain_d2h_slot(stage_slot ^ 1) || !drain_d2h_slot(stage_slot)) return true;
-    } else {
-      if (cudaStreamSynchronize(stream) != cudaSuccess) return true;
+    }
+    if (!ok) {
+      (void)cudaStreamSynchronize(stream);
+      (void)cudaGetLastError();
+      return false;
     }
     // Never pollute prefix cache with KV state from a request that tripped router NaN quarantine!
     if (consume_router_quarantine()) {
       std::fprintf(stderr, "blackfold: router non-finite quarantine skipped prefix snapshot save\n");
       return false;
     }
-    snap_store->enqueue_save(active_compat_key(), std::move(blob));
+    snap_store->enqueue_save(active_compat_key(include_dflash2), std::move(blob));
     return true;
   }
 
-  uint64_t live_kv_aux_digest() const {
-    const SnapshotCompatKey ck = active_compat_key();
+  uint64_t live_kv_aux_digest(bool include_dflash2 = true) const {
+    const SnapshotCompatKey ck = active_compat_key(include_dflash2);
     uint64_t h = ck.model_fingerprint;
     h ^= static_cast<uint64_t>(ck.flags) * 0x9E3779B97F4A7C15ULL;
     return h;
@@ -1956,12 +2034,29 @@ struct Qwen4Engine::Impl {
     return flag != 0u;
   }
 
-  // Capture ONLY the small recurrent state (GDN + PLE + DFlash2 rings; ZERO QSA KV copy!)
-  // at the current exact `pos` so subsequent warm turns reuse GPU QSA KV zero-copy in-place.
-  bool capture_recurrent_checkpoint(size_t target_pos, bool df_valid, uint64_t aux_digest) {
-    if (!opts.prefix_cache || allocated_slots != 1) return false;
-    if (target_pos == 0 || static_cast<int>(target_pos) != pos || pos > opts.max_ctx) return false;
+  void clear_slot_prefix_pool() {
+    slot_prefix_pool.clear();
+    for (auto& sl : slot_pool) {
+      sl.qsa_kv_tokens.clear();
+      sl.qsa_kv_verified_len = 0;
+      sl.qsa_kv_aux = 0;
+      sl.pool_ckpt_targets[0] = -1;
+      sl.pool_ckpt_targets[1] = -1;
+      sl.prefill_poisoned = false;
+    }
+  }
 
+  void invalidate_slot0_donor() {
+    if (!slot_pool.empty()) {
+      slot_pool[0].qsa_kv_tokens.clear();
+      slot_pool[0].qsa_kv_verified_len = 0;
+      slot_pool[0].qsa_kv_aux = 0;
+    }
+  }
+
+  // Capture ONLY the small recurrent state (GDN + PLE + optional DFlash2 rings; ZERO QSA KV copy!)
+  // of the currently bound slot into `pl`. Returns false on CUDA error or router NaN quarantine.
+  bool capture_recurrent_payload(Qwen4RecurrentCkpt& pl, bool include_dflash2) {
     const int L = static_cast<int>(cfg.num_hidden_layers);
     const int NK = static_cast<int>(cfg.linear_num_key_heads);
     const int NV = static_cast<int>(cfg.linear_num_value_heads);
@@ -1976,7 +2071,7 @@ struct Qwen4Engine::Impl {
     const size_t sz_gdn_ct = n_gdn * gdn_ct_each;
     const size_t sz_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
     size_t sz_df_ring = 0;
-    if (df_valid && dflash2_ready) {
+    if (include_dflash2 && dflash2_ready) {
       for (const auto& st : df_states) sz_df_ring += st.k_ring.bytes + st.v_ring.bytes;
     }
 
@@ -1989,11 +2084,6 @@ struct Qwen4Engine::Impl {
       ple_hist_dirty = false;
     }
 
-    const uint32_t slot = live_kv_tracker.choose_checkpoint_slot(target_pos);
-    // Stage into a fresh or reused checkpoint slot buffer (preserving vector capacity across hits).
-    auto& ck = live_kv_tracker.upsert_checkpoint(slot, target_pos, df_valid && dflash2_ready,
-                                                 aux_digest);
-    auto& pl = ck.payload;
     pl.rope_delta = rope_delta;
     pl.ple_hist[0] = ple_state.hist[0];
     pl.ple_hist[1] = ple_state.hist[1];
@@ -2094,20 +2184,17 @@ struct Qwen4Engine::Impl {
         if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
       }
     } else if (use_pinned) {
-      // Drain any in-flight pinned staging DMA before returning so next caller cannot race.
       (void)cudaStreamSynchronize(stream);
     }
     if (!ok || peek_router_quarantine()) {
-      live_kv_tracker.erase_checkpoint_slot(slot);
       return false;
     }
     return true;
   }
 
-  // Restore ONLY recurrent state from a Tier-1 checkpoint; QSA KV stays 100% zero-copy in VRAM!
-  bool restore_recurrent_checkpoint(const KvPrefixCheckpoint<Qwen4RecurrentCkpt>& ck,
-                                    std::string& err) {
-    const int P = static_cast<int>(ck.pos);
+  // Restore ONLY recurrent state from `pl` into the currently bound slot; QSA KV stays untouched.
+  bool restore_recurrent_payload(const Qwen4RecurrentCkpt& pl, int P, bool restore_dflash2,
+                                 std::string& err) {
     if (P <= 0 || P >= opts.max_ctx) return false;
 
     const int L = static_cast<int>(cfg.num_hidden_layers);
@@ -2124,11 +2211,10 @@ struct Qwen4Engine::Impl {
     const size_t exp_gdn_ct = n_gdn * gdn_ct_each;
     const size_t exp_ple_ct = (ple_layer >= 0) ? ple_state.conv_tail.bytes : 0;
     size_t exp_df_ring = 0;
-    if (ck.drafter_valid && dflash2_ready) {
+    if (restore_dflash2 && dflash2_ready) {
       for (const auto& st : df_states) exp_df_ring += st.k_ring.bytes + st.v_ring.bytes;
     }
 
-    const auto& pl = ck.payload;
     if (pl.gdn_state.size() != exp_gdn_st || pl.gdn_conv_tail.size() != exp_gdn_ct ||
         pl.ple_conv_tail.size() != exp_ple_ct || pl.dflash2_ring.size() != exp_df_ring) {
       return false;
@@ -2183,31 +2269,42 @@ struct Qwen4Engine::Impl {
       return true;
     };
 
+    bool ok = true;
     size_t off_st = 0;
     size_t off_ct = 0;
-    for (int i = 0; i < L; ++i) {
+    for (int i = 0; i < L && ok; ++i) {
       if (layers[i].is_qsa) continue;
       auto& gs = gdn_states[i];
-      if (!h2d(gs.state.ptr, pl.gdn_state.data() + off_st, gdn_st_each, "gdn_state")) return false;
+      if (!h2d(gs.state.ptr, pl.gdn_state.data() + off_st, gdn_st_each, "gdn_state")) ok = false;
       off_st += gdn_st_each;
-      if (!h2d(gs.conv_tail.ptr, pl.gdn_conv_tail.data() + off_ct, gdn_ct_each, "gdn_conv_tail"))
-        return false;
+      if (ok &&
+          !h2d(gs.conv_tail.ptr, pl.gdn_conv_tail.data() + off_ct, gdn_ct_each, "gdn_conv_tail")) {
+        ok = false;
+      }
       off_ct += gdn_ct_each;
     }
-    if (exp_ple_ct > 0) {
+    if (ok && exp_ple_ct > 0) {
       if (!h2d(ple_state.conv_tail.ptr, pl.ple_conv_tail.data(), exp_ple_ct, "ple_conv_tail"))
-        return false;
+        ok = false;
     }
-    if (exp_df_ring > 0) {
+    if (ok && exp_df_ring > 0) {
       size_t off_df = 0;
       for (auto& st : df_states) {
-        if (!h2d(st.k_ring.ptr, pl.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring"))
-          return false;
+        if (!h2d(st.k_ring.ptr, pl.dflash2_ring.data() + off_df, st.k_ring.bytes, "df_k_ring")) {
+          ok = false;
+          break;
+        }
         off_df += st.k_ring.bytes;
-        if (!h2d(st.v_ring.ptr, pl.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring"))
-          return false;
+        if (!h2d(st.v_ring.ptr, pl.dflash2_ring.data() + off_df, st.v_ring.bytes, "df_v_ring")) {
+          ok = false;
+          break;
+        }
         off_df += st.v_ring.bytes;
       }
+    }
+    if (!ok) {
+      if (use_pinned) (void)cudaStreamSynchronize(stream);
+      return false;
     }
 
     pos = P;
@@ -2215,13 +2312,163 @@ struct Qwen4Engine::Impl {
     ple_state.hist[0] = pl.ple_hist[0];
     ple_state.hist[1] = pl.ple_hist[1];
     ple_hist_dirty = false;
-    live_df_valid = ck.drafter_valid && dflash2_ready;
     sync_dev_state_from_host();
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) {
       err = std::string("recurrent ckpt restore sync failed: ") + cudaGetErrorString(ce);
       return false;
     }
+    return true;
+  }
+
+  // Capture ONLY the small recurrent state (GDN + PLE + DFlash2 rings; ZERO QSA KV copy!)
+  // at the current exact `pos` so subsequent warm turns reuse GPU QSA KV zero-copy in-place.
+  bool capture_recurrent_checkpoint(size_t target_pos, bool df_valid, uint64_t aux_digest) {
+    if (!opts.prefix_cache || allocated_slots != 1) return false;
+    if (target_pos == 0 || static_cast<int>(target_pos) != pos || pos > opts.max_ctx) return false;
+
+    const uint32_t slot = live_kv_tracker.choose_checkpoint_slot(target_pos);
+    // Stage into a fresh or reused checkpoint slot buffer (preserving vector capacity across hits).
+    auto& ck = live_kv_tracker.upsert_checkpoint(slot, target_pos, df_valid && dflash2_ready,
+                                                 aux_digest);
+    if (!capture_recurrent_payload(ck.payload, df_valid && dflash2_ready)) {
+      live_kv_tracker.erase_checkpoint_slot(slot);
+      return false;
+    }
+    return true;
+  }
+
+  // Restore ONLY recurrent state from a Tier-1 checkpoint; QSA KV stays 100% zero-copy in VRAM!
+  bool restore_recurrent_checkpoint(const KvPrefixCheckpoint<Qwen4RecurrentCkpt>& ck,
+                                    std::string& err) {
+    if (!restore_recurrent_payload(ck.payload, static_cast<int>(ck.pos),
+                                   ck.drafter_valid && dflash2_ready, err)) {
+      return false;
+    }
+    live_df_valid = ck.drafter_valid && dflash2_ready;
+    return true;
+  }
+
+  // GPU-to-GPU D2D copy of intact QSA KV [0..P-1] from donor `src_slot` to `dst_slot`.
+  // MUST be called BEFORE constructing SlotBindGuard so every slot owns its canonical device ptrs!
+  bool copy_qsa_kv_slot_to_slot(int src_slot, int dst_slot, int P, std::string& err) {
+    if (src_slot == dst_slot || P <= 0) return true;
+    if (src_slot < 0 || src_slot >= allocated_slots || dst_slot < 0 ||
+        dst_slot >= allocated_slots || P >= opts.max_ctx) {
+      err = "invalid slot/length for QSA KV D2D copy";
+      return false;
+    }
+    const int L = static_cast<int>(cfg.num_hidden_layers);
+    const size_t kv_heads = static_cast<size_t>(qsa_cfg.kv_heads);
+    const size_t head_dim = static_cast<size_t>(qsa_cfg.head_dim);
+    const size_t idx_dim = static_cast<size_t>(qsa_cfg.index_head_dim);
+    const size_t max_ctx_sz = static_cast<size_t>(opts.max_ctx);
+    const size_t p_sz = static_cast<size_t>(P);
+
+    auto d2d = [&](void* dst, const void* src, size_t nbytes, const char* what) -> bool {
+      if (nbytes == 0) return true;
+      cudaError_t ce = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream);
+      if (ce != cudaSuccess) {
+        err = std::string("slot QSA D2D (") + what + ") failed: " + cudaGetErrorString(ce);
+        return false;
+      }
+      return true;
+    };
+
+    for (int i = 0; i < L; ++i) {
+      if (!layers[i].is_qsa) continue;
+      const auto& src = slot_qsa(src_slot, i);
+      auto& dst = slot_qsa(dst_slot, i);
+      if (use_fp8_kv) {
+        const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint8_t);
+        const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint8_t);
+        const size_t head_sc_bytes = p_sz * sizeof(float);
+        const size_t head_sc_stride = max_ctx_sz * sizeof(float);
+        const auto* k_s = static_cast<const uint8_t*>(src.k_cache_fp8.ptr);
+        const auto* v_s = static_cast<const uint8_t*>(src.v_cache_fp8.ptr);
+        const auto* ks_s = static_cast<const uint8_t*>(src.k_scale.ptr);
+        const auto* vs_s = static_cast<const uint8_t*>(src.v_scale.ptr);
+        auto* k_d = static_cast<uint8_t*>(dst.k_cache_fp8.ptr);
+        auto* v_d = static_cast<uint8_t*>(dst.v_cache_fp8.ptr);
+        auto* ks_d = static_cast<uint8_t*>(dst.k_scale.ptr);
+        auto* vs_d = static_cast<uint8_t*>(dst.v_scale.ptr);
+        for (size_t h = 0; h < kv_heads; ++h) {
+          if (!d2d(k_d + h * head_kv_stride, k_s + h * head_kv_stride, head_kv_bytes, "k_fp8") ||
+              !d2d(v_d + h * head_kv_stride, v_s + h * head_kv_stride, head_kv_bytes, "v_fp8") ||
+              !d2d(ks_d + h * head_sc_stride, ks_s + h * head_sc_stride, head_sc_bytes,
+                   "k_scale") ||
+              !d2d(vs_d + h * head_sc_stride, vs_s + h * head_sc_stride, head_sc_bytes, "v_scale"))
+            return false;
+        }
+      } else {
+        const size_t head_kv_bytes = p_sz * head_dim * sizeof(uint16_t);
+        const size_t head_kv_stride = max_ctx_sz * head_dim * sizeof(uint16_t);
+        const auto* k_s = static_cast<const uint8_t*>(src.k_cache.ptr);
+        const auto* v_s = static_cast<const uint8_t*>(src.v_cache.ptr);
+        auto* k_d = static_cast<uint8_t*>(dst.k_cache.ptr);
+        auto* v_d = static_cast<uint8_t*>(dst.v_cache.ptr);
+        for (size_t h = 0; h < kv_heads; ++h) {
+          if (!d2d(k_d + h * head_kv_stride, k_s + h * head_kv_stride, head_kv_bytes, "k_bf16") ||
+              !d2d(v_d + h * head_kv_stride, v_s + h * head_kv_stride, head_kv_bytes, "v_bf16"))
+            return false;
+        }
+      }
+      const size_t ik_bytes = p_sz * idx_dim * sizeof(uint16_t);
+      if (!d2d(dst.idx_k_cache.ptr, src.idx_k_cache.ptr, ik_bytes, "idx_k")) return false;
+    }
+    return true;
+  }
+
+  // Capture recurrent-only checkpoint of the currently bound batched slot into `slot_prefix_pool`.
+  bool capture_slot_prefix_checkpoint(const int32_t* tokens, int P, uint64_t aux_digest) {
+    if (!opts.prefix_cache || allocated_slots <= 1 || P <= 0 || P != pos || P >= opts.max_ctx) {
+      return false;
+    }
+    // Always verify this slot's isolated router quarantine flag BEFORE returning true on dedup!
+    if (peek_router_quarantine()) {
+      return false;
+    }
+    // Deduplicate: if this exact prefix is already cached, just refresh its LRU timestamp.
+    for (auto& e : slot_prefix_pool) {
+      if (e.aux_digest == aux_digest && static_cast<int>(e.tokens.size()) == P &&
+          std::memcmp(e.tokens.data(), tokens, static_cast<size_t>(P) * sizeof(int32_t)) == 0) {
+        e.last_use = ++slot_prefix_lru_clock;
+        return true;
+      }
+    }
+    size_t idx = slot_prefix_pool.size();
+    bool appended = false;
+    for (size_t i = 0; i < slot_prefix_pool.size(); ++i) {
+      if (slot_prefix_pool[i].tokens.empty()) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx == slot_prefix_pool.size()) {
+      if (slot_prefix_pool.size() < kMaxSlotPrefixEntries) {
+        slot_prefix_pool.emplace_back();
+        appended = true;
+      } else {
+        idx = 0;
+        for (size_t i = 1; i < slot_prefix_pool.size(); ++i) {
+          if (slot_prefix_pool[i].last_use < slot_prefix_pool[idx].last_use) idx = i;
+        }
+      }
+    }
+    auto& e = slot_prefix_pool[idx];
+    if (!capture_recurrent_payload(e.payload, /*include_dflash2=*/false)) {
+      if (appended) {
+        slot_prefix_pool.pop_back();
+      } else {
+        e.tokens.clear();
+        e.aux_digest = 0;
+        e.last_use = 0;
+      }
+      return false;
+    }
+    e.tokens.assign(tokens, tokens + P);
+    e.aux_digest = aux_digest;
+    e.last_use = ++slot_prefix_lru_clock;
     return true;
   }
 
@@ -2838,7 +3085,9 @@ struct Qwen4Engine::Impl {
           if (!sl.ple_state.conv_tail.alloc(pt_bytes, err)) return false;
           stats.device_kv_bytes += pt_bytes;
         }
-        if (!sl.d_gen_seen.alloc(static_cast<size_t>(V), err)) return false;
+        if (!sl.d_gen_seen.alloc(static_cast<size_t>(V), err) ||
+            !sl.d_router_nonfinite.alloc(sizeof(uint32_t), err))
+          return false;
       }
 
       const size_t gdn_tab_elems =
@@ -2852,7 +3101,8 @@ struct Qwen4Engine::Impl {
           !d_bat_qsa_ik.alloc(qsa_tab_elems * sizeof(uint16_t*), err) ||
           !d_bat_qsa_pos.alloc(slot_elems * sizeof(int32_t), err) ||
           !d_bat_ple_tail.alloc(slot_elems * sizeof(uint16_t*), err) ||
-          !d_bat_steer_scale.alloc(slot_elems * sizeof(float), err)) {
+          !d_bat_steer_scale.alloc(slot_elems * sizeof(float), err) ||
+          !d_bat_router_nonfinite.alloc(sizeof(uint32_t), err)) {
         return false;
       }
       if (use_fp8_kv) {
@@ -3115,6 +3365,7 @@ struct Qwen4Engine::Impl {
     pending_reset = false;
     live_df_valid = false;
     live_kv_tracker.clear();
+    clear_slot_prefix_pool();
     (void)cudaGetLastError();
     stats.spec_rounds = 0;
     stats.spec_accepted_tokens = 0;
@@ -3269,15 +3520,24 @@ struct Qwen4Engine::Impl {
                                     static_cast<long long>(rows) * LR, S, 0, stream),
                "hc_act_low"))
       return false;
-    if (!check(launch_linear(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
-                             static_cast<uint16_t*>(d_hc_up.ptr), rows, W, LR, prefill_mxf4),
-               "hc_up"))
-      return false;
-    if (!check(qwen4::launch_hc_mix_gated(static_cast<const uint16_t*>(d_normed.ptr),
-                                          static_cast<const uint16_t*>(d_hc_up.ptr),
-                                          static_cast<uint16_t*>(d_mixed.ptr), rows, D, S, stream),
-               "hc_mix_gated"))
-      return false;
+    if (!prefill_mxf4 && qwen4::can_hc_up_mix_gated(hc.up, LR)) {
+      if (!check(qwen4::launch_hc_up_mix_gated(
+                     hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
+                     static_cast<const uint16_t*>(d_normed.ptr),
+                     static_cast<uint16_t*>(d_mixed.ptr), rows, D, S, LR, stream),
+                 "hc_up_mix_gated"))
+        return false;
+    } else {
+      if (!check(launch_linear(hc.up, static_cast<const uint16_t*>(d_hc_low.ptr),
+                               static_cast<uint16_t*>(d_hc_up.ptr), rows, W, LR, prefill_mxf4),
+                 "hc_up"))
+        return false;
+      if (!check(qwen4::launch_hc_mix_gated(static_cast<const uint16_t*>(d_normed.ptr),
+                                            static_cast<const uint16_t*>(d_hc_up.ptr),
+                                            static_cast<uint16_t*>(d_mixed.ptr), rows, D, S, stream),
+                 "hc_mix_gated"))
+        return false;
+    }
     if (hc.has_inject) {
       if (is_prefill && rows >= 32 && S <= 8) {
         if (!check(qwen4::launch_prefill_tiny_linear(
@@ -3346,16 +3606,27 @@ struct Qwen4Engine::Impl {
     for (int dl = 0; dl < df_cfg.num_hidden_layers; ++dl) {
       const auto& lw = df_layers[dl];
       auto& st = df_states[dl];
-      if (!check(launch_linear(lw.k_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
-                               static_cast<uint16_t*>(d_df_ctx_k.ptr), rows, kv_dim, D,
-                               prefill_mxf4),
-                 "df_ctx_k"))
-        return false;
-      if (!check(launch_linear(lw.v_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
-                               static_cast<uint16_t*>(d_df_ctx_v.ptr), rows, kv_dim, D,
-                               prefill_mxf4),
-                 "df_ctx_v"))
-        return false;
+      if (!prefill_mxf4) {
+        const qwen4::MultiGemvOutput kv_outs[2] = {
+            {&lw.k_proj, static_cast<uint16_t*>(d_df_ctx_k.ptr), kv_dim},
+            {&lw.v_proj, static_cast<uint16_t*>(d_df_ctx_v.ptr), kv_dim},
+        };
+        if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_df_ctx_h.ptr), kv_outs,
+                                            2, rows, D, stream),
+                   "df_ctx_kv"))
+          return false;
+      } else {
+        if (!check(launch_linear(lw.k_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
+                                 static_cast<uint16_t*>(d_df_ctx_k.ptr), rows, kv_dim, D,
+                                 prefill_mxf4),
+                   "df_ctx_k"))
+          return false;
+        if (!check(launch_linear(lw.v_proj, static_cast<const uint16_t*>(d_df_ctx_h.ptr),
+                                 static_cast<uint16_t*>(d_df_ctx_v.ptr), rows, kv_dim, D,
+                                 prefill_mxf4),
+                   "df_ctx_v"))
+          return false;
+      }
       if (!check(dflash2::launch_ctx_kv_append(
                      static_cast<const uint16_t*>(d_df_ctx_k.ptr),
                      static_cast<const uint16_t*>(d_df_ctx_v.ptr), lw.k_norm,
@@ -3498,39 +3769,62 @@ struct Qwen4Engine::Impl {
           xs4 = static_cast<const uint32_t*>(d_x_s4.ptr);
           xsc = static_cast<const float*>(d_x_tok_sc.ptr);
         }
-        if (!check(launch_linear_prequant(q.q_proj, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_qkv.ptr), rows, 2 * H * HD, D,
-                                          prefill_mxf4),
-                   "qsa_q") ||
-            !check(maybe_add_lora(q.q_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_qkv.ptr), rows),
-                   "qsa_q_lora"))
-          return false;
-        if (!check(launch_linear_prequant(q.k_proj, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_k_new.ptr), rows, KV * HD, D,
-                                          prefill_mxf4),
-                   "qsa_k") ||
-            !check(maybe_add_lora(q.k_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_k_new.ptr), rows),
-                   "qsa_k_lora"))
-          return false;
-        if (!check(launch_linear_prequant(q.v_proj, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_v_new.ptr), rows, KV * HD, D,
-                                          prefill_mxf4),
-                   "qsa_v") ||
-            !check(maybe_add_lora(q.v_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_v_new.ptr), rows),
-                   "qsa_v_lora"))
-          return false;
-        if (!check(launch_linear_prequant(q.index_qk, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_idx_qk.ptr), rows, (IH + 1) * ID,
-                                          D, prefill_mxf4),
-                   "qsa_idx"))
-          return false;
+        if (!prefill_mxf4) {
+          const qwen4::MultiGemvOutput qsa_outs[4] = {
+              {&q.q_proj, static_cast<uint16_t*>(d_qkv.ptr), 2 * H * HD},
+              {&q.k_proj, static_cast<uint16_t*>(d_k_new.ptr), KV * HD},
+              {&q.v_proj, static_cast<uint16_t*>(d_v_new.ptr), KV * HD},
+              {&q.index_qk, static_cast<uint16_t*>(d_idx_qk.ptr), (IH + 1) * ID},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), qsa_outs,
+                                              4, rows, D, stream),
+                     "qsa_qkv_idx"))
+            return false;
+          if (!check(maybe_add_lora(q.q_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_qkv.ptr), rows),
+                     "qsa_q_lora") ||
+              !check(maybe_add_lora(q.k_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_k_new.ptr), rows),
+                     "qsa_k_lora") ||
+              !check(maybe_add_lora(q.v_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_v_new.ptr), rows),
+                     "qsa_v_lora"))
+            return false;
+        } else {
+          if (!check(launch_linear_prequant(q.q_proj, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_qkv.ptr), rows, 2 * H * HD, D,
+                                            prefill_mxf4),
+                     "qsa_q") ||
+              !check(maybe_add_lora(q.q_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_qkv.ptr), rows),
+                     "qsa_q_lora"))
+            return false;
+          if (!check(launch_linear_prequant(q.k_proj, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_k_new.ptr), rows, KV * HD, D,
+                                            prefill_mxf4),
+                     "qsa_k") ||
+              !check(maybe_add_lora(q.k_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_k_new.ptr), rows),
+                     "qsa_k_lora"))
+            return false;
+          if (!check(launch_linear_prequant(q.v_proj, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_v_new.ptr), rows, KV * HD, D,
+                                            prefill_mxf4),
+                     "qsa_v") ||
+              !check(maybe_add_lora(q.v_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_v_new.ptr), rows),
+                     "qsa_v_lora"))
+            return false;
+          if (!check(launch_linear_prequant(q.index_qk, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_idx_qk.ptr), rows,
+                                            (IH + 1) * ID, D, prefill_mxf4),
+                     "qsa_idx"))
+            return false;
+        }
         pf_add(pf_qsa_proj);
         pf_start();
         if (devpos_decode) {
@@ -3679,44 +3973,74 @@ struct Qwen4Engine::Impl {
           xs4 = static_cast<const uint32_t*>(d_x_s4.ptr);
           xsc = static_cast<const float*>(d_x_tok_sc.ptr);
         }
-        if (!check(launch_linear_prequant(g.in_qkv, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_qkv.ptr), rows, C_gdn, D,
-                                          prefill_mxf4),
-                   "gdn_qkv") ||
-            !check(maybe_add_lora(g.qkv_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_qkv.ptr), rows),
-                   "gdn_qkv_lora"))
-          return false;
-        if (!check(launch_linear_prequant(g.in_z, xq4, xs4, xsc,
-                                          static_cast<const uint16_t*>(d_mixed.ptr),
-                                          static_cast<uint16_t*>(d_z.ptr), rows, NV * 128, D,
-                                          prefill_mxf4),
-                   "gdn_z") ||
-            !check(maybe_add_lora(g.z_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                  static_cast<uint16_t*>(d_z.ptr), rows),
-                   "gdn_z_lora"))
-          return false;
-        if (is_prefill && rows >= 32 && NV <= 8) {
-          if (!check(qwen4::launch_prefill_tiny_linear(
-                         g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
-                         static_cast<uint16_t*>(d_a.ptr), rows, NV, D, stream),
-                     "gdn_a_tiny"))
+        if (!prefill_mxf4) {
+          const qwen4::MultiGemvOutput gdn_outs[4] = {
+              {&g.in_qkv, static_cast<uint16_t*>(d_qkv.ptr), C_gdn},
+              {&g.in_z, static_cast<uint16_t*>(d_z.ptr), NV * 128},
+              {&g.in_a, static_cast<uint16_t*>(d_a.ptr), NV},
+              {&g.in_b, static_cast<uint16_t*>(d_b.ptr), NV},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), gdn_outs,
+                                              4, rows, D, stream),
+                     "gdn_in_all"))
             return false;
-          if (!check(qwen4::launch_prefill_tiny_linear(
-                         g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
-                         static_cast<uint16_t*>(d_b.ptr), rows, NV, D, stream),
-                     "gdn_b_tiny"))
+          if (!check(maybe_add_lora(g.qkv_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_qkv.ptr), rows),
+                     "gdn_qkv_lora") ||
+              !check(maybe_add_lora(g.z_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_z.ptr), rows),
+                     "gdn_z_lora"))
             return false;
         } else {
-          if (!check(launch_linear(g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
-                                   static_cast<uint16_t*>(d_a.ptr), rows, NV, D, prefill_mxf4),
-                     "gdn_a"))
+          if (!check(launch_linear_prequant(g.in_qkv, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_qkv.ptr), rows, C_gdn, D,
+                                            prefill_mxf4),
+                     "gdn_qkv") ||
+              !check(maybe_add_lora(g.qkv_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_qkv.ptr), rows),
+                     "gdn_qkv_lora"))
             return false;
-          if (!check(launch_linear(g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
-                                   static_cast<uint16_t*>(d_b.ptr), rows, NV, D, prefill_mxf4),
-                     "gdn_b"))
+          if (!check(launch_linear_prequant(g.in_z, xq4, xs4, xsc,
+                                            static_cast<const uint16_t*>(d_mixed.ptr),
+                                            static_cast<uint16_t*>(d_z.ptr), rows, NV * 128, D,
+                                            prefill_mxf4),
+                     "gdn_z") ||
+              !check(maybe_add_lora(g.z_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_z.ptr), rows),
+                     "gdn_z_lora"))
             return false;
+          if (is_prefill && rows >= 32 && NV <= 8) {
+            if (!check(qwen4::launch_prefill_tiny_linear(
+                           g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
+                           static_cast<uint16_t*>(d_a.ptr), rows, NV, D, stream),
+                       "gdn_a_tiny"))
+              return false;
+            if (!check(qwen4::launch_prefill_tiny_linear(
+                           g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
+                           static_cast<uint16_t*>(d_b.ptr), rows, NV, D, stream),
+                       "gdn_b_tiny"))
+              return false;
+          } else if (g.in_a.format != qwen4::WeightFormat::NVFP4 &&
+                     g.in_b.format != qwen4::WeightFormat::NVFP4) {
+            const qwen4::MultiGemvOutput ab_outs[2] = {
+                {&g.in_a, static_cast<uint16_t*>(d_a.ptr), NV},
+                {&g.in_b, static_cast<uint16_t*>(d_b.ptr), NV},
+            };
+            if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), ab_outs,
+                                                2, rows, D, stream),
+                       "gdn_ab"))
+              return false;
+          } else {
+            if (!check(launch_linear(g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
+                                     static_cast<uint16_t*>(d_a.ptr), rows, NV, D, prefill_mxf4),
+                       "gdn_a"))
+              return false;
+            if (!check(launch_linear(g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
+                                     static_cast<uint16_t*>(d_b.ptr), rows, NV, D, prefill_mxf4),
+                       "gdn_b"))
+              return false;
+          }
         }
         pf_add(pf_gdn_proj);
         pf_start();
@@ -4198,35 +4522,26 @@ struct Qwen4Engine::Impl {
         const auto& q = lw.qsa;
         auto& qs = qsa_states[i];
         if (!mark(t_qsa_proj, [&]() {
-          if (!check(qwen4::launch_gemv(q.q_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(d_qkv.ptr), nullptr, B,
-                                        2 * qsa_cfg.heads * qsa_cfg.head_dim, D, stream),
-                     "v_qsa_q") ||
-              !check(maybe_add_lora(q.q_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                    static_cast<uint16_t*>(d_qkv.ptr), B),
-                     "v_qsa_q_lora"))
+          const qwen4::MultiGemvOutput qsa_outs[4] = {
+              {&q.q_proj, static_cast<uint16_t*>(d_qkv.ptr), 2 * qsa_cfg.heads * qsa_cfg.head_dim},
+              {&q.k_proj, static_cast<uint16_t*>(d_k_new.ptr), qsa_cfg.kv_heads * qsa_cfg.head_dim},
+              {&q.v_proj, static_cast<uint16_t*>(d_v_new.ptr), qsa_cfg.kv_heads * qsa_cfg.head_dim},
+              {&q.index_qk, static_cast<uint16_t*>(d_idx_qk.ptr),
+               (qsa_cfg.index_heads + 1) * qsa_cfg.index_head_dim},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), qsa_outs,
+                                              4, B, D, stream),
+                     "v_qsa_qkv_idx"))
             return false;
-          if (!check(qwen4::launch_gemv(q.k_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(d_k_new.ptr), nullptr, B,
-                                        qsa_cfg.kv_heads * qsa_cfg.head_dim, D, stream),
-                     "v_qsa_k") ||
+          if (!check(maybe_add_lora(q.q_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(d_qkv.ptr), B),
+                     "v_qsa_q_lora") ||
               !check(maybe_add_lora(q.k_lora, static_cast<const uint16_t*>(d_mixed.ptr),
                                     static_cast<uint16_t*>(d_k_new.ptr), B),
-                     "v_qsa_k_lora"))
-            return false;
-          if (!check(qwen4::launch_gemv(q.v_proj, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(d_v_new.ptr), nullptr, B,
-                                        qsa_cfg.kv_heads * qsa_cfg.head_dim, D, stream),
-                     "v_qsa_v") ||
+                     "v_qsa_k_lora") ||
               !check(maybe_add_lora(q.v_lora, static_cast<const uint16_t*>(d_mixed.ptr),
                                     static_cast<uint16_t*>(d_v_new.ptr), B),
                      "v_qsa_v_lora"))
-            return false;
-          if (!check(qwen4::launch_gemv(q.index_qk, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(d_idx_qk.ptr), nullptr, B,
-                                        (qsa_cfg.index_heads + 1) * qsa_cfg.index_head_dim, D,
-                                        stream),
-                     "v_qsa_idx"))
             return false;
           return true;
         })) return false;
@@ -4273,31 +4588,22 @@ struct Qwen4Engine::Impl {
         const auto& g = lw.gdn;
         auto& gs = gdn_states[i];
         if (!mark(t_gdn_proj, [&]() {
-          if (!check(qwen4::launch_gemv(g.in_qkv, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(gs.v_qkv.ptr), nullptr, B, C_gdn, D,
-                                        stream),
-                     "v_gdn_qkv") ||
-              !check(maybe_add_lora(g.qkv_lora, static_cast<const uint16_t*>(d_mixed.ptr),
-                                    static_cast<uint16_t*>(gs.v_qkv.ptr), B),
-                     "v_gdn_qkv_lora"))
+          const qwen4::MultiGemvOutput gdn_outs[4] = {
+              {&g.in_qkv, static_cast<uint16_t*>(gs.v_qkv.ptr), C_gdn},
+              {&g.in_z, static_cast<uint16_t*>(d_z.ptr), NV * 128},
+              {&g.in_a, static_cast<uint16_t*>(gs.v_a.ptr), NV},
+              {&g.in_b, static_cast<uint16_t*>(gs.v_b.ptr), NV},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), gdn_outs,
+                                              4, B, D, stream),
+                     "v_gdn_in_all"))
             return false;
-          if (!check(qwen4::launch_gemv(g.in_z, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(d_z.ptr), nullptr, B, NV * 128, D,
-                                        stream),
-                     "v_gdn_z") ||
+          if (!check(maybe_add_lora(g.qkv_lora, static_cast<const uint16_t*>(d_mixed.ptr),
+                                    static_cast<uint16_t*>(gs.v_qkv.ptr), B),
+                     "v_gdn_qkv_lora") ||
               !check(maybe_add_lora(g.z_lora, static_cast<const uint16_t*>(d_mixed.ptr),
                                     static_cast<uint16_t*>(d_z.ptr), B),
                      "v_gdn_z_lora"))
-            return false;
-          if (!check(qwen4::launch_gemv(g.in_a, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(gs.v_a.ptr), nullptr, B, NV, D,
-                                        stream),
-                     "v_gdn_a"))
-            return false;
-          if (!check(qwen4::launch_gemv(g.in_b, static_cast<const uint16_t*>(d_mixed.ptr),
-                                        static_cast<uint16_t*>(gs.v_b.ptr), nullptr, B, NV, D,
-                                        stream),
-                     "v_gdn_b"))
             return false;
           return true;
         })) return false;
@@ -5170,6 +5476,7 @@ struct Qwen4Engine::Impl {
     flush_pending_reset();
     live_df_valid = false;
     live_kv_tracker.clear();
+    clear_slot_prefix_pool();
     if (tokens.empty()) {
       err = "empty prompt";
       return false;
@@ -5551,6 +5858,7 @@ struct Qwen4Engine::Impl {
         impl->ple_state.conv_tail.swap(sl.ple_state.conv_tail);
       }
       impl->d_gen_seen.swap(sl.d_gen_seen);
+      impl->d_router_nonfinite.swap(sl.d_router_nonfinite);
     }
 
     SlotBindGuard(const SlotBindGuard&) = delete;
@@ -5574,6 +5882,10 @@ struct Qwen4Engine::Impl {
     }
 
     release_slot(slot_id);
+    slot_pool[slot_id].qsa_kv_tokens.clear();
+    slot_pool[slot_id].qsa_kv_verified_len = 0;
+    slot_pool[slot_id].qsa_kv_aux = 0;
+    slot_pool[slot_id].prefill_poisoned = false;
     SlotBindGuard guard(this, slot_id);
     clear_router_quarantine();
 
@@ -5623,6 +5935,111 @@ struct Qwen4Engine::Impl {
     }
 
     release_slot(slot_id);
+    slot_pool[slot_id].pool_ckpt_targets[0] = -1;
+    slot_pool[slot_id].pool_ckpt_targets[1] = -1;
+    slot_pool[slot_id].prefill_poisoned = false;
+
+    static const bool disable_slot_pool = [] {
+      const char* env = std::getenv("BLACKFOLD_NO_SLOT_PREFIX_POOL");
+      return env && env[0] == '1';
+    }();
+    const int n = static_cast<int>(prompt_tokens.size());
+    const bool allow_pool =
+        opts.prefix_cache && !disable_slot_pool && allocated_slots > 1 && steering_vecs.empty();
+    const bool allow_snap = (snap_store != nullptr) && steering_vecs.empty();
+    const uint64_t batch_aux = live_kv_aux_digest(/*include_dflash2=*/false);
+
+    std::vector<int32_t> i32_tokens;
+    if ((allow_pool || allow_snap) && n > 1) {
+      i32_tokens.resize(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_tokens[i]);
+      }
+    }
+
+    // Tier-1 Cross-Slot GPU Prefix Pool lookup BEFORE SlotBindGuard so every slot owns its
+    // canonical QSA KV pointers (including slot 0!).
+    int best_pool_idx = -1;
+    int best_donor = -1;
+    int best_pool_P = 0;
+    if (allow_pool && n > 1 && !slot_prefix_pool.empty()) {
+      for (int eidx = 0; eidx < static_cast<int>(slot_prefix_pool.size()); ++eidx) {
+        const auto& e = slot_prefix_pool[static_cast<size_t>(eidx)];
+        const int P = static_cast<int>(e.tokens.size());
+        if (P <= best_pool_P || P >= n || e.aux_digest != batch_aux) continue;
+        if (std::memcmp(e.tokens.data(), i32_tokens.data(),
+                        static_cast<size_t>(P) * sizeof(int32_t)) != 0) {
+          continue;
+        }
+        int donor = -1;
+        // Prefer same-slot zero-copy QSA KV reuse first (only quarantine-verified prefixes!).
+        if (slot_pool[slot_id].qsa_kv_aux == batch_aux &&
+            slot_pool[slot_id].qsa_kv_verified_len >= P &&
+            static_cast<int>(slot_pool[slot_id].qsa_kv_tokens.size()) >= P &&
+            std::memcmp(slot_pool[slot_id].qsa_kv_tokens.data(), i32_tokens.data(),
+                        static_cast<size_t>(P) * sizeof(int32_t)) == 0) {
+          donor = slot_id;
+        } else {
+          for (int s = 0; s < allocated_slots; ++s) {
+            if (s == slot_id) continue;
+            const auto& cand = slot_pool[s];
+            if (cand.qsa_kv_aux == batch_aux && cand.qsa_kv_verified_len >= P &&
+                static_cast<int>(cand.qsa_kv_tokens.size()) >= P &&
+                std::memcmp(cand.qsa_kv_tokens.data(), i32_tokens.data(),
+                            static_cast<size_t>(P) * sizeof(int32_t)) == 0) {
+              donor = s;
+              break;
+            }
+          }
+        }
+        if (donor >= 0) {
+          best_pool_idx = eidx;
+          best_donor = donor;
+          best_pool_P = P;
+        }
+      }
+    }
+
+    // Check if Tier-2 host/disk store has a significantly longer match than the GPU pool.
+    PrefixSnapshotStore::RestoredView tier2_view;
+    bool have_tier2 = false;
+    if (allow_snap && n > 1) {
+      const int min_match = (best_pool_P > 0)
+                                ? (best_pool_P + 256)
+                                : std::max(1, std::min(opts.snap_min_tokens, 256));
+      if (min_match < n) {
+        if (snap_store->find_longest_match(active_compat_key(/*include_dflash2=*/false),
+                                           i32_tokens.data(), n, min_match, tier2_view,
+                                           /*allow_exact_len=*/false)) {
+          if (tier2_view.matched_tokens > best_pool_P && tier2_view.matched_tokens < n) {
+            have_tier2 = true;
+          }
+        }
+      }
+    }
+
+    bool gpu_pool_ready = false;
+    if (!have_tier2 && best_pool_idx >= 0) {
+      std::string d2d_err;
+      if (copy_qsa_kv_slot_to_slot(best_donor, slot_id, best_pool_P, d2d_err)) {
+        slot_pool[slot_id].qsa_kv_tokens.assign(i32_tokens.begin(),
+                                                i32_tokens.begin() + best_pool_P);
+        slot_pool[slot_id].qsa_kv_verified_len = best_pool_P;
+        slot_pool[slot_id].qsa_kv_aux = batch_aux;
+        gpu_pool_ready = true;
+      } else {
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+        slot_pool[slot_id].qsa_kv_tokens.clear();
+        slot_pool[slot_id].qsa_kv_verified_len = 0;
+        slot_pool[slot_id].qsa_kv_aux = 0;
+      }
+    } else {
+      slot_pool[slot_id].qsa_kv_tokens.clear();
+      slot_pool[slot_id].qsa_kv_verified_len = 0;
+      slot_pool[slot_id].qsa_kv_aux = 0;
+    }
+
     SlotBindGuard guard(this, slot_id);
     clear_router_quarantine();
 
@@ -5632,28 +6049,67 @@ struct Qwen4Engine::Impl {
       cudaMemsetAsync(d_gen_seen.ptr, 0, d_gen_seen.bytes, stream);
     }
 
-    const int n = static_cast<int>(prompt_tokens.size());
     int matched_tokens = 0;
-    const bool allow_snap = (snap_store != nullptr) && !dflash2_ready && steering_vecs.empty();
-    if (pos == 0 && allow_snap && n > 1) {
-      std::vector<int32_t> i32_tokens(static_cast<size_t>(n));
-      for (int i = 0; i < n; ++i)
-        i32_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_tokens[i]);
-      const int min_match = std::max(1, std::min(opts.snap_min_tokens, 256));
-      PrefixSnapshotStore::RestoredView restored_view;
-      if (snap_store->find_longest_match(active_compat_key(), i32_tokens.data(), n, min_match,
-                                         restored_view, /*allow_exact_len=*/false)) {
-        if (restored_view.matched_tokens > 0 && restored_view.matched_tokens < n) {
-          std::string snap_err;
-          if (restore_prefix_snapshot(restored_view, snap_err)) {
-            matched_tokens = restored_view.matched_tokens;
-            stats.prefix_cache_hit_tokens = matched_tokens;
-            stats.prefix_restored_from_disk = restored_view.from_disk;
-          } else {
-            reset_active_state();
-            cudaStreamSynchronize(stream);
+    if (gpu_pool_ready) {
+      std::string ck_err;
+      if (restore_recurrent_payload(slot_prefix_pool[static_cast<size_t>(best_pool_idx)].payload,
+                                    best_pool_P, /*restore_dflash2=*/false, ck_err)) {
+        slot_prefix_pool[static_cast<size_t>(best_pool_idx)].last_use = ++slot_prefix_lru_clock;
+        matched_tokens = best_pool_P;
+        stats.prefix_cache_hit_tokens = matched_tokens;
+      } else {
+        slot_pool[slot_id].qsa_kv_tokens.clear();
+        slot_pool[slot_id].qsa_kv_verified_len = 0;
+        slot_pool[slot_id].qsa_kv_aux = 0;
+        reset_active_state();
+        cudaStreamSynchronize(stream);
+      }
+    }
+    if (matched_tokens == 0 && have_tier2) {
+      std::string snap_err;
+      if (restore_prefix_snapshot(tier2_view, snap_err, /*include_dflash2=*/false)) {
+        matched_tokens = tier2_view.matched_tokens;
+        stats.prefix_cache_hit_tokens = matched_tokens;
+        stats.prefix_restored_from_disk = tier2_view.from_disk;
+        if (allow_pool) {
+          slot_pool[slot_id].qsa_kv_tokens.assign(i32_tokens.begin(),
+                                                  i32_tokens.begin() + matched_tokens);
+          slot_pool[slot_id].qsa_kv_verified_len = matched_tokens;
+          slot_pool[slot_id].qsa_kv_aux = batch_aux;
+          (void)capture_slot_prefix_checkpoint(i32_tokens.data(), matched_tokens, batch_aux);
+        }
+      } else {
+        slot_pool[slot_id].qsa_kv_tokens.clear();
+        slot_pool[slot_id].qsa_kv_verified_len = 0;
+        slot_pool[slot_id].qsa_kv_aux = 0;
+        reset_active_state();
+        cudaStreamSynchronize(stream);
+      }
+    }
+
+    // Plan up to 2 GPU pool recurrent checkpoints: first turn boundary (e.g. shared system prompt)
+    // and last turn boundary (for multi-turn), or n-1 for raw shared prompts >= 64 tokens.
+    if (allow_pool && n >= 64) {
+      int first_b = -1;
+      int last_b = -1;
+      for (int i = matched_tokens; i < n - 1; ++i) {
+        const uint32_t tk = prompt_tokens[static_cast<size_t>(i)];
+        if (tk == 248046u ||
+            (cfg.eos_token_id >= 0 && tk == static_cast<uint32_t>(cfg.eos_token_id))) {
+          const int b = i + 1;
+          if (b >= 64 && b > matched_tokens && b < n) {
+            if (first_b < 0) first_b = b;
+            last_b = b;
           }
         }
+      }
+      if (first_b > 0) {
+        slot_pool[slot_id].pool_ckpt_targets[0] = first_b;
+        if (last_b > first_b + 32) {
+          slot_pool[slot_id].pool_ckpt_targets[1] = last_b;
+        }
+      } else if (n - 1 > matched_tokens + 32) {
+        slot_pool[slot_id].pool_ckpt_targets[0] = n - 1;
       }
     }
 
@@ -5703,8 +6159,25 @@ struct Qwen4Engine::Impl {
       float prev;
       ~SteerReset() { dst = prev; }
     } steer_guard{active_steering_scale, prev_steer};
-    const int snap_target = slot_pool[slot_id].snap_target;
+
+    auto& sl = slot_pool[slot_id];
+    if (sampling.steering_scale != 0.0f && !steering_vecs.empty()) {
+      sl.prefill_poisoned = true;
+      sl.qsa_kv_tokens.clear();
+      sl.qsa_kv_verified_len = 0;
+      sl.qsa_kv_aux = 0;
+      sl.pool_ckpt_targets[0] = -1;
+      sl.pool_ckpt_targets[1] = -1;
+      sl.snap_target = -1;
+    }
+
+    const int snap_target = sl.snap_target;
     int rows = std::min(opts.max_batch_rows, n - offset);
+    for (int k = 0; k < 2; ++k) {
+      if (sl.pool_ckpt_targets[k] > offset && offset + rows > sl.pool_ckpt_targets[k]) {
+        rows = sl.pool_ckpt_targets[k] - offset;
+      }
+    }
     if (snap_target > offset && offset + rows > snap_target) {
       rows = snap_target - offset;
     }
@@ -5713,17 +6186,61 @@ struct Qwen4Engine::Impl {
     uint32_t greedy_tok = 0;
     if (!prefill_chunk(prompt_tokens.data() + offset, rows, last, greedy_tok, err, nullptr, nullptr,
                        last && sampled, /*allow_dflash2=*/false)) {
+      sl.prefill_poisoned = true;
+      sl.qsa_kv_tokens.clear();
+      sl.qsa_kv_verified_len = 0;
+      sl.qsa_kv_aux = 0;
       return false;
     }
+    const int prev_offset = offset;
     offset += rows;
 
-    if (snap_target > 0 && offset == snap_target && pos == snap_target) {
-      std::vector<int32_t> snap_prefix(static_cast<size_t>(snap_target));
-      for (int i = 0; i < snap_target; ++i) {
-        snap_prefix[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_tokens[i]);
+    const uint64_t batch_aux = live_kv_aux_digest(/*include_dflash2=*/false);
+    if (opts.prefix_cache && !sl.prefill_poisoned && steering_vecs.empty() &&
+        static_cast<int>(sl.qsa_kv_tokens.size()) == prev_offset) {
+      sl.qsa_kv_tokens.reserve(static_cast<size_t>(offset));
+      for (int i = prev_offset; i < offset; ++i) {
+        sl.qsa_kv_tokens.push_back(static_cast<int32_t>(prompt_tokens[static_cast<size_t>(i)]));
       }
-      capture_and_enqueue_snapshot(snap_prefix);
-      slot_pool[slot_id].snap_target = -1;
+      sl.qsa_kv_aux = batch_aux;
+    }
+
+    for (int k = 0; k < 2; ++k) {
+      if (sl.pool_ckpt_targets[k] > 0 && offset == sl.pool_ckpt_targets[k]) {
+        sl.pool_ckpt_targets[k] = -1;
+        if (!sl.prefill_poisoned && static_cast<int>(sl.qsa_kv_tokens.size()) == offset &&
+            pos == offset) {
+          if (capture_slot_prefix_checkpoint(sl.qsa_kv_tokens.data(), offset, batch_aux)) {
+            if (offset > sl.qsa_kv_verified_len) sl.qsa_kv_verified_len = offset;
+          } else if (peek_router_quarantine()) {
+            sl.prefill_poisoned = true;
+            sl.qsa_kv_tokens.clear();
+            sl.qsa_kv_verified_len = 0;
+            sl.qsa_kv_aux = 0;
+          }
+        }
+      }
+    }
+
+    if (snap_target > 0 && offset == snap_target && pos == snap_target) {
+      sl.snap_target = -1;
+      if (!sl.prefill_poisoned) {
+        std::vector<int32_t> snap_prefix(static_cast<size_t>(snap_target));
+        for (int i = 0; i < snap_target; ++i) {
+          snap_prefix[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_tokens[i]);
+        }
+        if (capture_and_enqueue_snapshot(snap_prefix, /*include_dflash2=*/false)) {
+          if (static_cast<int>(sl.qsa_kv_tokens.size()) >= snap_target &&
+              snap_target > sl.qsa_kv_verified_len) {
+            sl.qsa_kv_verified_len = snap_target;
+          }
+        } else {
+          sl.prefill_poisoned = true;
+          sl.qsa_kv_tokens.clear();
+          sl.qsa_kv_verified_len = 0;
+          sl.qsa_kv_aux = 0;
+        }
+      }
     }
 
     if (!last) {
@@ -5940,39 +6457,41 @@ struct Qwen4Engine::Impl {
         return false;
     }
 
-    // 1. Batched embedding lookup (B rows)
-    if (!check(qwen4::launch_embed_lookup(static_cast<const int32_t*>(d_tokens.ptr), embed_w,
-                                          static_cast<uint16_t*>(d_h.ptr), B, D, S, V, stream),
-               "bat_embed"))
-      return false;
-
-    // 2. Single 40-layer forward pass for all B concurrent slots.
-    // On Blackwell SM120+/SM121a at B >= 16 (e.g. x42 --max-slots 48), switch to native W4A4
-    // mxf4nvf4 Tensor Cores with shared activation pre-quantization + grouped MoE Tensor Cores!
+    // 1-3. Batched embedding + 40-layer forward + readout/lm_head body (CUDA-Graph capturable).
     const bool bat_mxf4 = (B >= 16) && use_mxf4_prefill && (cc_major >= 12);
     const bool bat_prequant =
         bat_mxf4 && ((D % 64) == 0) && d_x_q4.ptr && d_x_s4.ptr && d_x_tok_sc.ptr;
-    for (int i = 0; i < L; ++i) {
-      const LayerWeights& lw = layers[i];
-      if (lw.ple.present) {
-        const int taps =
-            static_cast<int>(cfg.ple_conv_kernel_size > 0 ? cfg.ple_conv_kernel_size : 4);
-        const int dil = static_cast<int>(cfg.ngram_size > 0 ? cfg.ngram_size : 3);
-        if (!check(qwen4::launch_ple_step_batched(
-                       static_cast<const int32_t*>(d_ngram_toks.ptr), lw.ple.table,
-                       lw.ple.key_proj, lw.ple.value_proj, static_cast<const uint16_t*>(d_h.ptr),
-                       lw.ple.norm_key, lw.ple.norm_query, lw.ple.norm_conv, lw.ple.conv_w,
-                       static_cast<uint16_t* const*>(d_bat_ple_tail.ptr),
-                       static_cast<uint16_t*>(d_h.ptr), d_ple_ws.ptr, eps, B, S, D, taps, dil,
-                       stream),
-                   "bat_ple_step"))
-          return false;
-      }
-
-      if (!run_hc(lw.attn_hc, B, err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
-        poisoned = true;
+    auto enqueue_bat_body = [&](int qsa_max_pos, std::string& body_err) -> bool {
+      auto check = [&](int rc, const char* what) -> bool {
+        if (rc == 0) return true;
+        body_err = std::string(what) + " failed (cuda rc=" + std::to_string(rc) + ")";
         return false;
-      }
+      };
+      if (!check(qwen4::launch_embed_lookup(static_cast<const int32_t*>(d_tokens.ptr), embed_w,
+                                            static_cast<uint16_t*>(d_h.ptr), B, D, S, V, stream),
+                 "bat_embed"))
+        return false;
+
+      for (int i = 0; i < L; ++i) {
+        const LayerWeights& lw = layers[i];
+        if (lw.ple.present) {
+          const int taps =
+              static_cast<int>(cfg.ple_conv_kernel_size > 0 ? cfg.ple_conv_kernel_size : 4);
+          const int dil = static_cast<int>(cfg.ngram_size > 0 ? cfg.ngram_size : 3);
+          if (!check(qwen4::launch_ple_step_batched(
+                         static_cast<const int32_t*>(d_ngram_toks.ptr), lw.ple.table,
+                         lw.ple.key_proj, lw.ple.value_proj, static_cast<const uint16_t*>(d_h.ptr),
+                         lw.ple.norm_key, lw.ple.norm_query, lw.ple.norm_conv, lw.ple.conv_w,
+                         static_cast<uint16_t* const*>(d_bat_ple_tail.ptr),
+                         static_cast<uint16_t*>(d_h.ptr), d_ple_ws.ptr, eps, B, S, D, taps, dil,
+                         stream),
+                     "bat_ple_step"))
+            return false;
+        }
+
+        if (!run_hc(lw.attn_hc, B, body_err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
+          return false;
+        }
 
       if (lw.is_qsa) {
         const auto& q = lw.qsa;
@@ -6022,6 +6541,17 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t*>(d_idx_qk.ptr), B, (IH + 1) * ID, D, true),
                      "bat_qsa_idx"))
             return false;
+        } else if (!bat_mxf4) {
+          const qwen4::MultiGemvOutput qsa_outs[4] = {
+              {&q.q_proj, static_cast<uint16_t*>(d_qkv.ptr), 2 * H * HD},
+              {&q.k_proj, static_cast<uint16_t*>(d_k_new.ptr), KV * HD},
+              {&q.v_proj, static_cast<uint16_t*>(d_v_new.ptr), KV * HD},
+              {&q.index_qk, static_cast<uint16_t*>(d_idx_qk.ptr), (IH + 1) * ID},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), qsa_outs,
+                                              4, B, D, stream),
+                     "bat_qsa_qkv_idx"))
+            return false;
         } else {
           if (!check(launch_linear(q.q_proj, static_cast<const uint16_t*>(d_mixed.ptr),
                                    static_cast<uint16_t*>(d_qkv.ptr), B, 2 * H * HD, D, bat_mxf4),
@@ -6065,7 +6595,7 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t* const*>(d_bat_qsa_ik.ptr) + off,
                          static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
                          static_cast<const int32_t*>(d_bat_qsa_pos.ptr), B, opts.max_ctx, qsa_cfg,
-                         stream, active_max_pos),
+                         stream, qsa_max_pos),
                      "bat_qsa_decode_fp8"))
             return false;
         } else {
@@ -6080,7 +6610,7 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t* const*>(d_bat_qsa_ik.ptr) + off,
                          static_cast<uint16_t*>(d_z.ptr), d_qsa_ws.ptr,
                          static_cast<const int32_t*>(d_bat_qsa_pos.ptr), B, opts.max_ctx, qsa_cfg,
-                         stream, active_max_pos),
+                         stream, qsa_max_pos),
                      "bat_qsa_decode"))
             return false;
         }
@@ -6118,21 +6648,44 @@ struct Qwen4Engine::Impl {
                          static_cast<uint16_t*>(d_z.ptr), B, NV * 128, D, true),
                      "bat_gdn_z"))
             return false;
-          if (!check(launch_linear_prequant(
-                         g.in_a, static_cast<const uint32_t*>(d_x_q4.ptr),
-                         static_cast<const uint32_t*>(d_x_s4.ptr),
-                         static_cast<const float*>(d_x_tok_sc.ptr),
-                         static_cast<const uint16_t*>(d_mixed.ptr),
-                         static_cast<uint16_t*>(d_a.ptr), B, NV, D, true),
-                     "bat_gdn_a"))
-            return false;
-          if (!check(launch_linear_prequant(
-                         g.in_b, static_cast<const uint32_t*>(d_x_q4.ptr),
-                         static_cast<const uint32_t*>(d_x_s4.ptr),
-                         static_cast<const float*>(d_x_tok_sc.ptr),
-                         static_cast<const uint16_t*>(d_mixed.ptr),
-                         static_cast<uint16_t*>(d_b.ptr), B, NV, D, true),
-                     "bat_gdn_b"))
+          if (g.in_a.format != qwen4::WeightFormat::NVFP4 &&
+              g.in_b.format != qwen4::WeightFormat::NVFP4) {
+            const qwen4::MultiGemvOutput ab_outs[2] = {
+                {&g.in_a, static_cast<uint16_t*>(d_a.ptr), NV},
+                {&g.in_b, static_cast<uint16_t*>(d_b.ptr), NV},
+            };
+            if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), ab_outs,
+                                                2, B, D, stream),
+                       "bat_gdn_ab"))
+              return false;
+          } else {
+            if (!check(launch_linear_prequant(
+                           g.in_a, static_cast<const uint32_t*>(d_x_q4.ptr),
+                           static_cast<const uint32_t*>(d_x_s4.ptr),
+                           static_cast<const float*>(d_x_tok_sc.ptr),
+                           static_cast<const uint16_t*>(d_mixed.ptr),
+                           static_cast<uint16_t*>(d_a.ptr), B, NV, D, true),
+                       "bat_gdn_a"))
+              return false;
+            if (!check(launch_linear_prequant(
+                           g.in_b, static_cast<const uint32_t*>(d_x_q4.ptr),
+                           static_cast<const uint32_t*>(d_x_s4.ptr),
+                           static_cast<const float*>(d_x_tok_sc.ptr),
+                           static_cast<const uint16_t*>(d_mixed.ptr),
+                           static_cast<uint16_t*>(d_b.ptr), B, NV, D, true),
+                       "bat_gdn_b"))
+              return false;
+          }
+        } else if (!bat_mxf4) {
+          const qwen4::MultiGemvOutput gdn_outs[4] = {
+              {&g.in_qkv, static_cast<uint16_t*>(d_qkv.ptr), C_gdn},
+              {&g.in_z, static_cast<uint16_t*>(d_z.ptr), NV * 128},
+              {&g.in_a, static_cast<uint16_t*>(d_a.ptr), NV},
+              {&g.in_b, static_cast<uint16_t*>(d_b.ptr), NV},
+          };
+          if (!check(qwen4::launch_gemv_multi(static_cast<const uint16_t*>(d_mixed.ptr), gdn_outs,
+                                              4, B, D, stream),
+                     "bat_gdn_in_all"))
             return false;
         } else {
           if (!check(launch_linear(g.in_qkv, static_cast<const uint16_t*>(d_mixed.ptr),
@@ -6195,8 +6748,7 @@ struct Qwen4Engine::Impl {
           return false;
       }
 
-      if (!run_hc(lw.mlp_hc, B, err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
-        poisoned = true;
+      if (!run_hc(lw.mlp_hc, B, body_err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
         return false;
       }
 
@@ -6225,7 +6777,7 @@ struct Qwen4Engine::Impl {
                                          static_cast<int32_t*>(d_picks.ptr),
                                          static_cast<uint16_t*>(d_weights.ptr), B, E, top_k,
                                          stream,
-                                         static_cast<uint32_t*>(d_router_nonfinite.ptr)),
+                                         static_cast<uint32_t*>(d_bat_router_nonfinite.ptr)),
                  "bat_moe_route"))
         return false;
       if (bat_prequant) {
@@ -6271,14 +6823,118 @@ struct Qwen4Engine::Impl {
         return false;
     }
 
-    // 3. Readout + lm_head (B rows) + per-row greedy / exact 0-TV sampling
-    if (!run_hc(readout_hc, B, err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
-      poisoned = true;
-      return false;
-    }
-    if (!enqueue_lm_head_readout(B, /*need_topm=*/any_sampled, err)) {
-      poisoned = true;
-      return false;
+      // 3. Readout + lm_head (B rows)
+      if (!run_hc(readout_hc, B, body_err, /*prefill_mxf4=*/bat_mxf4, /*is_prefill=*/false)) {
+        return false;
+      }
+      if (!enqueue_lm_head_readout(B, /*need_topm=*/any_sampled, body_err)) {
+        return false;
+      }
+      return true;
+    };
+
+    static const bool disable_bat_graph = [] {
+      const char* env = std::getenv("BLACKFOLD_NO_BAT_GRAPH");
+      return env && env[0] == '1';
+    }();
+    const bool use_bat_graph = opts.use_cuda_graph && !disable_bat_graph;
+
+    if (!use_bat_graph) {
+      if (!enqueue_bat_body(active_max_pos, err)) {
+        poisoned = true;
+        return false;
+      }
+    } else {
+      // Bucket QSA score grid so graphs cover all positions safely without wasted score CTAs:
+      //   0: dense (active_max_pos + 1 <= budget -> skips qsa_score_kernel completely)
+      //   1: sparse <= 16384
+      //   2: sparse up to max_ctx (active_max_pos = -1)
+      int qsa_bucket = 0;
+      int graph_qsa_max_pos = 0;
+      if (qsa_cfg.budget > 0 && active_max_pos + 1 > qsa_cfg.budget) {
+        if (opts.max_ctx <= 16384 || active_max_pos < 16384) {
+          qsa_bucket = 1;
+          graph_qsa_max_pos = std::min(opts.max_ctx - 1, 16383);
+        } else {
+          qsa_bucket = 2;
+          graph_qsa_max_pos = -1;
+        }
+      }
+      const int gkey =
+          (B << 4) | (qsa_bucket << 2) | (any_sampled ? 2 : 0) | (bat_use_steering ? 1 : 0);
+
+      auto it = bat_decode_graphs.find(gkey);
+      if (it == bat_decode_graphs.end()) {
+        if (bat_decode_graphs.size() >= kMaxBatDecodeGraphs) {
+          auto victim = bat_decode_graphs.begin();
+          for (auto vit = bat_decode_graphs.begin(); vit != bat_decode_graphs.end(); ++vit) {
+            if (vit->second.last_use < victim->second.last_use) victim = vit;
+          }
+          if (victim->second.exec || victim->second.graph) {
+            (void)cudaStreamSynchronize(stream);
+            if (victim->second.exec) cudaGraphExecDestroy(victim->second.exec);
+            if (victim->second.graph) cudaGraphDestroy(victim->second.graph);
+          }
+          bat_decode_graphs.erase(victim);
+        }
+        it = bat_decode_graphs.emplace(gkey, BatchedDecodeGraph{}).first;
+      }
+      BatchedDecodeGraph& entry = it->second;
+      entry.last_use = ++bat_graph_lru_clock;
+
+      if (entry.exec != nullptr) {
+        if (!check_ce(cudaGraphLaunch(entry.exec, stream), "bat_graph_launch")) {
+          return false;
+        }
+      } else if (entry.capture_failed || entry.hits < 3) {
+        // Warm up eagerly for 3 hits so transient tail-drain batch sizes never pay
+        // one-time cudaGraphInstantiate latency, while steady batch sizes capture immediately.
+        if (!enqueue_bat_body(entry.capture_failed ? active_max_pos : graph_qsa_max_pos, err)) {
+          poisoned = true;
+          return false;
+        }
+        if (!entry.capture_failed) ++entry.hits;
+      } else {
+        // One-time capture on 2nd encounter after eager warmup; sync preceding H2D copies first.
+        if (!check_ce(cudaStreamSynchronize(stream), "bat_graph_precap_sync")) return false;
+        cudaError_t cap_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+        if (cap_err == cudaSuccess) {
+          std::string cap_body_err;
+          const bool cap_ok = enqueue_bat_body(graph_qsa_max_pos, cap_body_err);
+          cudaGraph_t g = nullptr;
+          cudaError_t end_err = cudaStreamEndCapture(stream, &g);
+          if (cap_ok && end_err == cudaSuccess && g != nullptr) {
+            cudaGraphExec_t ge = nullptr;
+            cudaError_t inst_err = cudaGraphInstantiate(&ge, g, 0);
+            if (inst_err == cudaSuccess && ge != nullptr) {
+              entry.graph = g;
+              entry.exec = ge;
+            } else {
+              if (g) cudaGraphDestroy(g);
+              (void)cudaGetLastError();
+              entry.capture_failed = true;
+            }
+          } else {
+            if (g) cudaGraphDestroy(g);
+            (void)cudaGetLastError();
+            entry.capture_failed = true;
+          }
+        } else {
+          (void)cudaGetLastError();
+          entry.capture_failed = true;
+        }
+
+        if (entry.exec != nullptr) {
+          if (!check_ce(cudaGraphLaunch(entry.exec, stream), "bat_graph_launch")) {
+            return false;
+          }
+        } else {
+          if (!enqueue_bat_body(active_max_pos, err)) {
+            poisoned = true;
+            return false;
+          }
+        }
+      }
     }
     if (any_sampled) {
       for (int r = 0; r < B; ++r) {
@@ -6412,11 +7068,13 @@ void Qwen4Engine::reset() {
 bool Qwen4Engine::prefill(const std::vector<uint32_t>& tokens, uint32_t& next_token,
                           std::string& err) {
   impl_->ensure_device();
+  impl_->invalidate_slot0_donor();
   return impl_->prefill_internal(tokens, next_token, err, /*need_topm=*/false);
 }
 
 bool Qwen4Engine::decode_step(uint32_t token_id, uint32_t& next_token, std::string& err) {
   impl_->ensure_device();
+  impl_->invalidate_slot0_donor();
   return impl_->decode_one(token_id, next_token, err);
 }
 
@@ -6424,6 +7082,7 @@ bool Qwen4Engine::generate_greedy(const std::vector<uint32_t>& prompt_tokens, in
                                   const std::function<bool(uint32_t)>& on_token,
                                   std::vector<uint32_t>& generated, std::string& err) {
   impl_->ensure_device();
+  impl_->invalidate_slot0_donor();
   impl_->clear_router_quarantine();
   generated.clear();
   if (max_new_tokens <= 0) return true;
@@ -6439,6 +7098,7 @@ bool Qwen4Engine::generate_sampled(const std::vector<uint32_t>& prompt_tokens, i
                                    const std::function<bool(uint32_t)>& on_token,
                                    std::vector<uint32_t>& generated, std::string& err) {
   impl_->ensure_device();
+  impl_->invalidate_slot0_donor();
   impl_->clear_router_quarantine();
   const float prev_steer = impl_->active_steering_scale;
   impl_->active_steering_scale = sampling.steering_scale;

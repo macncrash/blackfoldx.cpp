@@ -61,6 +61,20 @@ int launch_gemv_w8a16(const uint16_t* x, const int8_t* w, const float* row_scale
 int launch_gemv(const Weight& w, const uint16_t* x, uint16_t* y, float* y_f32, int rows, int n, int k,
                 Stream stream);
 
+// Descriptor for one output of launch_gemv_multi (shared input x [rows, k]).
+struct MultiGemvOutput {
+  const Weight* w = nullptr;
+  uint16_t* y = nullptr;
+  int n = 0;
+};
+
+// Fused multi-output GEMV sharing input `x [rows, k]` across up to 4 projections.
+// Groups outputs sharing the same WeightFormat into a single tensor-core launch when aligned
+// (zero weight repacking, zero extra VRAM, eliminates tiny-N wave-tail stalls and launch overhead);
+// falls back transparently to individual launch_gemv calls otherwise.
+int launch_gemv_multi(const uint16_t* x, const MultiGemvOutput* outs, int count, int rows, int k,
+                      Stream stream);
+
 // Online BF16 -> W8A16 compression (lm_head, HC mixers, shared experts, routers), deterministic:
 //   row_scale[n] = max_k |w[n, k]| / 127  (1 when the row is all zero)
 //   q[n, k]      = clamp(rint(w[n, k] / row_scale[n]), -127, 127)
@@ -110,6 +124,17 @@ int launch_hc_mix(const uint16_t* h, const uint16_t* coef, uint16_t* out, int ro
 //   out[r, d] = bf16( (sum_s bf16(bf16(sigmoid(up[r, s, d])) * normed[r, s, d])) / streams )
 int launch_hc_mix_gated(const uint16_t* normed, const uint16_t* up, uint16_t* out, int rows, int hidden, int streams,
                         Stream stream);
+
+// Returns true when launch_hc_up_mix_gated can execute the fused tensor-core path for (hc_up, lr).
+bool can_hc_up_mix_gated(const Weight& hc_up, int lr);
+
+// Fused HC up-projection + gated stream pre-mix:
+//   up[r, s, d] = bf16( dot(hc_up[s*hidden + d, :], hc_low[r, :]) )   (kept in registers!)
+//   out[r, d]   = bf16( (sum_s bf16(bf16(sigmoid(up[r, s, d])) * normed[r, s, d])) / streams )
+// Eliminates writing/reading the [rows, streams*hidden] intermediate buffer and fuses both
+// launches into one batch-invariant tensor-core kernel.
+int launch_hc_up_mix_gated(const Weight& hc_up, const uint16_t* hc_low, const uint16_t* normed, uint16_t* out,
+                           int rows, int hidden, int streams, int lr, Stream stream);
 
 // Write-back / injection (TensorFold tf_hc_branch), in place allowed (h_out == h):
 //   round_mid ? bf16(h + bf16(branch * inject)) : bf16(fma(branch, inject, h))

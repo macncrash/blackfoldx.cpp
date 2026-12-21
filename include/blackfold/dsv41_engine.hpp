@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -99,5 +101,107 @@ class DeepSeekV41Engine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Dynamically extrapolates a linear/YaRN RoPE (cos, sin) table from `avail_rows` to `target_rows`
+// while preserving rows `[0, avail_rows)` bit-for-bit. Infers per-dimension angular frequency and
+// magnitude directly from the authoritative prefix (with multi-anchor phase unwrapping for FP32
+// precision) and verifies linearity across a dense stride of rows before synthesizing
+// `[avail_rows, target_rows)`.
+// Returns false (leaving rows beyond `avail_rows` unsynthesized) if the table is non-linear/invalid
+// or has fewer than 3 rows.
+inline bool dsv41_rope_extrapolate_check(std::vector<float>& cos_tbl, std::vector<float>& sin_tbl,
+                                         size_t avail_rows, size_t target_rows, size_t half,
+                                         double* out_max_verify_err = nullptr) {
+  if (half == 0 || avail_rows < 3) return false;
+  if (cos_tbl.size() < avail_rows * half || sin_tbl.size() < avail_rows * half) return false;
+  if (target_rows <= avail_rows) {
+    if (out_max_verify_err) *out_max_verify_err = 0.0;
+    return true;
+  }
+
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  std::vector<double> freq(half, 0.0);
+  std::vector<double> mag(half, 0.0);
+
+  for (size_t j = 0; j < half; ++j) {
+    const double c0 = static_cast<double>(cos_tbl[j]);
+    const double s0 = static_cast<double>(sin_tbl[j]);
+    const double m = std::hypot(c0, s0);
+    if (!std::isfinite(m) || m < 1e-6 || std::fabs(s0) > 1e-4 * m || c0 < 0.0) {
+      return false;
+    }
+    mag[j] = m;
+
+    const double c1 = static_cast<double>(cos_tbl[half + j]);
+    const double s1 = static_cast<double>(sin_tbl[half + j]);
+    if (!std::isfinite(c1) || !std::isfinite(s1)) return false;
+    double w = std::atan2(s1, c1);
+
+    // Iteratively refine frequency via phase unwrapping across exponentially spaced anchors up to
+    // avail_rows - 1, achieving ~1e-12 rad/pos accuracy when extrapolating to 2x-4x context.
+    size_t p = 2;
+    while (p < avail_rows) {
+      const double cp = static_cast<double>(cos_tbl[p * half + j]);
+      const double sp = static_cast<double>(sin_tbl[p * half + j]);
+      if (!std::isfinite(cp) || !std::isfinite(sp)) return false;
+      const double obs = std::atan2(sp, cp);
+      const double pred = static_cast<double>(p) * w;
+      const double delta = std::remainder(obs - pred, kTwoPi);
+      w = (pred + delta) / static_cast<double>(p);
+      if (p == avail_rows - 1) break;
+      const size_t next_p = (p <= (avail_rows - 1) / 8) ? (p * 8) : (avail_rows - 1);
+      p = (next_p > p) ? next_p : (avail_rows - 1);
+    }
+    freq[j] = w;
+  }
+
+  // Verify linearity densely across [0, avail_rows): every row for avail_rows <= 256, otherwise
+  // {0, 1, 2, min(100, avail-1), avail-1} plus ~256 strided rows spanning the entire table.
+  double max_err = 0.0;
+  auto verify_row = [&](size_t p) -> bool {
+    const double pd = static_cast<double>(p);
+    for (size_t j = 0; j < half; ++j) {
+      const double ang = pd * freq[j];
+      const double ec =
+          std::fabs(mag[j] * std::cos(ang) - static_cast<double>(cos_tbl[p * half + j]));
+      const double es =
+          std::fabs(mag[j] * std::sin(ang) - static_cast<double>(sin_tbl[p * half + j]));
+      const double e = std::max(ec, es);
+      const double scale_mag = std::max(1.0, mag[j]);
+      const double tol =
+          (p <= 256)
+              ? 1e-4
+              : std::min(5e-3 * scale_mag, std::max(1e-4, pd * std::fabs(freq[j]) * 2e-7 * scale_mag));
+      if (!std::isfinite(e) || e >= tol) return false;
+      if (e > max_err) max_err = e;
+    }
+    return true;
+  };
+
+  const size_t stride = std::max<size_t>(1, avail_rows / 256);
+  for (size_t p = 0; p < avail_rows; p += stride) {
+    if (!verify_row(p)) return false;
+  }
+  const size_t anchors[4] = {1, 2, std::min<size_t>(100, avail_rows - 1), avail_rows - 1};
+  for (size_t p : anchors) {
+    if (!verify_row(p)) return false;
+  }
+  if (out_max_verify_err) *out_max_verify_err = max_err;
+
+  // Preserve [0, avail_rows) bit-for-bit and synthesize [avail_rows, target_rows).
+  cos_tbl.resize(target_rows * half);
+  sin_tbl.resize(target_rows * half);
+  for (size_t p = avail_rows; p < target_rows; ++p) {
+    const double pd = static_cast<double>(p);
+    float* c_row = cos_tbl.data() + p * half;
+    float* s_row = sin_tbl.data() + p * half;
+    for (size_t j = 0; j < half; ++j) {
+      const double ang = pd * freq[j];
+      c_row[j] = static_cast<float>(mag[j] * std::cos(ang));
+      s_row[j] = static_cast<float>(mag[j] * std::sin(ang));
+    }
+  }
+  return true;
+}
 
 }  // namespace bf::dsv41

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <vector>
 
 namespace bf::kv {
 
@@ -124,6 +126,123 @@ void q4_had_unpack_host(const uint8_t* src_packed, const uint16_t* src_scales_fp
       fwht_32_host(buf);
       float* out_row = dst + static_cast<size_t>(r) * dim + static_cast<size_t>(g) * 32;
       std::memcpy(out_row, buf, sizeof(buf));
+    }
+  }
+}
+
+void q4_had_pack_strided_host(const float* src, int kv_heads, int num_tokens, int dim, int max_ctx, int pos0,
+                              bool src_row_major, uint8_t* dst_packed, uint16_t* dst_scales_fp16) {
+  if (!src || !dst_packed || !dst_scales_fp16 || kv_heads <= 0 || num_tokens <= 0 || dim <= 0 ||
+      (dim % 32) != 0 || max_ctx <= 0 || pos0 < 0) {
+    return;
+  }
+  const int groups = dim / 32;
+  for (int h = 0; h < kv_heads; ++h) {
+    for (int t = 0; t < num_tokens; ++t) {
+      const size_t src_vec = src_row_major
+                                 ? (static_cast<size_t>(t) * kv_heads + static_cast<size_t>(h))
+                                 : (static_cast<size_t>(h) * num_tokens + static_cast<size_t>(t));
+      const int dst_tok = (pos0 + t) % max_ctx;
+      const size_t dst_row = static_cast<size_t>(h) * max_ctx + static_cast<size_t>(dst_tok);
+      q4_had_pack_host(src + src_vec * static_cast<size_t>(dim), 1, dim,
+                       dst_packed + dst_row * static_cast<size_t>(dim / 2),
+                       dst_scales_fp16 + dst_row * static_cast<size_t>(groups));
+    }
+  }
+}
+
+void q4_had_inkling2_attend_host(const float* q_prep, const uint8_t* k_packed, const uint16_t* k_scales,
+                                 const uint8_t* v_packed, const uint16_t* v_scales, const float* rel_table,
+                                 const float* sink, const float* gate, const int32_t* rpos,
+                                 const int32_t* rseg, const Inkling2SegPod* segs, float* out, int rows,
+                                 int q_heads, int kv_heads, int head_dim, int ring, float attn_scale) {
+  if (!q_prep || !k_packed || !k_scales || !v_packed || !v_scales || !rel_table || !sink || !gate ||
+      !rpos || !rseg || !segs || !out || rows <= 0 || q_heads <= 0 || kv_heads <= 0 ||
+      head_dim <= 0 || (head_dim % 32) != 0 || ring <= 0) {
+    return;
+  }
+  constexpr int kRelExtent = 1024;
+  const int groups = head_dim / 32;
+  const int group_ratio = std::max(1, q_heads / kv_heads);
+  std::vector<float> q_rot(static_cast<size_t>(head_dim));
+  std::vector<float> acc(static_cast<size_t>(head_dim));
+
+  for (int r = 0; r < rows; ++r) {
+    const int pos = rpos[r];
+    const Inkling2SegPod seg = segs[rseg[r]];
+    const int64_t tok_off = seg.off / head_dim;
+    for (int qh = 0; qh < q_heads; ++qh) {
+      const int kvh = std::min(kv_heads - 1, qh / group_ratio);
+      const size_t rh = static_cast<size_t>(r) * q_heads + static_cast<size_t>(qh);
+      for (int g = 0; g < groups; ++g) {
+        float buf[32];
+        std::memcpy(buf, q_prep + rh * static_cast<size_t>(head_dim) + static_cast<size_t>(g) * 32,
+                    sizeof(buf));
+        fwht_32_host(buf);
+        std::memcpy(q_rot.data() + static_cast<size_t>(g) * 32, buf, sizeof(buf));
+      }
+      std::fill(acc.begin(), acc.end(), 0.0f);
+      float m_max = -std::numeric_limits<float>::infinity();
+      float l_sum = 0.0f;
+
+      for (int kp = 0; kp <= pos; ++kp) {
+        const int64_t tok_idx = tok_off + static_cast<int64_t>(kp % ring);
+        const size_t row_idx = static_cast<size_t>(kvh) * static_cast<size_t>(ring) +
+                               static_cast<size_t>(tok_idx);
+        const uint8_t* kp_row = k_packed + row_idx * static_cast<size_t>(head_dim / 2);
+        const uint16_t* ks_row = k_scales + row_idx * static_cast<size_t>(groups);
+        const uint8_t* vp_row = v_packed + row_idx * static_cast<size_t>(head_dim / 2);
+        const uint16_t* vs_row = v_scales + row_idx * static_cast<size_t>(groups);
+
+        float dot = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+          const float ks = f16_to_f32(ks_row[g]);
+          for (int i = 0; i < 16; ++i) {
+            const uint8_t b = kp_row[g * 16 + i];
+            const float k0 = static_cast<float>(static_cast<int>(b & 0xFu) - 8) * ks;
+            const float k1 = static_cast<float>(static_cast<int>((b >> 4) & 0xFu) - 8) * ks;
+            dot += q_rot[static_cast<size_t>(g) * 32 + 2 * i] * k0;
+            dot += q_rot[static_cast<size_t>(g) * 32 + 2 * i + 1] * k1;
+          }
+        }
+        const int d_rel = pos - kp;
+        const float bias = (d_rel < kRelExtent) ? rel_table[rh * kRelExtent + static_cast<size_t>(d_rel)] : 0.0f;
+        const float score = dot * attn_scale + bias;
+        const float m_new = std::max(m_max, score);
+        const float alpha = std::isinf(m_max) ? 0.0f : std::exp(m_max - m_new);
+        const float beta = std::exp(score - m_new);
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+
+        for (int g = 0; g < groups; ++g) {
+          const float vs = f16_to_f32(vs_row[g]);
+          for (int i = 0; i < 16; ++i) {
+            const uint8_t b = vp_row[g * 16 + i];
+            const float v0 = static_cast<float>(static_cast<int>(b & 0xFu) - 8) * vs;
+            const float v1 = static_cast<float>(static_cast<int>((b >> 4) & 0xFu) - 8) * vs;
+            acc[static_cast<size_t>(g) * 32 + 2 * i] =
+                acc[static_cast<size_t>(g) * 32 + 2 * i] * alpha + beta * v0;
+            acc[static_cast<size_t>(g) * 32 + 2 * i + 1] =
+                acc[static_cast<size_t>(g) * 32 + 2 * i + 1] * alpha + beta * v1;
+          }
+        }
+      }
+
+      const float sk = sink[rh];
+      const float mf = std::max(m_max, sk);
+      const float a = std::isinf(m_max) ? 0.0f : std::exp(m_max - mf);
+      const float denom = l_sum * a + std::exp(sk - mf);
+      const float inv = (denom > 0.0f) ? (a / denom) : 0.0f;
+      for (int g = 0; g < groups; ++g) {
+        float buf[32];
+        for (int i = 0; i < 32; ++i) buf[i] = acc[static_cast<size_t>(g) * 32 + i] * inv;
+        fwht_32_host(buf);
+        for (int i = 0; i < 32; ++i) {
+          const size_t idx = rh * static_cast<size_t>(head_dim) + static_cast<size_t>(g) * 32 + i;
+          const float gv = gate[idx];
+          out[idx] = buf[i] * (1.0f / (1.0f + std::exp(-gv)));
+        }
+      }
     }
   }
 }

@@ -296,25 +296,38 @@ float bf16_bits_to_f32(uint16_t b) noexcept {
 
 struct DevAlloc {
   void* ptr = nullptr;
+  void* host_ptr = nullptr;
   size_t bytes = 0;
+  bool mapped_host = false;
 
   DevAlloc() = default;
   ~DevAlloc() { reset(); }
   DevAlloc(const DevAlloc&) = delete;
   DevAlloc& operator=(const DevAlloc&) = delete;
-  DevAlloc(DevAlloc&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+  DevAlloc(DevAlloc&& o) noexcept
+      : ptr(o.ptr), host_ptr(o.host_ptr), bytes(o.bytes), mapped_host(o.mapped_host) {
     o.ptr = nullptr;
+    o.host_ptr = nullptr;
     o.bytes = 0;
+    o.mapped_host = false;
   }
   DevAlloc& operator=(DevAlloc&&) = delete;
 
   void swap(DevAlloc& o) noexcept {
     std::swap(ptr, o.ptr);
+    std::swap(host_ptr, o.host_ptr);
     std::swap(bytes, o.bytes);
+    std::swap(mapped_host, o.mapped_host);
   }
 
   void reset() {
-    if (ptr) {
+    if (mapped_host) {
+      if (host_ptr) cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      ptr = nullptr;
+      bytes = 0;
+      mapped_host = false;
+    } else if (ptr) {
       cudaFree(ptr);
       ptr = nullptr;
       bytes = 0;
@@ -330,6 +343,28 @@ struct DevAlloc {
       return false;
     }
     bytes = n;
+    return true;
+  }
+
+  bool alloc_mapped_host(size_t n, std::string& err) {
+    reset();
+    if (n == 0) return true;
+    cudaError_t ce = cudaHostAlloc(&host_ptr, n, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaHostAlloc(") + std::to_string(n) +
+            ") failed: " + cudaGetErrorString(ce);
+      return false;
+    }
+    ce = cudaHostGetDevicePointer(&ptr, host_ptr, 0);
+    if (ce != cudaSuccess) {
+      cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      ptr = nullptr;
+      err = std::string("cudaHostGetDevicePointer failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    bytes = n;
+    mapped_host = true;
     return true;
   }
 };
@@ -443,6 +478,12 @@ struct SessionSlot {
   uint64_t qsa_kv_aux = 0;
   int pool_ckpt_targets[2] = {-1, -1};
   bool prefill_poisoned = false;
+  // Single-slot speculative fast-path state (Dual-SAM history + DFlash2 adaptive W).
+  std::vector<int32_t> spec_history;
+  int32_t spec_prompt_len = 0;
+  int spec_cur_w = 0;
+  double spec_ewma_acc = 0.0;
+  int spec_sam_cooldown = 0;
 };
 
 struct DFlash2LayerWeights {
@@ -706,6 +747,10 @@ struct Qwen4Engine::Impl {
 
   // M3 DFlash2 drafter weights, state, and workspaces
   bool dflash2_ready = false;
+  int dflash2_owner_slot = -1;
+  int dflash2_synced_pos = -1;
+  std::vector<int32_t> spec_sam_draft_buf;
+  std::vector<int32_t> spec_round_toks;
   DFlash2ModelFiles df_files;
   DFlash2Config df_cfg;
   int draft_block = 8;
@@ -1021,6 +1066,7 @@ struct Qwen4Engine::Impl {
       std::vector<const TensorView*> stv[3];
       size_t total_w[3] = {0, 0, 0};
       size_t total_s[3] = {0, 0, 0};
+      bool offload_host = false;
     };
 
     std::vector<LayerExpertPlan> plans(L);
@@ -1046,10 +1092,62 @@ struct Qwen4Engine::Impl {
           pl.total_w[p] += pl.wtv[p][e]->nbytes;
           pl.total_s[p] += pl.stv[p][e]->nbytes;
         }
-        if (!pl.w_dev[p].alloc(pl.total_w[p], err) || !pl.s_dev[p].alloc(pl.total_s[p], err)) {
-          return false;
+      }
+    }
+
+    // Decide how many MoE layers reside in device VRAM vs mapped pinned host RAM.
+    int gpu_layers = L;
+    if (opts.moe_gpu_layers >= 0) {
+      gpu_layers = std::clamp(opts.moe_gpu_layers, 0, L);
+    } else if (!gpu_prof.integrated) {
+      size_t cur_free = 0, cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess && cur_total > 0) {
+        constexpr size_t kGiB = size_t{1} << 30;
+        const size_t headroom =
+            (cur_total <= 10 * kGiB) ? (size_t{1280} << 20) : (size_t{2560} << 20);
+        const size_t budget = (cur_free > headroom) ? (cur_free - headroom) : 0;
+        size_t used = 0;
+        int fit = 0;
+        for (int i = 0; i < L; ++i) {
+          const size_t layer_b = plans[i].total_w[0] + plans[i].total_s[0] +
+                                 plans[i].total_w[1] + plans[i].total_s[1] +
+                                 plans[i].total_w[2] + plans[i].total_s[2];
+          if (used + layer_b <= budget) {
+            used += layer_b;
+            ++fit;
+          } else {
+            break;
+          }
         }
-        stats.device_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        gpu_layers = fit;
+      }
+    }
+
+    stats.moe_gpu_layers_active = gpu_layers;
+    stats.moe_offload_layers = L - gpu_layers;
+    if (stats.moe_offload_layers > 0) {
+      std::fprintf(stderr,
+                   "blackfold: MoE hybrid placement: %d/%d layers in VRAM, %d/%d layers in "
+                   "mapped pinned host RAM\n",
+                   gpu_layers, L, L - gpu_layers, L);
+    }
+
+    for (int i = 0; i < L; ++i) {
+      auto& pl = plans[i];
+      pl.offload_host = (i >= gpu_layers);
+      for (int p = 0; p < 3; ++p) {
+        if (pl.offload_host) {
+          if (!pl.w_dev[p].alloc_mapped_host(pl.total_w[p], err) ||
+              !pl.s_dev[p].alloc_mapped_host(pl.total_s[p], err)) {
+            return false;
+          }
+          stats.host_offload_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        } else {
+          if (!pl.w_dev[p].alloc(pl.total_w[p], err) || !pl.s_dev[p].alloc(pl.total_s[p], err)) {
+            return false;
+          }
+          stats.device_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        }
       }
     }
 
@@ -1074,6 +1172,22 @@ struct Qwen4Engine::Impl {
         if (i >= L) break;
         auto& pl = plans[i];
         for (int p = 0; p < 3; ++p) {
+          auto* wbase = static_cast<uint8_t*>(pl.w_dev[p].ptr);
+          auto* sbase = static_cast<uint8_t*>(pl.s_dev[p].ptr);
+          if (pl.offload_host) {
+            auto* whost = static_cast<uint8_t*>(pl.w_dev[p].host_ptr);
+            auto* shost = static_cast<uint8_t*>(pl.s_dev[p].host_ptr);
+            size_t wo = 0, so = 0;
+            for (int e = 0; e < E; ++e) {
+              std::memcpy(whost + wo, pl.wtv[p][e]->data, pl.wtv[p][e]->nbytes);
+              std::memcpy(shost + so, pl.stv[p][e]->data, pl.stv[p][e]->nbytes);
+              pl.w_ptrs[p][e] = wbase + wo;
+              pl.s_ptrs[p][e] = sbase + so;
+              wo += pl.wtv[p][e]->nbytes;
+              so += pl.stv[p][e]->nbytes;
+            }
+            continue;
+          }
           if (pl.total_w[p] > stage_w_cap) {
             if (stage_w) cudaFreeHost(stage_w);
             if (cudaMallocHost(&stage_w, pl.total_w[p]) != cudaSuccess) {
@@ -1090,8 +1204,6 @@ struct Qwen4Engine::Impl {
             }
             stage_s_cap = pl.total_s[p];
           }
-          auto* wbase = static_cast<uint8_t*>(pl.w_dev[p].ptr);
-          auto* sbase = static_cast<uint8_t*>(pl.s_dev[p].ptr);
           size_t wo = 0, so = 0;
           for (int e = 0; e < E; ++e) {
             std::memcpy(stage_w + wo, pl.wtv[p][e]->data, pl.wtv[p][e]->nbytes);
@@ -1187,25 +1299,77 @@ struct Qwen4Engine::Impl {
     std::vector<int32_t> head_order(heads);
     for (int h = 0; h < heads; ++h) head_order[h] = 2 + (h / hpn);
 
-    // Parallel pinned-staging upload of all 128 PLE shards (~11.5 GB) across 8 streams!
-    // (Skip cudaHostRegister on file-backed mmap unless explicitly opted in.)
-    std::vector<const uint8_t*> sw(n_shards), ss(n_shards);
+    // Upload all 128 PLE shards (~10.7 GiB NVFP4). On low-VRAM GPUs (<=24 GiB) or when
+    // --zero-copy-ple is requested, place PLE tables in GPU-mapped pinned host RAM (PLE reads
+    // only a single 64-byte row per token, so PCIe latency is negligible while saving ~11 GiB VRAM).
+    std::vector<const TensorView*> tw_list(n_shards), ts_list(n_shards);
+    size_t total_ple_w = 0, total_ple_s = 0;
     long long rows_per_shard = 0;
     for (int s = 0; s < n_shards; ++s) {
       std::string sp = epre + ".ngram_embedding.shard_" + std::to_string(s);
-      const TensorView* tw = store.find(sp + ".weight");
-      const TensorView* ts = store.find(sp + ".weight_scale");
-      if (!tw || !ts) {
+      tw_list[s] = store.find(sp + ".weight");
+      ts_list[s] = store.find(sp + ".weight_scale");
+      if (!tw_list[s] || !ts_list[s]) {
         err = "missing PLE shard " + sp;
         return false;
       }
-      if (s == 0) rows_per_shard = tw->shape[0];
-      sw[s] = stage_raw<uint8_t>(tw->data, tw->nbytes, /*copy_host=*/false, plan, err);
-      if (!sw[s]) return false;
-      ss[s] = stage_raw<uint8_t>(ts->data, ts->nbytes, /*copy_host=*/false, plan, err);
-      if (!ss[s]) return false;
+      if (s == 0) rows_per_shard = tw_list[s]->shape[0];
+      total_ple_w += tw_list[s]->nbytes;
+      total_ple_s += ts_list[s]->nbytes;
     }
-    stats.ple_zero_copy_active = false;
+
+    bool offload_ple_host = opts.zero_copy_ple;
+    if (!offload_ple_host && !gpu_prof.integrated) {
+      size_t cur_free = 0, cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess && cur_total > 0) {
+        constexpr size_t kGiB = size_t{1} << 30;
+        // Keep PLE on host unless GPU has ample VRAM for PLE + dense + experts (>36 GiB total).
+        if (cur_total < 36 * kGiB || cur_free < total_ple_w + total_ple_s + 6 * kGiB) {
+          offload_ple_host = true;
+        }
+      }
+    }
+
+    std::vector<const uint8_t*> sw(n_shards), ss(n_shards);
+    if (offload_ple_host) {
+      DevAlloc ple_w_buf, ple_s_buf;
+      if (!ple_w_buf.alloc_mapped_host(total_ple_w, err) ||
+          !ple_s_buf.alloc_mapped_host(total_ple_s, err)) {
+        return false;
+      }
+      auto* whost = static_cast<uint8_t*>(ple_w_buf.host_ptr);
+      auto* wdev = static_cast<uint8_t*>(ple_w_buf.ptr);
+      auto* shost = static_cast<uint8_t*>(ple_s_buf.host_ptr);
+      auto* sdev = static_cast<uint8_t*>(ple_s_buf.ptr);
+      size_t wo = 0, so = 0;
+      for (int s = 0; s < n_shards; ++s) {
+        std::memcpy(whost + wo, tw_list[s]->data, tw_list[s]->nbytes);
+        std::memcpy(shost + so, ts_list[s]->data, ts_list[s]->nbytes);
+        sw[s] = wdev + wo;
+        ss[s] = sdev + so;
+        wo += tw_list[s]->nbytes;
+        so += ts_list[s]->nbytes;
+      }
+      pool.push_back(std::move(ple_w_buf));
+      pool.push_back(std::move(ple_s_buf));
+      stats.host_offload_weight_bytes += total_ple_w + total_ple_s;
+      stats.ple_zero_copy_active = true;
+      std::fprintf(stderr,
+                   "blackfold: PLE N-gram table (%.2f GiB, %d shards) placed in mapped pinned "
+                   "host RAM\n",
+                   static_cast<double>(total_ple_w + total_ple_s) / (1024.0 * 1024.0 * 1024.0),
+                   n_shards);
+    } else {
+      for (int s = 0; s < n_shards; ++s) {
+        sw[s] = stage_raw<uint8_t>(tw_list[s]->data, tw_list[s]->nbytes, /*copy_host=*/false, plan,
+                                   err);
+        if (!sw[s]) return false;
+        ss[s] = stage_raw<uint8_t>(ts_list[s]->data, ts_list[s]->nbytes, /*copy_host=*/false, plan,
+                                   err);
+        if (!ss[s]) return false;
+      }
+      stats.ple_zero_copy_active = false;
+    }
 
     ple.table.shard_weight = stage_raw<const uint8_t*>(sw.data(), n_shards * sizeof(const uint8_t*),
                                                        true, plan, err);
@@ -2047,6 +2211,8 @@ struct Qwen4Engine::Impl {
   }
 
   void invalidate_slot0_donor() {
+    dflash2_owner_slot = -1;
+    dflash2_synced_pos = -1;
     if (!slot_pool.empty()) {
       slot_pool[0].qsa_kv_tokens.clear();
       slot_pool[0].qsa_kv_verified_len = 0;
@@ -2216,7 +2382,8 @@ struct Qwen4Engine::Impl {
     }
 
     if (pl.gdn_state.size() != exp_gdn_st || pl.gdn_conv_tail.size() != exp_gdn_ct ||
-        pl.ple_conv_tail.size() != exp_ple_ct || pl.dflash2_ring.size() != exp_df_ring) {
+        pl.ple_conv_tail.size() != exp_ple_ct ||
+        (restore_dflash2 && dflash2_ready && pl.dflash2_ring.size() != exp_df_ring)) {
       return false;
     }
 
@@ -2419,8 +2586,38 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
+  // Capture ONLY the DFlash2 context KV rings (preserving existing verified GDN/PLE bytes).
+  bool capture_dflash2_ring_only(std::vector<uint8_t>& out) {
+    if (!dflash2_ready) return false;
+    size_t sz_df_ring = 0;
+    for (const auto& st : df_states) sz_df_ring += st.k_ring.bytes + st.v_ring.bytes;
+    if (sz_df_ring == 0) return false;
+    std::vector<uint8_t> buf(sz_df_ring);
+    size_t off_df = 0;
+    for (const auto& st : df_states) {
+      if (cudaMemcpyAsync(buf.data() + off_df, st.k_ring.ptr, st.k_ring.bytes,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
+        return false;
+      }
+      off_df += st.k_ring.bytes;
+      if (cudaMemcpyAsync(buf.data() + off_df, st.v_ring.ptr, st.v_ring.bytes,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
+        return false;
+      }
+      off_df += st.v_ring.bytes;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess || peek_router_quarantine()) {
+      return false;
+    }
+    out = std::move(buf);
+    return true;
+  }
+
   // Capture recurrent-only checkpoint of the currently bound batched slot into `slot_prefix_pool`.
-  bool capture_slot_prefix_checkpoint(const int32_t* tokens, int P, uint64_t aux_digest) {
+  bool capture_slot_prefix_checkpoint(const int32_t* tokens, int P, uint64_t aux_digest,
+                                      bool include_dflash2 = false) {
     if (!opts.prefix_cache || allocated_slots <= 1 || P <= 0 || P != pos || P >= opts.max_ctx) {
       return false;
     }
@@ -2428,10 +2625,17 @@ struct Qwen4Engine::Impl {
     if (peek_router_quarantine()) {
       return false;
     }
-    // Deduplicate: if this exact prefix is already cached, just refresh its LRU timestamp.
+    const bool can_capture_df =
+        (include_dflash2 && dflash2_ready && dflash2_owner_slot == 0 && dflash2_synced_pos == P);
+    // Deduplicate: if this exact prefix is already cached, refresh its LRU timestamp and
+    // optionally upgrade ONLY its DFlash2 ring bytes when slot 0 hits the same prefix
+    // (preserving the original verified GDN/PLE checkpoint bytes intact).
     for (auto& e : slot_prefix_pool) {
       if (e.aux_digest == aux_digest && static_cast<int>(e.tokens.size()) == P &&
           std::memcmp(e.tokens.data(), tokens, static_cast<size_t>(P) * sizeof(int32_t)) == 0) {
+        if (can_capture_df && e.payload.dflash2_ring.empty()) {
+          (void)capture_dflash2_ring_only(e.payload.dflash2_ring);
+        }
         e.last_use = ++slot_prefix_lru_clock;
         return true;
       }
@@ -2456,7 +2660,7 @@ struct Qwen4Engine::Impl {
       }
     }
     auto& e = slot_prefix_pool[idx];
-    if (!capture_recurrent_payload(e.payload, /*include_dflash2=*/false)) {
+    if (!capture_recurrent_payload(e.payload, can_capture_df)) {
       if (appended) {
         slot_prefix_pool.pop_back();
       } else {
@@ -3271,9 +3475,13 @@ struct Qwen4Engine::Impl {
     }
 
     // 5f. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
-    if (!vision.load(store, err)) return false;
-    stats.vision_active = vision.is_loaded();
-    stats.device_weight_bytes += vision.device_bytes();
+    if (opts.enable_vision) {
+      if (!vision.load(store, err)) return false;
+      stats.vision_active = vision.is_loaded();
+      stats.device_weight_bytes += vision.device_bytes();
+    } else {
+      stats.vision_active = false;
+    }
 
     hard_reset();
     cudaDeviceSynchronize();
@@ -3360,12 +3568,46 @@ struct Qwen4Engine::Impl {
     reset_active_state();
   }
 
+  void clear_dflash2_rings() {
+    if (!dflash2_ready) return;
+    for (auto& st : df_states) {
+      if (st.k_ring.ptr &&
+          cudaMemsetAsync(st.k_ring.ptr, 0, st.k_ring.bytes, stream) != cudaSuccess) {
+        poisoned = true;
+      }
+      if (st.v_ring.ptr &&
+          cudaMemsetAsync(st.v_ring.ptr, 0, st.v_ring.bytes, stream) != cudaSuccess) {
+        poisoned = true;
+      }
+    }
+  }
+
+  bool sync_ple_hist_from_dev(std::string& err) {
+    if (ple_layer < 0) {
+      ple_hist_dirty = false;
+      return true;
+    }
+    cudaError_t hce = cudaMemcpyAsync(ple_state.hist, d_ple_hist2.ptr, 2 * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream);
+    if (hce != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+      poisoned = true;
+      err = "failed to sync d_ple_hist2 to host after speculative round";
+      return false;
+    }
+    ple_hist_dirty = false;
+    return true;
+  }
+
   void hard_reset() {
     poisoned = false;
     pending_reset = false;
     live_df_valid = false;
+    dflash2_owner_slot = -1;
+    dflash2_synced_pos = -1;
+    clear_dflash2_rings();
     live_kv_tracker.clear();
     clear_slot_prefix_pool();
+    sam_drafter.clear_all();
     (void)cudaGetLastError();
     stats.spec_rounds = 0;
     stats.spec_accepted_tokens = 0;
@@ -3381,6 +3623,11 @@ struct Qwen4Engine::Impl {
       slot_pool[0].step_idx = 0;
       slot_pool[0].ple_hist[0] = eos;
       slot_pool[0].ple_hist[1] = eos;
+      slot_pool[0].spec_history.clear();
+      slot_pool[0].spec_prompt_len = 0;
+      slot_pool[0].spec_cur_w = draft_block;
+      slot_pool[0].spec_ewma_acc = static_cast<double>(draft_block) * 0.5;
+      slot_pool[0].spec_sam_cooldown = 0;
       for (int s = 1; s < allocated_slots; ++s) {
         release_slot(s);
       }
@@ -4416,7 +4663,7 @@ struct Qwen4Engine::Impl {
   //   P(x=d) = p(d) + (1-p(d))*0 = p(d), and P(x!=d) = (1-p(d)) * p(x)/(1-p(d)) = p(x). TV distance == 0!
   bool enqueue_target_verify_and_commit(int B, const qwen4::SamplingConfig* sample_cfg,
                                         std::string& err, cudaEvent_t* ev = nullptr,
-                                        bool detail_prof = false) {
+                                        bool detail_prof = false, bool update_dflash2 = true) {
     const int D = static_cast<int>(cfg.hidden_size);
     const int S = static_cast<int>(cfg.hc_count);
     const int V = static_cast<int>(cfg.vocab_size);
@@ -4429,7 +4676,7 @@ struct Qwen4Engine::Impl {
     const int SI = static_cast<int>(cfg.shared_expert_intermediate_size);
     const float eps = static_cast<float>(cfg.rms_norm_eps);
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id >= 0 ? cfg.eos_token_id : 248044);
-    const bool capture_taps = dflash2_ready;
+    const bool capture_taps = dflash2_ready && update_dflash2;
 
     auto check = [&](int rc, const char* what) -> bool {
       if (rc == 0) return true;
@@ -5210,7 +5457,7 @@ struct Qwen4Engine::Impl {
   // Reuses the exact zero-snapshot target verify + commit path (and updates DFlash2 rings if active).
   bool run_sam_verify_round(uint32_t anchor_tok, const int32_t* sam_draft, int k,
                             const qwen4::SamplingConfig* sample_cfg, int& accepted_out,
-                            int32_t* out_tokens, std::string& err) {
+                            int32_t* out_tokens, std::string& err, bool update_dflash2 = true) {
     if (!check_not_poisoned(err)) return false;
     const int B = k + 1;
     if (B < 2 || B > max_verify_rows || pos + B > opts.max_ctx) {
@@ -5221,7 +5468,7 @@ struct Qwen4Engine::Impl {
     for (int i = 0; i < k; ++i) h_verify_in[1 + i] = sam_draft[i];
     cudaMemcpyAsync(d_tokens.ptr, h_verify_in, static_cast<size_t>(B) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream);
-    if (!enqueue_target_verify_and_commit(B, sample_cfg, err, nullptr, false)) {
+    if (!enqueue_target_verify_and_commit(B, sample_cfg, err, nullptr, false, update_dflash2)) {
       poisoned = true;
       return false;
     }
@@ -5475,6 +5722,8 @@ struct Qwen4Engine::Impl {
     if (!check_not_poisoned(err)) return false;
     flush_pending_reset();
     live_df_valid = false;
+    dflash2_owner_slot = -1;
+    dflash2_synced_pos = -1;
     live_kv_tracker.clear();
     clear_slot_prefix_pool();
     if (tokens.empty()) {
@@ -5783,6 +6032,19 @@ struct Qwen4Engine::Impl {
     sl.step_idx = 0;
     sl.ple_hist[0] = eos;
     sl.ple_hist[1] = eos;
+    sl.spec_history.clear();
+    sl.spec_prompt_len = 0;
+    sl.spec_cur_w = draft_block;
+    sl.spec_ewma_acc = static_cast<double>(draft_block) * 0.5;
+    sl.spec_sam_cooldown = 0;
+    if (slot_id < DualSamDrafter::kMaxSlots) {
+      sam_drafter.clear(slot_id);
+    }
+    if (dflash2_owner_slot == slot_id || slot_id == 0) {
+      dflash2_owner_slot = -1;
+      dflash2_synced_pos = -1;
+      clear_dflash2_rings();
+    }
     if (slot_id == 0) {
       pending_reset = false;
       live_kv_tracker.clear();
@@ -5792,6 +6054,27 @@ struct Qwen4Engine::Impl {
       ple_state.hist[0] = eos;
       ple_state.hist[1] = eos;
       sync_dev_state_from_host();
+    }
+  }
+
+  void init_slot_spec_state(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                            uint32_t first_token) {
+    auto& sl = slot_pool[slot_id];
+    sl.spec_cur_w = draft_block;
+    sl.spec_ewma_acc = static_cast<double>(draft_block) * 0.5;
+    sl.spec_sam_cooldown = 0;
+    sl.spec_history.clear();
+    sl.spec_prompt_len = 0;
+    if (opts.dual_sam && max_verify_rows >= 3 && slot_id >= 0 &&
+        slot_id < DualSamDrafter::kMaxSlots) {
+      const int32_t n = static_cast<int32_t>(prompt_tokens.size());
+      sl.spec_prompt_len = n;
+      sl.spec_history.reserve(prompt_tokens.size() + 64);
+      for (uint32_t pt : prompt_tokens) {
+        sl.spec_history.push_back(static_cast<int32_t>(pt));
+      }
+      sam_drafter.index_prompt(slot_id, sl.spec_history.data(), n);
+      sl.spec_history.push_back(static_cast<int32_t>(first_token));
     }
   }
 
@@ -5890,15 +6173,28 @@ struct Qwen4Engine::Impl {
     clear_router_quarantine();
 
     const bool sampled = (sampling.temperature > 0.0f);
+    const bool allow_df = (slot_id == 0 && dflash2_ready);
+    if (allow_df) {
+      clear_dflash2_rings();
+    }
     uint32_t greedy_tok = 0;
     if (!prefill_internal(prompt_tokens, greedy_tok, err, /*need_topm=*/sampled,
-                          /*allow_dflash2=*/false)) {
+                          /*allow_dflash2=*/allow_df)) {
+      if (dflash2_owner_slot == slot_id) {
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+      }
       return false;
+    }
+    if (allow_df) {
+      dflash2_owner_slot = 0;
+      dflash2_synced_pos = pos;
     }
 
     if (!sampled) {
       first_token = greedy_tok;
       slot_pool[slot_id].step_idx = 0;
+      init_slot_spec_state(slot_id, prompt_tokens, first_token);
       return true;
     }
 
@@ -5915,6 +6211,7 @@ struct Qwen4Engine::Impl {
       return false;
     }
     slot_pool[slot_id].step_idx = 1;
+    init_slot_spec_state(slot_id, prompt_tokens, first_token);
     return true;
   }
 
@@ -6051,12 +6348,19 @@ struct Qwen4Engine::Impl {
 
     int matched_tokens = 0;
     if (gpu_pool_ready) {
+      auto& pool_entry = slot_prefix_pool[static_cast<size_t>(best_pool_idx)];
+      const bool can_restore_df =
+          (slot_id == 0 && dflash2_ready && !pool_entry.payload.dflash2_ring.empty());
       std::string ck_err;
-      if (restore_recurrent_payload(slot_prefix_pool[static_cast<size_t>(best_pool_idx)].payload,
-                                    best_pool_P, /*restore_dflash2=*/false, ck_err)) {
-        slot_prefix_pool[static_cast<size_t>(best_pool_idx)].last_use = ++slot_prefix_lru_clock;
+      if (restore_recurrent_payload(pool_entry.payload, best_pool_P,
+                                    /*restore_dflash2=*/can_restore_df, ck_err)) {
+        pool_entry.last_use = ++slot_prefix_lru_clock;
         matched_tokens = best_pool_P;
         stats.prefix_cache_hit_tokens = matched_tokens;
+        if (can_restore_df) {
+          dflash2_owner_slot = 0;
+          dflash2_synced_pos = matched_tokens;
+        }
       } else {
         slot_pool[slot_id].qsa_kv_tokens.clear();
         slot_pool[slot_id].qsa_kv_verified_len = 0;
@@ -6085,6 +6389,11 @@ struct Qwen4Engine::Impl {
         reset_active_state();
         cudaStreamSynchronize(stream);
       }
+    }
+    if (matched_tokens == 0 && slot_id == 0 && dflash2_ready) {
+      clear_dflash2_rings();
+      dflash2_owner_slot = 0;
+      dflash2_synced_pos = 0;
     }
 
     // Plan up to 2 GPU pool recurrent checkpoints: first turn boundary (e.g. shared system prompt)
@@ -6183,9 +6492,15 @@ struct Qwen4Engine::Impl {
     }
     const bool last = (offset + rows == n);
     const bool sampled = (sampling.temperature > 0.0f);
+    const bool use_df =
+        (slot_id == 0 && dflash2_ready && dflash2_owner_slot == 0 && dflash2_synced_pos == offset);
     uint32_t greedy_tok = 0;
     if (!prefill_chunk(prompt_tokens.data() + offset, rows, last, greedy_tok, err, nullptr, nullptr,
-                       last && sampled, /*allow_dflash2=*/false)) {
+                       last && sampled, /*allow_dflash2=*/use_df)) {
+      if (dflash2_owner_slot == slot_id) {
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+      }
       sl.prefill_poisoned = true;
       sl.qsa_kv_tokens.clear();
       sl.qsa_kv_verified_len = 0;
@@ -6194,6 +6509,9 @@ struct Qwen4Engine::Impl {
     }
     const int prev_offset = offset;
     offset += rows;
+    if (use_df) {
+      dflash2_synced_pos = offset;
+    }
 
     const uint64_t batch_aux = live_kv_aux_digest(/*include_dflash2=*/false);
     if (opts.prefix_cache && !sl.prefill_poisoned && steering_vecs.empty() &&
@@ -6210,7 +6528,8 @@ struct Qwen4Engine::Impl {
         sl.pool_ckpt_targets[k] = -1;
         if (!sl.prefill_poisoned && static_cast<int>(sl.qsa_kv_tokens.size()) == offset &&
             pos == offset) {
-          if (capture_slot_prefix_checkpoint(sl.qsa_kv_tokens.data(), offset, batch_aux)) {
+          if (capture_slot_prefix_checkpoint(sl.qsa_kv_tokens.data(), offset, batch_aux,
+                                             /*include_dflash2=*/use_df)) {
             if (offset > sl.qsa_kv_verified_len) sl.qsa_kv_verified_len = offset;
           } else if (peek_router_quarantine()) {
             sl.prefill_poisoned = true;
@@ -6251,6 +6570,7 @@ struct Qwen4Engine::Impl {
     if (!sampled) {
       first_token = greedy_tok;
       slot_pool[slot_id].step_idx = 0;
+      init_slot_spec_state(slot_id, prompt_tokens, first_token);
       return true;
     }
     qwen4::SamplingConfig scfg{};
@@ -6265,6 +6585,7 @@ struct Qwen4Engine::Impl {
       return false;
     }
     slot_pool[slot_id].step_idx = 1;
+    init_slot_spec_state(slot_id, prompt_tokens, first_token);
     return true;
   }
 
@@ -6984,11 +7305,266 @@ struct Qwen4Engine::Impl {
       if (samplings[r].temperature > 0.0f) {
         sl.step_idx += 1;
       }
+      if (sl.spec_sam_cooldown > 0) {
+        --sl.spec_sam_cooldown;
+      }
+      if (!sl.spec_history.empty()) {
+        sl.spec_history.push_back(static_cast<int32_t>(out_tokens[r]));
+      }
+      if (dflash2_owner_slot == sid) {
+        // decode_batch does not update DFlash2 context KV rings; invalidate ownership so a
+        // subsequent B==1 return will never run DFlash2 against stale rings.
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+      }
       if (sid == 0) {
         pos = sl.pos;
         ple_state.hist[0] = sl.ple_hist[0];
         ple_state.hist[1] = sl.ple_hist[1];
         ple_hist_dirty = false;
+      }
+    }
+    return true;
+  }
+
+  bool decode_single_slot_spec(int slot_id, uint32_t input_token, const SamplingParams& sampling,
+                               int max_steps, uint32_t eos_token_id, uint32_t im_end_token_id,
+                               std::vector<uint32_t>& out_tokens, std::string& err) {
+    out_tokens.clear();
+    if (!check_not_poisoned(err)) return false;
+    if (slot_pool.empty() || slot_id < 0 || slot_id >= allocated_slots) {
+      err = "invalid slot_id for decode_single_slot_spec";
+      return false;
+    }
+    if (max_steps < 2) {
+      return true;  // clean fallback to decode_batch
+    }
+    auto& sl = slot_pool[slot_id];
+    if (sl.pos + 2 > opts.max_ctx) {
+      return true;  // near max_ctx: clean fallback to decode_batch
+    }
+
+    const bool df_synced = (slot_id == 0 && dflash2_ready && dflash2_owner_slot == 0 &&
+                            dflash2_synced_pos == sl.pos);
+    const int max_sam_verify_k = std::max(0, max_verify_rows - 1);
+    const bool sam_candidate =
+        (opts.dual_sam && max_sam_verify_k >= 2 && slot_id < DualSamDrafter::kMaxSlots &&
+         !sl.spec_history.empty() && static_cast<int>(sl.spec_history.size()) >= 4 &&
+         sl.spec_history.back() == static_cast<int32_t>(input_token));
+
+    if (!df_synced && !sam_candidate) {
+      return true;  // clean fallback to decode_batch
+    }
+
+    const bool sampled = (sampling.temperature > 0.0f);
+    qwen4::SamplingConfig scfg{};
+    if (sampled) {
+      scfg.temperature = sampling.temperature;
+      scfg.top_p = sampling.top_p;
+      scfg.top_k = sampling.top_k;
+      scfg.presence_penalty = sampling.presence_penalty;
+      scfg.seed = sampling.seed;
+      scfg.step_idx = sl.step_idx;
+    }
+
+    // 1. Prompt-bounded Dual-SAM suffix bypass (exact greedy or 0-TV Dirac q=1.0 sampled).
+    // Note: do NOT decrement sl.spec_sam_cooldown here; only decrement when a real speculative
+    // round or decode_batch step actually runs so an empty fallback never burns cooldown.
+    if (sl.spec_sam_cooldown == 0 && sam_candidate) {
+      const int ctx_avail_k = opts.max_ctx - sl.pos - 1;
+      const int sam_res_cap = std::min(max_sam_verify_k, ctx_avail_k);
+      int req_k = std::min<int>(
+          {sam_res_cap, static_cast<int>(opts.dual_sam_max_k), static_cast<int>(max_steps - 1)});
+      if (sampled && sampling.temperature > 0.3f) {
+        req_k = std::min(req_k, 16);
+      }
+      if (req_k >= 2) {
+        if (static_cast<int>(spec_sam_draft_buf.size()) < req_k) {
+          spec_sam_draft_buf.resize(static_cast<size_t>(req_k));
+        }
+        DualSamQueryResult sam_res{};
+        const int32_t raw_k = sam_drafter.query_from_tail(
+            slot_id, sl.spec_history.data(), static_cast<int32_t>(sl.spec_history.size()),
+            opts.dual_sam_min_match, 64, req_k, sl.spec_prompt_len, spec_sam_draft_buf.data(),
+            &sam_res);
+        int32_t k = 0;
+        while (k < raw_k) {
+          const uint32_t dt = static_cast<uint32_t>(spec_sam_draft_buf[k]);
+          if (dt == eos_token_id || dt == im_end_token_id) break;
+          ++k;
+        }
+        if (k >= 2) {
+          const size_t need_rt = static_cast<size_t>(std::max(max_verify_rows, k + 1));
+          if (spec_round_toks.size() < need_rt) spec_round_toks.resize(need_rt);
+
+          SlotBindGuard guard(this, slot_id);
+          const float prev_steer = active_steering_scale;
+          active_steering_scale = sampling.steering_scale;
+          struct SteerReset {
+            float& dst;
+            float prev;
+            ~SteerReset() { dst = prev; }
+          } steer_guard{active_steering_scale, prev_steer};
+
+          int acc = 0;
+          if (!run_sam_verify_round(input_token, spec_sam_draft_buf.data(), k,
+                                    sampled ? &scfg : nullptr, acc, spec_round_toks.data(), err,
+                                    /*update_dflash2=*/df_synced)) {
+            if (dflash2_owner_slot == slot_id) {
+              dflash2_owner_slot = -1;
+              dflash2_synced_pos = -1;
+            }
+            return false;
+          }
+          // Sync authoritative device d_ple_hist2 back to host before SlotBindGuard destructs.
+          if (!sync_ple_hist_from_dev(err)) {
+            if (dflash2_owner_slot == slot_id) {
+              dflash2_owner_slot = -1;
+              dflash2_synced_pos = -1;
+            }
+            return false;
+          }
+          bool hit_stop_in_window = false;
+          for (int i = 0; i < acc; ++i) {
+            const uint32_t t = static_cast<uint32_t>(spec_round_toks[i]);
+            if (t == eos_token_id || t == im_end_token_id) {
+              hit_stop_in_window = true;
+              break;
+            }
+          }
+          if (df_synced) {
+            if (hit_stop_in_window) {
+              dflash2_owner_slot = -1;
+              dflash2_synced_pos = -1;
+            } else {
+              dflash2_synced_pos = pos;
+            }
+          }
+          if (sampled) {
+            sl.step_idx += static_cast<uint64_t>(acc);
+          }
+          if (acc < 2) {
+            sl.spec_sam_cooldown = 4;
+          }
+          out_tokens.reserve(static_cast<size_t>(acc));
+          for (int i = 0; i < acc; ++i) {
+            const uint32_t t = static_cast<uint32_t>(spec_round_toks[i]);
+            out_tokens.push_back(t);
+            sl.spec_history.push_back(static_cast<int32_t>(t));
+          }
+          return true;
+        }
+      }
+    }
+
+    // 2. DFlash2 speculative round (slot 0 only, when DFlash2 KV rings are 100% synced).
+    if (!df_synced) {
+      return true;  // clean fallback to decode_batch
+    }
+
+    if (sl.spec_cur_w <= 0) {
+      sl.spec_cur_w = draft_block;
+      sl.spec_ewma_acc = static_cast<double>(draft_block) * 0.5;
+    }
+    int step_w = 0;
+    if (max_steps >= sl.spec_cur_w) {
+      step_w = sl.spec_cur_w;
+    } else if (max_steps >= 4 && sl.spec_cur_w > 4) {
+      step_w = 4;
+    }
+    if (step_w < 2 || sl.pos + step_w > opts.max_ctx) {
+      return true;  // final 1-3 tokens or near max_ctx: clean fallback to decode_batch
+    }
+
+    const size_t need_rt = static_cast<size_t>(std::max(max_verify_rows, step_w));
+    if (spec_round_toks.size() < need_rt) spec_round_toks.resize(need_rt);
+
+    SlotBindGuard guard(this, slot_id);
+    const float prev_steer = active_steering_scale;
+    active_steering_scale = sampling.steering_scale;
+    struct SteerReset {
+      float& dst;
+      float prev;
+      ~SteerReset() { dst = prev; }
+    } steer_guard{active_steering_scale, prev_steer};
+
+    // Always refresh d_anchor via 4-byte async H2D so prior prefill/sampling on another slot can
+    // never leave a stale anchor token on device.
+    *h_tok_in = static_cast<int32_t>(input_token);
+    cudaError_t ce_anchor = cudaMemcpyAsync(d_anchor.ptr, h_tok_in, sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream);
+    if (ce_anchor != cudaSuccess) {
+      poisoned = true;
+      dflash2_owner_slot = -1;
+      dflash2_synced_pos = -1;
+      err = std::string("cudaMemcpyAsync(d_anchor) failed: ") + cudaGetErrorString(ce_anchor);
+      return false;
+    }
+
+    int acc = 0;
+    if (sampled) {
+      if (!run_dflash2_sampled_round(step_w, scfg, acc, spec_round_toks.data(), err)) {
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+        return false;
+      }
+      sl.step_idx += static_cast<uint64_t>(acc);
+    } else {
+      if (!run_spec_round_once(step_w, acc, spec_round_toks.data(), err)) {
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+        return false;
+      }
+    }
+
+    // Read authoritative device d_ple_hist2 back into host ple_state.hist before SlotBindGuard
+    // destructs and copies ple_state.hist -> sl.ple_hist, guaranteeing bit-exact PLE history on
+    // any subsequent transition to decode_batch().
+    if (ple_hist_dirty) {
+      if (!sync_ple_hist_from_dev(err)) {
+        dflash2_owner_slot = -1;
+        dflash2_synced_pos = -1;
+        return false;
+      }
+    }
+
+    if (sl.spec_sam_cooldown > 0) {
+      --sl.spec_sam_cooldown;
+    }
+
+    bool hit_stop_in_window = false;
+    for (int i = 0; i < acc; ++i) {
+      const uint32_t t = static_cast<uint32_t>(spec_round_toks[i]);
+      if (t == eos_token_id || t == im_end_token_id) {
+        hit_stop_in_window = true;
+        break;
+      }
+    }
+    if (hit_stop_in_window) {
+      dflash2_owner_slot = -1;
+      dflash2_synced_pos = -1;
+    } else {
+      dflash2_synced_pos = pos;
+    }
+
+    const bool can_adapt =
+        opts.adaptive_w && draft_block > 4 && (sampled || spec_graph_exec_w4 != nullptr);
+    if (can_adapt && step_w == sl.spec_cur_w) {
+      sl.spec_ewma_acc = 0.6 * static_cast<double>(acc) + 0.4 * sl.spec_ewma_acc;
+      if (sl.spec_cur_w == draft_block && sl.spec_ewma_acc < 2.6) {
+        sl.spec_cur_w = 4;
+      } else if (sl.spec_cur_w == 4 && acc == 4) {
+        sl.spec_cur_w = draft_block;
+        sl.spec_ewma_acc = 4.0;
+      }
+    }
+
+    out_tokens.reserve(static_cast<size_t>(acc));
+    for (int i = 0; i < acc; ++i) {
+      const uint32_t t = static_cast<uint32_t>(spec_round_toks[i]);
+      out_tokens.push_back(t);
+      if (!sl.spec_history.empty()) {
+        sl.spec_history.push_back(static_cast<int32_t>(t));
       }
     }
     return true;
@@ -7028,6 +7604,18 @@ struct Qwen4Engine::Impl {
                       std::vector<uint32_t>& out_tokens, std::string& err) override {
       owner_->ensure_device();
       return owner_->decode_batch(slot_ids, input_tokens, samplings, out_tokens, err);
+    }
+    bool supports_single_slot_spec() const noexcept override {
+      return owner_->dflash2_ready ||
+             (owner_->opts.dual_sam && owner_->max_verify_rows >= 3);
+    }
+    bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                                 const SamplingParams& sampling, int max_steps,
+                                 uint32_t eos_token_id, uint32_t im_end_token_id,
+                                 std::vector<uint32_t>& out_tokens, std::string& err) override {
+      owner_->ensure_device();
+      return owner_->decode_single_slot_spec(slot_id, input_token, sampling, max_steps,
+                                             eos_token_id, im_end_token_id, out_tokens, err);
     }
     void release_slot(int slot_id) override {
       owner_->ensure_device();

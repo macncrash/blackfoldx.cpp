@@ -9,6 +9,7 @@
 
 #include "blackfold/inkling2_config.hpp"
 #include "blackfold/inkling2_vision.hpp"
+#include "blackfold/kv_quant_hadamard.hpp"
 
 namespace bf::inkling2 {
 
@@ -24,6 +25,7 @@ struct Inkling2EngineOptions {
   std::vector<std::string> rdma_devices;
   bool use_nccl = false;
   bool q8_attn = false;
+  bf::kv::KvQuantMode kv_quant = bf::kv::KvQuantMode::Bf16;
   bool use_vision = true;
   uint32_t vision_max_tokens = kVisionDefaultMaxTokens;
   bool use_graphs = true;

@@ -25,6 +25,11 @@ class Dsv41NativeKernels {
   bool init(std::string& err);
   void shutdown();
 
+  // Pre-allocates internal MoE grouping and shared-expert scratch buffers for up to `max_r` rows
+  // so subsequent decode/verify CUDA Graph captures never trigger cudaMalloc.
+  bool reserve(size_t max_r, size_t top_k, size_t n_routed, size_t width, size_t hidden,
+               std::string& err);
+
   // Single native linear: Y[m, n] = X[m, k] @ W[n, k]^T.
   // Supports l.fmt == 1 (FP8 32x32 UE8M0) and l.fmt == 2 (BF16).
   // When m > 8 and ws_w_bf16 != 0, unpacks FP8 -> BF16 into ws_w_bf16 and uses cuBLAS Tensor Cores.
@@ -35,12 +40,17 @@ class Dsv41NativeKernels {
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
   // Output `out_f32` is [r, hidden] FP32 (matching Dsv41Exl3Kernels exact contract).
   // `scratch_bf16` needs at least (r * (top_k + 1) * width) * 2 bytes.
+  // Optional `ws_w_bf16` (>= max(sh_w1, sh_w3, sh_w2) * 2 bytes) enables cuBLAS BF16 Tensor Cores
+  // for the FP8 shared expert when r > 8.
   bool experts(Stream stream, const Dsv41Experts& ex, uint64_t x_bf16, size_t x_stride,
                uint64_t pick_i32, uint64_t wts_f32, uint64_t out_f32, uint64_t scratch_bf16,
-               size_t r, size_t slots, float swiglu_limit, std::string& err) const;
+               size_t r, size_t slots, float swiglu_limit, std::string& err,
+               uint64_t ws_w_bf16 = 0) const;
 
  private:
+  struct MoeWorkspace;
   cublasContext* cublas_ = nullptr;
+  mutable MoeWorkspace* ws_ = nullptr;
 };
 
 }  // namespace bf::dsv41

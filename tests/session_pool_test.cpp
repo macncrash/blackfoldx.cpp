@@ -1724,6 +1724,717 @@ void test_chunked_prefill_interleaving() {
   std::printf("  PASS (timeline=%s, mid-prefill cancel clean)\n", tl.c_str());
 }
 
+// ============================================================================
+// 17. B==1 Speculative Fast-Path, Seamless B==1 <-> B==2 Transitions,
+//     Mid-Burst EOS/Clamp, Fallback, Cancel, Fatal Recovery, & Slot-0 Preference
+// ============================================================================
+class SpeculativeMockBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit SpeculativeMockBackend(int slots, int spec_burst = 4, bool chunked = false,
+                                  int chunk_size = 16)
+      : max_slots_(slots),
+        spec_burst_(spec_burst),
+        chunked_(chunked),
+        chunk_size_(chunk_size),
+        slots_(static_cast<size_t>(slots)) {}
+
+  int max_slots() const noexcept override { return max_slots_; }
+  bool supports_chunked_prefill() const noexcept override { return chunked_; }
+  bool supports_single_slot_spec() const noexcept override { return true; }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    int offset = 0;
+    if (!begin_prefill_slot(slot_id, prompt_tokens, offset, err)) return false;
+    bool done = false;
+    while (!done) {
+      if (!step_prefill_slot(slot_id, prompt_tokens, sampling, offset, done, first_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& start_offset, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (poisoned_) {
+      err = "spec backend poisoned";
+      return false;
+    }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.allocated) {
+      err = "double allocate slot";
+      return false;
+    }
+    s.allocated = true;
+    s.prompt = prompt_tokens;
+    s.seed = 0;
+    s.step = 0;
+    s.pos = 0;
+    if (prompt_tokens.size() >= 2 && prompt_tokens[0] == 777777u) {
+      s.stop_after_steps = static_cast<int>(prompt_tokens[1]);
+      s.stop_tok = (prompt_tokens.size() >= 3) ? prompt_tokens[2] : kEosToken;
+    } else {
+      s.stop_after_steps = -1;
+      s.stop_tok = kEosToken;
+    }
+    ++allocated_;
+    allocated_slot_history_.push_back(slot_id);
+    start_offset = 0;
+    return true;
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    (void)err;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.seed = sampling.seed;
+    const int n = static_cast<int>(prompt_tokens.size());
+    const int take = chunked_ ? std::min(chunk_size_, n - offset) : (n - offset);
+    offset += take;
+    s.pos = offset;
+    events_.push_back("P" + std::to_string(slot_id));
+    done = (offset >= n);
+    if (done) {
+      first_token = expected_token_at(s.prompt, s.seed, 0, s.stop_after_steps, s.stop_tok);
+      s.last_emitted = first_token;
+      s.step = 1;
+    }
+    return true;
+  }
+
+  bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                               const bf::SamplingParams& sampling, int max_steps,
+                               uint32_t eos_token_id, uint32_t im_end_token_id,
+                               std::vector<uint32_t>& out_tokens, std::string& err) override {
+    (void)eos_token_id;
+    (void)im_end_token_id;
+    const int delay = spec_delay_us.load(std::memory_order_acquire);
+    if (delay > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(delay));
+    }
+    if (throw_on_spec.exchange(false, std::memory_order_acq_rel)) {
+      std::lock_guard<std::mutex> lk(mu_);
+      poisoned_ = true;
+      throw std::runtime_error("simulated spec std::runtime_error");
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    ++spec_calls_;
+    if (poisoned_) {
+      err = "spec backend poisoned";
+      return false;
+    }
+    const int fail_at = fail_spec_on_call.load(std::memory_order_acquire);
+    if (fail_at > 0 && static_cast<int>(spec_calls_) == fail_at) {
+      fail_spec_on_call.store(0, std::memory_order_release);
+      poisoned_ = true;
+      err = "simulated spec CUDA error";
+      return false;
+    }
+
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    CHECK(s.allocated);
+    CHECK(s.last_emitted == input_token);
+    CHECK(s.seed == sampling.seed);
+
+    if (force_fallback_empty.load(std::memory_order_acquire)) {
+      out_tokens.clear();
+      events_.push_back("F" + std::to_string(slot_id));
+      return true;
+    }
+
+    // Optionally return extra tokens past max_steps or EOS to verify SessionPool clamps/truncates.
+    const int extra = extra_overshoot_tokens.load(std::memory_order_acquire);
+    const int count =
+        (extra > 0) ? (std::min(spec_burst_, max_steps) + extra) : std::min(spec_burst_, max_steps);
+    out_tokens.clear();
+    out_tokens.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      const uint32_t tok =
+          expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+      out_tokens.push_back(tok);
+      s.last_emitted = tok;
+      ++s.step;
+      ++s.pos;
+    }
+    events_.push_back("S" + std::to_string(slot_id));
+    spec_cv_.notify_all();
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids, const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens, std::string& err) override {
+    const int delay = decode_delay_us.load(std::memory_order_acquire);
+    if (delay > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(delay));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    ++batch_calls_;
+    if (poisoned_) {
+      err = "spec backend poisoned";
+      return false;
+    }
+    const int fail_batch_at = fail_batch_on_call.load(std::memory_order_acquire);
+    if (fail_batch_at > 0 && static_cast<int>(batch_calls_) == fail_batch_at) {
+      fail_batch_on_call.store(0, std::memory_order_release);
+      poisoned_ = true;
+      err = "simulated batch CUDA error";
+      return false;
+    }
+    const int bs = static_cast<int>(slot_ids.size());
+    if (bs > max_batch_size_) max_batch_size_ = bs;
+    events_.push_back("B" + std::to_string(bs));
+    out_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[i])];
+      CHECK(s.allocated);
+      CHECK(s.last_emitted == input_tokens[i]);
+      CHECK(s.seed == samplings[i].seed);
+      const uint32_t tok =
+          expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+      out_tokens[i] = tok;
+      s.last_emitted = tok;
+      ++s.step;
+      ++s.pos;
+    }
+    batch_cv_.notify_all();
+    return true;
+  }
+
+  void release_slot(int slot_id) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.allocated) {
+      s.allocated = false;
+      s.prompt.clear();
+      --allocated_;
+    }
+  }
+
+  bool recover(std::string& err) override {
+    (void)err;
+    std::lock_guard<std::mutex> lk(mu_);
+    CHECK(allocated_ == 0);
+    poisoned_ = false;
+    ++recover_calls_;
+    return true;
+  }
+
+  bool wait_for_spec_calls(uint64_t n, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return spec_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                             [&]() { return spec_calls_ >= n; });
+  }
+
+  bool wait_for_batch_size(int min_bs, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return batch_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                              [&]() { return max_batch_size_ >= min_bs; });
+  }
+
+  uint64_t spec_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return spec_calls_;
+  }
+  uint64_t batch_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return batch_calls_;
+  }
+  uint64_t recover_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return recover_calls_;
+  }
+  int max_batch_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_batch_size_;
+  }
+  int allocated_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return allocated_;
+  }
+  std::vector<int> allocated_slot_history() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return allocated_slot_history_;
+  }
+  std::vector<std::string> events() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return events_;
+  }
+
+  std::atomic<int> spec_delay_us{0};
+  std::atomic<int> decode_delay_us{0};
+  std::atomic<bool> force_fallback_empty{false};
+  std::atomic<int> extra_overshoot_tokens{0};
+  std::atomic<int> fail_spec_on_call{0};
+  std::atomic<int> fail_batch_on_call{0};
+  std::atomic<bool> throw_on_spec{false};
+
+ private:
+  int max_slots_;
+  int spec_burst_;
+  bool chunked_;
+  int chunk_size_;
+  mutable std::mutex mu_;
+  std::condition_variable spec_cv_;
+  std::condition_variable batch_cv_;
+  std::vector<MockSlotState> slots_;
+  int allocated_ = 0;
+  bool poisoned_ = false;
+  uint64_t spec_calls_ = 0;
+  uint64_t batch_calls_ = 0;
+  uint64_t recover_calls_ = 0;
+  int max_batch_size_ = 0;
+  std::vector<int> allocated_slot_history_;
+  std::vector<std::string> events_;
+};
+
+void test_single_slot_spec_burst_and_stats() {
+  std::printf("[test] single_slot_spec_burst_and_stats...\n");
+  SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/4);
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  bf::SessionPool pool(backend, opts);
+
+  // 1 (prefill) + 16 (4 bursts of 4) = 17 tokens -> 4 spec rounds, 0 decode_batch steps!
+  bf::BatchedPrefillRequest req{};
+  req.prompt_tokens = {10, 20, 30, 40};
+  req.max_new_tokens = 17;
+  req.sampling.seed = 42;
+  const auto expected = compute_serial_expected(req);
+
+  std::vector<uint32_t> streamed;
+  bf::SessionCallbacks cb{};
+  cb.on_token = [&](uint32_t tok) {
+    streamed.push_back(tok);
+    return true;
+  };
+  auto res = pool.run(req, cb);
+  CHECK(res.ok);
+  CHECK(!res.cancelled);
+  CHECK(res.generated_tokens == expected);
+  CHECK(streamed == expected);
+
+  auto st = pool.stats();
+  CHECK(st.single_slot_spec_rounds == 4);
+  CHECK(st.single_slot_spec_tokens == 16);
+  CHECK(st.batched_decode_steps == 0);
+  CHECK(backend.spec_calls() == 4);
+  CHECK(backend.batch_calls() == 0);
+  CHECK(backend.allocated_count() == 0);
+
+  // 1 (prefill) + 8 (2 bursts of 4) + 1 (remaining==1 falls to decode_batch) = 10 tokens.
+  bf::BatchedPrefillRequest req2{};
+  req2.prompt_tokens = {50, 60, 70};
+  req2.max_new_tokens = 10;
+  req2.sampling.seed = 43;
+  auto res2 = pool.run(req2);
+  CHECK(res2.ok);
+  CHECK(res2.generated_tokens == compute_serial_expected(req2));
+
+  st = pool.stats();
+  CHECK(st.single_slot_spec_rounds == 6);
+  CHECK(st.single_slot_spec_tokens == 24);
+  CHECK(st.batched_decode_steps == 1);
+  CHECK(st.batched_tokens_emitted == 1);
+  CHECK(backend.allocated_count() == 0);
+}
+
+void test_single_slot_spec_seamless_transitions() {
+  std::printf("[test] single_slot_spec_seamless_transitions...\n");
+  SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/3);
+  backend.spec_delay_us.store(4000, std::memory_order_release);
+  backend.decode_delay_us.store(3000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  bf::SessionPool pool(backend, opts);
+
+  // Long solo request A starts in B==1 spec mode.
+  bf::BatchedPrefillRequest req_a{};
+  req_a.prompt_tokens = {100, 101, 102};
+  req_a.max_new_tokens = 45;
+  req_a.sampling.seed = 1001;
+  const auto exp_a = compute_serial_expected(req_a);
+
+  bf::SessionResult res_a{};
+  std::thread t_a([&]() { res_a = pool.run(req_a); });
+
+  // Wait until A has executed >= 2 B==1 spec rounds.
+  CHECK(backend.wait_for_spec_calls(2, 2000));
+  const uint64_t spec_before_b = backend.spec_calls();
+
+  // Submit shorter request B while A is mid-stream -> must transition to B==2 decode_batch!
+  bf::BatchedPrefillRequest req_b{};
+  req_b.prompt_tokens = {200, 201, 202};
+  req_b.max_new_tokens = 6;
+  req_b.sampling.seed = 2002;
+  const auto exp_b = compute_serial_expected(req_b);
+  auto res_b = pool.run(req_b);
+  CHECK(res_b.ok);
+  CHECK(res_b.generated_tokens == exp_b);
+
+  // Once B finishes, A should seamlessly resume B==1 spec mode until completion!
+  t_a.join();
+  CHECK(res_a.ok);
+  CHECK(res_a.generated_tokens == exp_a);
+
+  CHECK(backend.max_batch_size() >= 2);
+  CHECK(backend.batch_calls() >= 5);
+  CHECK(backend.spec_calls() > spec_before_b);  // Resumed spec after B finished!
+
+  // Verify event timeline actually contains S0 -> ... -> B2 -> ... -> S0!
+  const auto evs = backend.events();
+  int seen_s_before_b2 = 0;
+  int seen_b2 = 0;
+  int seen_s_after_b2 = 0;
+  for (const auto& e : evs) {
+    if (e == "B2") {
+      ++seen_b2;
+    } else if (!e.empty() && e[0] == 'S') {
+      if (seen_b2 == 0) {
+        ++seen_s_before_b2;
+      } else {
+        ++seen_s_after_b2;
+      }
+    }
+  }
+  std::printf("  transitions: spec_before=%d, B2_steps=%d, spec_after=%d\n", seen_s_before_b2,
+              seen_b2, seen_s_after_b2);
+  CHECK(seen_s_before_b2 >= 2);
+  CHECK(seen_b2 >= 4);
+  CHECK(seen_s_after_b2 >= 1);
+  CHECK(backend.allocated_count() == 0);
+}
+
+void test_single_slot_spec_eos_clamp_and_fallback() {
+  std::printf("[test] single_slot_spec_eos_clamp_and_fallback...\n");
+  SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/6);
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  bf::SessionPool pool(backend, opts);
+
+  // 1. Mid-burst EOS truncation: stop at step 4 (1 prefill + 3 inside 6-token burst)
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {777777u, 4u, kEosToken, 11u};
+    req.max_new_tokens = 32;
+    req.sampling.seed = 501;
+    const auto expected = compute_serial_expected(req, /*stop_after_steps=*/4, kEosToken);
+    CHECK(expected.size() == 4);
+    CHECK(expected.back() == kEosToken);
+
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+    CHECK(pool.stats().single_slot_spec_tokens == 3);  // Only 3 emitted (not full burst of 6!)
+  }
+
+  // 2. Mid-burst <|im_end|> truncation: stop at step 5 (1 prefill + 4 inside 6-token burst)
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {777777u, 5u, kImEndToken, 22u};
+    req.max_new_tokens = 32;
+    req.sampling.seed = 502;
+    const auto expected = compute_serial_expected(req, /*stop_after_steps=*/5, kImEndToken);
+    CHECK(expected.size() == 5);
+    CHECK(expected.back() == kImEndToken);
+
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+    CHECK(pool.stats().single_slot_spec_tokens == 7);  // 3 + 4
+  }
+
+  // 3. Backend overshoots max_new_tokens inside spec burst -> SessionPool MUST clamp strictly!
+  {
+    backend.extra_overshoot_tokens.store(5, std::memory_order_release);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {81, 82, 83};
+    req.max_new_tokens = 5;  // 1 prefill + 4 remaining, backend returns 9!
+    req.sampling.seed = 503;
+    const auto expected = compute_serial_expected(req);
+    CHECK(expected.size() == 5);
+
+    auto res = pool.run(req);
+    backend.extra_overshoot_tokens.store(0, std::memory_order_release);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+    CHECK(pool.stats().single_slot_spec_tokens == 11);  // 7 + 4 (never 9!)
+  }
+
+  // 4. Clean fallback when decode_single_slot_spec returns true with empty out_tokens!
+  {
+    backend.force_fallback_empty.store(true, std::memory_order_release);
+    const uint64_t spec_rounds_before = pool.stats().single_slot_spec_rounds;
+    const uint64_t batch_steps_before = pool.stats().batched_decode_steps;
+
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {91, 92, 93};
+    req.max_new_tokens = 8;
+    req.sampling.seed = 504;
+    const auto expected = compute_serial_expected(req);
+
+    auto res = pool.run(req);
+    backend.force_fallback_empty.store(false, std::memory_order_release);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == expected);
+    CHECK(pool.stats().single_slot_spec_rounds == spec_rounds_before);
+    CHECK(pool.stats().batched_decode_steps == batch_steps_before + 7);
+  }
+  CHECK(backend.allocated_count() == 0);
+}
+
+void test_single_slot_spec_cancel_and_fatal_recovery() {
+  std::printf("[test] single_slot_spec_cancel_and_fatal_recovery...\n");
+  SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/4);
+  backend.spec_delay_us.store(3000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  bf::SessionPool pool(backend, opts);
+
+  // 1. Mid-stream cancel via on_token returning false during speculative bursts.
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {301, 302};
+    req.max_new_tokens = 40;
+    req.sampling.seed = 601;
+    const auto expected = compute_serial_expected(req);
+
+    int seen = 0;
+    bf::SessionCallbacks cb{};
+    cb.on_token = [&](uint32_t) {
+      ++seen;
+      return seen < 6;  // cancel on 6th token (mid-burst!)
+    };
+    auto res = pool.run(req, cb);
+    CHECK(!res.ok);
+    CHECK(res.cancelled);
+    CHECK(seen == 6);
+    CHECK(res.generated_tokens.size() == 6);
+    for (size_t i = 0; i < 6; ++i) CHECK(res.generated_tokens[i] == expected[i]);
+  }
+
+  backend.spec_delay_us.store(0, std::memory_order_release);
+
+  // 2. Fatal error return from decode_single_slot_spec triggers recover() and pool stays healthy.
+  {
+    const uint64_t rec_before = backend.recover_calls();
+    backend.fail_spec_on_call.store(static_cast<int>(backend.spec_calls() + 2),
+                                    std::memory_order_release);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {303, 304};
+    req.max_new_tokens = 20;
+    req.sampling.seed = 602;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.err == "simulated spec CUDA error");
+    CHECK(backend.recover_calls() == rec_before + 1);
+  }
+
+  // 3. Exception thrown from decode_single_slot_spec triggers recover() and pool stays healthy.
+  {
+    const uint64_t rec_before = backend.recover_calls();
+    backend.throw_on_spec.store(true, std::memory_order_release);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {305, 306};
+    req.max_new_tokens = 20;
+    req.sampling.seed = 603;
+    auto res = pool.run(req);
+    CHECK(!res.ok);
+    CHECK(!res.cancelled);
+    CHECK(res.err.find("decode_single_slot_spec exception") != std::string::npos);
+    CHECK(backend.recover_calls() == rec_before + 1);
+  }
+
+  // 4. Subsequent solo speculative request succeeds cleanly.
+  {
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {307, 308};
+    req.max_new_tokens = 13;
+    req.sampling.seed = 604;
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens == compute_serial_expected(req));
+  }
+  CHECK(backend.allocated_count() == 0);
+}
+
+void test_lowest_slot_id_preference_and_idle_burst() {
+  std::printf("[test] lowest_slot_id_preference_and_idle_burst...\n");
+  // Enable chunked prefill to test both lowest-slot-ID ordering AND simultaneous idle burst.
+  SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*chunked=*/true,
+                                 /*chunk_size=*/16);
+  backend.decode_delay_us.store(3000, std::memory_order_release);
+
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 4;
+  opts.max_prefills_per_step = 1;
+  bf::SessionPool pool(backend, opts);
+
+  // Submit 2 concurrent requests at idle:
+  //   Req 0 (short decode = 4 tokens -> finishes FIRST on slot 0)
+  //   Req 1 (longer decode = 12 tokens -> finishes SECOND on slot 1)
+  // Without descending free_slots maintenance, free_slots would end up [3, 2, 0, 1] and the
+  // next solo request would erroneously get slot 1 instead of slot 0!
+  StartLatch latch(2);
+  bf::BatchedPrefillRequest req0{};
+  req0.prompt_tokens = {11, 12, 13, 14};
+  req0.max_new_tokens = 4;
+  req0.sampling.seed = 701;
+
+  bf::BatchedPrefillRequest req1{};
+  req1.prompt_tokens = {21, 22, 23, 24};
+  req1.max_new_tokens = 12;
+  req1.sampling.seed = 702;
+
+  bf::SessionResult r0{}, r1{};
+  std::thread t0([&]() {
+    latch.arrive_and_wait();
+    r0 = pool.run(req0);
+  });
+  std::thread t1([&]() {
+    latch.arrive_and_wait();
+    r1 = pool.run(req1);
+  });
+  t0.join();
+  t1.join();
+  CHECK(r0.ok && r0.generated_tokens == compute_serial_expected(req0));
+  CHECK(r1.ok && r1.generated_tokens == compute_serial_expected(req1));
+
+  // Now submit a 3rd solo request after both slots 0 and 1 have been released out-of-order.
+  bf::BatchedPrefillRequest req2{};
+  req2.prompt_tokens = {31, 32, 33, 34};
+  req2.max_new_tokens = 9;
+  req2.sampling.seed = 703;
+  auto r2 = pool.run(req2);
+  CHECK(r2.ok && r2.generated_tokens == compute_serial_expected(req2));
+
+  const auto hist = backend.allocated_slot_history();
+  CHECK(hist.size() == 3);
+  CHECK(hist[0] == 0);
+  CHECK(hist[1] == 1);
+  CHECK(hist[2] == 0);  // Must ALWAYS prefer lowest free slot ID (slot 0)!
+  CHECK(backend.allocated_count() == 0);
+}
+
+void test_redteam_default_spec_fallback_failure_accounting_and_eos_release() {
+  std::printf("[test] redteam_default_spec_fallback_failure_accounting_and_eos_release...\n");
+
+  // 1. Default IBatchedModelBackend::decode_single_slot_spec() returns true with empty out_tokens
+  //    (clean fallback to decode_batch, never triggers fatal recovery).
+  {
+    MockBatchedBackend base_backend(2);
+    std::vector<uint32_t> out = {123, 456};
+    std::string err = "unchanged";
+    const bool ok = base_backend.decode_single_slot_spec(
+        0, 42, bf::SamplingParams{}, 8, kEosToken, kImEndToken, out, err);
+    CHECK(ok);
+    CHECK(out.empty());
+  }
+
+  // 2. Fatal decode_batch while a concurrent chunked prefill is in flight:
+  //    both active & prefilling requests fail cleanly, active_slots == 0, recover() runs once,
+  //    and subsequent full-capacity concurrent requests never see duplicate slot IDs.
+  {
+    SpeculativeMockBackend backend(/*slots=*/2, /*spec_burst=*/4, /*chunked=*/true,
+                                   /*chunk_size=*/8);
+    backend.decode_delay_us.store(3000, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 2;
+    bf::SessionPool pool(backend, opts);
+
+    // Start req A (short prompt -> decoding on slot 0) with fallback to decode_batch.
+    backend.force_fallback_empty.store(true, std::memory_order_release);
+    backend.fail_batch_on_call.store(2, std::memory_order_release);
+
+    bf::BatchedPrefillRequest req_a{};
+    req_a.prompt_tokens = {1, 2, 3, 4};
+    req_a.max_new_tokens = 12;
+    req_a.sampling.seed = 801;
+
+    // Long prompt req B (64 tokens = 8 chunks) arrives while A is decoding so prefilling_req is
+    // non-null when decode_batch fails on call 2.
+    bf::BatchedPrefillRequest req_b{};
+    req_b.prompt_tokens.assign(64, 99u);
+    req_b.max_new_tokens = 8;
+    req_b.sampling.seed = 802;
+
+    bf::SessionResult ra{}, rb{};
+    std::thread ta([&]() { ra = pool.run(req_a); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::thread tb([&]() { rb = pool.run(req_b); });
+    ta.join();
+    tb.join();
+
+    CHECK(!ra.ok && !ra.cancelled);
+    CHECK(pool.stats().active_slots == 0);
+    CHECK(backend.allocated_count() == 0);
+    CHECK(backend.recover_calls() >= 1);
+
+    // Follow-up full-capacity concurrent burst (2 slots) must succeed with zero double-allocs!
+    backend.force_fallback_empty.store(false, std::memory_order_release);
+    backend.decode_delay_us.store(1000, std::memory_order_release);
+    StartLatch latch(2);
+    bf::SessionResult r1{}, r2{};
+    bf::BatchedPrefillRequest ok_req{};
+    ok_req.prompt_tokens = {10, 20, 30, 40};
+    ok_req.max_new_tokens = 8;
+    ok_req.sampling.seed = 803;
+    std::thread t1([&]() {
+      latch.arrive_and_wait();
+      r1 = pool.run(ok_req);
+    });
+    std::thread t2([&]() {
+      latch.arrive_and_wait();
+      r2 = pool.run(ok_req);
+    });
+    t1.join();
+    t2.join();
+    CHECK(r1.ok && r1.generated_tokens == compute_serial_expected(ok_req));
+    CHECK(r2.ok && r2.generated_tokens == compute_serial_expected(ok_req));
+    CHECK(pool.stats().active_slots == 0);
+    CHECK(backend.allocated_count() == 0);
+  }
+
+  // 3. Mid-burst EOS immediately releases slot 0 and next solo request re-acquires slot 0 cleanly.
+  {
+    SpeculativeMockBackend backend(/*slots=*/4, /*spec_burst=*/6);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest eos_req{};
+    eos_req.prompt_tokens = {777777u, 3u, kEosToken, 77u};
+    eos_req.max_new_tokens = 24;
+    eos_req.sampling.seed = 804;
+    auto r_eos = pool.run(eos_req);
+    CHECK(r_eos.ok);
+    CHECK(r_eos.generated_tokens.size() == 3);
+    CHECK(r_eos.generated_tokens.back() == kEosToken);
+    CHECK(pool.stats().active_slots == 0);
+    CHECK(backend.allocated_count() == 0);
+
+    bf::BatchedPrefillRequest next_req{};
+    next_req.prompt_tokens = {55, 56, 57, 58};
+    next_req.max_new_tokens = 11;
+    next_req.sampling.seed = 805;
+    auto r_next = pool.run(next_req);
+    CHECK(r_next.ok && r_next.generated_tokens == compute_serial_expected(next_req));
+    const auto hist = backend.allocated_slot_history();
+    CHECK(hist.size() == 2 && hist[0] == 0 && hist[1] == 0);
+    CHECK(pool.stats().active_slots == 0);
+    CHECK(backend.allocated_count() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1743,6 +2454,12 @@ int main() {
   test_prefill_ticks_and_backend_exceptions();
   test_stop_waits_for_in_flight_callers();
   test_chunked_prefill_interleaving();
+  test_single_slot_spec_burst_and_stats();
+  test_single_slot_spec_seamless_transitions();
+  test_single_slot_spec_eos_clamp_and_fallback();
+  test_single_slot_spec_cancel_and_fatal_recovery();
+  test_lowest_slot_id_preference_and_idle_burst();
+  test_redteam_default_spec_fallback_failure_accounting_and_eos_release();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

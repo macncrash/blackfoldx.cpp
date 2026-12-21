@@ -506,11 +506,33 @@ def render_report(manifests_dir: Path, report_path: Path) -> None:
     report_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def detect_git_rev(repo_root: Path) -> str:
+    try:
+        rev = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        if not rev:
+            return "unknown"
+    except Exception:
+        return "unknown"
+    try:
+        rc = subprocess.call(
+            ["git", "-C", str(repo_root), "diff-index", "--quiet", "HEAD", "--"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return f"{rev}-dirty" if rc != 0 else rev
+    except Exception:
+        return rev
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Blackfold.cpp Correctness Gate & Manifest Benchmark Suite")
     ap.add_argument("--url", required=True, help="Router base URL, e.g. http://127.0.0.1:8210")
     ap.add_argument("--model", default="", help="Model ID (auto-detected from /v1/models if omitted)")
     ap.add_argument("--host-label", default=socket.gethostname(), help="Hardware/host label for manifest")
+    ap.add_argument("--git-rev", default="", help="Optional git revision override (auto-detected from repo root if omitted)")
     ap.add_argument("--steering-alias", default="", help="Optional steering alias to verify")
     ap.add_argument("--concurrency", default="1,4", help="Comma-separated concurrency levels (e.g. 1,2,4,8)")
     ap.add_argument("--trials", type=int, default=3, help="Trials per concurrency point")
@@ -533,13 +555,8 @@ def main() -> int:
             return 2
         model = mj["data"][0]["id"]
 
-    git_rev = "unknown"
-    try:
-        git_rev = subprocess.check_output(
-            ["git", "describe", "--always", "--dirty"], stderr=subprocess.DEVNULL
-        ).decode().strip()
-    except Exception:
-        pass
+    repo_root = Path(__file__).resolve().parent.parent
+    git_rev = args.git_rev.strip() if args.git_rev.strip() else detect_git_rev(repo_root)
 
     print(f"==> Running Correctness Gate on {base_url} (model={model})...")
     correctness = run_correctness_gate(base_url, model, args.needle_tokens, args.steering_alias or None)

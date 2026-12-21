@@ -1,8 +1,13 @@
 // Unit test for native DeepSeek-V4.1-Flash-1214 Blackwell CUDA kernels:
-//   1. FP8 (F8_E4M3 + F8_E8M0 32x32) GEMV (m=1, 6) & cuBLAS GEMM (m=32)
-//   2. BF16 GEMV (m=1) & cuBLAS GEMM (m=32)
-//   3. Fused MXFP4 routed MoE + FP8 32x32 shared expert (r=1, 6, 16)
-//   4. Multi-rank WORLD=4 hc_post_world & sum_world_bf16
+//   1. Exact one-hot / power-of-2 lane-swizzle checks (max_abs < 1e-4) for FP8, BF16, and MXFP4 MoE
+//   2. FP8 (F8_E4M3 + F8_E8M0 32x32) multi-row GEMV (M=1, 6) & vectorized unpack + cuBLAS (M=32, 128)
+//   3. BF16 multi-row GEMV (M=1, 6) & cuBLAS (M=32, 128)
+//   4. Grouped MXFP4 routed MoE + FP8 32x32 shared expert:
+//      - R=1, 6 (grouped decode), 16, 17 (TC boundary), 32, 64 (multi-tile TC + cuBLAS shared)
+//      - Non-64-multiple width (W=160) & top_k=6 (scratch_bf16 FP32 reuse path)
+//   5. CUDA Graph capture + multi-replay test for experts() at R=6 and R=16
+//   6. Host dsv41_rope_extrapolate_check tests (avail_rows in {0,1,2,3}, YaRN mscale, nonlinear rejection)
+//   7. Multi-rank WORLD=4 hc_post_world
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -15,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "blackfold/dsv41_engine.hpp"
 #include "blackfold/dsv41_mxfp4.hpp"
 #include "blackfold/dsv41_ops.hpp"
 
@@ -57,6 +63,475 @@ double sqnr_db(const std::vector<float>& ref, const std::vector<float>& got, flo
   return (err < 1e-24) ? 120.0 : 10.0 * std::log10(sig / err);
 }
 
+// Deterministic one-hot / power-of-2 impulse check for MXFP4 routed MoE:
+// Every (r, j) and (r, h) has a unique non-symmetric impulse so ANY MMA lane swap,
+// K-permutation mismatch, or epilogue row/col transpose fails immediately with max_abs >= 0.25.
+bool run_moe_onehot_exact_test(bf::dsv41::Dsv41NativeKernels& nk) {
+  using namespace bf::dsv41;
+  const int E = 4, H = 128, W = 96, top_k = 2, slots = 3;  // W=96 tests non-64-multiple TC boundary!
+  const float limit = 10.0f;
+
+  std::vector<uint8_t> w1(E * W * (H / 2), 0), s1(E * W * (H / 32), 127);  // scale = 1.0
+  std::vector<uint8_t> w3(E * W * (H / 2), 0), s3(E * W * (H / 32), 127);
+  std::vector<uint8_t> w2(E * H * (W / 2), 0), s2(E * H * (W / 32), 127);
+
+  auto set_nib = [](std::vector<uint8_t>& buf, int row, int K, int k, uint8_t nib) {
+    uint8_t& byte = buf[row * (K / 2) + (k / 2)];
+    if (k & 1) {
+      byte = static_cast<uint8_t>((byte & 0x0Fu) | ((nib & 0x0Fu) << 4));
+    } else {
+      byte = static_cast<uint8_t>((byte & 0xF0u) | (nib & 0x0Fu));
+    }
+  };
+
+  // Encode distinct sparse exact nibbles: 1.0 (code 2), 2.0 (code 4), -1.0 (code 10), 0.5 (code 1).
+  for (int e = 0; e < E; ++e) {
+    for (int j = 0; j < W; ++j) {
+      const int k1 = (j * 5 + e * 7) % H;
+      const int k3 = (j * 11 + e * 13 + 3) % H;
+      set_nib(w1, e * W + j, H, k1, (j & 1) ? 2u : 4u);   // +1.0 or +2.0
+      set_nib(w3, e * W + j, H, k3, (j & 2) ? 10u : 2u);  // -1.0 or +1.0
+    }
+    for (int h = 0; h < H; ++h) {
+      const int j2 = (h * 7 + e * 5 + 1) % W;
+      set_nib(w2, e * H + h, W, j2, (h & 1) ? 1u : 2u);   // +0.5 or +1.0
+    }
+  }
+
+  std::vector<void*> dev_allocs;
+  auto up = [&](const std::vector<uint8_t>& v) -> uint64_t {
+    void* p = nullptr;
+    cudaMalloc(&p, v.size());
+    cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+    dev_allocs.push_back(p);
+    return reinterpret_cast<uint64_t>(p);
+  };
+
+  Dsv41Experts ex{};
+  ex.is_native = true;
+  ex.count = static_cast<uint32_t>(E + 1);
+  ex.dims = static_cast<uint32_t>(H);
+  ex.width = static_cast<uint32_t>(W);
+  ex.mxfp4_w1 = up(w1); ex.mxfp4_s1 = up(s1);
+  ex.mxfp4_w3 = up(w3); ex.mxfp4_s3 = up(s3);
+  ex.mxfp4_w2 = up(w2); ex.mxfp4_s2 = up(s2);
+
+  auto mxfp4_dot = [&](const std::vector<uint8_t>& ww, const std::vector<uint8_t>& ss,
+                       int row_idx, int K, const std::vector<float>& xv) {
+    double acc = 0.0;
+    for (int k = 0; k < K; ++k) {
+      uint8_t byte = ww[row_idx * (K / 2) + (k / 2)];
+      uint8_t nib = (k & 1) ? (byte >> 4) : (byte & 15u);
+      float wv = host_e2m1(nib) * host_ue8m0(ss[row_idx * (K / 32) + (k / 32)]);
+      acc += static_cast<double>(wv) * static_cast<double>(xv[k]);
+    }
+    return static_cast<float>(acc);
+  };
+
+  bool ok = true;
+  std::string err;
+  for (int R : {1, 6, 16, 17, 32}) {
+    std::vector<__nv_bfloat16> hX(R * H, f2bf(0.0f));
+    for (int r = 0; r < R; ++r) {
+      // Unique non-symmetric per-row pattern of exact powers of 2
+      for (int k = 0; k < H; ++k) {
+        if (((k + r * 3) & 7) == 0) {
+          float sign = ((k + r) & 1) ? -1.0f : 1.0f;
+          float mag = (((k ^ r) & 3) == 0) ? 1.0f : 0.5f;
+          hX[r * H + k] = f2bf(sign * mag);
+        }
+      }
+    }
+    std::vector<int32_t> hPick(R * slots);
+    std::vector<float> hWts(R * slots);
+    for (int r = 0; r < R; ++r) {
+      hPick[r * slots + 0] = (r % 2 == 0) ? 0 : 1;
+      hPick[r * slots + 1] = (r + 2) % E;
+      hPick[r * slots + 2] = E;
+      hWts[r * slots + 0] = 0.5f;
+      hWts[r * slots + 1] = 1.0f;
+      hWts[r * slots + 2] = 1.0f;
+    }
+
+    std::vector<float> ref(R * H, 0.0f);
+    for (int r = 0; r < R; ++r) {
+      std::vector<float> xr(H);
+      for (int k = 0; k < H; ++k) xr[k] = bf2f(hX[r * H + k]);
+      for (int s = 0; s < top_k; ++s) {
+        int e = hPick[r * slots + s];
+        float wt = hWts[r * slots + s];
+        std::vector<float> act(W);
+        for (int j = 0; j < W; ++j) {
+          float g = std::min(mxfp4_dot(w1, s1, e * W + j, H, xr), limit);
+          float u = std::clamp(mxfp4_dot(w3, s3, e * W + j, H, xr), -limit, limit);
+          act[j] = bf2f(f2bf((g / (1.0f + std::exp(-g))) * u * wt));
+        }
+        for (int h = 0; h < H; ++h) ref[r * H + h] += mxfp4_dot(w2, s2, e * H + h, W, act);
+      }
+    }
+
+    void *dX, *dPick, *dWts, *dOut, *dScr;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, R * H * 4);
+    cudaMalloc(&dScr, R * slots * W * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    R, slots, limit, err, 0)) {
+      std::fprintf(stderr, "onehot experts R=%d failed: %s\n", R, err.c_str());
+      ok = false;
+    } else {
+      cudaDeviceSynchronize();
+      std::vector<float> got(R * H);
+      cudaMemcpy(got.data(), dOut, R * H * 4, cudaMemcpyDeviceToHost);
+      float ma = 0.0f;
+      double db = sqnr_db(ref, got, ma);
+      std::printf("[MXFP4 One-Hot Exact] R=%2d: SQNR=%.2f dB max_abs=%.6f\n", R, db, ma);
+      if (ma >= 1e-4f) {
+        std::fprintf(stderr, "FAIL: MXFP4 one-hot max_abs=%.6f >= 1e-4 (lane/index mismatch!)\n", ma);
+        ok = false;
+      }
+    }
+    cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut); cudaFree(dScr);
+    if (!ok) break;
+  }
+
+  for (void* p : dev_allocs) cudaFree(p);
+  return ok;
+}
+
+bool run_moe_case(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng, int E, int H, int W,
+                  int top_k, const std::vector<int>& r_list, bool force_duplicates,
+                  const char* label) {
+  using namespace bf::dsv41;
+  std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> u_e4(0, 255);
+  const int slots = top_k + 1;
+  const float limit = 10.0f;
+
+  std::vector<uint8_t> w1(E * W * (H / 2)), s1(E * W * (H / 32));
+  std::vector<uint8_t> w3(E * W * (H / 2)), s3(E * W * (H / 32));
+  std::vector<uint8_t> w2(E * H * (W / 2)), s2(E * H * (W / 32));
+  for (auto* v : {&w1, &w3, &w2})
+    for (auto& b : *v) b = static_cast<uint8_t>(u_e4(rng));
+  for (auto* v : {&s1, &s3, &s2})
+    for (auto& b : *v) b = static_cast<uint8_t>(122 + (rng() % 5));  // 2^-5..2^-1
+
+  std::vector<uint8_t> sh1(W * H), shs1(((W + 31) / 32) * (H / 32));
+  std::vector<uint8_t> sh3(W * H), shs3(((W + 31) / 32) * (H / 32));
+  std::vector<uint8_t> sh2(H * W), shs2(((H + 31) / 32) * (W / 32));
+  for (auto* v : {&sh1, &sh3, &sh2})
+    for (auto& b : *v) {
+      uint8_t x = static_cast<uint8_t>(u_e4(rng));
+      if ((x & 0x7Fu) == 0x7Fu) x = 0;
+      b = x;
+    }
+  for (auto* v : {&shs1, &shs3, &shs2})
+    for (auto& b : *v) b = static_cast<uint8_t>(120 + (rng() % 4));
+
+  std::vector<void*> dev_allocs;
+  auto up = [&](const std::vector<uint8_t>& v) -> uint64_t {
+    void* p = nullptr;
+    cudaMalloc(&p, v.size());
+    cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+    dev_allocs.push_back(p);
+    return reinterpret_cast<uint64_t>(p);
+  };
+
+  Dsv41Experts ex{};
+  ex.is_native = true;
+  ex.count = static_cast<uint32_t>(E + 1);
+  ex.dims = static_cast<uint32_t>(H);
+  ex.width = static_cast<uint32_t>(W);
+  ex.mxfp4_w1 = up(w1); ex.mxfp4_s1 = up(s1);
+  ex.mxfp4_w3 = up(w3); ex.mxfp4_s3 = up(s3);
+  ex.mxfp4_w2 = up(w2); ex.mxfp4_s2 = up(s2);
+  ex.sh_w1 = {up(sh1), up(shs1), 0, 0, static_cast<uint32_t>(H), static_cast<uint32_t>(W), 0, 0, 1};
+  ex.sh_w3 = {up(sh3), up(shs3), 0, 0, static_cast<uint32_t>(H), static_cast<uint32_t>(W), 0, 0, 1};
+  ex.sh_w2 = {up(sh2), up(shs2), 0, 0, static_cast<uint32_t>(W), static_cast<uint32_t>(H), 0, 0, 1};
+
+  void* dWS = nullptr;
+  cudaMalloc(&dWS, static_cast<size_t>(W) * static_cast<size_t>(H) * 2);
+  dev_allocs.push_back(dWS);
+
+  auto mxfp4_dot = [&](const std::vector<uint8_t>& ww, const std::vector<uint8_t>& ss,
+                       int row_idx, int K, const std::vector<float>& xv) {
+    double acc = 0.0;
+    for (int k = 0; k < K; ++k) {
+      uint8_t byte = ww[row_idx * (K / 2) + (k / 2)];
+      uint8_t nib = (k & 1) ? (byte >> 4) : (byte & 15u);
+      float wv = host_e2m1(nib) * host_ue8m0(ss[row_idx * (K / 32) + (k / 32)]);
+      acc += static_cast<double>(wv) * static_cast<double>(xv[k]);
+    }
+    return static_cast<float>(acc);
+  };
+
+  auto compute_ref = [&](int R, const std::vector<__nv_bfloat16>& hX,
+                         const std::vector<int32_t>& hPick,
+                         const std::vector<float>& hWts) {
+    std::vector<float> ref(R * H, 0.0f);
+    for (int r = 0; r < R; ++r) {
+      std::vector<float> xr(H);
+      for (int k = 0; k < H; ++k) xr[k] = bf2f(hX[r * H + k]);
+      for (int s = 0; s < top_k; ++s) {
+        int e = hPick[r * slots + s];
+        float wt = hWts[r * slots + s];
+        std::vector<float> act(W);
+        for (int j = 0; j < W; ++j) {
+          float g = std::min(mxfp4_dot(w1, s1, e * W + j, H, xr), limit);
+          float u = std::clamp(mxfp4_dot(w3, s3, e * W + j, H, xr), -limit, limit);
+          act[j] = bf2f(f2bf((g / (1.0f + std::exp(-g))) * u * wt));
+        }
+        for (int h = 0; h < H; ++h) ref[r * H + h] += mxfp4_dot(w2, s2, e * H + h, W, act);
+      }
+      std::vector<float> sact(W);
+      for (int j = 0; j < W; ++j) {
+        double g = 0.0, u = 0.0;
+        for (int k = 0; k < H; ++k) {
+          g += static_cast<double>(host_e4m3(sh1[j * H + k]) *
+                                   host_ue8m0(shs1[(j / 32) * (H / 32) + (k / 32)])) *
+               xr[k];
+          u += static_cast<double>(host_e4m3(sh3[j * H + k]) *
+                                   host_ue8m0(shs3[(j / 32) * (H / 32) + (k / 32)])) *
+               xr[k];
+        }
+        float gc = std::min(static_cast<float>(g), limit);
+        float uc = std::clamp(static_cast<float>(u), -limit, limit);
+        sact[j] = bf2f(f2bf((gc / (1.0f + std::exp(-gc))) * uc));
+      }
+      for (int h = 0; h < H; ++h) {
+        double acc = 0.0;
+        for (int j = 0; j < W; ++j)
+          acc += static_cast<double>(host_e4m3(sh2[h * W + j]) *
+                                     host_ue8m0(shs2[(h / 32) * (W / 32) + (j / 32)])) *
+                 sact[j];
+        ref[r * H + h] += static_cast<float>(acc);
+      }
+    }
+    return ref;
+  };
+
+  bool ok = true;
+  std::string err;
+  for (int R : r_list) {
+    std::vector<__nv_bfloat16> hX(R * H);
+    for (auto& v : hX) v = f2bf(uf(rng) * 0.5f);
+    std::vector<int32_t> hPick(R * slots);
+    std::vector<float> hWts(R * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        if (force_duplicates && s == 0) {
+          hPick[r * slots + s] = (r % 3 == 0) ? 1 : 0;
+        } else {
+          hPick[r * slots + s] = (r + s * 3) % E;
+        }
+        hWts[r * slots + s] = 0.4f + 0.15f * static_cast<float>(s);
+      }
+      hPick[r * slots + top_k] = E;
+      hWts[r * slots + top_k] = 1.0f;
+    }
+
+    std::vector<float> ref = compute_ref(R, hX, hPick, hWts);
+
+    void *dX, *dPick, *dWts, *dOut, *dScr;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, R * H * 4);
+    cudaMalloc(&dScr, R * slots * W * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    R, slots, limit, err, reinterpret_cast<uint64_t>(dWS))) {
+      std::fprintf(stderr, "experts [%s] R=%d failed: %s\n", label, R, err.c_str());
+      ok = false;
+    } else {
+      cudaDeviceSynchronize();
+      std::vector<float> got(R * H);
+      cudaMemcpy(got.data(), dOut, R * H * 4, cudaMemcpyDeviceToHost);
+      float ma = 0.0f;
+      double db = sqnr_db(ref, got, ma);
+      std::printf("[MXFP4+FP8 MoE %s] R=%2d (E=%d H=%d W=%d k=%d): SQNR=%.2f dB max_abs=%.6f\n",
+                  label, R, E, H, W, top_k, db, ma);
+      if (db < 50.0) {
+        std::fprintf(stderr, "FAIL: SQNR %.2f < 50.0 dB\n", db);
+        ok = false;
+      }
+    }
+
+    // CUDA Graph capture + multi-replay test at R=6 (grouped decode) and R=16 (TC boundary)
+    if (ok && (R == 6 || R == 16) && std::strcmp(label, "dup+tc") == 0) {
+      cudaStream_t gstream = nullptr;
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      if (cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking) != cudaSuccess ||
+          cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        std::fprintf(stderr, "FAIL: cudaStreamBeginCapture failed at R=%d\n", R);
+        ok = false;
+      } else {
+        bool cap_ok = nk.experts(reinterpret_cast<Stream>(gstream), ex,
+                                 reinterpret_cast<uint64_t>(dX), H,
+                                 reinterpret_cast<uint64_t>(dPick),
+                                 reinterpret_cast<uint64_t>(dWts),
+                                 reinterpret_cast<uint64_t>(dOut),
+                                 reinterpret_cast<uint64_t>(dScr),
+                                 R, slots, limit, err, reinterpret_cast<uint64_t>(dWS));
+        cudaError_t end_ce = cudaStreamEndCapture(gstream, &graph);
+        if (!cap_ok || end_ce != cudaSuccess || !graph ||
+            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+          std::fprintf(stderr, "FAIL: CUDA graph capture/instantiate failed at R=%d: %s\n",
+                       R, err.c_str());
+          ok = false;
+        } else {
+          // Replay 1 (original hX) and Replay 2 (fresh hX2)
+          for (int rep = 0; rep < 2 && ok; ++rep) {
+            std::vector<__nv_bfloat16> hX_rep = hX;
+            if (rep == 1) {
+              for (auto& v : hX_rep) v = f2bf(uf(rng) * 0.5f);
+            }
+            std::vector<float> ref_rep = compute_ref(R, hX_rep, hPick, hWts);
+            cudaMemcpyAsync(dX, hX_rep.data(), hX_rep.size() * 2, cudaMemcpyHostToDevice, gstream);
+            if (cudaGraphLaunch(exec, gstream) != cudaSuccess ||
+                cudaStreamSynchronize(gstream) != cudaSuccess) {
+              std::fprintf(stderr, "FAIL: CUDA graph replay %d failed at R=%d\n", rep, R);
+              ok = false;
+            } else {
+              std::vector<float> got_rep(R * H);
+              cudaMemcpy(got_rep.data(), dOut, R * H * 4, cudaMemcpyDeviceToHost);
+              float ma = 0.0f;
+              double db = sqnr_db(ref_rep, got_rep, ma);
+              std::printf("[CUDA Graph Replay %d] R=%2d: SQNR=%.2f dB max_abs=%.6f\n",
+                          rep + 1, R, db, ma);
+              if (db < 50.0) {
+                std::fprintf(stderr, "FAIL: Graph replay SQNR %.2f < 50.0 dB\n", db);
+                ok = false;
+              }
+            }
+          }
+        }
+      }
+      if (exec) cudaGraphExecDestroy(exec);
+      if (graph) cudaGraphDestroy(graph);
+      if (gstream) cudaStreamDestroy(gstream);
+    }
+
+    cudaFree(dX);
+    cudaFree(dPick);
+    cudaFree(dWts);
+    cudaFree(dOut);
+    cudaFree(dScr);
+    if (!ok) break;
+  }
+
+  for (void* p : dev_allocs) cudaFree(p);
+  return ok;
+}
+
+bool run_rope_extrapolate_tests() {
+  using bf::dsv41::dsv41_rope_extrapolate_check;
+  const size_t half = 32;
+
+  // 1. Edge cases: avail_rows in {0, 1, 2} MUST return false
+  for (size_t avail : {size_t(0), size_t(1), size_t(2)}) {
+    std::vector<float> c(avail * half, 1.0f), s(avail * half, 0.0f);
+    if (dsv41_rope_extrapolate_check(c, s, avail, 16, half, nullptr)) {
+      std::fprintf(stderr, "FAIL: RoPE avail_rows=%zu should have been rejected\n", avail);
+      return false;
+    }
+  }
+
+  // 2. Minimum valid prefix avail_rows = 3 -> extrapolate to 128
+  {
+    const double mscale = 1.12;
+    std::vector<double> inv_freq(half);
+    for (size_t j = 0; j < half; ++j)
+      inv_freq[j] = std::pow(10000.0, -2.0 * static_cast<double>(j) / 64.0);
+    std::vector<float> c(3 * half), s(3 * half);
+    for (size_t p = 0; p < 3; ++p)
+      for (size_t j = 0; j < half; ++j) {
+        c[p * half + j] = static_cast<float>(mscale * std::cos(static_cast<double>(p) * inv_freq[j]));
+        s[p * half + j] = static_cast<float>(mscale * std::sin(static_cast<double>(p) * inv_freq[j]));
+      }
+    double verr = 0.0;
+    if (!dsv41_rope_extrapolate_check(c, s, 3, 128, half, &verr)) {
+      std::fprintf(stderr, "FAIL: RoPE avail_rows=3 rejected\n");
+      return false;
+    }
+    double max_err = 0.0;
+    for (size_t p = 3; p < 128; ++p)
+      for (size_t j = 0; j < half; ++j) {
+        max_err = std::max(max_err, std::fabs(c[p * half + j] - mscale * std::cos(p * inv_freq[j])));
+        max_err = std::max(max_err, std::fabs(s[p * half + j] - mscale * std::sin(p * inv_freq[j])));
+      }
+    std::printf("[RoPE avail=3->128] verify_err=%.2e max_extrap_err=%.2e\n", verr, max_err);
+    if (max_err > 1e-4) return false;
+  }
+
+  // 3. YaRN mscale=1.18 long extrapolation (4096 -> 16384), bit-exact prefix check
+  {
+    const size_t avail = 4096, target = 16384;
+    const double mscale = 1.18;
+    std::vector<double> inv_freq(half);
+    for (size_t j = 0; j < half; ++j) {
+      inv_freq[j] = std::pow(10000.0, -2.0 * static_cast<double>(j) / 64.0);
+      if (j > 10) inv_freq[j] /= 4.0;
+    }
+    std::vector<float> c(avail * half), s(avail * half);
+    for (size_t p = 0; p < avail; ++p)
+      for (size_t j = 0; j < half; ++j) {
+        c[p * half + j] = static_cast<float>(mscale * std::cos(static_cast<double>(p) * inv_freq[j]));
+        s[p * half + j] = static_cast<float>(mscale * std::sin(static_cast<double>(p) * inv_freq[j]));
+      }
+    std::vector<float> c0 = c, s0 = s;
+    double verr = 0.0;
+    if (!dsv41_rope_extrapolate_check(c, s, avail, target, half, &verr)) {
+      std::fprintf(stderr, "FAIL: RoPE YaRN 4096->16384 rejected\n");
+      return false;
+    }
+    if (std::memcmp(c.data(), c0.data(), avail * half * sizeof(float)) != 0 ||
+        std::memcmp(s.data(), s0.data(), avail * half * sizeof(float)) != 0) {
+      std::fprintf(stderr, "FAIL: RoPE prefix modified!\n");
+      return false;
+    }
+    double max_err = 0.0;
+    for (size_t p = avail; p < target; ++p)
+      for (size_t j = 0; j < half; ++j) {
+        max_err = std::max(max_err, std::fabs(c[p * half + j] - mscale * std::cos(p * inv_freq[j])));
+        max_err = std::max(max_err, std::fabs(s[p * half + j] - mscale * std::sin(p * inv_freq[j])));
+      }
+    std::printf("[RoPE YaRN 4096->16384] verify_err=%.2e max_extrap_err=%.2e\n", verr, max_err);
+    if (max_err > 1e-5) return false;
+  }
+
+  // 4. Nonlinear / mid-table corrupted rejection
+  {
+    const size_t avail = 200;
+    std::vector<float> c(avail * half), s(avail * half);
+    for (size_t p = 0; p < avail; ++p)
+      for (size_t j = 0; j < half; ++j) {
+        double ang = 0.01 * p + 0.0005 * p * p;
+        c[p * half + j] = static_cast<float>(std::cos(ang));
+        s[p * half + j] = static_cast<float>(std::sin(ang));
+      }
+    if (dsv41_rope_extrapolate_check(c, s, avail, 400, half, nullptr) || c.size() != avail * half) {
+      std::fprintf(stderr, "FAIL: RoPE nonlinear table was not rejected cleanly\n");
+      return false;
+    }
+    std::printf("[RoPE Nonlinear Rejection] PASS\n");
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -72,8 +547,15 @@ int main() {
     std::fprintf(stderr, "init failed: %s\n", err.c_str());
     return 1;
   }
+  if (!nk.reserve(64, 6, 16, 160, 512, err)) {
+    std::fprintf(stderr, "reserve failed: %s\n", err.c_str());
+    return 1;
+  }
 
-  // 1. Test FP8 32x32 UE8M0 linear (m=1, 6, 32)
+  // 0. Exact one-hot / power-of-2 lane-swizzle checks (max_abs < 1e-4)
+  if (!run_moe_onehot_exact_test(nk)) return 2;
+
+  // 1. Test FP8 32x32 UE8M0 linear (M = 1, 6, 32, 128)
   {
     const int N = 256, K = 512;
     std::vector<uint8_t> hW(N * K), hS((N / 32) * (K / 32));
@@ -85,7 +567,7 @@ int main() {
     for (auto& s : hS) s = static_cast<uint8_t>(u_sc(rng));
 
     uint8_t *dW, *dS;
-    __nv_bfloat16 *dWS;
+    __nv_bfloat16* dWS;
     cudaMalloc(&dW, hW.size());
     cudaMalloc(&dS, hS.size());
     cudaMalloc(&dWS, N * K * 2);
@@ -99,7 +581,7 @@ int main() {
     lin.k = K;
     lin.fmt = 1;
 
-    for (int M : {1, 6, 32}) {
+    for (int M : {1, 6, 32, 128}) {
       std::vector<__nv_bfloat16> hX(M * K);
       for (auto& v : hX) v = f2bf(uf(rng));
       std::vector<float> ref(M * N, 0.0f);
@@ -129,7 +611,7 @@ int main() {
       cudaMemcpy(got.data(), dY, M * N * 4, cudaMemcpyDeviceToHost);
       float ma = 0.0f;
       double db = sqnr_db(ref, got, ma);
-      std::printf("[FP8 32x32] M=%2d: SQNR=%.2f dB max_abs=%.6f\n", M, db, ma);
+      std::printf("[FP8 32x32] M=%3d: SQNR=%.2f dB max_abs=%.6f\n", M, db, ma);
       if (db < 48.0) return 2;
       cudaFree(dX);
       cudaFree(dY);
@@ -139,138 +621,75 @@ int main() {
     cudaFree(dWS);
   }
 
-  // 2. Test MXFP4 Routed MoE + FP8 32x32 Shared Expert
+  // 2. Test BF16 linear (M = 1, 6, 32, 128)
   {
-    const int E = 8, H = 512, W = 128, top_k = 2, slots = 3;
-    const float limit = 10.0f;
-    std::vector<uint8_t> w1(E * W * (H / 2)), s1(E * W * (H / 32));
-    std::vector<uint8_t> w3(E * W * (H / 2)), s3(E * W * (H / 32));
-    std::vector<uint8_t> w2(E * H * (W / 2)), s2(E * H * (W / 32));
-    for (auto* v : {&w1, &w3, &w2})
-      for (auto& b : *v) b = static_cast<uint8_t>(u_e4(rng));
-    for (auto* v : {&s1, &s3, &s2})
-      for (auto& b : *v) b = static_cast<uint8_t>(122 + (rng() % 5));  // 2^-5..2^-1
+    const int N = 256, K = 512;
+    std::vector<__nv_bfloat16> hW(N * K);
+    for (auto& v : hW) v = f2bf(uf(rng));
 
-    std::vector<uint8_t> sh1(W * H), shs1((W / 32) * (H / 32));
-    std::vector<uint8_t> sh3(W * H), shs3((W / 32) * (H / 32));
-    std::vector<uint8_t> sh2(H * W), shs2((H / 32) * (W / 32));
-    for (auto* v : {&sh1, &sh3, &sh2})
-      for (auto& b : *v) {
-        uint8_t x = static_cast<uint8_t>(u_e4(rng));
-        if ((x & 0x7Fu) == 0x7Fu) x = 0;
-        b = x;
-      }
-    for (auto* v : {&shs1, &shs3, &shs2})
-      for (auto& b : *v) b = static_cast<uint8_t>(120 + (rng() % 4));
+    __nv_bfloat16* dW;
+    cudaMalloc(&dW, hW.size() * 2);
+    cudaMemcpy(dW, hW.data(), hW.size() * 2, cudaMemcpyHostToDevice);
 
-    auto up = [](const std::vector<uint8_t>& v) -> uint64_t {
-      void* p = nullptr;
-      cudaMalloc(&p, v.size());
-      cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
-      return reinterpret_cast<uint64_t>(p);
-    };
-    Dsv41Experts ex{};
-    ex.is_native = true;
-    ex.count = E + 1;
-    ex.dims = H;
-    ex.width = W;
-    ex.mxfp4_w1 = up(w1); ex.mxfp4_s1 = up(s1);
-    ex.mxfp4_w3 = up(w3); ex.mxfp4_s3 = up(s3);
-    ex.mxfp4_w2 = up(w2); ex.mxfp4_s2 = up(s2);
-    ex.sh_w1 = {up(sh1), up(shs1), 0, 0, static_cast<uint32_t>(H), static_cast<uint32_t>(W), 0, 0, 1};
-    ex.sh_w3 = {up(sh3), up(shs3), 0, 0, static_cast<uint32_t>(H), static_cast<uint32_t>(W), 0, 0, 1};
-    ex.sh_w2 = {up(sh2), up(shs2), 0, 0, static_cast<uint32_t>(W), static_cast<uint32_t>(H), 0, 0, 1};
+    Dsv41Linear lin{};
+    lin.words = reinterpret_cast<uint64_t>(dW);
+    lin.n = N;
+    lin.k = K;
+    lin.fmt = 2;
 
-    for (int R : {1, 6, 16}) {
-      std::vector<__nv_bfloat16> hX(R * H);
-      for (auto& v : hX) v = f2bf(uf(rng) * 0.5f);
-      std::vector<int32_t> hPick(R * slots);
-      std::vector<float> hWts(R * slots);
-      for (int r = 0; r < R; ++r) {
-        hPick[r * slots + 0] = r % E;
-        hPick[r * slots + 1] = (r + 3) % E;
-        hPick[r * slots + 2] = E;
-        hWts[r * slots + 0] = 0.6f;
-        hWts[r * slots + 1] = 0.9f;
-        hWts[r * slots + 2] = 1.0f;
-      }
-
-      // CPU exact reference
-      std::vector<float> ref(R * H, 0.0f);
-      auto mxfp4_dot = [&](const std::vector<uint8_t>& ww, const std::vector<uint8_t>& ss,
-                           int row_idx, int K, const std::vector<float>& xv) {
-        double acc = 0.0;
-        for (int k = 0; k < K; ++k) {
-          uint8_t byte = ww[row_idx * (K / 2) + (k / 2)];
-          uint8_t nib = (k & 1) ? (byte >> 4) : (byte & 15u);
-          float wv = host_e2m1(nib) * host_ue8m0(ss[row_idx * (K / 32) + (k / 32)]);
-          acc += wv * xv[k];
-        }
-        return static_cast<float>(acc);
-      };
-      for (int r = 0; r < R; ++r) {
-        std::vector<float> xr(H);
-        for (int k = 0; k < H; ++k) xr[k] = bf2f(hX[r * H + k]);
-        for (int s = 0; s < top_k; ++s) {
-          int e = hPick[r * slots + s];
-          float wt = hWts[r * slots + s];
-          std::vector<float> act(W);
-          for (int j = 0; j < W; ++j) {
-            float g = std::min(mxfp4_dot(w1, s1, e * W + j, H, xr), limit);
-            float u = std::clamp(mxfp4_dot(w3, s3, e * W + j, H, xr), -limit, limit);
-            act[j] = bf2f(f2bf((g / (1.0f + std::exp(-g))) * u * wt));
-          }
-          for (int h = 0; h < H; ++h) ref[r * H + h] += mxfp4_dot(w2, s2, e * H + h, W, act);
-        }
-        // Shared FP8
-        std::vector<float> sact(W);
-        for (int j = 0; j < W; ++j) {
-          double g = 0.0, u = 0.0;
-          for (int k = 0; k < H; ++k) {
-            g += host_e4m3(sh1[j * H + k]) * host_ue8m0(shs1[(j / 32) * (H / 32) + (k / 32)]) * xr[k];
-            u += host_e4m3(sh3[j * H + k]) * host_ue8m0(shs3[(j / 32) * (H / 32) + (k / 32)]) * xr[k];
-          }
-          float gc = std::min(static_cast<float>(g), limit);
-          float uc = std::clamp(static_cast<float>(u), -limit, limit);
-          sact[j] = bf2f(f2bf((gc / (1.0f + std::exp(-gc))) * uc));
-        }
-        for (int h = 0; h < H; ++h) {
+    for (int M : {1, 6, 32, 128}) {
+      std::vector<__nv_bfloat16> hX(M * K);
+      for (auto& v : hX) v = f2bf(uf(rng));
+      std::vector<float> ref(M * N, 0.0f);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
           double acc = 0.0;
-          for (int j = 0; j < W; ++j)
-            acc += host_e4m3(sh2[h * W + j]) * host_ue8m0(shs2[(h / 32) * (W / 32) + (j / 32)]) * sact[j];
-          ref[r * H + h] += static_cast<float>(acc);
+          for (int k = 0; k < K; ++k) {
+            acc += static_cast<double>(bf2f(hX[m * K + k])) * static_cast<double>(bf2f(hW[n * K + k]));
+          }
+          ref[m * N + n] = static_cast<float>(acc);
         }
-      }
 
-      void *dX, *dPick, *dWts, *dOut, *dScr;
+      __nv_bfloat16* dX;
+      float* dY;
       cudaMalloc(&dX, hX.size() * 2);
-      cudaMalloc(&dPick, hPick.size() * 4);
-      cudaMalloc(&dWts, hWts.size() * 4);
-      cudaMalloc(&dOut, R * H * 4);
-      cudaMalloc(&dScr, R * (top_k + 1) * W * 2);
+      cudaMalloc(&dY, M * N * 4);
       cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
-      cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
-      cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
 
-      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
-                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
-                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
-                      R, slots, limit, err)) {
-        std::fprintf(stderr, "experts failed: %s\n", err.c_str());
+      if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K, reinterpret_cast<uint64_t>(dY),
+                     N, Exl3DType::F32, M, 0, nullptr, err)) {
+        std::fprintf(stderr, "bf16 linear failed: %s\n", err.c_str());
         return 1;
       }
       cudaDeviceSynchronize();
-      std::vector<float> got(R * H);
-      cudaMemcpy(got.data(), dOut, R * H * 4, cudaMemcpyDeviceToHost);
+      std::vector<float> got(M * N);
+      cudaMemcpy(got.data(), dY, M * N * 4, cudaMemcpyDeviceToHost);
       float ma = 0.0f;
       double db = sqnr_db(ref, got, ma);
-      std::printf("[MXFP4+FP8 MoE] R=%2d: SQNR=%.2f dB max_abs=%.6f\n", R, db, ma);
-      if (db < 50.0) return 3;
-      cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut); cudaFree(dScr);
+      std::printf("[BF16     ] M=%3d: SQNR=%.2f dB max_abs=%.6f\n", M, db, ma);
+      if (db < 55.0) return 2;
+      cudaFree(dX);
+      cudaFree(dY);
     }
+    cudaFree(dW);
   }
 
-  // 3. Test WORLD=4 hc_post_world
+  // 3a. MXFP4 Routed MoE + FP8 32x32 Shared Expert (R=1, 6, 16, 17, 32, 64 + CUDA Graph replay)
+  if (!run_moe_case(nk, rng, /*E=*/8, /*H=*/512, /*W=*/128, /*top_k=*/2, {1, 6, 16, 17, 32, 64},
+                    /*force_duplicates=*/true, "dup+tc")) {
+    return 3;
+  }
+
+  // 3b. Non-64-multiple width (W=160) & top_k=6 (scratch_bf16 FP32 reuse path, DeepSeek-V4.1 k=6)
+  if (!run_moe_case(nk, rng, /*E=*/12, /*H=*/320, /*W=*/160, /*top_k=*/6, {6, 40},
+                    /*force_duplicates=*/true, "k6-oddW")) {
+    return 3;
+  }
+
+  // 4. Host dsv41_rope_extrapolate_check tests
+  if (!run_rope_extrapolate_tests()) return 5;
+
+  // 5. Test WORLD=4 hc_post_world
   {
     const int W = 4, R = 4, D = 512;
     std::vector<float> hG(W * R * D), hPost(R * 4), hComb(R * 16);
@@ -315,6 +734,6 @@ int main() {
     cudaFree(dG); cudaFree(dX); cudaFree(dP); cudaFree(dC); cudaFree(dO);
   }
 
-  std::printf("ALL DSV41 NATIVE MXFP4 + FP8 + TP=4 KERNEL TESTS PASS!\n");
+  std::printf("ALL DSV41 NATIVE MXFP4 + FP8 + BF16 + TC MOE + CUDA GRAPH + ROPE + TP=4 TESTS PASS!\n");
   return 0;
 }

@@ -18,6 +18,9 @@
 #include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/glm5_kernels.hpp"
@@ -84,6 +87,8 @@ int32_t tap_slot_for(uint32_t layer_idx) {
 enum class TpCmd : uint32_t {
   Shutdown = 0,
   Generate = 1,
+  DumpHiddens = 2,
+  EvalLogprobs = 3,
 };
 
 struct TpGenHeader {
@@ -99,6 +104,98 @@ struct TpGenHeader {
 };
 
 #ifdef BLACKFOLD_HAS_CUDA
+
+struct Glm5DynamicNccl {
+  struct UniqueId { char internal[128]; };
+  using Comm = void*;
+  using FnGetUniqueId = int (*)(UniqueId*);
+  using FnCommInitRank = int (*)(Comm*, int, UniqueId, int);
+  using FnCommDestroy = int (*)(Comm);
+  using FnAllGather = int (*)(const void*, void*, size_t, int, Comm, cudaStream_t);
+  using FnGetErrorString = const char* (*)(int);
+
+  void* handle = nullptr;
+  Comm comm = nullptr;
+  FnGetUniqueId get_uid = nullptr;
+  FnCommInitRank init_rank = nullptr;
+  FnCommDestroy destroy = nullptr;
+  FnAllGather all_gather_fn = nullptr;
+  FnGetErrorString err_str = nullptr;
+
+  bool active() const { return comm != nullptr; }
+
+  bool init(bf::dsv41::Dsv41MeshLink& mesh, uint32_t rank, uint32_t world, std::string& err) {
+    shutdown();
+#ifdef __linux__
+    const char* env_path = std::getenv("BF_NCCL_LIB");
+    const char* candidates[4] = {env_path, "libnccl.so.2", "/data/opt/libnccl.so.2",
+                                 "/usr/lib/x86_64-linux-gnu/libnccl.so.2"};
+    for (const char* p : candidates) {
+      if (!p || !*p) continue;
+      handle = ::dlopen(p, RTLD_NOW | RTLD_LOCAL);
+      if (handle) break;
+    }
+    if (!handle) {
+      err = std::string("dlopen(libnccl.so.2) failed: ") + (::dlerror() ? ::dlerror() : "unknown");
+      return false;
+    }
+    get_uid = reinterpret_cast<FnGetUniqueId>(::dlsym(handle, "ncclGetUniqueId"));
+    init_rank = reinterpret_cast<FnCommInitRank>(::dlsym(handle, "ncclCommInitRank"));
+    destroy = reinterpret_cast<FnCommDestroy>(::dlsym(handle, "ncclCommDestroy"));
+    all_gather_fn = reinterpret_cast<FnAllGather>(::dlsym(handle, "ncclAllGather"));
+    err_str = reinterpret_cast<FnGetErrorString>(::dlsym(handle, "ncclGetErrorString"));
+    if (!get_uid || !init_rank || !destroy || !all_gather_fn || !err_str) {
+      err = "libnccl.so.2 missing required NCCL symbols";
+      shutdown();
+      return false;
+    }
+    UniqueId uid{};
+    if (rank == 0u) {
+      const int rc = get_uid(&uid);
+      if (rc != 0) {
+        err = std::string("ncclGetUniqueId failed: ") + err_str(rc);
+        shutdown();
+        return false;
+      }
+    }
+    if (!mesh.broadcast(&uid, sizeof(uid), err)) { shutdown(); return false; }
+    const int rc = init_rank(&comm, static_cast<int>(world), uid, static_cast<int>(rank));
+    if (rc != 0) {
+      err = std::string("ncclCommInitRank failed: ") + err_str(rc);
+      shutdown();
+      return false;
+    }
+    return true;
+#else
+    (void)mesh; (void)rank; (void)world;
+    err = "NCCL transport requires Linux/Linuxulator";
+    return false;
+#endif
+  }
+
+  bool all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, cudaStream_t s,
+                      std::string& err) const {
+    if (!comm) { err = "NCCL comm not initialized"; return false; }
+    // ncclFloat32 = 7 in NCCL 2.x public C ABI
+    const int rc = all_gather_fn(reinterpret_cast<const void*>(src_dev),
+                                 reinterpret_cast<void*>(dst_dev),
+                                 count_f32, /*ncclFloat32=*/7, comm, s);
+    if (rc != 0) {
+      err = std::string("ncclAllGather failed: ") + (err_str ? err_str(rc) : std::to_string(rc));
+      return false;
+    }
+    return true;
+  }
+
+  void shutdown() {
+#ifdef __linux__
+    if (comm && destroy) { destroy(comm); comm = nullptr; }
+    if (handle) { ::dlclose(handle); handle = nullptr; }
+#endif
+    get_uid = nullptr; init_rank = nullptr; destroy = nullptr;
+    all_gather_fn = nullptr; err_str = nullptr;
+  }
+};
 
 struct DevBuf {
   uint64_t ptr = 0;
@@ -161,6 +258,25 @@ struct Q4Mat {
   uint32_t k = 0;
 };
 
+struct DenseWeight {
+  uint64_t bf16 = 0;   // [N, K] BF16 when !w8a16
+  uint64_t q = 0;      // [N, K] INT8 when w8a16
+  uint64_t scale = 0;  // [N] FP32 per-row scale when w8a16
+  uint32_t n = 0;
+  uint32_t k = 0;
+  bool is_w8a16() const { return q != 0; }
+  bool valid() const { return bf16 != 0 || q != 0; }
+};
+
+struct CapturedGraph {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  void destroy() {
+    if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
+    if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+  }
+};
+
 struct HcWeights {
   uint64_t fn_w = 0;
   uint64_t base = 0;
@@ -168,24 +284,24 @@ struct HcWeights {
 };
 
 struct KdaWeights {
-  uint64_t proj = 0;    // BF16 [p_stride, D]
-  uint64_t fb = 0;      // BF16 [hl*128, 128]
-  uint64_t gb = 0;      // BF16 [hl*128, 128]
+  DenseWeight proj{};   // [p_stride, D]
+  DenseWeight fb{};     // [hl*128, 128]
+  DenseWeight gb{};     // [hl*128, 128]
   uint64_t conv_w = 0;  // FP32 [3*hl*128, 4]
   uint64_t a_log = 0;   // FP32 [hl]
   uint64_t dt_bias = 0; // FP32 [hl*128]
   uint64_t norm_w = 0;  // BF16 [128]
-  uint64_t o_proj = 0;  // BF16 [D, hl*128]
+  DenseWeight o_proj{}; // [D, hl*128]
 };
 
 struct MlaWeights {
-  uint64_t proj = 0;      // BF16 [q_lora + kv_lora, D]
+  DenseWeight proj{};     // [q_lora + kv_lora, D]
   uint64_t q_norm = 0;    // BF16 [q_lora]
   uint64_t kv_norm = 0;   // BF16 [kv_lora]
-  uint64_t q_b = 0;       // BF16 [hl*256, q_lora]
+  DenseWeight q_b{};      // [hl*256, q_lora]
   uint64_t wk = 0;        // BF16 [hl, 256, 512]
   uint64_t wv = 0;        // BF16 [hl, 256, 512]
-  uint64_t o_proj = 0;    // BF16 [D, hl*256]
+  DenseWeight o_proj{};   // [D, hl*256]
   uint64_t idx_kw = 0;    // BF16 [160, D]
   uint64_t idx_qb = 0;    // BF16 [4096, 1536]
   uint64_t idx_gate = 0;  // BF16 [128, D]
@@ -206,14 +322,14 @@ struct LayerWeights {
   KdaWeights kda{};
   MlaWeights mla{};
   // Dense FFN (layers 0..2)
-  uint64_t dense_gu = 0;
-  uint64_t dense_down = 0;
+  DenseWeight dense_gu{};
+  DenseWeight dense_down{};
   // MoE FFN (layers 3..44)
   uint64_t router = 0;
   uint64_t bias = 0;
   Exl3LayerPod exl3{};
-  uint64_t shared_gu = 0;
-  uint64_t shared_down = 0;
+  DenseWeight shared_gu{};
+  DenseWeight shared_down{};
 };
 
 struct MlaCache {
@@ -301,6 +417,28 @@ struct DFlashRuntime {
   uint64_t pacc = 0;        // [8, 32, 16, 128] FP32
 
   int64_t ring_from = 0;
+
+  // Pinned host staging for zero-stall async DFlash2 H2D/D2H transfers
+  struct HostStage {
+    int32_t ids[kDfBlock];
+    int32_t bpos[kDfBlock];
+    int64_t start_pos;
+    int64_t from_pos;
+    float gh[kDfBlock * kDfRank];
+    int32_t cand[8 * kDfBlock * kDfCw];  // supports up to world = 8
+  };
+  HostStage* h_stage = nullptr;
+  int64_t* h_cpos = nullptr;
+  size_t h_cpos_cap = 0;
+
+  // CUDA Graph cache for DFlash2 draft forward (single reusable graph!) and decode ingest (1..8 rows)
+  CapturedGraph draft_graph;
+  bool draft_graph_warmed = false;
+  bool draft_graph_failed = false;
+
+  CapturedGraph ingest_graphs[kDfBlock + 1]{};
+  bool ingest_graph_warmed[kDfBlock + 1]{};
+  bool ingest_graph_failed[kDfBlock + 1]{};
 };
 
 struct GraphKey {
@@ -312,15 +450,6 @@ struct GraphKey {
   bool operator<(const GraphKey& o) const {
     return std::tie(rows, parity, mode, bucket, with_taps) <
            std::tie(o.rows, o.parity, o.mode, o.bucket, o.with_taps);
-  }
-};
-
-struct CapturedGraph {
-  cudaGraph_t graph = nullptr;
-  cudaGraphExec_t exec = nullptr;
-  void destroy() {
-    if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
-    if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
   }
 };
 
@@ -344,17 +473,26 @@ struct Glm5Engine::Impl {
   uint32_t num_mla = 0;
 
 #ifdef BLACKFOLD_HAS_CUDA
+  static constexpr uint32_t kMaxOverlapPieces = 4;
+
   cudaStream_t stream = nullptr;
+  cudaStream_t comm_stream = nullptr;
+  cudaEvent_t ev_comp[kMaxOverlapPieces]{};
+  cudaEvent_t ev_comm_done = nullptr;
   cublasHandle_t cublas = nullptr;
   DevBuf cublas_ws;
 
   bf::dsv41::Dsv41MeshLink link;
   bf::dsv41::Dsv41RdmaRing rdma;
+  Glm5DynamicNccl nccl;
 
   std::vector<DevBuf> weight_bufs;
+  DevBuf quant_stage_buf;
+  size_t w8a16_bf16_bytes = 0;
+  size_t w8a16_quant_bytes = 0;
   uint64_t embed = 0;
   uint64_t final_norm = 0;
-  uint64_t lm_head = 0;
+  DenseWeight lm_head{};
   std::vector<LayerWeights> layers;
 
   // Persistent sequence state
@@ -431,6 +569,8 @@ struct Glm5Engine::Impl {
   uint64_t b_fnormed = 0;
   uint64_t b_logits = 0;
   uint64_t b_top1 = 0;  // uint32 [max_rows, 2]
+  uint64_t b_dequant = 0;
+  size_t dequant_max_elems = 0;
 
   // Pinned host staging for zero-overhead small copies
   int32_t* h_ids = nullptr;
@@ -457,12 +597,23 @@ struct Glm5Engine::Impl {
   void clear_graphs() {
     for (auto& kv : graphs) kv.second.destroy();
     graphs.clear();
+    df.draft_graph.destroy();
+    df.draft_graph_warmed = false;
+    df.draft_graph_failed = false;
+    for (uint32_t i = 0; i <= kDfBlock; ++i) {
+      df.ingest_graphs[i].destroy();
+      df.ingest_graph_warmed[i] = false;
+      df.ingest_graph_failed[i] = false;
+    }
   }
 
   void unload() {
     if (stream) cudaStreamSynchronize(stream);
+    if (comm_stream) cudaStreamSynchronize(comm_stream);
     prefix_cache.clear();
     clear_graphs();
+    if (df.h_stage) { cudaFreeHost(df.h_stage); df.h_stage = nullptr; }
+    if (df.h_cpos) { cudaFreeHost(df.h_cpos); df.h_cpos = nullptr; df.h_cpos_cap = 0; }
     df.ring_buf.free();
     df.scratch.free();
     df.bufs.clear();
@@ -470,15 +621,27 @@ struct Glm5Engine::Impl {
     df.succ_book.clear();
     df.loaded = false;
     scratch_arena.free();
+    b_dequant = 0;
+    dequant_max_elems = 0;
     state_arena.free();
+    quant_stage_buf.free();
     weight_bufs.clear();
+    w8a16_bf16_bytes = 0;
+    w8a16_quant_bytes = 0;
+    lm_head = {};
     layers.clear();
     caches.clear();
     cublas_ws.free();
     if (h_ids) { cudaFreeHost(h_ids); h_ids = nullptr; }
     if (h_pos) { cudaFreeHost(h_pos); h_pos = nullptr; }
     if (h_top1) { cudaFreeHost(h_top1); h_top1 = nullptr; }
+    if (ev_comm_done) { cudaEventDestroy(ev_comm_done); ev_comm_done = nullptr; }
+    for (uint32_t i = 0; i < kMaxOverlapPieces; ++i) {
+      if (ev_comp[i]) { cudaEventDestroy(ev_comp[i]); ev_comp[i] = nullptr; }
+    }
+    nccl.shutdown();
     if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+    if (comm_stream) { cudaStreamDestroy(comm_stream); comm_stream = nullptr; }
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     rdma.shutdown();
     link.close();
@@ -496,6 +659,85 @@ struct Glm5Engine::Impl {
     const uint64_t p = b.ptr;
     pool.push_back(std::move(b));
     return p;
+  }
+
+  bool upload_dense_weight(const void* host_bf16, uint32_t n, uint32_t k,
+                           DenseWeight& dst, std::string& err) {
+    dst = {};
+    dst.n = n;
+    dst.k = k;
+    const size_t bf16_bytes = static_cast<size_t>(n) * k * 2u;
+    if (!opts.w8a16_dense) {
+      dst.bf16 = upload_vec(host_bf16, bf16_bytes, weight_bufs, err);
+      return dst.bf16 != 0;
+    }
+    // Use a scoped temporary staging buffer for huge matrices (e.g. lm_head) so quant_stage_buf
+    // stays small (~103 MiB) during layer loading and frees immediately after quantization.
+    DevBuf scoped_stage;
+    uint64_t stage_ptr = 0;
+    if (bf16_bytes > (128ull << 20)) {
+      if (!scoped_stage.alloc(bf16_bytes, err)) return false;
+      stage_ptr = scoped_stage.ptr;
+    } else {
+      if (quant_stage_buf.bytes < bf16_bytes) {
+        if (!quant_stage_buf.alloc(bf16_bytes, err)) return false;
+      }
+      stage_ptr = quant_stage_buf.ptr;
+    }
+    const cudaError_t e = cudaMemcpyAsync(reinterpret_cast<void*>(stage_ptr), host_bf16, bf16_bytes,
+                                          cudaMemcpyHostToDevice, stream);
+    if (e != cudaSuccess) {
+      err = std::string("cudaMemcpyAsync H2D (w8a16 stage): ") + cudaGetErrorString(e);
+      return false;
+    }
+    DevBuf bq, bs;
+    const size_t q_bytes = static_cast<size_t>(n) * k;
+    const size_t s_bytes = static_cast<size_t>(n) * sizeof(float);
+    if (!bq.alloc(q_bytes, err) || !bs.alloc(s_bytes, err)) return false;
+    launch_quantize_bf16_to_w8a16_rowwise(stage_ptr, bq.ptr, bs.ptr, n, k, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      err = "launch_quantize_bf16_to_w8a16_rowwise failed";
+      return false;
+    }
+    dst.q = bq.ptr;
+    dst.scale = bs.ptr;
+    weight_bufs.push_back(std::move(bq));
+    weight_bufs.push_back(std::move(bs));
+    w8a16_bf16_bytes += bf16_bytes;
+    w8a16_quant_bytes += q_bytes + s_bytes;
+    return true;
+  }
+
+  bool dense_mm(uint64_t x, uint32_t ldx, const DenseWeight& w, uint64_t y,
+                uint32_t m, bool out_f32, std::string& err) {
+    if (!w.is_w8a16()) {
+      return gemm_bf16(x, ldx, w.bf16, y, m, w.n, w.k, out_f32, err);
+    }
+    if (m <= 8u) {
+      launch_gemv_w8a16_bf16(x, ldx, w.q, w.scale, y, m, w.n, w.k, out_f32, stream);
+      const cudaError_t ce = cudaGetLastError();
+      if (ce != cudaSuccess) {
+        err = std::string("launch_gemv_w8a16_bf16 failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+      return true;
+    }
+    if (b_dequant != 0 && static_cast<size_t>(w.n) * w.k <= dequant_max_elems) {
+      launch_dequant_w8a16_to_bf16(w.q, w.scale, b_dequant, w.n, w.k, stream);
+      const cudaError_t ce = cudaGetLastError();
+      if (ce != cudaSuccess) {
+        err = std::string("launch_dequant_w8a16_to_bf16 failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+      return gemm_bf16(x, ldx, b_dequant, y, m, w.n, w.k, out_f32, err);
+    }
+    launch_gemv_w8a16_bf16(x, ldx, w.q, w.scale, y, m, w.n, w.k, out_f32, stream);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+      err = std::string("launch_gemv_w8a16_bf16 (fallback) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    return true;
   }
 
   bool gemm_bf16(uint64_t x, uint32_t ldx, uint64_t w, uint64_t y,
@@ -522,12 +764,13 @@ struct Glm5Engine::Impl {
     return true;
   }
 
-  bool all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, std::string& err) {
+  bool all_gather_f32_on(uint64_t src_dev, uint64_t dst_dev, size_t count_f32,
+                         cudaStream_t target_stream, std::string& err) {
     if (opts.world <= 1u) {
       if (src_dev != dst_dev) {
         const cudaError_t e = cudaMemcpyAsync(reinterpret_cast<void*>(dst_dev),
                                               reinterpret_cast<const void*>(src_dev),
-                                              count_f32 * 4u, cudaMemcpyDeviceToDevice, stream);
+                                              count_f32 * 4u, cudaMemcpyDeviceToDevice, target_stream);
         if (e != cudaSuccess) {
           err = std::string("cudaMemcpyAsync D2D: ") + cudaGetErrorString(e);
           return false;
@@ -535,7 +778,127 @@ struct Glm5Engine::Impl {
       }
       return true;
     }
-    return rdma.all_gather_f32(src_dev, dst_dev, count_f32, stream, err);
+    if (nccl.active()) {
+      return nccl.all_gather_f32(src_dev, dst_dev, count_f32, target_stream, err);
+    }
+    return rdma.all_gather_f32(src_dev, dst_dev, count_f32, target_stream, err);
+  }
+
+  bool all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, std::string& err) {
+    return all_gather_f32_on(src_dev, dst_dev, count_f32, stream, err);
+  }
+
+  // Prefill pieced projection + overlapped AllGather + HC post on comm_stream.
+  // Dequantizes W8A16 weight ONCE into b_dequant, then splits `rows` into P pieces so
+  // piece p's RoCEv2/NCCL AllGather + HC post runs on comm_stream concurrently with
+  // piece p+1's GEMM on compute `stream`.
+  bool prefill_proj_gather_hc(uint64_t x, uint32_t ldx, const DenseWeight& w,
+                              uint32_t rows, std::string& err) {
+    const uint32_t D = cfg.hidden_size;
+    uint64_t w_bf16 = w.bf16;
+    if (w.is_w8a16()) {
+      if (b_dequant != 0 && static_cast<size_t>(w.n) * w.k <= dequant_max_elems) {
+        launch_dequant_w8a16_to_bf16(w.q, w.scale, b_dequant, w.n, w.k, stream);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+          err = std::string("launch_dequant_w8a16_to_bf16 failed: ") + cudaGetErrorString(ce);
+          return false;
+        }
+        w_bf16 = b_dequant;
+      } else {
+        if (!dense_mm(x, ldx, w, b_own, rows, true, err)) return false;
+        if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
+        launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+        return true;
+      }
+    }
+
+    const uint32_t n_pieces = (rows >= 256u) ? kMaxOverlapPieces : 2u;
+    const uint32_t piece_rows = ((rows + n_pieces - 1u) / n_pieces + 3u) & ~3u;
+    uint32_t p_idx = 0;
+    for (uint32_t r0 = 0; r0 < rows; r0 += piece_rows, ++p_idx) {
+      const uint32_t pr = std::min<uint32_t>(piece_rows, rows - r0);
+      const uint64_t x_p = x + static_cast<uint64_t>(r0) * ldx * 2u;
+      const uint64_t own_p = b_own + static_cast<uint64_t>(r0) * D * 4u;
+      const uint64_t g_p = b_gathered + static_cast<uint64_t>(r0) * opts.world * D * 4u;
+      if (!gemm_bf16(x_p, ldx, w_bf16, own_p, pr, D, w.k, true, err)) return false;
+      if (cudaEventRecord(ev_comp[p_idx], stream) != cudaSuccess ||
+          cudaStreamWaitEvent(comm_stream, ev_comp[p_idx], 0) != cudaSuccess) {
+        err = "prefill overlap event sync (comp->comm) failed";
+        return false;
+      }
+      if (!all_gather_f32_on(own_p, g_p, static_cast<size_t>(pr) * D, comm_stream, err)) return false;
+      launch_hc_post(b_x + static_cast<uint64_t>(r0) * cfg.hc_mult * D * 2u,
+                     b_x + static_cast<uint64_t>(r0) * cfg.hc_mult * D * 2u,
+                     g_p,
+                     b_post + static_cast<uint64_t>(r0) * cfg.hc_mult * 4u,
+                     b_comb + static_cast<uint64_t>(r0) * cfg.hc_mult * cfg.hc_mult * 4u,
+                     pr, D, opts.world, comm_stream);
+    }
+    if (cudaEventRecord(ev_comm_done, comm_stream) != cudaSuccess ||
+        cudaStreamWaitEvent(stream, ev_comm_done, 0) != cudaSuccess) {
+      err = "prefill overlap event sync (comm->comp) failed";
+      return false;
+    }
+    return true;
+  }
+
+  // Prefill pieced MoE tail (shared_down + combine_tail) + overlapped AllGather + HC post.
+  bool prefill_moe_tail_gather_hc(const DenseWeight& shared_down, uint32_t rows, std::string& err) {
+    const uint32_t D = cfg.hidden_size;
+    const uint32_t slots = cfg.num_experts_per_tok + 1u;
+    uint64_t w_bf16 = shared_down.bf16;
+    if (shared_down.is_w8a16()) {
+      if (b_dequant != 0 && static_cast<size_t>(shared_down.n) * shared_down.k <= dequant_max_elems) {
+        launch_dequant_w8a16_to_bf16(shared_down.q, shared_down.scale, b_dequant,
+                                     shared_down.n, shared_down.k, stream);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+          err = std::string("launch_dequant_w8a16_to_bf16 (moe) failed: ") + cudaGetErrorString(ce);
+          return false;
+        }
+        w_bf16 = b_dequant;
+      } else {
+        if (!dense_mm(b_sact, sh_il, shared_down, b_sy, rows, true, err)) return false;
+        launch_combine_tail(b_ey, b_sy, b_wts, b_own, rows, D, slots, stream);
+        if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
+        launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+        return true;
+      }
+    }
+
+    const uint32_t n_pieces = (rows >= 256u) ? kMaxOverlapPieces : 2u;
+    const uint32_t piece_rows = ((rows + n_pieces - 1u) / n_pieces + 3u) & ~3u;
+    uint32_t p_idx = 0;
+    for (uint32_t r0 = 0; r0 < rows; r0 += piece_rows, ++p_idx) {
+      const uint32_t pr = std::min<uint32_t>(piece_rows, rows - r0);
+      const uint64_t sact_p = b_sact + static_cast<uint64_t>(r0) * sh_il * 2u;
+      const uint64_t sy_p = b_sy + static_cast<uint64_t>(r0) * D * 4u;
+      const uint64_t ey_p = b_ey + static_cast<uint64_t>(r0) * cfg.num_experts_per_tok * D * 4u;
+      const uint64_t wts_p = b_wts + static_cast<uint64_t>(r0) * slots * 4u;
+      const uint64_t own_p = b_own + static_cast<uint64_t>(r0) * D * 4u;
+      const uint64_t g_p = b_gathered + static_cast<uint64_t>(r0) * opts.world * D * 4u;
+      if (!gemm_bf16(sact_p, sh_il, w_bf16, sy_p, pr, D, sh_il, true, err)) return false;
+      launch_combine_tail(ey_p, sy_p, wts_p, own_p, pr, D, slots, stream);
+      if (cudaEventRecord(ev_comp[p_idx], stream) != cudaSuccess ||
+          cudaStreamWaitEvent(comm_stream, ev_comp[p_idx], 0) != cudaSuccess) {
+        err = "prefill moe overlap event sync (comp->comm) failed";
+        return false;
+      }
+      if (!all_gather_f32_on(own_p, g_p, static_cast<size_t>(pr) * D, comm_stream, err)) return false;
+      launch_hc_post(b_x + static_cast<uint64_t>(r0) * cfg.hc_mult * D * 2u,
+                     b_x + static_cast<uint64_t>(r0) * cfg.hc_mult * D * 2u,
+                     g_p,
+                     b_post + static_cast<uint64_t>(r0) * cfg.hc_mult * 4u,
+                     b_comb + static_cast<uint64_t>(r0) * cfg.hc_mult * cfg.hc_mult * 4u,
+                     pr, D, opts.world, comm_stream);
+    }
+    if (cudaEventRecord(ev_comm_done, comm_stream) != cudaSuccess ||
+        cudaStreamWaitEvent(stream, ev_comm_done, 0) != cudaSuccess) {
+      err = "prefill moe overlap event sync (comm->comp) failed";
+      return false;
+    }
+    return true;
   }
 
   // Helper: read tensor from SafetensorsStore into host buffer as BF16 or FP32 (with row/col slicing).
@@ -739,13 +1102,32 @@ struct Glm5Engine::Impl {
       if (!load_q4_mat(tmp, D, df.ff_local, df.bufs, lw.down, err)) return false;
     }
 
-    // Quantize this rank's target lm_head BF16 -> Q4 group-32 on GPU (already resident in lm_head!)
+    // Quantize this rank's target lm_head -> Q4 group-32 on GPU (directly if BF16, or via row-strip dequant if W8A16)
     {
       DevBuf bq, bs, bb;
       if (!bq.alloc(static_cast<size_t>(vl) * (D / 2u), err)) return false;
       if (!bs.alloc(static_cast<size_t>(vl) * (D / 32u) * 2u, err)) return false;
       if (!bb.alloc(static_cast<size_t>(vl) * (D / 32u) * 2u, err)) return false;
-      launch_df_quantize_q4(lm_head, bq.ptr, bs.ptr, bb.ptr, vl, D, stream);
+      if (!lm_head.is_w8a16()) {
+        launch_df_quantize_q4(lm_head.bf16, bq.ptr, bs.ptr, bb.ptr, vl, D, stream);
+      } else {
+        const uint32_t strip_cap = std::max<uint32_t>(1u, static_cast<uint32_t>(dequant_max_elems / D));
+        for (uint32_t r0 = 0; r0 < vl; r0 += strip_cap) {
+          const uint32_t nr = std::min<uint32_t>(strip_cap, vl - r0);
+          launch_dequant_w8a16_to_bf16(lm_head.q + static_cast<uint64_t>(r0) * D,
+                                       lm_head.scale + static_cast<uint64_t>(r0) * sizeof(float),
+                                       b_dequant, nr, D, stream);
+          launch_df_quantize_q4(b_dequant,
+                                bq.ptr + static_cast<uint64_t>(r0) * (D / 2u),
+                                bs.ptr + static_cast<uint64_t>(r0) * (D / 32u) * 2u,
+                                bb.ptr + static_cast<uint64_t>(r0) * (D / 32u) * 2u,
+                                nr, D, stream);
+          if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "cudaStreamSynchronize failed during dflash head strip quant";
+            return false;
+          }
+        }
+      }
       if (cudaStreamSynchronize(stream) != cudaSuccess) {
         err = "draft head q4 quant failed";
         return false;
@@ -849,6 +1231,28 @@ struct Glm5Engine::Impl {
     df.pm = take(k++);
     df.pl = take(k++);
     df.pacc = take(k++);
+
+    if (cudaHostAlloc(&df.h_stage, sizeof(DFlashRuntime::HostStage), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&df.h_cpos, max_ing * sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess) {
+      err = "dflash cudaHostAlloc failed";
+      return false;
+    }
+    df.h_cpos_cap = max_ing;
+
+    // Initialize constant ring-pointer tables once on GPU (avoids per-round H2D uploads)
+    {
+      const uint64_t ring_ptr = df.ring_buf.ptr;
+      std::vector<uint64_t> h_crings(max_ing, ring_ptr);
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(df.rings), &ring_ptr, sizeof(ring_ptr),
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(reinterpret_cast<void*>(df.crings), h_crings.data(),
+                          max_ing * sizeof(uint64_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "dflash ring table init failed";
+        return false;
+      }
+    }
+
     df.loaded = true;
     std::cerr << "[glm5] DFlash2 Q4 drafter loaded from " << dir
               << " (split_mlp=" << (df.split_mlp ? 1 : 0) << ", ff_local=" << df.ff_local << ")\n";
@@ -886,9 +1290,37 @@ struct Glm5Engine::Impl {
     num_mla = cfg.num_mla_layers();
     max_rows = std::max<uint32_t>(opts.max_prompt_rows, kWindowRows);
 
+    if (opts.device_id > 0) {
+      if (cudaSetDevice(opts.device_id) != cudaSuccess) {
+        err = "cudaSetDevice(" + std::to_string(opts.device_id) + ") failed";
+        return false;
+      }
+    }
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
       err = "cudaStreamCreateWithFlags failed";
       return false;
+    }
+    {
+      int low_prio = 0, high_prio = 0;
+      if (cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio) == cudaSuccess && high_prio < low_prio) {
+        if (cudaStreamCreateWithPriority(&comm_stream, cudaStreamNonBlocking, high_prio) != cudaSuccess) {
+          err = "cudaStreamCreateWithPriority(comm_stream) failed";
+          return false;
+        }
+      } else if (cudaStreamCreateWithFlags(&comm_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cudaStreamCreateWithFlags(comm_stream) failed";
+        return false;
+      }
+      for (uint32_t i = 0; i < kMaxOverlapPieces; ++i) {
+        if (cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming) != cudaSuccess) {
+          err = "cudaEventCreateWithFlags(ev_comp) failed";
+          return false;
+        }
+      }
+      if (cudaEventCreateWithFlags(&ev_comm_done, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cudaEventCreateWithFlags(ev_comm_done) failed";
+        return false;
+      }
     }
     if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
       err = "cublasCreate failed";
@@ -907,22 +1339,29 @@ struct Glm5Engine::Impl {
       return false;
     }
 
-    // Connect TP mesh + RDMA ring before loading weights (so failures surface fast)
+    // Connect TP mesh + NCCL or RDMA ring before loading weights (so failures surface fast)
     if (opts.world > 1u) {
       if (!link.open(opts.tp_master, opts.tp_port, opts.rank, opts.world, err)) {
         err = "tp mesh link: " + err;
         return false;
       }
-      bf::dsv41::RdmaSettings rcfg{};
-      rcfg.devices = opts.rdma_devices;
-      // Size each RDMA ring slot to hold a full prefill chunk of FP32 hidden states
-      // (16 MiB @ chunk=1024) so prefill all_gather_f32 stays zero-malloc & single-slot.
-      const size_t need_bytes =
-          static_cast<size_t>(max_rows) * static_cast<size_t>(cfg.hidden_size) * sizeof(float);
-      rcfg.max_bytes = std::max<size_t>(rcfg.max_bytes, (need_bytes + 63u) & ~size_t(63u));
-      if (!rdma.init_and_connect_mesh(link, opts.rank, opts.world, rcfg, err)) {
-        err = "tp rdma ring: " + err;
-        return false;
+      if (opts.use_nccl || opts.rdma_devices.empty()) {
+        if (!nccl.init(link, opts.rank, opts.world, err)) {
+          err = "tp nccl: " + err;
+          return false;
+        }
+      } else {
+        bf::dsv41::RdmaSettings rcfg{};
+        rcfg.devices = opts.rdma_devices;
+        // Size each RDMA ring slot to hold a full prefill chunk of FP32 hidden states
+        // (16 MiB @ chunk=1024) so prefill all_gather_f32 stays zero-malloc & single-slot.
+        const size_t need_bytes =
+            static_cast<size_t>(max_rows) * static_cast<size_t>(cfg.hidden_size) * sizeof(float);
+        rcfg.max_bytes = std::max<size_t>(rcfg.max_bytes, (need_bytes + 63u) & ~size_t(63u));
+        if (!rdma.init_and_connect_mesh(link, opts.rank, opts.world, rcfg, err)) {
+          err = "tp rdma ring: " + err;
+          return false;
+        }
       }
     }
 
@@ -953,8 +1392,7 @@ struct Glm5Engine::Impl {
       if (!tv) return false;
       host.clear();
       if (!append_rows(*tv, v0, v1, cfg.vocab_size, false, host, err)) return false;
-      lm_head = upload_vec(host.data(), host.size(), weight_bufs, err);
-      if (!lm_head) return false;
+      if (!upload_dense_weight(host.data(), vl, D, lm_head, err)) return false;
     }
 
     layers.resize(cfg.num_hidden_layers);
@@ -993,8 +1431,7 @@ struct Glm5Engine::Impl {
           const auto* tv = req_tensor(store, lp + "self_attn.b_proj.weight", err);
           if (!tv || !append_rows(*tv, kda_h0, kda_h0 + kda_hl, cfg.kda_num_heads, false, host, err)) return false;
         }
-        lw.kda.proj = upload_vec(host.data(), host.size(), weight_bufs, err);
-        if (!lw.kda.proj) return false;
+        if (!upload_dense_weight(host.data(), p_stride, D, lw.kda.proj, err)) return false;
 
         for (int idx = 0; idx < 2; ++idx) {
           const char* nm = idx == 0 ? "self_attn.f_b_proj.weight" : "self_attn.g_b_proj.weight";
@@ -1002,9 +1439,8 @@ struct Glm5Engine::Impl {
           if (!tv) return false;
           host.clear();
           if (!append_rows(*tv, hr0, hr1, all_n, false, host, err)) return false;
-          uint64_t& dst = (idx == 0) ? lw.kda.fb : lw.kda.gb;
-          dst = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!dst) return false;
+          DenseWeight& dst = (idx == 0) ? lw.kda.fb : lw.kda.gb;
+          if (!upload_dense_weight(host.data(), kda_hl * dk, dk, dst, err)) return false;
         }
 
         host.clear();
@@ -1037,8 +1473,7 @@ struct Glm5Engine::Impl {
           if (!tv) return false;
           host.clear();
           if (!append_cols(*tv, hr0, hr1, false, host, err)) return false;
-          lw.kda.o_proj = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.kda.o_proj) return false;
+          if (!upload_dense_weight(host.data(), D, kda_hl * dk, lw.kda.o_proj, err)) return false;
         }
       } else {
         lw.mla_idx = mla_i++;
@@ -1051,8 +1486,7 @@ struct Glm5Engine::Impl {
           if (!qa || !kva) return false;
           if (!append_rows(*qa, 0, cfg.q_lora_rank, cfg.q_lora_rank, false, host, err)) return false;
           if (!append_rows(*kva, 0, cfg.kv_lora_rank, cfg.kv_lora_rank, false, host, err)) return false;
-          lw.mla.proj = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.mla.proj) return false;
+          if (!upload_dense_weight(host.data(), cfg.q_lora_rank + cfg.kv_lora_rank, D, lw.mla.proj, err)) return false;
         }
         if (!load_whole(lp + "self_attn.q_a_layernorm.weight", false, lw.mla.q_norm)) return false;
         if (!load_whole(lp + "self_attn.kv_a_layernorm.weight", false, lw.mla.kv_norm)) return false;
@@ -1061,8 +1495,7 @@ struct Glm5Engine::Impl {
           if (!qb) return false;
           host.clear();
           if (!append_rows(*qb, mla_h0 * qk, (mla_h0 + mla_hl) * qk, cfg.mla_num_heads * qk, false, host, err)) return false;
-          lw.mla.q_b = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.mla.q_b) return false;
+          if (!upload_dense_weight(host.data(), mla_hl * qk, cfg.q_lora_rank, lw.mla.q_b, err)) return false;
         }
         {
           const auto* kvb = req_tensor(store, lp + "self_attn.kv_b_proj.weight", err);
@@ -1087,8 +1520,7 @@ struct Glm5Engine::Impl {
           if (!op) return false;
           host.clear();
           if (!append_cols(*op, mla_h0 * dv, (mla_h0 + mla_hl) * dv, false, host, err)) return false;
-          lw.mla.o_proj = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.mla.o_proj) return false;
+          if (!upload_dense_weight(host.data(), D, mla_hl * dv, lw.mla.o_proj, err)) return false;
         }
         // Indexer
         {
@@ -1116,12 +1548,10 @@ struct Glm5Engine::Impl {
         if (!tg || !tu || !td) return false;
         if (!append_rows(*tg, dense_i0, dense_i0 + dense_il, cfg.intermediate_size, false, host, err)) return false;
         if (!append_rows(*tu, dense_i0, dense_i0 + dense_il, cfg.intermediate_size, false, host, err)) return false;
-        lw.dense_gu = upload_vec(host.data(), host.size(), weight_bufs, err);
-        if (!lw.dense_gu) return false;
+        if (!upload_dense_weight(host.data(), 2u * dense_il, D, lw.dense_gu, err)) return false;
         host.clear();
         if (!append_cols(*td, dense_i0, dense_i0 + dense_il, false, host, err)) return false;
-        lw.dense_down = upload_vec(host.data(), host.size(), weight_bufs, err);
-        if (!lw.dense_down) return false;
+        if (!upload_dense_weight(host.data(), D, dense_il, lw.dense_down, err)) return false;
       } else {
         if (!load_whole(lp + "mlp.gate.weight", false, lw.router)) return false;
         if (!load_whole(lp + "mlp.gate.e_score_correction_bias", true, lw.bias)) return false;
@@ -1135,12 +1565,10 @@ struct Glm5Engine::Impl {
           if (!sg || !su || !sd) return false;
           if (!append_rows(*sg, sh_i0, sh_i0 + sh_il, sh_total, false, host, err)) return false;
           if (!append_rows(*su, sh_i0, sh_i0 + sh_il, sh_total, false, host, err)) return false;
-          lw.shared_gu = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.shared_gu) return false;
+          if (!upload_dense_weight(host.data(), 2u * sh_il, D, lw.shared_gu, err)) return false;
           host.clear();
           if (!append_cols(*sd, sh_i0, sh_i0 + sh_il, false, host, err)) return false;
-          lw.shared_down = upload_vec(host.data(), host.size(), weight_bufs, err);
-          if (!lw.shared_down) return false;
+          if (!upload_dense_weight(host.data(), D, sh_il, lw.shared_down, err)) return false;
         }
 
         // EXL3 routed experts (288 experts, mcg codebook)
@@ -1200,7 +1628,11 @@ struct Glm5Engine::Impl {
             lw.exl3.down_k2_mask = mask;
           }
           host.resize(expert_off[E]);
-          const uint32_t n_thr = 8u;
+          uint32_t n_thr = 8u;
+          if (const char* lt = std::getenv("BF_GLM5_LOAD_THREADS")) {
+            const int v = std::atoi(lt);
+            if (v >= 1 && v <= 32) n_thr = static_cast<uint32_t>(v);
+          }
           std::vector<std::thread> workers;
           workers.reserve(n_thr);
           for (uint32_t ti = 0; ti < n_thr; ++ti) {
@@ -1270,12 +1702,25 @@ struct Glm5Engine::Impl {
           if (!*sp.svh_out) return false;
         }
       }
-      if ((i + 1u) % 9u == 0u || i + 1u == cfg.num_hidden_layers) {
+      const bool drop_every_layer = (std::getenv("BF_GLM5_LOAD_THREADS") != nullptr);
+      if (drop_every_layer || (i + 1u) % 9u == 0u || i + 1u == cfg.num_hidden_layers) {
         for (const auto& sh : store.mapped_shards()) {
           if (sh.base && sh.len) ::madvise(const_cast<void*>(sh.base), sh.len, MADV_DONTNEED);
         }
+      }
+      if ((i + 1u) % 9u == 0u || i + 1u == cfg.num_hidden_layers) {
         std::cerr << "[glm5 rank " << opts.rank << "] loaded layer " << (i + 1u) << "/" << cfg.num_hidden_layers << "\n";
       }
+    }
+
+    quant_stage_buf.free();
+    if (opts.w8a16_dense && w8a16_bf16_bytes > w8a16_quant_bytes) {
+      const double bf_gib = static_cast<double>(w8a16_bf16_bytes) / (1024.0 * 1024.0 * 1024.0);
+      const double q_gib = static_cast<double>(w8a16_quant_bytes) / (1024.0 * 1024.0 * 1024.0);
+      const double saved_gib = bf_gib - q_gib;
+      std::cerr << "[glm5 rank " << opts.rank << "] W8A16 dense weights: "
+                << bf_gib << " GiB BF16 -> " << q_gib << " GiB INT8 (saved "
+                << saved_gib << " GiB UMA)\n";
     }
 
     // Allocate persistent KV + KDA state arena
@@ -1352,6 +1797,19 @@ struct Glm5Engine::Impl {
       const size_t exl3_sb = exl3_moe_scratch_bytes(max_rows, cfg.num_experts_per_tok,
                                                     cfg.n_routed_experts, D, moe_il);
       const size_t bits_bytes = static_cast<size_t>(std::min<uint32_t>(max_rows, 48u)) * 2u * cdiv_u32(np_max, 32u) * 4u;
+      size_t dq_elems = 0;
+      if (opts.w8a16_dense) {
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(p_stride) * D);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(D) * kn);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(cfg.q_lora_rank + cfg.kv_lora_rank) * D);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(mla_hl) * cfg.qk_nope_head_dim * cfg.q_lora_rank);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(D) * mla_hl * cfg.v_head_dim);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(2u) * dense_il * D);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(D) * dense_il);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(2u) * sh_il * D);
+        dq_elems = std::max<size_t>(dq_elems, static_cast<size_t>(D) * sh_il);
+      }
+      dequant_max_elems = dq_elems;
       std::vector<size_t> sz = {
           static_cast<size_t>(max_rows) * 4u,                                            // b_ids
           static_cast<size_t>(max_rows) * cfg.hc_mult * D * 2u,                          // b_x
@@ -1408,12 +1866,14 @@ struct Glm5Engine::Impl {
           static_cast<size_t>(max_rows) * D * 2u,                                        // b_fnormed
           static_cast<size_t>(kWindowRows) * vl * 2u,                                    // b_logits
           static_cast<size_t>(max_rows) * 2u * 4u,                                       // b_top1
+          dq_elems * 2u,                                                                 // b_dequant (prefill W8A16 unpack)
       };
       size_t total = 0;
       for (size_t s : sz) total += align256(s);
       if (!scratch_arena.alloc(total, err) || !scratch_arena.zero(stream, err)) return false;
       size_t at = 0;
       auto take = [&](size_t idx) -> uint64_t {
+        if (sz[idx] == 0) return 0;
         const uint64_t p = scratch_arena.ptr + at;
         at += align256(sz[idx]);
         return p;
@@ -1474,6 +1934,7 @@ struct Glm5Engine::Impl {
       b_fnormed = take(k++);
       b_logits = take(k++);
       b_top1 = take(k++);
+      b_dequant = take(k++);
       std::cerr << "[glm5 rank " << opts.rank << "] scratch arena = "
                 << (static_cast<double>(total) / (1024.0 * 1024.0)) << " MiB\n";
     }
@@ -1637,7 +2098,8 @@ struct Glm5Engine::Impl {
   // If `head_rows > 0`, computes `lm_head` + `top1` for the last `head_rows` rows (1 for prefill, `rows` for decode).
   // If `taps_out != 0`, taps layers {5, 14, 24, 33, 42} into `taps_out` ([rows, 5*D] BF16).
   bool enqueue_target_forward(uint32_t rows, uint32_t host_pos, bool is_prefill,
-                              uint32_t head_rows, uint64_t taps_out, std::string& err) {
+                              uint32_t head_rows, uint64_t taps_out, std::string& err,
+                              uint16_t* dump_layer_bf16 = nullptr) {
     const uint32_t D = cfg.hidden_size;
     const uint32_t kn = kda_hl * cfg.kda_head_dim;
     const uint32_t fa = 3u * kn;
@@ -1649,6 +2111,7 @@ struct Glm5Engine::Impl {
     const bool has_sparse = (host_pos + rows - 1u >= kw_width);
     const uint32_t dense_rows = has_dense ? std::min<uint32_t>(rows, kw_width - host_pos) : 0u;
     const uint32_t np_max = opts.max_ctx / cfg.index_kpool;
+    const bool overlap_comm = is_prefill && (opts.world > 1u) && (rows >= 128u) && (comm_stream != nullptr);
 
     launch_embed_b16(b_ids, embed, b_x, rows, D, cfg.hc_mult, stream);
 
@@ -1659,13 +2122,14 @@ struct Glm5Engine::Impl {
                     b_normed, b_xs, b_post, b_comb, b_hcpart,
                     cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, rows, D, cfg.hc_mult, stream);
 
-      // 2. Mixer (KDA or MLA/DSA) -> b_own FP32 [rows, D]
+      // 2. Mixer (KDA or MLA/DSA) -> b_own FP32 [rows, D] + All-gather + HC post
+      bool mixer_hc_done = false;
       if (!l.is_mla) {
         const uint32_t li = l.kda_idx;
         const uint64_t p_buf = is_prefill ? b_kproj : (st_proj + static_cast<uint64_t>(li) * kWindowRows * p_stride * 2u);
-        if (!gemm_bf16(b_normed, D, l.kda.proj, p_buf, rows, p_stride, D, false, err)) return false;
-        if (!gemm_bf16(p_buf + static_cast<uint64_t>(fa) * 2u, p_stride, l.kda.fb, b_ka, rows, kn, cfg.kda_head_dim, false, err)) return false;
-        if (!gemm_bf16(p_buf + static_cast<uint64_t>(fa + cfg.kda_head_dim) * 2u, p_stride, l.kda.gb, b_kg, rows, kn, cfg.kda_head_dim, false, err)) return false;
+        if (!dense_mm(b_normed, D, l.kda.proj, p_buf, rows, false, err)) return false;
+        if (!dense_mm(p_buf + static_cast<uint64_t>(fa) * 2u, p_stride, l.kda.fb, b_ka, rows, false, err)) return false;
+        if (!dense_mm(p_buf + static_cast<uint64_t>(fa + cfg.kda_head_dim) * 2u, p_stride, l.kda.gb, b_kg, rows, false, err)) return false;
 
         const uint64_t conv_li = st_conv + static_cast<uint64_t>(li) * 3u * 3u * kn * 2u;
         const uint64_t rec_in = st_rec[cur_parity] + static_cast<uint64_t>(li) * rec_layer_bytes;
@@ -1684,17 +2148,22 @@ struct Glm5Engine::Impl {
         if (is_prefill) {
           launch_conv_shift(conv_li, p_buf, rows, rows * p_stride, p_stride, 1u, 3u * kn, stream);
         }
-        if (!gemm_bf16(b_kda_out, kn, l.kda.o_proj, b_own, rows, D, kn, true, err)) return false;
+        if (overlap_comm) {
+          if (!prefill_proj_gather_hc(b_kda_out, kn, l.kda.o_proj, rows, err)) return false;
+          mixer_hc_done = true;
+        } else {
+          if (!dense_mm(b_kda_out, kn, l.kda.o_proj, b_own, rows, true, err)) return false;
+        }
       } else {
         const uint32_t di = l.mla_idx;
         const auto& c = caches[di];
         const uint32_t proj_w = cfg.q_lora_rank + cfg.kv_lora_rank;
         const uint32_t kw_rows = cfg.index_head_dim + cfg.index_n_heads;
-        if (!gemm_bf16(b_normed, D, l.mla.proj, b_dp, rows, proj_w, D, false, err)) return false;
+        if (!dense_mm(b_normed, D, l.mla.proj, b_dp, rows, false, err)) return false;
         launch_rmsnorm(b_dp, proj_w, l.mla.q_norm, b_qr, cfg.q_lora_rank, 0, cfg.rms_norm_eps, rows, cfg.q_lora_rank, stream);
         launch_rmsnorm(b_dp + static_cast<uint64_t>(cfg.q_lora_rank) * 2u, proj_w, l.mla.kv_norm,
                        b_lat, cfg.kv_lora_rank, 0, cfg.rms_norm_eps, rows, cfg.kv_lora_rank, stream);
-        if (!gemm_bf16(b_qr, cfg.q_lora_rank, l.mla.q_b, b_q, rows, mla_hl * cfg.qk_nope_head_dim, cfg.q_lora_rank, false, err)) return false;
+        if (!dense_mm(b_qr, cfg.q_lora_rank, l.mla.q_b, b_q, rows, false, err)) return false;
         if (!gemm_bf16(b_normed, D, l.mla.idx_kw, b_ikr, rows, kw_rows, D, false, err)) return false;
         launch_router(b_normed, D, l.mla.idx_gate, b_igr, b_router_part, rows, D, cfg.index_head_dim, stream);
         launch_absorb_q(b_q, l.mla.wk, b_qa, rows, mla_hl, stream);
@@ -1728,23 +2197,36 @@ struct Glm5Engine::Impl {
                              b_po, b_pm, b_pl, b_ol, rows, mla_hl, mla_scale, stream);
         }
         launch_expand_v(b_ol, l.mla.wv, b_vn, rows, mla_hl, stream);
-        if (!gemm_bf16(b_vn, mla_hl * cfg.v_head_dim, l.mla.o_proj, b_own, rows, D, mla_hl * cfg.v_head_dim, true, err)) return false;
+        if (overlap_comm) {
+          if (!prefill_proj_gather_hc(b_vn, mla_hl * cfg.v_head_dim, l.mla.o_proj, rows, err)) return false;
+          mixer_hc_done = true;
+        } else {
+          if (!dense_mm(b_vn, mla_hl * cfg.v_head_dim, l.mla.o_proj, b_own, rows, true, err)) return false;
+        }
       }
 
-      // 3. All-gather mixer partial + HC post
-      if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
-      launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+      // 3. All-gather mixer partial + HC post (skipped if already completed via prefill overlap)
+      if (!mixer_hc_done) {
+        if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
+        launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+      }
 
       // 4. Pre-FFN HC + RMSNorm
       launch_hc_pre(b_x, l.ffn_hc.fn_w, l.ffn_hc.base, l.ffn_hc.scale, l.post_norm,
                     b_normed, b_xs, b_post, b_comb, b_hcpart,
                     cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, rows, D, cfg.hc_mult, stream);
 
-      // 5. FFN (dense or EXL3 MoE + shared) -> b_own FP32 [rows, D]
+      // 5. FFN (dense or EXL3 MoE + shared) -> b_own FP32 [rows, D] + All-gather + HC post
+      bool ffn_hc_done = false;
       if (!l.is_moe) {
-        if (!gemm_bf16(b_normed, D, l.dense_gu, b_dense_gu, rows, 2u * dense_il, D, false, err)) return false;
+        if (!dense_mm(b_normed, D, l.dense_gu, b_dense_gu, rows, false, err)) return false;
         launch_swiglu(b_dense_gu, b_dense_act, b_xs, cfg.swiglu_limit, rows, dense_il, stream);
-        if (!gemm_bf16(b_dense_act, dense_il, l.dense_down, b_own, rows, D, dense_il, true, err)) return false;
+        if (overlap_comm) {
+          if (!prefill_proj_gather_hc(b_dense_act, dense_il, l.dense_down, rows, err)) return false;
+          ffn_hc_done = true;
+        } else {
+          if (!dense_mm(b_dense_act, dense_il, l.dense_down, b_own, rows, true, err)) return false;
+        }
       } else {
         launch_router(b_normed, D, l.router, b_mlog, b_router_part, rows, D, cfg.n_routed_experts, stream);
         launch_topk(b_mlog, l.bias, b_pick, b_wts, cfg.routed_scaling_factor,
@@ -1752,15 +2234,33 @@ struct Glm5Engine::Impl {
                     b_flat_pick, stream);
         launch_exl3_moe_slots(l.exl3, b_normed, D, b_flat_pick, rows, cfg.num_experts_per_tok,
                               b_exl3_scratch, b_ey, stream);
-        if (!gemm_bf16(b_normed, D, l.shared_gu, b_sgu, rows, 2u * sh_il, D, false, err)) return false;
+        if (!dense_mm(b_normed, D, l.shared_gu, b_sgu, rows, false, err)) return false;
         launch_swiglu(b_sgu, b_sact, b_xs, cfg.swiglu_limit, rows, sh_il, stream);
-        if (!gemm_bf16(b_sact, sh_il, l.shared_down, b_sy, rows, D, sh_il, true, err)) return false;
-        launch_combine_tail(b_ey, b_sy, b_wts, b_own, rows, D, slots, stream);
+        if (overlap_comm) {
+          if (!prefill_moe_tail_gather_hc(l.shared_down, rows, err)) return false;
+          ffn_hc_done = true;
+        } else {
+          if (!dense_mm(b_sact, sh_il, l.shared_down, b_sy, rows, true, err)) return false;
+          launch_combine_tail(b_ey, b_sy, b_wts, b_own, rows, D, slots, stream);
+        }
       }
 
       // 6. All-gather FFN partial + HC post
-      if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
-      launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+      if (!ffn_hc_done) {
+        if (!all_gather_f32(b_own, b_gathered, static_cast<size_t>(rows) * D, err)) return false;
+        launch_hc_post(b_x, b_x, b_gathered, b_post, b_comb, rows, D, opts.world, stream);
+      }
+
+      if (dump_layer_bf16 != nullptr && head_rows > 0u) {
+        launch_stream_mean(b_x, b_hidden, rows, D, cfg.hc_mult, stream);
+        const uint64_t last_off = static_cast<uint64_t>(rows - 1u) * D * 2u;
+        if (cudaMemcpyAsync(dump_layer_bf16 + static_cast<size_t>(j) * D,
+                            reinterpret_cast<const void*>(b_hidden + last_off),
+                            static_cast<size_t>(D) * 2u, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          err = "dump_layer_bf16 D2H failed";
+          return false;
+        }
+      }
 
       // 7. DFlash2 tap capture
       if (taps_out != 0) {
@@ -1776,8 +2276,8 @@ struct Glm5Engine::Impl {
     launch_rmsnorm(b_hidden, D, final_norm, b_fnormed, D, 0, cfg.rms_norm_eps, rows, D, stream);
     if (head_rows > 0) {
       const uint32_t first = rows - head_rows;
-      if (!gemm_bf16(b_fnormed + static_cast<uint64_t>(first) * D * 2u, D, lm_head, b_logits,
-                     head_rows, vl, D, false, err)) return false;
+      if (!dense_mm(b_fnormed + static_cast<uint64_t>(first) * D * 2u, D, lm_head, b_logits,
+                    head_rows, false, err)) return false;
       launch_top1_bf16(b_logits, head_rows, vl, v0, b_top1, stream);
     }
     return true;
@@ -1838,18 +2338,23 @@ struct Glm5Engine::Impl {
     // Warm up once before capture if first time, or capture directly (all attrs already initialized)
     cudaGraph_t g = nullptr;
     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      (void)cudaGetLastError();
       return enqueue_target_forward(rows, cur_pos, false, rows, taps_out, err);
     }
-    const bool ok = enqueue_target_forward(rows, cur_pos, false, rows, taps_out, err);
+    std::string cap_err;
+    const bool ok = enqueue_target_forward(rows, cur_pos, false, rows, taps_out, cap_err);
     const cudaError_t end_e = cudaStreamEndCapture(stream, &g);
     if (!ok || end_e != cudaSuccess || !g) {
       if (g) cudaGraphDestroy(g);
+      (void)cudaGetLastError();
       return enqueue_target_forward(rows, cur_pos, false, rows, taps_out, err);
     }
     cudaGraphExec_t exec = nullptr;
     const cudaError_t inst_e = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
     if (inst_e != cudaSuccess || !exec) {
+      if (exec) cudaGraphExecDestroy(exec);
       cudaGraphDestroy(g);
+      (void)cudaGetLastError();
       return enqueue_target_forward(rows, cur_pos, false, rows, taps_out, err);
     }
     graphs[key] = CapturedGraph{g, exec};
@@ -1996,25 +2501,10 @@ struct Glm5Engine::Impl {
     return true;
   }
 
-  // DFlash2: ingest `n` consecutive tap rows from `taps_src` starting at sequence position `pos0`.
-  bool df_ingest(uint64_t taps_src, uint32_t n, int64_t pos0, std::string& err) {
-    if (!df.loaded || n == 0) return true;
+  // DFlash2: enqueue context ingest compute directly from `taps_src` (no redundant cin D2D copy).
+  bool enqueue_df_ingest(uint64_t taps_src, uint32_t n, std::string& err) {
     const uint32_t D = cfg.hidden_size;
-    const size_t tap_row = 5u * D * 2u;
-    if (cudaMemcpyAsync(reinterpret_cast<void*>(df.cin), reinterpret_cast<const void*>(taps_src),
-                        static_cast<size_t>(n) * tap_row, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-      err = "df_ingest cin copy failed";
-      return false;
-    }
-    std::vector<int64_t> h_cpos(n);
-    std::vector<uint64_t> h_crings(n, df.ring_buf.ptr);
-    for (uint32_t j = 0; j < n; ++j) h_cpos[j] = pos0 + static_cast<int64_t>(j);
-    if (cudaMemcpyAsync(reinterpret_cast<void*>(df.cpos), h_cpos.data(), n * 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(reinterpret_cast<void*>(df.crings), h_crings.data(), n * 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-      err = "df_ingest tables upload failed";
-      return false;
-    }
-    if (!gemm_bf16(df.cin, 5u * D, df.fc_bf16, df.c1, n, D, 5u * D, false, err)) return false;
+    if (!gemm_bf16(taps_src, 5u * D, df.fc_bf16, df.c1, n, D, 5u * D, false, err)) return false;
     launch_rmsnorm(df.c1, D, df.hnorm, df.ctx, D, 0, kDfEps, n, D, stream);
     for (uint32_t li = 0; li < kDfLayers; ++li) {
       if (!gemm_bf16(df.ctx, D, df.layers[li].kv_bf16, df.ckv, n, 2u * kDfKvw, D, false, err)) return false;
@@ -2024,28 +2514,73 @@ struct Glm5Engine::Impl {
     return true;
   }
 
-  // DFlash2: draft 1..7 tokens following `anchor` at `anchor_pos` (confidence-gated cum_prob >= 0.7).
-  bool df_draft_adaptive(int32_t anchor, uint32_t anchor_pos, std::array<int32_t, 7>& drafts_out,
-                         uint32_t& out_k, std::string& err) {
-    const uint32_t D = cfg.hidden_size;
-    int32_t h_df_ids[kDfBlock];
-    int32_t h_df_bpos[kDfBlock];
-    for (uint32_t t = 0; t < kDfBlock; ++t) {
-      h_df_ids[t] = (t == 0u) ? anchor : static_cast<int32_t>(kDfMaskTok);
-      h_df_bpos[t] = static_cast<int32_t>(anchor_pos + t);
-    }
-    const uint64_t ring_ptr = df.ring_buf.ptr;
-    const int64_t start_pos = static_cast<int64_t>(anchor_pos);
-    const int64_t from_pos = df.ring_from;
-    if (cudaMemcpyAsync(reinterpret_cast<void*>(df.ids), h_df_ids, sizeof(h_df_ids), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(reinterpret_cast<void*>(df.bpos), h_df_bpos, sizeof(h_df_bpos), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(reinterpret_cast<void*>(df.rings), &ring_ptr, 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(reinterpret_cast<void*>(df.starts), &start_pos, 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(reinterpret_cast<void*>(df.froms), &from_pos, 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-      err = "df_draft tables upload failed";
-      return false;
+  // DFlash2: ingest `n` consecutive tap rows from `taps_src` starting at sequence position `pos0`.
+  bool df_ingest(uint64_t taps_src, uint32_t n, int64_t pos0, std::string& err) {
+    if (!df.loaded || n == 0) return true;
+    if (n <= df.h_cpos_cap && df.h_cpos != nullptr) {
+      for (uint32_t j = 0; j < n; ++j) df.h_cpos[j] = pos0 + static_cast<int64_t>(j);
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(df.cpos), df.h_cpos,
+                          static_cast<size_t>(n) * sizeof(int64_t),
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "df_ingest cpos upload failed";
+        return false;
+      }
+    } else {
+      std::vector<int64_t> h_cpos_tmp(n);
+      for (uint32_t j = 0; j < n; ++j) h_cpos_tmp[j] = pos0 + static_cast<int64_t>(j);
+      if (cudaStreamSynchronize(stream) != cudaSuccess ||
+          cudaMemcpy(reinterpret_cast<void*>(df.cpos), h_cpos_tmp.data(),
+                     static_cast<size_t>(n) * sizeof(int64_t),
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "df_ingest cpos upload failed";
+        return false;
+      }
     }
 
+    // CUDA-graph decode ingest for fixed df.taps_step and n in [1..kDfBlock]
+    if (opts.use_graphs && taps_src == df.taps_step && n <= kDfBlock && !df.ingest_graph_failed[n]) {
+      auto& cg = df.ingest_graphs[n];
+      if (cg.exec) {
+        const cudaError_t e = cudaGraphLaunch(cg.exec, stream);
+        if (e != cudaSuccess) {
+          err = std::string("df_ingest cudaGraphLaunch failed: ") + cudaGetErrorString(e);
+          return false;
+        }
+        return true;
+      }
+      if (!df.ingest_graph_warmed[n]) {
+        df.ingest_graph_warmed[n] = true;
+        return enqueue_df_ingest(taps_src, n, err);
+      }
+      cudaGraph_t g = nullptr;
+      if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+        std::string cap_err;
+        const bool ok = enqueue_df_ingest(taps_src, n, cap_err);
+        const cudaError_t end_e = cudaStreamEndCapture(stream, &g);
+        if (ok && end_e == cudaSuccess && g) {
+          cudaGraphExec_t exec = nullptr;
+          if (cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0) == cudaSuccess && exec) {
+            cg = CapturedGraph{g, exec};
+            if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+              err = "df_ingest cudaGraphLaunch (fresh) failed";
+              return false;
+            }
+            return true;
+          }
+          if (exec) cudaGraphExecDestroy(exec);
+        }
+        if (g) cudaGraphDestroy(g);
+      }
+      (void)cudaGetLastError();
+      df.ingest_graph_failed[n] = true;
+    }
+
+    return enqueue_df_ingest(taps_src, n, err);
+  }
+
+  // DFlash2: enqueue full 5-layer Q4 draft forward pass (100% device-side pos/ring pointers -> single reusable CUDA Graph).
+  bool enqueue_df_draft(std::string& err) {
+    const uint32_t D = cfg.hidden_size;
     launch_embed_b16(df.ids, embed, df.x, kDfBlock, D, 1u, stream);
     for (uint32_t li = 0; li < kDfLayers; ++li) {
       const auto& l = df.layers[li];
@@ -2083,6 +2618,88 @@ struct Glm5Engine::Impl {
     if (opts.rank == 0u) {
       if (!gemm_bf16(df.hn, D, df.hproj_bf16, df.g_f32, kDfBlock, kDfRank, D, true, err)) return false;
     }
+    return true;
+  }
+
+  // DFlash2: draft 1..7 tokens following `anchor` at `anchor_pos` (confidence-gated cum_prob >= 0.7).
+  bool df_draft_adaptive(int32_t anchor, uint32_t anchor_pos, std::array<int32_t, 7>& drafts_out,
+                         uint32_t& out_k, std::string& err) {
+    auto* hs = df.h_stage;
+    for (uint32_t t = 0; t < kDfBlock; ++t) {
+      hs->ids[t] = (t == 0u) ? anchor : static_cast<int32_t>(kDfMaskTok);
+      hs->bpos[t] = static_cast<int32_t>(anchor_pos + t);
+    }
+    hs->start_pos = static_cast<int64_t>(anchor_pos);
+    hs->from_pos = df.ring_from;
+    if (cudaMemcpyAsync(reinterpret_cast<void*>(df.ids), hs->ids, sizeof(hs->ids), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(reinterpret_cast<void*>(df.bpos), hs->bpos, sizeof(hs->bpos), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(reinterpret_cast<void*>(df.starts), &hs->start_pos, 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(reinterpret_cast<void*>(df.froms), &hs->from_pos, 8u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+      err = "df_draft tables upload failed";
+      return false;
+    }
+
+    bool ran_graph = false;
+    const bool allow_df_graph = opts.use_graphs && !df.draft_graph_failed && !(nccl.active() && opts.world > 1u);
+    if (allow_df_graph) {
+      if (df.draft_graph.exec) {
+        const cudaError_t e = cudaGraphLaunch(df.draft_graph.exec, stream);
+        if (e != cudaSuccess) {
+          err = std::string("df_draft cudaGraphLaunch failed: ") + cudaGetErrorString(e);
+          return false;
+        }
+        ran_graph = true;
+      } else if (!df.draft_graph_warmed) {
+        df.draft_graph_warmed = true;
+      } else {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+          std::string cap_err;
+          const bool ok = enqueue_df_draft(cap_err);
+          const cudaError_t end_e = cudaStreamEndCapture(stream, &g);
+          if (ok && end_e == cudaSuccess && g) {
+            if (cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0) != cudaSuccess) {
+              if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
+            }
+          }
+        }
+        if (!exec) {
+          if (g) { cudaGraphDestroy(g); g = nullptr; }
+          (void)cudaGetLastError();
+        }
+        // Lockstep consensus across TP ranks: only install & launch if ALL ranks captured cleanly.
+        bool all_ok = (exec != nullptr);
+        if (opts.world > 1u) {
+          uint8_t local_ok = all_ok ? 1u : 0u;
+          std::vector<uint8_t> rank_ok(opts.world, 0u);
+          if (!link.all_gather(&local_ok, rank_ok.data(), 1u, err)) {
+            if (exec) cudaGraphExecDestroy(exec);
+            if (g) cudaGraphDestroy(g);
+            return false;
+          }
+          for (uint32_t rk = 0; rk < opts.world; ++rk) {
+            if (rank_ok[rk] == 0u) all_ok = false;
+          }
+        }
+        if (all_ok) {
+          df.draft_graph = CapturedGraph{g, exec};
+          if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+            err = "df_draft cudaGraphLaunch (fresh) failed";
+            return false;
+          }
+          ran_graph = true;
+        } else {
+          if (exec) cudaGraphExecDestroy(exec);
+          if (g) cudaGraphDestroy(g);
+          (void)cudaGetLastError();
+          df.draft_graph_failed = true;
+        }
+      }
+    }
+    if (!ran_graph) {
+      if (!enqueue_df_draft(err)) return false;
+    }
 
     struct DraftPacket {
       uint32_t k = 1;
@@ -2090,12 +2707,17 @@ struct Glm5Engine::Impl {
     } pkt{};
 
     if (opts.rank == 0u) {
-      std::vector<int32_t> cand(static_cast<size_t>(opts.world) * kDfBlock * kDfCw);
-      std::vector<float> gh(static_cast<size_t>(kDfBlock) * kDfRank);
-      if (cudaMemcpyAsync(cand.data(), reinterpret_cast<const void*>(df.gtk_all),
-                          cand.size() * 4u, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-          cudaMemcpyAsync(gh.data(), reinterpret_cast<const void*>(df.g_f32),
-                          gh.size() * 4u, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+      const size_t cand_elems = static_cast<size_t>(opts.world) * kDfBlock * kDfCw;
+      std::vector<int32_t> cand_fallback;
+      int32_t* cand_ptr = hs->cand;
+      if (opts.world > 8u) {
+        cand_fallback.resize(cand_elems);
+        cand_ptr = cand_fallback.data();
+      }
+      if (cudaMemcpyAsync(cand_ptr, reinterpret_cast<const void*>(df.gtk_all),
+                          cand_elems * 4u, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(hs->gh, reinterpret_cast<const void*>(df.g_f32),
+                          static_cast<size_t>(kDfBlock) * kDfRank * 4u, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
           cudaStreamSynchronize(stream) != cudaSuccess) {
         err = "df_draft D2H sync failed";
         return false;
@@ -2107,7 +2729,7 @@ struct Glm5Engine::Impl {
         Cand c[kDfTopk];
         uint32_t n = 0;
         for (uint32_t rk = 0; rk < opts.world; ++rk) {
-          const int32_t* blk = cand.data() + (rk * kDfBlock + t) * kDfCw;
+          const int32_t* blk = cand_ptr + (rk * kDfBlock + t) * kDfCw;
           for (uint32_t j = 0; j < kDfTopk; ++j) {
             if (blk[j] < 0 || static_cast<uint32_t>(blk[j]) >= cfg.vocab_size) continue;
             float val = 0.0f;
@@ -2126,7 +2748,7 @@ struct Glm5Engine::Impl {
           for (uint32_t k = t - 1u; k < 7u; ++k) { pkt.ids[k] = static_cast<int32_t>(prev); probs[k] = 0.0; }
           break;
         }
-        const float* gr = gh.data() + t * kDfRank;
+        const float* gr = hs->gh + t * kDfRank;
         const uint16_t* P = df.pred_book.data() + static_cast<size_t>(prev) * kDfRank;
         float pg[kDfRank];
         for (uint32_t d = 0; d < kDfRank; ++d) pg[d] = bf16_to_f32(P[d]) * gr[d];
@@ -2521,6 +3143,187 @@ struct Glm5Engine::Impl {
     return run_generation_core(prompt_ids, params, use_df, out_tokens, stats, on_token, on_tick, err);
   }
 
+  bool dump_prompt_hiddens_core(const std::vector<int32_t>& prompt_ids,
+                                std::vector<float>& layer_hiddens,
+                                std::vector<float>& final_hidden,
+                                std::string& err) {
+    if (prompt_ids.empty()) { err = "empty prompt"; return false; }
+    if (!reset_state(err)) return false;
+    prefix_cache.clear();
+
+    const uint32_t D = cfg.hidden_size;
+    const uint32_t L = cfg.num_hidden_layers;
+    std::vector<uint16_t> h_layers(static_cast<size_t>(L) * D);
+    std::vector<uint16_t> h_final(D);
+
+    const size_t total_p = prompt_ids.size();
+    for (size_t off = 0; off < total_p; ) {
+      const uint32_t n = static_cast<uint32_t>(std::min<size_t>(max_rows, total_p - off));
+      const bool last_chunk = (off + n == total_p);
+      for (uint32_t i = 0; i < n; ++i) h_ids[i] = prompt_ids[off + i];
+      *h_pos = static_cast<int32_t>(cur_pos);
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(b_ids), h_ids, n * 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(reinterpret_cast<void*>(pos_dev), h_pos, 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "dump prefill upload failed";
+        return false;
+      }
+      if (!enqueue_target_forward(n, static_cast<uint32_t>(cur_pos), true, last_chunk ? 1u : 0u, 0u, err,
+                                  (last_chunk && opts.rank == 0u) ? h_layers.data() : nullptr)) {
+        return false;
+      }
+      if (last_chunk && opts.rank == 0u) {
+        const uint64_t last_off = static_cast<uint64_t>(n - 1u) * D * 2u;
+        if (cudaMemcpyAsync(h_final.data(), reinterpret_cast<const void*>(b_fnormed + last_off),
+                            static_cast<size_t>(D) * 2u, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+          err = "dump final D2H failed";
+          return false;
+        }
+      }
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "dump sync failed";
+        return false;
+      }
+      if (num_kda > 0u) cur_parity = 1u - cur_parity;
+      cur_pos += n;
+      off += n;
+    }
+
+    if (opts.rank == 0u) {
+      layer_hiddens.resize(static_cast<size_t>(L) * D);
+      for (size_t i = 0; i < h_layers.size(); ++i) layer_hiddens[i] = bf16_to_f32(h_layers[i]);
+      final_hidden.resize(D);
+      for (size_t i = 0; i < D; ++i) final_hidden[i] = bf16_to_f32(h_final[i]);
+    }
+    return true;
+  }
+
+  bool dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                           std::vector<float>& layer_hiddens,
+                           std::vector<float>& final_hidden,
+                           std::string& err) {
+    if (!loaded) { err = "glm5 engine not loaded"; return false; }
+    if (opts.world > 1u && opts.rank == 0u) {
+      TpGenHeader hdr{};
+      hdr.cmd = static_cast<uint32_t>(TpCmd::DumpHiddens);
+      hdr.prompt_len = static_cast<uint32_t>(prompt_ids.size());
+      if (!link.broadcast(&hdr, sizeof(hdr), err)) return false;
+      if (hdr.prompt_len > 0) {
+        std::vector<int32_t> tmp = prompt_ids;
+        if (!link.broadcast(tmp.data(), tmp.size() * sizeof(int32_t), err)) return false;
+      }
+    }
+    return dump_prompt_hiddens_core(prompt_ids, layer_hiddens, final_hidden, err);
+  }
+
+  bool eval_teacher_forced_logits_core(const std::vector<int32_t>& tokens, uint32_t prompt_len,
+                                       uint32_t topk, std::vector<int32_t>& out_ids,
+                                       std::vector<float>& out_vals, std::vector<float>& out_lse,
+                                       std::vector<float>& out_target_lp, std::string& err) {
+    if (prompt_len < 1u || tokens.size() <= prompt_len) {
+      err = "eval_teacher_forced_logits requires tokens.size() > prompt_len >= 1";
+      return false;
+    }
+    if (!reset_state(err)) return false;
+    prefix_cache.clear();
+
+    const size_t pf_len = prompt_len - 1u;
+    for (size_t off = 0; off < pf_len; ) {
+      const uint32_t n = static_cast<uint32_t>(std::min<size_t>(max_rows, pf_len - off));
+      for (uint32_t i = 0; i < n; ++i) h_ids[i] = tokens[off + i];
+      *h_pos = static_cast<int32_t>(cur_pos);
+      if (cudaMemcpyAsync(reinterpret_cast<void*>(b_ids), h_ids, n * 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(reinterpret_cast<void*>(pos_dev), h_pos, 4u, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "eval prefill upload failed";
+        return false;
+      }
+      if (!enqueue_target_forward(n, static_cast<uint32_t>(cur_pos), true, 0u, 0u, err)) return false;
+      if (cudaStreamSynchronize(stream) != cudaSuccess) { err = "eval prefill sync failed"; return false; }
+      if (num_kda > 0u) cur_parity = 1u - cur_parity;
+      cur_pos += n;
+      off += n;
+    }
+
+    const size_t n_eval = tokens.size() - prompt_len;
+    if (opts.rank == 0u) {
+      out_ids.resize(n_eval * topk);
+      out_vals.resize(n_eval * topk);
+      out_lse.resize(n_eval);
+      out_target_lp.resize(n_eval);
+    }
+    h_logits_tmp.resize(vl);
+    std::vector<uint16_t> full_logits(opts.world > 1u ? cfg.vocab_size : 0u);
+    std::vector<std::pair<float, int32_t>> cand;
+    if (opts.rank == 0u) cand.resize(cfg.vocab_size);
+
+    for (size_t s = 0; s < n_eval; ++s) {
+      const int32_t tok_in = tokens[prompt_len - 1u + s];
+      const int32_t target = tokens[prompt_len + s];
+      if (!run_target_step(&tok_in, 1u, false, err)) return false;
+      if (cudaMemcpyAsync(h_logits_tmp.data(), reinterpret_cast<const void*>(b_logits),
+                          static_cast<size_t>(vl) * 2u, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "eval logits D2H failed";
+        return false;
+      }
+      if (!commit_decode_rows(1u, 1u, err)) return false;
+      const uint16_t* fl = h_logits_tmp.data();
+      if (opts.world > 1u) {
+        if (!link.all_gather(h_logits_tmp.data(), full_logits.data(), static_cast<size_t>(vl) * 2u, err)) {
+          return false;
+        }
+        fl = full_logits.data();
+      }
+      if (opts.rank == 0u) {
+        float mx = -std::numeric_limits<float>::infinity();
+        for (uint32_t v = 0; v < cfg.vocab_size; ++v) {
+          const float lv = bf16_to_f32(fl[v]);
+          cand[v] = {lv, static_cast<int32_t>(v)};
+          if (lv > mx) mx = lv;
+        }
+        double sum_exp = 0.0;
+        for (uint32_t v = 0; v < cfg.vocab_size; ++v) {
+          sum_exp += std::exp(static_cast<double>(cand[v].first - mx));
+        }
+        const float lse = mx + static_cast<float>(std::log(sum_exp));
+        out_lse[s] = lse;
+        const float tlogit = (target >= 0 && static_cast<uint32_t>(target) < cfg.vocab_size)
+                                 ? cand[static_cast<uint32_t>(target)].first
+                                 : -100.0f;
+        out_target_lp[s] = tlogit - lse;
+        std::nth_element(cand.begin(), cand.begin() + topk, cand.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(cand.begin(), cand.begin() + topk,
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (uint32_t k = 0; k < topk; ++k) {
+          out_ids[s * topk + k] = cand[k].second;
+          out_vals[s * topk + k] = cand[k].first;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool eval_teacher_forced_logits(const std::vector<int32_t>& tokens, uint32_t prompt_len,
+                                  uint32_t topk, std::vector<int32_t>& out_ids,
+                                  std::vector<float>& out_vals, std::vector<float>& out_lse,
+                                  std::vector<float>& out_target_lp, std::string& err) {
+    if (!loaded) { err = "glm5 engine not loaded"; return false; }
+    if (opts.world > 1u && opts.rank == 0u) {
+      TpGenHeader hdr{};
+      hdr.cmd = static_cast<uint32_t>(TpCmd::EvalLogprobs);
+      hdr.prompt_len = static_cast<uint32_t>(tokens.size());
+      hdr.max_tokens = static_cast<int32_t>(prompt_len);
+      hdr.top_k = static_cast<int32_t>(topk);
+      if (!link.broadcast(&hdr, sizeof(hdr), err)) return false;
+      if (hdr.prompt_len > 0) {
+        std::vector<int32_t> tmp = tokens;
+        if (!link.broadcast(tmp.data(), tmp.size() * sizeof(int32_t), err)) return false;
+      }
+    }
+    return eval_teacher_forced_logits_core(tokens, prompt_len, topk, out_ids, out_vals, out_lse,
+                                           out_target_lp, err);
+  }
+
   bool run_follower_loop(std::string& err) {
     if (!loaded || opts.world <= 1u || opts.rank == 0u) return true;
     while (true) {
@@ -2530,6 +3333,20 @@ struct Glm5Engine::Impl {
       std::vector<int32_t> prompt_ids(hdr.prompt_len);
       if (hdr.prompt_len > 0) {
         if (!link.broadcast(prompt_ids.data(), prompt_ids.size() * sizeof(int32_t), err)) return false;
+      }
+      if (hdr.cmd == static_cast<uint32_t>(TpCmd::DumpHiddens)) {
+        std::vector<float> dl, dfh;
+        if (!dump_prompt_hiddens_core(prompt_ids, dl, dfh, err)) return false;
+        continue;
+      }
+      if (hdr.cmd == static_cast<uint32_t>(TpCmd::EvalLogprobs)) {
+        std::vector<int32_t> di;
+        std::vector<float> dv, dl, dt;
+        if (!eval_teacher_forced_logits_core(prompt_ids, static_cast<uint32_t>(hdr.max_tokens),
+                                             static_cast<uint32_t>(hdr.top_k), di, dv, dl, dt, err)) {
+          return false;
+        }
+        continue;
       }
       Glm5GenerateParams params{};
       params.max_tokens = hdr.max_tokens;
@@ -2570,6 +3387,17 @@ struct Glm5Engine::Impl {
     err = "GLM-5.3 engine requires BLACKFOLD_ENABLE_CUDA=ON";
     return false;
   }
+  bool dump_prompt_hiddens(const std::vector<int32_t>&, std::vector<float>&, std::vector<float>&,
+                           std::string& err) {
+    err = "GLM-5.3 engine requires BLACKFOLD_ENABLE_CUDA=ON";
+    return false;
+  }
+  bool eval_teacher_forced_logits(const std::vector<int32_t>&, uint32_t, uint32_t,
+                                  std::vector<int32_t>&, std::vector<float>&, std::vector<float>&,
+                                  std::vector<float>&, std::string& err) {
+    err = "GLM-5.3 engine requires BLACKFOLD_ENABLE_CUDA=ON";
+    return false;
+  }
   bool run_follower_loop(std::string& err) {
     err = "GLM-5.3 engine requires BLACKFOLD_ENABLE_CUDA=ON";
     return false;
@@ -2607,6 +3435,22 @@ bool Glm5Engine::generate(const std::vector<int32_t>& prompt_ids, const Glm5Gene
                           const TokenCallback& on_token, std::string& err,
                           const TickCallback& on_tick) {
   return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, on_tick, err);
+}
+
+bool Glm5Engine::dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                                     std::vector<float>& layer_hiddens,
+                                     std::vector<float>& final_hidden,
+                                     std::string& err) {
+  return impl_->dump_prompt_hiddens(prompt_ids, layer_hiddens, final_hidden, err);
+}
+
+bool Glm5Engine::eval_teacher_forced_logits(const std::vector<int32_t>& tokens, uint32_t prompt_len,
+                                            uint32_t topk, std::vector<int32_t>& out_ids,
+                                            std::vector<float>& out_vals,
+                                            std::vector<float>& out_lse,
+                                            std::vector<float>& out_target_lp, std::string& err) {
+  return impl_->eval_teacher_forced_logits(tokens, prompt_len, topk, out_ids, out_vals, out_lse,
+                                           out_target_lp, err);
 }
 
 bool Glm5Engine::run_follower_loop(std::string& err) { return impl_->run_follower_loop(err); }

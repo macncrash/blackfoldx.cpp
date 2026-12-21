@@ -1100,6 +1100,12 @@ struct DeepSeekV41Engine::Impl {
     if (!aot.load(o.kit_dir + "/aot", err)) return false;
     if (w.is_native) {
       if (!native.init(err)) return false;
+      const size_t max_w = w.layers.empty() ? static_cast<size_t>(cfg.expert_width)
+                                            : static_cast<size_t>(w.layers[0].experts.width);
+      if (!native.reserve(kChunkRows, static_cast<size_t>(cfg.top_k),
+                          static_cast<size_t>(cfg.experts), max_w, static_cast<size_t>(cfg.hidden),
+                          err))
+        return false;
     } else {
       if (!exl3.load(o.kit_dir, err)) return false;
     }
@@ -1107,37 +1113,105 @@ struct DeepSeekV41Engine::Impl {
       if (!engram.init(cfg, split, o.kit_dir, o.engram_dir, o.token_map_path, err)) return false;
     }
 
-    // 4. Load RoPE tables from kit_dir
-    const size_t half = cfg.rope_dim / 2;
-    size_t rope_rows = o.pool_cap + kRoundMaxRows + 1;
+    // 4. Load RoPE tables from kit_dir (dynamically extrapolate when pool_cap > kit avail_rows)
+    if (cfg.rope_dim < 2 || (cfg.rope_dim & 1) != 0) {
+      err = "invalid rope_dim in Dsv41Config: " + std::to_string(cfg.rope_dim);
+      return false;
+    }
+    const size_t half = static_cast<size_t>(cfg.rope_dim) / 2;
+    if (opts.pool_cap == 0) {
+      err = "invalid pool_cap=0 in Dsv41EngineOptions";
+      return false;
+    }
+    if (cfg.max_position > 0 && opts.pool_cap > static_cast<size_t>(cfg.max_position)) {
+      opts.pool_cap = static_cast<size_t>(cfg.max_position);
+    }
+    size_t rope_rows = opts.pool_cap + kRoundMaxRows + 1;
     const char* rfiles[4] = {"rope-plain-cos.f32", "rope-plain-sin.f32",
                              "rope-compressed-cos.f32", "rope-compressed-sin.f32"};
-    {
-      std::ifstream tf(o.kit_dir + "/" + rfiles[0], std::ios::binary | std::ios::ate);
+    size_t file_rows[4]{};
+    for (int j = 0; j < 4; ++j) {
+      std::ifstream tf(o.kit_dir + "/" + rfiles[j], std::ios::binary | std::ios::ate);
       if (!tf) {
-        err = "missing RoPE table in kit_dir: " + o.kit_dir + "/" + rfiles[0];
+        err = "missing RoPE table in kit_dir: " + o.kit_dir + "/" + rfiles[j];
         return false;
       }
-      const size_t avail_rows = static_cast<size_t>(tf.tellg()) / (half * 4);
-      if (rope_rows > avail_rows) {
-        rope_rows = avail_rows;
-        opts.pool_cap = (avail_rows > kRoundMaxRows + 1) ? (avail_rows - kRoundMaxRows - 1) : 1024;
+      const auto sz = tf.tellg();
+      if (sz <= 0) {
+        err = "empty RoPE table in kit_dir: " + o.kit_dir + "/" + rfiles[j];
+        return false;
+      }
+      file_rows[j] = static_cast<size_t>(sz) / (half * sizeof(float));
+    }
+    const size_t avail_plain = std::min(file_rows[0], file_rows[1]);
+    const size_t avail_comp = std::min(file_rows[2], file_rows[3]);
+    const size_t avail_min = std::min(avail_plain, avail_comp);
+    if (avail_min == 0) {
+      err = "RoPE table in kit_dir has 0 complete rows";
+      return false;
+    }
+
+    auto read_rope_prefix = [&](int idx, size_t n_rows, std::vector<float>& dst) -> bool {
+      dst.resize(n_rows * half);
+      std::ifstream rf(o.kit_dir + "/" + rfiles[idx], std::ios::binary);
+      const size_t bytes = n_rows * half * sizeof(float);
+      if (!rf || !rf.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(bytes))) {
+        err = std::string("failed reading RoPE table ") + rfiles[idx];
+        return false;
+      }
+      return true;
+    };
+
+    const size_t read_plain = std::min(rope_rows, avail_plain);
+    const size_t read_comp = std::min(rope_rows, avail_comp);
+    std::vector<float> rtbl[4];
+    if (!read_rope_prefix(0, read_plain, rtbl[0]) || !read_rope_prefix(1, read_plain, rtbl[1]) ||
+        !read_rope_prefix(2, read_comp, rtbl[2]) || !read_rope_prefix(3, read_comp, rtbl[3])) {
+      return false;
+    }
+
+    if (rope_rows > avail_plain || rope_rows > avail_comp) {
+      double err_plain = 0.0, err_comp = 0.0;
+      const bool ok_plain = (rope_rows <= avail_plain) ||
+                            dsv41_rope_extrapolate_check(rtbl[0], rtbl[1], avail_plain, rope_rows,
+                                                         half, &err_plain);
+      const bool ok_comp = (rope_rows <= avail_comp) ||
+                           dsv41_rope_extrapolate_check(rtbl[2], rtbl[3], avail_comp, rope_rows,
+                                                        half, &err_comp);
+      if (ok_plain && ok_comp) {
+        std::fprintf(stderr,
+                     "blackfold-dsv41: dynamically extrapolated RoPE tables from (%zu, %zu) -> %zu "
+                     "rows (pool_cap=%zu, max_verify_err=%.2e)\n",
+                     avail_plain, avail_comp, rope_rows, opts.pool_cap,
+                     std::max(err_plain, err_comp));
+      } else {
+        const size_t old_cap = opts.pool_cap;
+        rope_rows = avail_min;
+        opts.pool_cap = (avail_min > kRoundMaxRows + 1) ? (avail_min - kRoundMaxRows - 1) : 0;
+        if (cfg.max_position > 0 && opts.pool_cap > static_cast<size_t>(cfg.max_position)) {
+          opts.pool_cap = static_cast<size_t>(cfg.max_position);
+        }
+        if (opts.pool_cap == 0) {
+          err = "RoPE table in kit_dir is too short (" + std::to_string(avail_min) +
+                " rows) and could not be extrapolated";
+          return false;
+        }
+        for (int j = 0; j < 4; ++j) rtbl[j].resize(rope_rows * half);
+        std::fprintf(stderr,
+                     "blackfold-dsv41: WARNING non-linear RoPE table in kit_dir; clamping "
+                     "pool_cap %zu -> %zu (avail_rows=%zu)\n",
+                     old_cap, opts.pool_cap, avail_min);
       }
     }
-    const size_t tbl_bytes = rope_rows * half * 4;
+
+    const size_t tbl_bytes = rope_rows * half * sizeof(float);
     if (cudaMalloc(&rope_dev, 4 * tbl_bytes) != cudaSuccess) {
       err = "cudaMalloc(rope) failed";
       return false;
     }
-    std::vector<uint8_t> rbuf(tbl_bytes);
     for (int j = 0; j < 4; ++j) {
-      std::ifstream rf(o.kit_dir + "/" + rfiles[j], std::ios::binary);
-      if (!rf || !rf.read(reinterpret_cast<char*>(rbuf.data()), static_cast<std::streamsize>(tbl_bytes))) {
-        err = std::string("failed reading RoPE table ") + rfiles[j];
-        return false;
-      }
-      if (cudaMemcpy(reinterpret_cast<uint8_t*>(rope_dev) + j * tbl_bytes, rbuf.data(), tbl_bytes,
-                     cudaMemcpyHostToDevice) != cudaSuccess) {
+      if (cudaMemcpy(reinterpret_cast<uint8_t*>(rope_dev) + j * tbl_bytes, rtbl[j].data(),
+                     tbl_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "cudaMemcpy(rope) failed";
         return false;
       }
@@ -1300,15 +1374,25 @@ struct DeepSeekV41Engine::Impl {
       const Dsv41Linear all[] = {lay.wq_a,   lay.wkv,      lay.wq_b,      lay.wo_b,
                                  lay.wo_a[0], lay.wo_a[1], lay.wo_a[2],   lay.wo_a[3],
                                  lay.comp_wkv, lay.comp_wgate, lay.idx_wq_b, lay.idx_wk,
-                                 lay.engram_wkv};
+                                 lay.engram_wkv, lay.experts.sh_w1, lay.experts.sh_w3,
+                                 lay.experts.sh_w2};
       for (const auto& l : all) {
         if (!l.present()) continue;
         max_xk = std::max<size_t>(max_xk, l.k);
         max_kn = std::max<size_t>(max_kn, size_t(l.k) * l.n);
       }
     }
-    if (opts.use_dspark && w.dspark.present() && w.dspark.main_proj.present()) {
-      max_kn = std::max<size_t>(max_kn, size_t(w.dspark.main_proj.k) * w.dspark.main_proj.n);
+    if (opts.use_dspark && w.dspark.present()) {
+      if (w.dspark.main_proj.present()) {
+        max_kn = std::max<size_t>(max_kn, size_t(w.dspark.main_proj.k) * w.dspark.main_proj.n);
+      }
+      for (const auto& lay : w.dspark.blocks) {
+        const Dsv41Linear sh[] = {lay.experts.sh_w1, lay.experts.sh_w3, lay.experts.sh_w2};
+        for (const auto& l : sh) {
+          if (!l.present()) continue;
+          max_kn = std::max<size_t>(max_kn, size_t(l.k) * l.n);
+        }
+      }
     }
     ch.ws_xh = take(cap * max_xk * 2);
     ch.ws_w = take(max_kn * 2);
@@ -2095,7 +2179,7 @@ struct DeepSeekV41Engine::Impl {
         }
         if (lay.experts.is_native) {
           if (!native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick, ch.wts, ch.pm,
-                              native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err))
+                              native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err, ch.ws_w))
             return false;
         } else if (ch.n < kExactRows) {
           if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden, ch.pick,
@@ -2722,7 +2806,7 @@ struct DeepSeekV41Engine::Impl {
           return false;
         if (lay.experts.is_native) {
           if (!native.experts(cu_stream(), lay.experts, rd.x, d, rd.pick, rd.mw, rd.pm,
-                              native_moe_scratch, R, sl, cfg.swiglu_limit, err))
+                              native_moe_scratch, R, sl, cfg.swiglu_limit, err, ch.ws_w))
             return false;
         } else {
           if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, rd.x, d, rd.pick, rd.mw, rd.pm,
@@ -3167,7 +3251,8 @@ struct DeepSeekV41Engine::Impl {
           return false;
         if (lay.experts.is_native) {
           if (!native.experts(cu_stream(), lay.experts, dr.x, d, dr.pick, dr.mw, dr.pm,
-                              native_dr_moe_scratch, R, dr.slots_moe, cfg.swiglu_limit, err))
+                              native_dr_moe_scratch, R, dr.slots_moe, cfg.swiglu_limit, err,
+                              ch.ws_w))
             return false;
         } else {
           if (!exl3.experts_decode(cu_stream(), lay.experts, dr.xsd, dr.x, d, dr.pick, dr.mw, dr.pm,

@@ -25,9 +25,12 @@
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/inkling2_kernels.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
+#include "blackfold/kv_quant_hadamard.hpp"
 #include "blackfold/safetensors.hpp"
 
 namespace bf::inkling2 {
+static_assert(sizeof(bf::kv::Inkling2SegPod) == sizeof(SegPod),
+              "Inkling2SegPod ABI mismatch with SegPod");
 namespace {
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -392,6 +395,14 @@ struct Inkling2Engine::Impl {
 
   // Single-stream KV + conv cache.
   DevBuf cache_buf;
+  struct Q4VisitSlot {
+    uint64_t k_packed_off = 0;
+    uint64_t k_scales_off = 0;
+    uint64_t v_packed_off = 0;
+    uint64_t v_scales_off = 0;
+  };
+  bool q4_kv = false;
+  std::vector<Q4VisitSlot> q4_slots;
 
   // Multi-slot continuous-batching auxiliary buffers (world == 1):
   // Global KV rings reuse `cache_buf` zero-copy partitioned into `active_batch_slots` slices of
@@ -412,6 +423,8 @@ struct Inkling2Engine::Impl {
   struct BatchPrefixPayload {
     std::vector<uint8_t> conv;
     std::vector<uint8_t> sliding_kv;
+    std::vector<uint8_t> global_q4_kv;
+    uint32_t global_q4_tokens = 0;
   };
   bf::KvPrefixTracker<BatchPrefixPayload> batch_prefix_cache{4};
 
@@ -464,8 +477,10 @@ struct Inkling2Engine::Impl {
   std::map<uint64_t, cudaGraphExec_t> decode_graphs;
 
   struct PrefixPayload {
-    std::vector<uint8_t> conv;       // all conv states in cache_buf[conv_base_offset .. total_bytes)
-    std::vector<uint8_t> sliding_kv; // concatenated KV rings for non-global visits (!lp.is_global)
+    std::vector<uint8_t> conv;         // all conv states in cache_buf[conv_base_offset .. total_bytes)
+    std::vector<uint8_t> sliding_kv;   // concatenated KV rings for non-global visits (!lp.is_global)
+    std::vector<uint8_t> global_q4_kv; // concatenated [0, global_q4_tokens) per-head Q4 KV for global visits
+    uint32_t global_q4_tokens = 0;
     std::vector<uint8_t> dsp_k0;
     std::vector<uint8_t> dsp_v0;
     std::vector<uint8_t> dsp_k2;
@@ -985,6 +1000,44 @@ struct Inkling2Engine::Impl {
     const size_t taps_w = static_cast<size_t>(kv_heads_local) * kConvTaps;
 
     cache_layout = build_cache_layout(cfg, plan, opts.max_ctx, rows, kv_heads_local);
+    q4_slots.assign(plan.visits.size(), Q4VisitSlot{});
+    if (q4_kv) {
+      // Compress global KV rings (which dominate memory at long context) with 4-bit Hadamard
+      // quantization (3.56x smaller than BF16), while keeping short sliding-window KV rings in
+      // lossless BF16; prefix checkpoints persist both sliding BF16 KV and active [0, pos) global
+      // Q4 KV spans so resumed turns attend over exact cached keys/values.
+      uint64_t off = 0;
+      for (size_t i = 0; i < plan.visits.size(); ++i) {
+        const auto& lp = plan.layers[plan.visits[i].layer];
+        auto& slot = cache_layout.slots[i];
+        off = align256(off);
+        slot.kv_offset = off;
+        if (lp.is_global) {
+          const size_t num_rows = static_cast<size_t>(kv_heads_local) * slot.ring;
+          const size_t pack_bytes = align256(bf::kv::q4_had_data_bytes(num_rows, kHeadDim));
+          const size_t scale_bytes = align256(bf::kv::q4_had_scale_bytes(num_rows, kHeadDim));
+          q4_slots[i].k_packed_off = off;
+          off += pack_bytes;
+          q4_slots[i].k_scales_off = off;
+          off += scale_bytes;
+          q4_slots[i].v_packed_off = off;
+          off += pack_bytes;
+          q4_slots[i].v_scales_off = off;
+          off += scale_bytes;
+          slot.kv_bytes = off - slot.kv_offset;
+        } else {
+          off += slot.kv_bytes;
+        }
+      }
+      off = align256(off);
+      cache_layout.conv_base_offset = off;
+      for (auto& s : cache_layout.slots) {
+        off = align256(off);
+        s.conv_offset = off;
+        off += align256(s.conv_bytes);
+      }
+      cache_layout.total_bytes = off;
+    }
     if (!cache_buf.alloc(cache_layout.total_bytes, err)) return false;
 
     // Configure multi-slot batched continuous decode on single-rank workers (zero extra global KV RAM).
@@ -1419,6 +1472,137 @@ struct Inkling2Engine::Impl {
     vis_cursor = 0;
   }
 
+  // Persist active [0, prefix_tokens) global Q4_HAD KV prefix (single-stream / slot 0, tok_off == 0)
+  // across all global visits: 4 compact 2D slices per visit (k_packed, k_scales, v_packed, v_scales).
+  size_t global_q4_prefix_bytes(uint32_t prefix_tokens) const {
+    if (!q4_kv || prefix_tokens == 0u) return 0u;
+    size_t n_global = 0u;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (plan.layers[plan.visits[i].layer].is_global) ++n_global;
+    }
+    const size_t pack_w = static_cast<size_t>(prefix_tokens) * (kHeadDim / 2u);
+    const size_t scale_w = static_cast<size_t>(prefix_tokens) * (kHeadDim / 32u) * sizeof(uint16_t);
+    return n_global * static_cast<size_t>(kv_heads_local) * 2u * (pack_w + scale_w);
+  }
+
+  bool copy_global_q4_prefix_d2h(uint32_t prefix_tokens, std::vector<uint8_t>& out,
+                                 std::string& err) {
+    if (!q4_kv || prefix_tokens == 0u) {
+      out.clear();
+      return true;
+    }
+    const size_t total = global_q4_prefix_bytes(prefix_tokens);
+    out.resize(total);
+    const uint64_t base = cache_buf.addr();
+    const size_t pack_row = kHeadDim / 2u;
+    const size_t scale_row = (kHeadDim / 32u) * sizeof(uint16_t);
+    const size_t pack_w = static_cast<size_t>(prefix_tokens) * pack_row;
+    const size_t scale_w = static_cast<size_t>(prefix_tokens) * scale_row;
+    const size_t pack_h = static_cast<size_t>(kv_heads_local);
+    size_t off = 0u;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (!plan.layers[plan.visits[i].layer].is_global) continue;
+      const uint32_t ring = cache_layout.slots[i].ring;
+      if (prefix_tokens > ring) {
+        err = "inkling2 save_prefix_checkpoint global Q4 prefix_tokens exceeds ring";
+        return false;
+      }
+      const auto& q4s = q4_slots[i];
+      const size_t ring_pack_pitch = static_cast<size_t>(ring) * pack_row;
+      const size_t ring_scale_pitch = static_cast<size_t>(ring) * scale_row;
+      if (cudaMemcpy2DAsync(out.data() + off, pack_w,
+                            reinterpret_cast<const void*>(base + q4s.k_packed_off),
+                            ring_pack_pitch, pack_w, pack_h, cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint global Q4 k_packed D2H failed";
+        return false;
+      }
+      off += pack_w * pack_h;
+      if (cudaMemcpy2DAsync(out.data() + off, scale_w,
+                            reinterpret_cast<const void*>(base + q4s.k_scales_off),
+                            ring_scale_pitch, scale_w, pack_h, cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint global Q4 k_scales D2H failed";
+        return false;
+      }
+      off += scale_w * pack_h;
+      if (cudaMemcpy2DAsync(out.data() + off, pack_w,
+                            reinterpret_cast<const void*>(base + q4s.v_packed_off),
+                            ring_pack_pitch, pack_w, pack_h, cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint global Q4 v_packed D2H failed";
+        return false;
+      }
+      off += pack_w * pack_h;
+      if (cudaMemcpy2DAsync(out.data() + off, scale_w,
+                            reinterpret_cast<const void*>(base + q4s.v_scales_off),
+                            ring_scale_pitch, scale_w, pack_h, cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+        err = "inkling2 save_prefix_checkpoint global Q4 v_scales D2H failed";
+        return false;
+      }
+      off += scale_w * pack_h;
+    }
+    return true;
+  }
+
+  bool copy_global_q4_prefix_h2d(uint32_t prefix_tokens, const std::vector<uint8_t>& in,
+                                 std::string& err) {
+    if (!q4_kv || prefix_tokens == 0u) return true;
+    const size_t expected = global_q4_prefix_bytes(prefix_tokens);
+    if (in.size() != expected) {
+      err = "inkling2 restore_prefix_checkpoint global Q4 size mismatch";
+      return false;
+    }
+    const uint64_t base = cache_buf.addr();
+    const size_t pack_row = kHeadDim / 2u;
+    const size_t scale_row = (kHeadDim / 32u) * sizeof(uint16_t);
+    const size_t pack_w = static_cast<size_t>(prefix_tokens) * pack_row;
+    const size_t scale_w = static_cast<size_t>(prefix_tokens) * scale_row;
+    const size_t pack_h = static_cast<size_t>(kv_heads_local);
+    size_t off = 0u;
+    for (size_t i = 0; i < plan.visits.size(); ++i) {
+      if (!plan.layers[plan.visits[i].layer].is_global) continue;
+      const uint32_t ring = cache_layout.slots[i].ring;
+      if (prefix_tokens > ring) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 prefix_tokens exceeds ring";
+        return false;
+      }
+      const auto& q4s = q4_slots[i];
+      const size_t ring_pack_pitch = static_cast<size_t>(ring) * pack_row;
+      const size_t ring_scale_pitch = static_cast<size_t>(ring) * scale_row;
+      if (cudaMemcpy2DAsync(reinterpret_cast<void*>(base + q4s.k_packed_off), ring_pack_pitch,
+                            in.data() + off, pack_w, pack_w, pack_h, cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 k_packed H2D failed";
+        return false;
+      }
+      off += pack_w * pack_h;
+      if (cudaMemcpy2DAsync(reinterpret_cast<void*>(base + q4s.k_scales_off), ring_scale_pitch,
+                            in.data() + off, scale_w, scale_w, pack_h, cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 k_scales H2D failed";
+        return false;
+      }
+      off += scale_w * pack_h;
+      if (cudaMemcpy2DAsync(reinterpret_cast<void*>(base + q4s.v_packed_off), ring_pack_pitch,
+                            in.data() + off, pack_w, pack_w, pack_h, cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 v_packed H2D failed";
+        return false;
+      }
+      off += pack_w * pack_h;
+      if (cudaMemcpy2DAsync(reinterpret_cast<void*>(base + q4s.v_scales_off), ring_scale_pitch,
+                            in.data() + off, scale_w, scale_w, pack_h, cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 v_scales H2D failed";
+        return false;
+      }
+      off += scale_w * pack_h;
+    }
+    return true;
+  }
+
   bool save_prefix_checkpoint(uint32_t slot, uint32_t pos, bool save_dsp, uint64_t aux_digest,
                               std::string& err) {
     auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_dsp && has_dspark, aux_digest);
@@ -1454,6 +1638,14 @@ struct Inkling2Engine::Impl {
         return false;
       }
       soff += bytes;
+    }
+
+    if (q4_kv) {
+      if (!copy_global_q4_prefix_d2h(pos, p.global_q4_kv, err)) return false;
+      p.global_q4_tokens = pos;
+    } else {
+      p.global_q4_kv.clear();
+      p.global_q4_tokens = 0u;
     }
 
     if (save_dsp && has_dspark) {
@@ -1518,6 +1710,14 @@ struct Inkling2Engine::Impl {
       soff += bytes;
     }
 
+    if (q4_kv) {
+      if (p.global_q4_tokens != ckpt->pos) {
+        err = "inkling2 restore_prefix_checkpoint global Q4 token count mismatch";
+        return false;
+      }
+      if (!copy_global_q4_prefix_h2d(p.global_q4_tokens, p.global_q4_kv, err)) return false;
+    }
+
     if (restore_dsp && ckpt->drafter_valid && has_dspark &&
         p.dsp_k0.size() == dsp_k[0].bytes && p.dsp_v0.size() == dsp_v[0].bytes &&
         p.dsp_k2.size() == dsp_k[2].bytes && p.dsp_v2.size() == dsp_v[2].bytes &&
@@ -1578,7 +1778,8 @@ struct Inkling2Engine::Impl {
                               bool compute_last_logits, bool compute_all_logits,
                               bool capture_taps, bool record_hist,
                               const std::vector<VisSplice>* vis_splices, std::string& err,
-                              uint32_t n_streams = 1u, bool use_batch_slots = false) {
+                              uint32_t n_streams = 1u, bool use_batch_slots = false,
+                              uint32_t max_kv_len = 0u) {
     const uint32_t h = cfg.hidden_size;
     const uint32_t q_w = q_heads_local * kHeadDim;
     const uint32_t kv_w = kv_heads_local * kHeadDim;
@@ -1752,30 +1953,95 @@ struct Inkling2Engine::Impl {
       }
 
       const auto& cslot = cache_layout.slots[visit.cache_slot];
-      const uint64_t kc = (use_batch_slots && !lp.is_global)
-                              ? (sliding_batch_buf.addr() + sliding_visit_offsets[visit.cache_slot])
-                              : (cache_buf.addr() + cslot.kv_offset);
-      const uint64_t vc = kc + cslot.kv_bytes / 2u;
       const uint64_t active_segs =
           (use_batch_slots && !lp.is_global) ? segs_sliding_buf.addr() : segs_buf.addr();
       const uint32_t window = lp.is_global ? 0u : cfg.sliding_window_size;
       const uint32_t chunk = lp.is_global ? kAttnGlobalChunk : kAttnSlidingChunk;
       const uint32_t stride = lp.is_global ? global_stride : sliding_stride;
 
-      launch_attn_prep(q_raw_buf.addr(), k_conv_buf.addr(), v_conv_buf.addr(), rel_raw_buf.addr(),
-                       lw.attn.q_scale, lw.attn.rel_scale, pos_buf.addr(), seg_of_buf.addr(),
-                       active_segs, q_prep_buf.addr(), rel_prep_buf.addr(), kc, vc,
-                       rows, q_heads_local, kv_heads_local, cslot.ring, lp.is_global,
-                       cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                       static_cast<float>(cfg.log_scaling_n_floor), cfg.log_scaling_alpha,
-                       cfg.rms_norm_eps, stream);
-      launch_rel_table(rel_prep_buf.addr(), lw.attn.rel_proj, rel_table_buf.addr(),
-                       rows, q_heads_local, stream);
-      launch_attend(q_prep_buf.addr(), kc, vc, rel_table_buf.addr(), active_segs,
-                    tiles_buf.addr(), part_o_buf.addr(), part_ml_buf.addr(), sink_buf.addr(),
-                    gate_buf.addr(), pos_buf.addr(), attn_heads_buf.addr(), rows, q_heads_local,
-                    kv_heads_local, cslot.ring, window, chunk, stride, part_slots, n_tiles,
-                    n_streams, stream);
+      if (lp.is_global && q4_kv) {
+        const auto& q4s = q4_slots[visit.cache_slot];
+        const uint64_t base = cache_buf.addr();
+        const int prep_rc = bf::kv::launch_kv_q4_had_inkling2_prep_pack_bf16(
+            reinterpret_cast<const uint16_t*>(q_raw_buf.addr()),
+            reinterpret_cast<const uint16_t*>(k_conv_buf.addr()),
+            reinterpret_cast<const uint16_t*>(v_conv_buf.addr()),
+            reinterpret_cast<const uint16_t*>(rel_raw_buf.addr()),
+            reinterpret_cast<const uint16_t*>(lw.attn.q_scale),
+            reinterpret_cast<const uint16_t*>(lw.attn.rel_scale),
+            reinterpret_cast<const int32_t*>(pos_buf.addr()),
+            reinterpret_cast<const int32_t*>(seg_of_buf.addr()),
+            reinterpret_cast<const bf::kv::Inkling2SegPod*>(active_segs),
+            reinterpret_cast<uint16_t*>(q_prep_buf.addr()),
+            reinterpret_cast<uint16_t*>(rel_prep_buf.addr()),
+            reinterpret_cast<uint8_t*>(base + q4s.k_packed_off),
+            reinterpret_cast<uint16_t*>(base + q4s.k_scales_off),
+            reinterpret_cast<uint8_t*>(base + q4s.v_packed_off),
+            reinterpret_cast<uint16_t*>(base + q4s.v_scales_off),
+            static_cast<int>(rows), static_cast<int>(q_heads_local),
+            static_cast<int>(kv_heads_local), static_cast<int>(cslot.ring), true,
+            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+            static_cast<float>(cfg.log_scaling_n_floor), cfg.log_scaling_alpha,
+            cfg.rms_norm_eps, stream);
+        if (prep_rc != 0) {
+          err = "inkling2 Q4_HAD prep_pack launch failed: cudaError=" + std::to_string(prep_rc);
+          return false;
+        }
+        launch_rel_table(rel_prep_buf.addr(), lw.attn.rel_proj, rel_table_buf.addr(),
+                         rows, q_heads_local, stream);
+        const uint32_t eff_max_kv =
+            (max_kv_len > 0u) ? max_kv_len : (global_stride * kAttnGlobalChunk);
+        const int req_splits =
+            (rows <= static_cast<uint32_t>(bf::kv::kInkling2SplitRows) || n_streams > 1u)
+                ? static_cast<int>(
+                      std::min<uint32_t>(64u, 16u * std::min<uint32_t>(global_stride, 4u)))
+                : static_cast<int>(
+                      std::min<uint32_t>(16u, std::max<uint32_t>(1u, (eff_max_kv + 1023u) / 1024u)));
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+        const int attn_rc = bf::kv::launch_kv_q4_had_inkling2_attend_bf16(
+            reinterpret_cast<const uint16_t*>(q_prep_buf.addr()),
+            reinterpret_cast<const uint8_t*>(base + q4s.k_packed_off),
+            reinterpret_cast<const uint16_t*>(base + q4s.k_scales_off),
+            reinterpret_cast<const uint8_t*>(base + q4s.v_packed_off),
+            reinterpret_cast<const uint16_t*>(base + q4s.v_scales_off),
+            reinterpret_cast<const uint16_t*>(rel_table_buf.addr()),
+            reinterpret_cast<const uint16_t*>(sink_buf.addr()),
+            reinterpret_cast<const uint16_t*>(gate_buf.addr()),
+            reinterpret_cast<const int32_t*>(pos_buf.addr()),
+            reinterpret_cast<const int32_t*>(seg_of_buf.addr()),
+            reinterpret_cast<const bf::kv::Inkling2SegPod*>(active_segs),
+            reinterpret_cast<float*>(part_o_buf.addr()),
+            part_ml_buf.ptr,
+            reinterpret_cast<uint16_t*>(attn_heads_buf.addr()),
+            static_cast<int>(rows), static_cast<int>(q_heads_local),
+            static_cast<int>(kv_heads_local), static_cast<int>(cslot.ring),
+            static_cast<int>(n_streams), static_cast<int>(eff_max_kv), req_splits, part_slots,
+            attn_scale, stream);
+        if (attn_rc != 0) {
+          err = "inkling2 Q4_HAD attend launch failed: cudaError=" + std::to_string(attn_rc);
+          return false;
+        }
+      } else {
+        const uint64_t kc = (use_batch_slots && !lp.is_global)
+                                ? (sliding_batch_buf.addr() + sliding_visit_offsets[visit.cache_slot])
+                                : (cache_buf.addr() + cslot.kv_offset);
+        const uint64_t vc = kc + cslot.kv_bytes / 2u;
+
+        launch_attn_prep(q_raw_buf.addr(), k_conv_buf.addr(), v_conv_buf.addr(), rel_raw_buf.addr(),
+                         lw.attn.q_scale, lw.attn.rel_scale, pos_buf.addr(), seg_of_buf.addr(),
+                         active_segs, q_prep_buf.addr(), rel_prep_buf.addr(), kc, vc,
+                         rows, q_heads_local, kv_heads_local, cslot.ring, lp.is_global,
+                         cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                         static_cast<float>(cfg.log_scaling_n_floor), cfg.log_scaling_alpha,
+                         cfg.rms_norm_eps, stream);
+        launch_rel_table(rel_prep_buf.addr(), lw.attn.rel_proj, rel_table_buf.addr(),
+                         rows, q_heads_local, stream);
+        launch_attend(q_prep_buf.addr(), kc, vc, rel_table_buf.addr(), active_segs,
+                      tiles_buf.addr(), part_o_buf.addr(), part_ml_buf.addr(), sink_buf.addr(),
+                      gate_buf.addr(), pos_buf.addr(), attn_heads_buf.addr(), rows, q_heads_local,
+                      kv_heads_local, cslot.ring, window, chunk, stride, part_slots, n_tiles,
+                      n_streams, stream);
+      }
 
       if (lw.attn.wo_sc != 0) {
         proj_attn_q8(attn_heads_buf.addr(), lw.attn.wo, lw.attn.wo_sc, attn_out_buf.addr(), rows, h, q_w);
@@ -2030,7 +2296,9 @@ struct Inkling2Engine::Impl {
 
     return launch_forward_kernels(rows, n_tiles, global_stride, compute_last_logits,
                                   compute_all_logits, capture_taps, record_hist,
-                                  vis_splices.empty() ? nullptr : &vis_splices, err);
+                                  vis_splices.empty() ? nullptr : &vis_splices, err,
+                                  /*n_streams=*/1u, /*use_batch_slots=*/false,
+                                  /*max_kv_len=*/last_pos + 1u);
   }
 
   int32_t sample_next_token(const Inkling2GenerateParams& params, std::mt19937_64& rng) {
@@ -2154,6 +2422,19 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
     impl_->kv_head_start = 0;
   }
 
+  if (opts.kv_quant == bf::kv::KvQuantMode::Fp8) {
+    err = "Inkling-2 does not support FP8 KV cache (supported: bf16, q4)";
+    return false;
+  }
+  impl_->q4_kv = (opts.kv_quant == bf::kv::KvQuantMode::Q4Hadamard);
+  if (impl_->q4_kv) {
+    if (cfg.global_heads.dim != kHeadDim || impl_->kv_heads_local == 0u ||
+        (impl_->q_heads_local % impl_->kv_heads_local) != 0u) {
+      err = "Inkling-2 Q4 Hadamard KV requires head_dim==128 and q_heads_local divisible by kv_heads_local";
+      return false;
+    }
+  }
+
   if (opts.device_id >= 0) {
     const cudaError_t se = cudaSetDevice(opts.device_id);
     if (se != cudaSuccess) {
@@ -2258,6 +2539,9 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
             << ", transport=" << (opts.world <= 1u ? "single" : (impl_->use_nccl_active ? "nccl" : "rdma"))
             << ", tp_attn=" << (impl_->tp_attn ? 1 : 0)
             << ", q8_attn=" << (opts.q8_attn ? 1 : 0)
+            << ", kv_quant="
+            << bf::kv::kv_quant_mode_name(impl_->q4_kv ? bf::kv::KvQuantMode::Q4Hadamard
+                                                       : bf::kv::KvQuantMode::Bf16)
             << ", vision=" << (impl_->vision_enc.is_loaded() ? 1 : 0)
             << ", graphs=" << (opts.use_graphs ? 1 : 0)
             << ", dspark=" << (impl_->has_dspark ? 1 : 0)
@@ -2304,6 +2588,8 @@ void Inkling2Engine::unload() {
   impl_->has_dspark = false;
   impl_->weight_arena.free();
   impl_->cache_buf.free();
+  impl_->q4_kv = false;
+  impl_->q4_slots.clear();
   impl_->sliding_batch_buf.free();
   impl_->conv_batch_buf.free();
   impl_->segs_sliding_buf.free();
@@ -2943,14 +3229,20 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
   const uint32_t s = static_cast<uint32_t>(slot_id);
   const size_t n_prompt = prompt_ids.size();
 
-  // Slot 0 supports host-side KV prefix caching (sliding KV + conv checkpoint) for instant TTFT.
+  // Slot 0 supports host-side KV prefix caching (sliding KV + conv + active Q4 global prefix) for instant TTFT.
   if (s == 0u && impl_->opts.prefix_cache && n_prompt >= 32u) {
     const bf::KvPrefixMatch m = impl_->batch_prefix_cache.match(prompt_ids.data(), n_prompt, 1u, false, 0ull);
     if (m.kind == bf::KvPrefixMatch::Kind::Checkpoint && m.resume_pos > 0 &&
         m.resume_pos < n_prompt) {
       if (const auto* ckpt = impl_->batch_prefix_cache.find_slot(m.checkpoint_slot)) {
         const auto& p = ckpt->payload;
-        if (p.conv.size() == impl_->conv_slot_stride_bytes &&
+        std::string q4_err;
+        const bool q4_ok =
+            !impl_->q4_kv ||
+            (p.global_q4_tokens == static_cast<uint32_t>(m.resume_pos) &&
+             impl_->copy_global_q4_prefix_h2d(p.global_q4_tokens, p.global_q4_kv, q4_err));
+        if (q4_ok &&
+            p.conv.size() == impl_->conv_slot_stride_bytes &&
             p.sliding_kv.size() == impl_->sliding_slot_stride_bytes &&
             cudaMemcpyAsync(impl_->conv_batch_buf.ptr, p.conv.data(), p.conv.size(),
                             cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess &&
@@ -3053,7 +3345,8 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
   const uint32_t global_stride =
       attn_slots_for(true, impl_->cfg.sliding_window_size, p0 + chunk);
   if (!impl_->launch_forward_kernels(chunk, n_tiles, global_stride, is_last, false, false, false,
-                                     nullptr, err, /*n_streams=*/1u, /*use_batch_slots=*/true)) {
+                                     nullptr, err, /*n_streams=*/1u, /*use_batch_slots=*/true,
+                                     /*max_kv_len=*/p0 + chunk)) {
     if (s == 0u) impl_->batch_prefix_cache.clear();
     return false;
   }
@@ -3067,7 +3360,14 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
       auto& ckpt = impl_->batch_prefix_cache.upsert_checkpoint(ckpt_slot, n_prompt, false, 0ull);
       ckpt.payload.conv.resize(impl_->conv_slot_stride_bytes);
       ckpt.payload.sliding_kv.resize(impl_->sliding_slot_stride_bytes);
-      if (cudaMemcpyAsync(ckpt.payload.conv.data(), impl_->conv_batch_buf.ptr,
+      std::string q4_err;
+      const bool q4_ok =
+          !impl_->q4_kv ||
+          impl_->copy_global_q4_prefix_d2h(static_cast<uint32_t>(n_prompt),
+                                           ckpt.payload.global_q4_kv, q4_err);
+      ckpt.payload.global_q4_tokens = impl_->q4_kv ? static_cast<uint32_t>(n_prompt) : 0u;
+      if (q4_ok &&
+          cudaMemcpyAsync(ckpt.payload.conv.data(), impl_->conv_batch_buf.ptr,
                           impl_->conv_slot_stride_bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
               cudaSuccess &&
           cudaMemcpyAsync(ckpt.payload.sliding_kv.data(), impl_->sliding_batch_buf.ptr,

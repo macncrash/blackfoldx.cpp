@@ -72,6 +72,30 @@ class IBatchedModelBackend {
                             std::vector<uint32_t>& out_tokens,
                             std::string& err) = 0;
 
+  // Optional single-slot speculative decoding fast-path (e.g. DFlash2 + Dual-SAM).
+  // When true, SessionPool calls decode_single_slot_spec() whenever B == 1, no prefill is in
+  // flight, no queued requests are waiting, and no exclusive tasks are pending.
+  virtual bool supports_single_slot_spec() const noexcept { return false; }
+
+  // Execute ONE speculative decoding round for `slot_id` starting from `input_token`,
+  // writing 1..max_steps tokens into `out_tokens`.
+  // Returning true with `out_tokens.empty()` cleanly falls back to normal decode_batch().
+  // Returning false signals a fatal backend/GPU error (setting `err`).
+  virtual bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                                       const SamplingParams& sampling, int max_steps,
+                                       uint32_t eos_token_id, uint32_t im_end_token_id,
+                                       std::vector<uint32_t>& out_tokens, std::string& err) {
+    (void)slot_id;
+    (void)input_token;
+    (void)sampling;
+    (void)max_steps;
+    (void)eos_token_id;
+    (void)im_end_token_id;
+    out_tokens.clear();
+    (void)err;
+    return true;
+  }
+
   // Reset/free KV/GDN/PLE state for `slot_id`.
   virtual void release_slot(int slot_id) = 0;
 
@@ -101,6 +125,8 @@ struct SessionPoolStats {
   uint64_t cancelled_requests = 0;
   uint64_t batched_decode_steps = 0;
   uint64_t batched_tokens_emitted = 0;
+  uint64_t single_slot_spec_rounds = 0;
+  uint64_t single_slot_spec_tokens = 0;
 };
 
 struct SessionCallbacks {
@@ -199,6 +225,8 @@ class SessionPool {
   std::atomic<uint64_t> cancelled_requests_{0};
   std::atomic<uint64_t> batched_decode_steps_{0};
   std::atomic<uint64_t> batched_tokens_emitted_{0};
+  std::atomic<uint64_t> single_slot_spec_rounds_{0};
+  std::atomic<uint64_t> single_slot_spec_tokens_{0};
 };
 
 }  // namespace bf

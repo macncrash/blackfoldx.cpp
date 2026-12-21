@@ -64,8 +64,12 @@ struct WorkerOptions {
   int prefill_chunk = 0;  // 0 = auto (8192 on RTX PRO 6000 / high-SM Blackwell, 2048 on GB10)
   int upload_threads = 0; // 0 = auto (up to 32 on discrete workstations, 8 on GB10)
   int top_k = 0;
+  int moe_gpu_layers = -1;
+  bool zero_copy_ple = false;
+  bool enable_vision = true;
   bool thinking = false;
   bool w4a16_dense = false;
+  bool w8a16_dense = true;
   bool adaptive_w = true;
   bool use_mxf4_prefill = true;
   int kv_quant_mode = -1;  // -1 = auto (glm5 defaults fp8), 0 = bf16, 1 = fp8, 2 = q4
@@ -1421,6 +1425,11 @@ bool load_engine(const WorkerOptions& opt) {
   std::string err;
 #ifdef BLACKFOLD_HAS_CUDA
   if (opt.arch == "dsv41") {
+    if (opt.kv_quant_mode == 2) {
+      std::cerr << "blackfold-worker: --kv-quant q4 is not yet supported on --arch dsv41 "
+                   "(currently supported on: inkling2; dsv41 uses native FP8/BF16 MLA KV)\n";
+      return false;
+    }
     bf::dsv41::Dsv41EngineOptions dopt;
     dopt.model_dir = opt.model_dir;
     dopt.cache_dir = opt.cache_dir;
@@ -1461,6 +1470,11 @@ bool load_engine(const WorkerOptions& opt) {
     return true;
   }
   if (opt.arch == "inkling2") {
+    if (opt.kv_quant_mode == 1) {
+      std::cerr << "blackfold-worker: --kv-quant fp8 is not supported on --arch inkling2 "
+                   "(supported: bf16, q4)\n";
+      return false;
+    }
     bf::inkling2::Inkling2EngineOptions iopt;
     iopt.model_dir = opt.model_dir;
     iopt.device_id = opt.device_id;
@@ -1472,6 +1486,8 @@ bool load_engine(const WorkerOptions& opt) {
     iopt.world = opt.tp_world > 0 ? opt.tp_world : 1u;
     iopt.use_nccl = opt.use_nccl;
     iopt.q8_attn = opt.q8_attn;
+    iopt.kv_quant = (opt.kv_quant_mode == 2) ? bf::kv::KvQuantMode::Q4Hadamard
+                                             : bf::kv::KvQuantMode::Bf16;
     iopt.use_vision = opt.use_vision;
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
@@ -1518,6 +1534,11 @@ bool load_engine(const WorkerOptions& opt) {
     return true;
   }
   if (opt.arch == "glm5") {
+    if (opt.kv_quant_mode == 2) {
+      std::cerr << "blackfold-worker: --kv-quant q4 is not yet supported on --arch glm5 "
+                   "(currently supported on: inkling2; use --kv-quant fp8 or bf16 for glm5)\n";
+      return false;
+    }
     bf::glm5::Glm5EngineOptions gopt;
     gopt.model_dir = opt.model_dir;
     gopt.drafter_dir = opt.drafter_dir;
@@ -1528,7 +1549,10 @@ bool load_engine(const WorkerOptions& opt) {
     gopt.rank = opt.tp_rank;
     gopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
     // Preserve GLM-5's FP8 KV cache default unless `--bf16-kv` / `--kv-quant bf16` is explicitly set.
+    gopt.device_id = opt.device_id;
+    gopt.use_nccl = opt.use_nccl;
     gopt.fp8_kv = (opt.kv_quant_mode != 0);
+    gopt.w8a16_dense = opt.w8a16_dense;
     gopt.use_graphs = opt.use_graphs;
     gopt.prefix_cache = opt.prefix_cache;
     size_t pos = 0;
@@ -1556,6 +1580,12 @@ bool load_engine(const WorkerOptions& opt) {
     return true;
   }
 #endif
+  if (opt.kv_quant_mode == 2) {
+    std::cerr << "blackfold-worker: --kv-quant q4 is not yet supported on --arch " << opt.arch
+                 << " (currently supported on: inkling2; use --kv-quant fp8 or bf16 for "
+                 << opt.arch << ")\n";
+    return false;
+  }
   if (!gpu().tok.load(opt.model_dir, err)) {
     std::cerr << "blackfold-worker: tokenizer: " << err << "\n";
     return false;
@@ -1565,6 +1595,9 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.max_batch_rows = opt.prefill_chunk;
   eopt.upload_threads = opt.upload_threads;
   eopt.override_top_k = opt.top_k;
+  eopt.moe_gpu_layers = opt.moe_gpu_layers;
+  eopt.zero_copy_ple = opt.zero_copy_ple;
+  eopt.enable_vision = opt.enable_vision;
   eopt.pin_pcores = true;
   eopt.drafter_dir = opt.drafter_dir;
   eopt.draft_block_size = opt.draft_block;
@@ -1724,10 +1757,20 @@ int main(int argc, char** argv) {
       opt.upload_threads = std::atoi(argv[++i]);
     } else if (a == "--top-k" && i + 1 < argc) {
       opt.top_k = std::atoi(argv[++i]);
+    } else if (a == "--moe-gpu-layers" && i + 1 < argc) {
+      opt.moe_gpu_layers = std::atoi(argv[++i]);
+    } else if (a == "--zero-copy-ple") {
+      opt.zero_copy_ple = true;
+    } else if (a == "--no-vision") {
+      opt.enable_vision = false;
     } else if (a == "--thinking") {
       opt.thinking = true;
     } else if (a == "--w4a16-dense") {
       opt.w4a16_dense = true;
+    } else if (a == "--w8a16-dense") {
+      opt.w8a16_dense = true;
+    } else if (a == "--no-w8a16-dense") {
+      opt.w8a16_dense = false;
     } else if (a == "--no-adaptive-w") {
       opt.adaptive_w = false;
     } else if (a == "--fp8-kv") {
@@ -1741,9 +1784,7 @@ int main(int argc, char** argv) {
       } else if (qm == "fp8") {
         opt.kv_quant_mode = 1;
       } else if (qm == "q4" || qm == "q4_had") {
-        std::cerr << "blackfold-worker: --kv-quant q4 is not yet wired into engine decode loops "
-                     "(use --kv-quant fp8 or --kv-quant bf16)\n";
-        return 2;
+        opt.kv_quant_mode = 2;
       } else if (qm == "auto") {
         opt.kv_quant_mode = -1;
       } else {
@@ -1816,9 +1857,10 @@ int main(int argc, char** argv) {
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
-                   "[--tap-mode hc_mix_next] [--w4a16-dense] [--no-adaptive-w] "
+                   "[--tap-mode hc_mix_next] [--w4a16-dense] "
+                   "[--w8a16-dense|--no-w8a16-dense (glm5 dense INT8, default ON)] [--no-adaptive-w] "
                    "[--max-ctx 8192] [--prefill-chunk 0] [--upload-threads 0] [--top-k 0] [--thinking] "
-                   "[--fp8-kv] [--lm-pca32] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
+                   "[--fp8-kv] [--bf16-kv] [--kv-quant auto|bf16|fp8|q4] [--lm-pca32] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
                    "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] [--prefix-cache-gb 0] "
                    "[--snap-dir PATH] [--snap-min-tokens 1024] [--max-slots 1] [--max-queued 1024] [--device 0]\n";
       return 0;

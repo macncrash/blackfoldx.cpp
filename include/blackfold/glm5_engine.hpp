@@ -21,9 +21,12 @@ struct Glm5EngineOptions {
   std::string tp_master = "127.0.0.1";
   uint16_t tp_port = 29640;
   std::vector<std::string> rdma_devices;
+  int device_id = 0;
+  bool use_nccl = false;
   bool fp8_kv = true;
   bool use_graphs = true;
   bool prefix_cache = true;
+  bool w8a16_dense = true;
 };
 
 struct Glm5GenerateParams {
@@ -71,6 +74,16 @@ class Glm5Engine {
                 std::vector<int32_t>& out_tokens, Glm5GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
                 const TickCallback& on_tick = nullptr);
+
+  bool dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
+                           std::vector<float>& layer_hiddens,
+                           std::vector<float>& final_hidden,
+                           std::string& err);
+
+  bool eval_teacher_forced_logits(const std::vector<int32_t>& tokens, uint32_t prompt_len,
+                                  uint32_t topk, std::vector<int32_t>& out_ids,
+                                  std::vector<float>& out_vals, std::vector<float>& out_lse,
+                                  std::vector<float>& out_target_lp, std::string& err);
 
   bool run_follower_loop(std::string& err);
   void send_shutdown();

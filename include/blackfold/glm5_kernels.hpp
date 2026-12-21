@@ -39,6 +39,16 @@ void launch_top1_bf16(uint64_t logits_bf16, uint32_t rows, uint32_t n_cols, uint
 void launch_f32_to_bf16(uint64_t src_f32, uint64_t dst_bf16, size_t n, Stream s);
 void launch_add_i32(uint64_t x_dev, int32_t a, uint64_t out_dev, Stream s);
 
+// glm_ops.cu W8A16 (per-row symmetric INT8) dense projection launchers
+void launch_quantize_bf16_to_w8a16_rowwise(uint64_t src_bf16, uint64_t dst_q_i8,
+                                           uint64_t dst_scale_f32, uint32_t n, uint32_t k,
+                                           Stream s);
+void launch_gemv_w8a16_bf16(uint64_t x_bf16, uint32_t ldx, uint64_t w_q_i8,
+                            uint64_t w_scale_f32, uint64_t y_out, uint32_t m, uint32_t n,
+                            uint32_t k, bool out_f32, Stream s);
+void launch_dequant_w8a16_to_bf16(uint64_t src_q_i8, uint64_t src_scale_f32,
+                                  uint64_t dst_bf16, uint32_t n, uint32_t k, Stream s);
+
 // Latent / MLA / DSA launchers (in glm_glue.cu + glm_ops.cu)
 void launch_absorb_q(uint64_t q, uint64_t wk, uint64_t qa, uint32_t rows, uint32_t heads, Stream s);
 void launch_expand_v(uint64_t ol, uint64_t wv, uint64_t out, uint32_t rows, uint32_t heads, Stream s);

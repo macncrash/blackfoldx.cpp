@@ -588,6 +588,7 @@ struct Dsv41Engram::Impl {
       return false;
     }
     // Prevent unbounded Linux page-cache growth on GB10 UMA when reading 190 GiB Engram over NFS.
+#if defined(__linux__)
     if (tab.fd_wd < 0) {
       nfs_reads_since_evict += total_reads;
       if (nfs_reads_since_evict >= 1024) {
@@ -596,6 +597,7 @@ struct Dsv41Engram::Impl {
         nfs_reads_since_evict = 0;
       }
     }
+#endif
 
     out_bf16.resize(total_reads * tab.row_w);
     for (size_t i = 0; i < total_reads; ++i) {

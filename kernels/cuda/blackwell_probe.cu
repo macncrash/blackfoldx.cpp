@@ -7,8 +7,8 @@
 namespace bf {
 
 __global__ void blackwell_noop_kernel(uint32_t* out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
-#error "Blackfold requires NVIDIA Blackwell (sm_120a / sm_121a)"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+#error "Blackfold requires NVIDIA Ampere or newer (sm_80+ / sm_86 / sm_89 / sm_120a / sm_121a)"
 #endif
   if (threadIdx.x == 0 && blockIdx.x == 0) {
 #ifdef __CUDA_ARCH__

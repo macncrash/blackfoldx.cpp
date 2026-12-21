@@ -74,6 +74,10 @@ inline int auto_prefill_chunk(const GpuProfile& gpu, int max_ctx) noexcept {
     chunk = 8192;
   } else if (!gpu.integrated && gpu.sm_count >= 80 && gpu.vram_bytes >= 40 * kGiB) {
     chunk = 4096;
+  } else if (!gpu.integrated && gpu.vram_bytes > 0 && gpu.vram_bytes <= 10 * kGiB) {
+    chunk = 512;
+  } else if (!gpu.integrated && gpu.vram_bytes > 0 && gpu.vram_bytes <= 24 * kGiB) {
+    chunk = 1024;
   }
   if (max_ctx > 0 && chunk > max_ctx) {
     chunk = std::max(1, max_ctx);
@@ -88,6 +92,9 @@ inline size_t auto_qsa_ws_cap_bytes(const GpuProfile& gpu) noexcept {
   if (!gpu.integrated && gpu.vram_bytes >= 64 * kGiB) {
     return 256 * kMiB;
   }
+  if (!gpu.integrated && gpu.vram_bytes > 0 && gpu.vram_bytes <= 10 * kGiB) {
+    return 32 * kMiB;
+  }
   return 128 * kMiB;
 }
 
@@ -96,6 +103,9 @@ inline size_t auto_qsa_tc_ws_cap_bytes(const GpuProfile& gpu) noexcept {
   constexpr size_t kGiB = size_t{1} << 30;
   if (!gpu.integrated && gpu.vram_bytes >= 64 * kGiB) {
     return 512 * kMiB;
+  }
+  if (!gpu.integrated && gpu.vram_bytes > 0 && gpu.vram_bytes <= 10 * kGiB) {
+    return 64 * kMiB;
   }
   return 256 * kMiB;
 }

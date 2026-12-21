@@ -59,6 +59,8 @@ struct Qwen4EngineOptions {
 
   int max_slots = 1;  // 1 = single-slot DFlash2/CUDA-Graph mode; >1 = multi-slot continuous batching
   int device_id = 0;  // CUDA device ordinal (or use CUDA_VISIBLE_DEVICES)
+  int moe_gpu_layers = -1;  // -1 = auto-fit VRAM & offload overflow MoE layers to mapped pinned host RAM; 0..L = explicit VRAM layer count
+  bool enable_vision = true;  // Load 27L BF16 ViT encoder when model.visual.* weights are present
 };
 
 struct Qwen4Stats {
@@ -76,7 +78,10 @@ struct Qwen4Stats {
   int dual_sam_steps = 0;
   int dual_sam_accepted_tokens = 0;
   size_t device_weight_bytes = 0;
+  size_t host_offload_weight_bytes = 0;
   size_t device_kv_bytes = 0;
+  int moe_gpu_layers_active = 0;
+  int moe_offload_layers = 0;
   bool ple_zero_copy_active = false;
   bool cuda_graph_active = false;
   bool dflash2_active = false;

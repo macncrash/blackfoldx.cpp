@@ -18,6 +18,7 @@ int main(int argc, char** argv) {
   int max_tokens = 64;
   int max_ctx = 4096;
   int top_k = 0;
+  int moe_gpu_layers = -1;
   int draft_block = 0;
   int shortlist_size = 65536;
   bool thinking = false;
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
   bool use_adaptive_w = true;
   bool use_graph = true;
   bool zero_copy_ple = false;
+  bool enable_vision = true;
   bool bench_4cat = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -43,6 +45,7 @@ int main(int argc, char** argv) {
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--top-k" && i + 1 < argc) top_k = std::atoi(argv[++i]);
+    else if (a == "--moe-gpu-layers" && i + 1 < argc) moe_gpu_layers = std::atoi(argv[++i]);
     else if (a == "--thinking") thinking = true;
     else if (a == "--w4a16-dense") use_w4a16_dense = true;
     else if (a == "--w4a16-draft") { use_w4a16_draft = true; use_w4a16_draft_explicit = true; }
@@ -52,6 +55,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-graph") use_graph = false;
     else if (a == "--zero-copy-ple") zero_copy_ple = true;
     else if (a == "--no-zero-copy-ple") zero_copy_ple = false;
+    else if (a == "--no-vision") enable_vision = false;
     else if (a == "--bench-4cat") bench_4cat = true;
     else if (a == "-h" || a == "--help") {
       std::fprintf(stderr,
@@ -79,12 +83,14 @@ int main(int argc, char** argv) {
   bf::Qwen4EngineOptions opts;
   opts.max_ctx = max_ctx;
   opts.override_top_k = top_k;
+  opts.moe_gpu_layers = moe_gpu_layers;
   opts.quantize_w8a16 = use_w8a16;
   opts.quantize_w4a16_dense = use_w4a16_dense;
   opts.quantize_w4a16_draft = use_w4a16_draft_explicit ? use_w4a16_draft : use_w4a16_dense;
   opts.adaptive_w = use_adaptive_w;
   opts.use_cuda_graph = use_graph;
   opts.zero_copy_ple = zero_copy_ple;
+  opts.enable_vision = enable_vision;
   opts.drafter_dir = drafter_dir;
   opts.draft_block_size = draft_block;
   opts.draft_shortlist_size = shortlist_size;
@@ -99,12 +105,14 @@ int main(int argc, char** argv) {
   std::fprintf(stderr,
                "loaded Qwen4-35B-A3B (top_k=%d, w8a16=%d, graph=%d, dflash2=%d, spec_graph=%d, "
                "shortlist=%d, tap=%s [graph=%.1fms]) in %.2f s (load_ms=%.1f) "
-               "| weights=%.2f GiB | state+kv=%.2f GiB\n",
+               "| vram_weights=%.2f GiB | host_offload=%.2f GiB (moe_gpu=%d/%d) | state+kv=%.2f GiB\n",
                engine.top_k(), use_w8a16 ? 1 : 0, st0.cuda_graph_active ? 1 : 0,
                st0.dflash2_active ? 1 : 0, st0.spec_graph_active ? 1 : 0,
                st0.draft_shortlist_active ? shortlist_size : 0, tap_mode.c_str(),
                st0.graph_capture_ms, st0.load_ms / 1000.0, st0.load_ms,
                static_cast<double>(st0.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0),
+               static_cast<double>(st0.host_offload_weight_bytes) / (1024.0 * 1024.0 * 1024.0),
+               st0.moe_gpu_layers_active, st0.moe_gpu_layers_active + st0.moe_offload_layers,
                static_cast<double>(st0.device_kv_bytes) / (1024.0 * 1024.0 * 1024.0));
 
   struct BenchCase {

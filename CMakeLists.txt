@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(BLACKFOLD_ENABLE_CUDA "Build NVIDIA Blackwell (SM120a / SM121a) CUDA kernels" OFF)
+option(BLACKFOLD_ENABLE_CUDA "Build NVIDIA CUDA kernels (SM86 Ampere / SM89 Ada / SM120a+ Blackwell)" OFF)
+option(BLACKFOLD_QWEN4_ONLY "Build only Qwen4 CUDA kernels and tools (fast targeted builds)" OFF)
 option(BLACKFOLD_ENABLE_XPU "Build Intel Arc Pro B65 (Battlemage Xe2 / Level Zero) XPU backend" OFF)
 option(BLACKFOLD_BUILD_TESTS "Build unit tests and loopback latency benchmark" ON)
 
@@ -41,9 +42,10 @@ if(BLACKFOLD_ENABLE_CUDA)
     find_library(IBVERBS_LIB ibverbs)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    # Blackwell-only AOT SASS: sm_120a (RTX PRO 6000) and sm_121a (DGX Spark GB10/GX10).
-    set(CMAKE_CUDA_ARCHITECTURES "120a;121a" CACHE STRING "Blackwell CUDA architectures" FORCE)
-    add_library(blackfold_cuda STATIC
+    # Configurable AOT SASS architectures: Ampere (86), Ada (89), Blackwell (120a, 121a).
+    set(BLACKFOLD_CUDA_ARCHS "86;89;120a;121a" CACHE STRING "CUDA architectures to compile")
+    set(CMAKE_CUDA_ARCHITECTURES "${BLACKFOLD_CUDA_ARCHS}" CACHE STRING "CUDA architectures" FORCE)
+    set(BLACKFOLD_CUDA_SOURCES
         kernels/cuda/blackwell_probe.cu
         kernels/cuda/qwen4_gemv.cu
         kernels/cuda/qwen4_layers.cu
@@ -54,50 +56,67 @@ if(BLACKFOLD_ENABLE_CUDA)
         kernels/cuda/kv_quant_hadamard.cu
         kernels/cuda/exl3_linear.cu
         kernels/cuda/dflash2_kernels.cu
-        kernels/cuda/dsv41_rdma.cu
-        kernels/cuda/dsv41_ops.cu
-        kernels/cuda/dsv41_mxfp4.cu
-        kernels/cuda/inkling2/ops.cu
-        kernels/cuda/inkling2/rows.cu
-        kernels/cuda/inkling2/attention.cu
-        kernels/cuda/inkling2/prompt_attention.cu
-        kernels/cuda/inkling2/modelopt.cu
-        kernels/cuda/inkling2/loop_math.cu
-        kernels/cuda/inkling2/dspark.cu
     )
+    if(NOT BLACKFOLD_QWEN4_ONLY)
+        list(APPEND BLACKFOLD_CUDA_SOURCES
+            kernels/cuda/dsv41_rdma.cu
+            kernels/cuda/dsv41_ops.cu
+            kernels/cuda/dsv41_mxfp4.cu
+            kernels/cuda/inkling2/ops.cu
+            kernels/cuda/inkling2/rows.cu
+            kernels/cuda/inkling2/attention.cu
+            kernels/cuda/inkling2/prompt_attention.cu
+            kernels/cuda/inkling2/modelopt.cu
+            kernels/cuda/inkling2/loop_math.cu
+            kernels/cuda/inkling2/dspark.cu
+        )
+    endif()
+    add_library(blackfold_cuda STATIC ${BLACKFOLD_CUDA_SOURCES})
     target_include_directories(blackfold_cuda PUBLIC include kernels/cuda kernels/cuda/inkling2)
     target_compile_options(blackfold_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
 
-    add_library(blackfold_glm5_cuda STATIC
-        kernels/cuda/glm5/glm_glue.cu
-        kernels/cuda/glm5/glm_kda.cu
-        kernels/cuda/glm5/glm_ops.cu
-        kernels/cuda/glm5/exl3_experts.cu
-        kernels/cuda/glm5/glm_dflash.cu
-    )
-    set_source_files_properties(kernels/cuda/glm5/glm_kda.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
-    target_include_directories(blackfold_glm5_cuda PRIVATE include kernels/cuda/glm5)
-    target_compile_options(blackfold_glm5_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--expt-relaxed-constexpr>
-    )
-    target_link_libraries(blackfold_core PUBLIC blackfold_cuda blackfold_glm5_cuda)
+    if(NOT BLACKFOLD_QWEN4_ONLY)
+        add_library(blackfold_glm5_cuda STATIC
+            kernels/cuda/glm5/glm_glue.cu
+            kernels/cuda/glm5/glm_kda.cu
+            kernels/cuda/glm5/glm_ops.cu
+            kernels/cuda/glm5/exl3_experts.cu
+            kernels/cuda/glm5/glm_dflash.cu
+        )
+        set_source_files_properties(kernels/cuda/glm5/glm_kda.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
+        target_include_directories(blackfold_glm5_cuda PRIVATE include kernels/cuda/glm5)
+        target_compile_options(blackfold_glm5_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--expt-relaxed-constexpr>
+        )
+        target_link_libraries(blackfold_core PUBLIC blackfold_cuda blackfold_glm5_cuda)
+    else()
+        target_link_libraries(blackfold_core PUBLIC blackfold_cuda)
+    endif()
     target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_HAS_CUDA=1 BLACKFOLD_HAS_ENGINE=1)
+    if(BLACKFOLD_QWEN4_ONLY)
+        target_compile_definitions(blackfold_core PUBLIC BLACKFOLD_QWEN4_ONLY=1)
+    endif()
 
-    add_library(blackfold_engine STATIC
+    set(BLACKFOLD_ENGINE_SOURCES
         src/engine/parallel_upload.cu
         src/engine/qwen4_vision.cu
         src/engine/qwen4_engine.cu
-        src/dsv41/dsv41_rdma.cpp
-        src/dsv41/dsv41_rank_cache.cpp
-        src/dsv41/dsv41_aot.cpp
-        src/dsv41/dsv41_exl3.cpp
-        src/dsv41/dsv41_engine.cpp
-        src/inkling2/inkling2_vision.cu
-        src/inkling2/inkling2_engine.cpp
-        src/glm5/glm5_engine.cpp
     )
+    if(NOT BLACKFOLD_QWEN4_ONLY)
+        list(APPEND BLACKFOLD_ENGINE_SOURCES
+            src/dsv41/dsv41_rdma.cpp
+            src/dsv41/dsv41_rank_cache.cpp
+            src/dsv41/dsv41_aot.cpp
+            src/dsv41/dsv41_exl3.cpp
+            src/dsv41/dsv41_engine.cpp
+            src/inkling2/inkling2_vision.cu
+            src/inkling2/inkling2_engine.cpp
+            src/glm5/glm5_engine.cpp
+        )
+    endif()
+    add_library(blackfold_engine STATIC ${BLACKFOLD_ENGINE_SOURCES})
     target_link_libraries(blackfold_engine PUBLIC blackfold_core CUDA::cublas CUDA::cuda_driver ${CMAKE_DL_LIBS})
     if(IBVERBS_LIB)
         target_compile_definitions(blackfold_engine PUBLIC BLACKFOLD_HAS_IBVERBS=1)
@@ -108,24 +127,26 @@ if(BLACKFOLD_ENABLE_CUDA)
     target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
 
-    add_executable(blackfold-dsv41-cli tools/dsv41_cli.cpp)
-    target_link_libraries(blackfold-dsv41-cli PRIVATE blackfold_engine)
-    target_compile_options(blackfold-dsv41-cli PRIVATE -Wall -Wextra -Wpedantic)
+    if(NOT BLACKFOLD_QWEN4_ONLY)
+        add_executable(blackfold-dsv41-cli tools/dsv41_cli.cpp)
+        target_link_libraries(blackfold-dsv41-cli PRIVATE blackfold_engine)
+        target_compile_options(blackfold-dsv41-cli PRIVATE -Wall -Wextra -Wpedantic)
 
-    add_executable(blackfold-inkling2-cli tools/inkling2_cli.cpp)
-    target_link_libraries(blackfold-inkling2-cli PRIVATE blackfold_engine)
-    target_compile_options(blackfold-inkling2-cli PRIVATE -Wall -Wextra -Wpedantic)
+        add_executable(blackfold-inkling2-cli tools/inkling2_cli.cpp)
+        target_link_libraries(blackfold-inkling2-cli PRIVATE blackfold_engine)
+        target_compile_options(blackfold-inkling2-cli PRIVATE -Wall -Wextra -Wpedantic)
 
-    add_executable(blackfold-glm5-cli tools/glm5_cli.cpp)
-    target_link_libraries(blackfold-glm5-cli PRIVATE blackfold_engine)
-    target_compile_options(blackfold-glm5-cli PRIVATE -Wall -Wextra -Wpedantic)
+        add_executable(blackfold-glm5-cli tools/glm5_cli.cpp)
+        target_link_libraries(blackfold-glm5-cli PRIVATE blackfold_engine)
+        target_compile_options(blackfold-glm5-cli PRIVATE -Wall -Wextra -Wpedantic)
 
-    add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
-    target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)
-    target_compile_options(blackfold-dsv41-smoke PRIVATE -Wall -Wextra -Wpedantic)
+        add_executable(blackfold-dsv41-smoke tests/dsv41_hw_smoke.cpp)
+        target_link_libraries(blackfold-dsv41-smoke PRIVATE blackfold_engine)
+        target_compile_options(blackfold-dsv41-smoke PRIVATE -Wall -Wextra -Wpedantic)
 
-    add_executable(blackfold_dsv41_mxfp4_test tests/dsv41_mxfp4_test.cu)
-    target_link_libraries(blackfold_dsv41_mxfp4_test PRIVATE blackfold_cuda CUDA::cublas)
+        add_executable(blackfold_dsv41_mxfp4_test tests/dsv41_mxfp4_test.cu)
+        target_link_libraries(blackfold_dsv41_mxfp4_test PRIVATE blackfold_cuda CUDA::cublas)
+    endif()
 elseif(BLACKFOLD_ENABLE_XPU)
     add_library(blackfold_xpu STATIC
         backends/xpu/ze_runtime.cpp
@@ -283,9 +304,11 @@ if(BLACKFOLD_BUILD_TESTS)
         target_link_libraries(blackfold_qwen4_qsa_tc_test PRIVATE blackfold_core)
         add_test(NAME qwen4_qsa_tc_test COMMAND blackfold_qwen4_qsa_tc_test)
 
-        add_executable(blackfold_inkling2_nf3_test tests/inkling2_nf3_test.cu)
-        target_link_libraries(blackfold_inkling2_nf3_test PRIVATE blackfold_core)
-        add_test(NAME inkling2_nf3_test COMMAND blackfold_inkling2_nf3_test)
+        if(NOT BLACKFOLD_QWEN4_ONLY)
+            add_executable(blackfold_inkling2_nf3_test tests/inkling2_nf3_test.cu)
+            target_link_libraries(blackfold_inkling2_nf3_test PRIVATE blackfold_core)
+            add_test(NAME inkling2_nf3_test COMMAND blackfold_inkling2_nf3_test)
+        endif()
 
         add_executable(blackfold_nvfp4_lora_test tests/nvfp4_lora_test.cu)
         target_link_libraries(blackfold_nvfp4_lora_test PRIVATE blackfold_core)

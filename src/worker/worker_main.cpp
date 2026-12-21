@@ -64,6 +64,9 @@ struct WorkerOptions {
   int prefill_chunk = 0;  // 0 = auto (8192 on RTX PRO 6000 / high-SM Blackwell, 2048 on GB10)
   int upload_threads = 0; // 0 = auto (up to 32 on discrete workstations, 8 on GB10)
   int top_k = 0;
+  int moe_gpu_layers = -1;
+  bool zero_copy_ple = false;
+  bool enable_vision = true;
   bool thinking = false;
   bool w4a16_dense = false;
   bool adaptive_w = true;
@@ -1565,6 +1568,9 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.max_batch_rows = opt.prefill_chunk;
   eopt.upload_threads = opt.upload_threads;
   eopt.override_top_k = opt.top_k;
+  eopt.moe_gpu_layers = opt.moe_gpu_layers;
+  eopt.zero_copy_ple = opt.zero_copy_ple;
+  eopt.enable_vision = opt.enable_vision;
   eopt.pin_pcores = true;
   eopt.drafter_dir = opt.drafter_dir;
   eopt.draft_block_size = opt.draft_block;
@@ -1724,6 +1730,12 @@ int main(int argc, char** argv) {
       opt.upload_threads = std::atoi(argv[++i]);
     } else if (a == "--top-k" && i + 1 < argc) {
       opt.top_k = std::atoi(argv[++i]);
+    } else if (a == "--moe-gpu-layers" && i + 1 < argc) {
+      opt.moe_gpu_layers = std::atoi(argv[++i]);
+    } else if (a == "--zero-copy-ple") {
+      opt.zero_copy_ple = true;
+    } else if (a == "--no-vision") {
+      opt.enable_vision = false;
     } else if (a == "--thinking") {
       opt.thinking = true;
     } else if (a == "--w4a16-dense") {

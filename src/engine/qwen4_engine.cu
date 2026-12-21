@@ -296,25 +296,38 @@ float bf16_bits_to_f32(uint16_t b) noexcept {
 
 struct DevAlloc {
   void* ptr = nullptr;
+  void* host_ptr = nullptr;
   size_t bytes = 0;
+  bool mapped_host = false;
 
   DevAlloc() = default;
   ~DevAlloc() { reset(); }
   DevAlloc(const DevAlloc&) = delete;
   DevAlloc& operator=(const DevAlloc&) = delete;
-  DevAlloc(DevAlloc&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+  DevAlloc(DevAlloc&& o) noexcept
+      : ptr(o.ptr), host_ptr(o.host_ptr), bytes(o.bytes), mapped_host(o.mapped_host) {
     o.ptr = nullptr;
+    o.host_ptr = nullptr;
     o.bytes = 0;
+    o.mapped_host = false;
   }
   DevAlloc& operator=(DevAlloc&&) = delete;
 
   void swap(DevAlloc& o) noexcept {
     std::swap(ptr, o.ptr);
+    std::swap(host_ptr, o.host_ptr);
     std::swap(bytes, o.bytes);
+    std::swap(mapped_host, o.mapped_host);
   }
 
   void reset() {
-    if (ptr) {
+    if (mapped_host) {
+      if (host_ptr) cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      ptr = nullptr;
+      bytes = 0;
+      mapped_host = false;
+    } else if (ptr) {
       cudaFree(ptr);
       ptr = nullptr;
       bytes = 0;
@@ -330,6 +343,28 @@ struct DevAlloc {
       return false;
     }
     bytes = n;
+    return true;
+  }
+
+  bool alloc_mapped_host(size_t n, std::string& err) {
+    reset();
+    if (n == 0) return true;
+    cudaError_t ce = cudaHostAlloc(&host_ptr, n, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (ce != cudaSuccess) {
+      err = std::string("cudaHostAlloc(") + std::to_string(n) +
+            ") failed: " + cudaGetErrorString(ce);
+      return false;
+    }
+    ce = cudaHostGetDevicePointer(&ptr, host_ptr, 0);
+    if (ce != cudaSuccess) {
+      cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      ptr = nullptr;
+      err = std::string("cudaHostGetDevicePointer failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    bytes = n;
+    mapped_host = true;
     return true;
   }
 };
@@ -1021,6 +1056,7 @@ struct Qwen4Engine::Impl {
       std::vector<const TensorView*> stv[3];
       size_t total_w[3] = {0, 0, 0};
       size_t total_s[3] = {0, 0, 0};
+      bool offload_host = false;
     };
 
     std::vector<LayerExpertPlan> plans(L);
@@ -1046,10 +1082,62 @@ struct Qwen4Engine::Impl {
           pl.total_w[p] += pl.wtv[p][e]->nbytes;
           pl.total_s[p] += pl.stv[p][e]->nbytes;
         }
-        if (!pl.w_dev[p].alloc(pl.total_w[p], err) || !pl.s_dev[p].alloc(pl.total_s[p], err)) {
-          return false;
+      }
+    }
+
+    // Decide how many MoE layers reside in device VRAM vs mapped pinned host RAM.
+    int gpu_layers = L;
+    if (opts.moe_gpu_layers >= 0) {
+      gpu_layers = std::clamp(opts.moe_gpu_layers, 0, L);
+    } else if (!gpu_prof.integrated) {
+      size_t cur_free = 0, cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess && cur_total > 0) {
+        constexpr size_t kGiB = size_t{1} << 30;
+        const size_t headroom =
+            (cur_total <= 10 * kGiB) ? (size_t{1280} << 20) : (size_t{2560} << 20);
+        const size_t budget = (cur_free > headroom) ? (cur_free - headroom) : 0;
+        size_t used = 0;
+        int fit = 0;
+        for (int i = 0; i < L; ++i) {
+          const size_t layer_b = plans[i].total_w[0] + plans[i].total_s[0] +
+                                 plans[i].total_w[1] + plans[i].total_s[1] +
+                                 plans[i].total_w[2] + plans[i].total_s[2];
+          if (used + layer_b <= budget) {
+            used += layer_b;
+            ++fit;
+          } else {
+            break;
+          }
         }
-        stats.device_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        gpu_layers = fit;
+      }
+    }
+
+    stats.moe_gpu_layers_active = gpu_layers;
+    stats.moe_offload_layers = L - gpu_layers;
+    if (stats.moe_offload_layers > 0) {
+      std::fprintf(stderr,
+                   "blackfold: MoE hybrid placement: %d/%d layers in VRAM, %d/%d layers in "
+                   "mapped pinned host RAM\n",
+                   gpu_layers, L, L - gpu_layers, L);
+    }
+
+    for (int i = 0; i < L; ++i) {
+      auto& pl = plans[i];
+      pl.offload_host = (i >= gpu_layers);
+      for (int p = 0; p < 3; ++p) {
+        if (pl.offload_host) {
+          if (!pl.w_dev[p].alloc_mapped_host(pl.total_w[p], err) ||
+              !pl.s_dev[p].alloc_mapped_host(pl.total_s[p], err)) {
+            return false;
+          }
+          stats.host_offload_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        } else {
+          if (!pl.w_dev[p].alloc(pl.total_w[p], err) || !pl.s_dev[p].alloc(pl.total_s[p], err)) {
+            return false;
+          }
+          stats.device_weight_bytes += pl.total_w[p] + pl.total_s[p];
+        }
       }
     }
 
@@ -1074,6 +1162,22 @@ struct Qwen4Engine::Impl {
         if (i >= L) break;
         auto& pl = plans[i];
         for (int p = 0; p < 3; ++p) {
+          auto* wbase = static_cast<uint8_t*>(pl.w_dev[p].ptr);
+          auto* sbase = static_cast<uint8_t*>(pl.s_dev[p].ptr);
+          if (pl.offload_host) {
+            auto* whost = static_cast<uint8_t*>(pl.w_dev[p].host_ptr);
+            auto* shost = static_cast<uint8_t*>(pl.s_dev[p].host_ptr);
+            size_t wo = 0, so = 0;
+            for (int e = 0; e < E; ++e) {
+              std::memcpy(whost + wo, pl.wtv[p][e]->data, pl.wtv[p][e]->nbytes);
+              std::memcpy(shost + so, pl.stv[p][e]->data, pl.stv[p][e]->nbytes);
+              pl.w_ptrs[p][e] = wbase + wo;
+              pl.s_ptrs[p][e] = sbase + so;
+              wo += pl.wtv[p][e]->nbytes;
+              so += pl.stv[p][e]->nbytes;
+            }
+            continue;
+          }
           if (pl.total_w[p] > stage_w_cap) {
             if (stage_w) cudaFreeHost(stage_w);
             if (cudaMallocHost(&stage_w, pl.total_w[p]) != cudaSuccess) {
@@ -1090,8 +1194,6 @@ struct Qwen4Engine::Impl {
             }
             stage_s_cap = pl.total_s[p];
           }
-          auto* wbase = static_cast<uint8_t*>(pl.w_dev[p].ptr);
-          auto* sbase = static_cast<uint8_t*>(pl.s_dev[p].ptr);
           size_t wo = 0, so = 0;
           for (int e = 0; e < E; ++e) {
             std::memcpy(stage_w + wo, pl.wtv[p][e]->data, pl.wtv[p][e]->nbytes);
@@ -1187,25 +1289,77 @@ struct Qwen4Engine::Impl {
     std::vector<int32_t> head_order(heads);
     for (int h = 0; h < heads; ++h) head_order[h] = 2 + (h / hpn);
 
-    // Parallel pinned-staging upload of all 128 PLE shards (~11.5 GB) across 8 streams!
-    // (Skip cudaHostRegister on file-backed mmap unless explicitly opted in.)
-    std::vector<const uint8_t*> sw(n_shards), ss(n_shards);
+    // Upload all 128 PLE shards (~10.7 GiB NVFP4). On low-VRAM GPUs (<=24 GiB) or when
+    // --zero-copy-ple is requested, place PLE tables in GPU-mapped pinned host RAM (PLE reads
+    // only a single 64-byte row per token, so PCIe latency is negligible while saving ~11 GiB VRAM).
+    std::vector<const TensorView*> tw_list(n_shards), ts_list(n_shards);
+    size_t total_ple_w = 0, total_ple_s = 0;
     long long rows_per_shard = 0;
     for (int s = 0; s < n_shards; ++s) {
       std::string sp = epre + ".ngram_embedding.shard_" + std::to_string(s);
-      const TensorView* tw = store.find(sp + ".weight");
-      const TensorView* ts = store.find(sp + ".weight_scale");
-      if (!tw || !ts) {
+      tw_list[s] = store.find(sp + ".weight");
+      ts_list[s] = store.find(sp + ".weight_scale");
+      if (!tw_list[s] || !ts_list[s]) {
         err = "missing PLE shard " + sp;
         return false;
       }
-      if (s == 0) rows_per_shard = tw->shape[0];
-      sw[s] = stage_raw<uint8_t>(tw->data, tw->nbytes, /*copy_host=*/false, plan, err);
-      if (!sw[s]) return false;
-      ss[s] = stage_raw<uint8_t>(ts->data, ts->nbytes, /*copy_host=*/false, plan, err);
-      if (!ss[s]) return false;
+      if (s == 0) rows_per_shard = tw_list[s]->shape[0];
+      total_ple_w += tw_list[s]->nbytes;
+      total_ple_s += ts_list[s]->nbytes;
     }
-    stats.ple_zero_copy_active = false;
+
+    bool offload_ple_host = opts.zero_copy_ple;
+    if (!offload_ple_host && !gpu_prof.integrated) {
+      size_t cur_free = 0, cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess && cur_total > 0) {
+        constexpr size_t kGiB = size_t{1} << 30;
+        // Keep PLE on host unless GPU has ample VRAM for PLE + dense + experts (>36 GiB total).
+        if (cur_total < 36 * kGiB || cur_free < total_ple_w + total_ple_s + 6 * kGiB) {
+          offload_ple_host = true;
+        }
+      }
+    }
+
+    std::vector<const uint8_t*> sw(n_shards), ss(n_shards);
+    if (offload_ple_host) {
+      DevAlloc ple_w_buf, ple_s_buf;
+      if (!ple_w_buf.alloc_mapped_host(total_ple_w, err) ||
+          !ple_s_buf.alloc_mapped_host(total_ple_s, err)) {
+        return false;
+      }
+      auto* whost = static_cast<uint8_t*>(ple_w_buf.host_ptr);
+      auto* wdev = static_cast<uint8_t*>(ple_w_buf.ptr);
+      auto* shost = static_cast<uint8_t*>(ple_s_buf.host_ptr);
+      auto* sdev = static_cast<uint8_t*>(ple_s_buf.ptr);
+      size_t wo = 0, so = 0;
+      for (int s = 0; s < n_shards; ++s) {
+        std::memcpy(whost + wo, tw_list[s]->data, tw_list[s]->nbytes);
+        std::memcpy(shost + so, ts_list[s]->data, ts_list[s]->nbytes);
+        sw[s] = wdev + wo;
+        ss[s] = sdev + so;
+        wo += tw_list[s]->nbytes;
+        so += ts_list[s]->nbytes;
+      }
+      pool.push_back(std::move(ple_w_buf));
+      pool.push_back(std::move(ple_s_buf));
+      stats.host_offload_weight_bytes += total_ple_w + total_ple_s;
+      stats.ple_zero_copy_active = true;
+      std::fprintf(stderr,
+                   "blackfold: PLE N-gram table (%.2f GiB, %d shards) placed in mapped pinned "
+                   "host RAM\n",
+                   static_cast<double>(total_ple_w + total_ple_s) / (1024.0 * 1024.0 * 1024.0),
+                   n_shards);
+    } else {
+      for (int s = 0; s < n_shards; ++s) {
+        sw[s] = stage_raw<uint8_t>(tw_list[s]->data, tw_list[s]->nbytes, /*copy_host=*/false, plan,
+                                   err);
+        if (!sw[s]) return false;
+        ss[s] = stage_raw<uint8_t>(ts_list[s]->data, ts_list[s]->nbytes, /*copy_host=*/false, plan,
+                                   err);
+        if (!ss[s]) return false;
+      }
+      stats.ple_zero_copy_active = false;
+    }
 
     ple.table.shard_weight = stage_raw<const uint8_t*>(sw.data(), n_shards * sizeof(const uint8_t*),
                                                        true, plan, err);
@@ -3271,9 +3425,13 @@ struct Qwen4Engine::Impl {
     }
 
     // 5f. Load native Qwen4 ViT vision encoder if model.visual.* weights are present
-    if (!vision.load(store, err)) return false;
-    stats.vision_active = vision.is_loaded();
-    stats.device_weight_bytes += vision.device_bytes();
+    if (opts.enable_vision) {
+      if (!vision.load(store, err)) return false;
+      stats.vision_active = vision.is_loaded();
+      stats.device_weight_bytes += vision.device_bytes();
+    } else {
+      stats.vision_active = false;
+    }
 
     hard_reset();
     cudaDeviceSynchronize();

@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -719,12 +720,17 @@ struct Dsv41RdmaRing::Impl {
         did_work = true;
         const uint64_t q = posted + 1;
         const size_t slot = static_cast<size_t>(q % cfg.slots);
-        const uint64_t nbytes = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
+        const uint64_t raw_sz = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
+        const bool is_scatter = (raw_sz & kRdmaScatterFlag) != 0;
+        const uint64_t nbytes = raw_sz & ~kRdmaScatterFlag;
         for (uint32_t d = 0; d < nd; ++d) {
           auto [off, len] = split_part(nbytes, nd, d);
-          for (uint32_t p = 0; p < world; ++p) {
-            if (p == rank) continue;
-            uint8_t* local = send_buf.host + slot * cfg.max_bytes + off;
+          // Circulant peer schedule eliminates 3-to-1 incast congestion on 4-rank meshes!
+          for (uint32_t step = 1; step < world; ++step) {
+            const uint32_t p = (rank + step) % world;
+            const size_t src_sub = is_scatter ? p : rank;
+            uint8_t* local =
+                send_buf.host + (slot * world + src_sub) * cfg.max_bytes + off;
             const uint64_t rem =
                 peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
             if (!post_write_imm(nics[d].qps[p], local, static_cast<uint32_t>(len),
@@ -821,7 +827,7 @@ struct Dsv41RdmaRing::Impl {
     world = w;
     nd = static_cast<uint32_t>(s.devices.size());
 
-    if (!send_buf.alloc(cfg.slots * cfg.max_bytes, err)) return false;
+    if (!send_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     if (!recv_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     const size_t meta_words = static_cast<size_t>(cfg.slots) * world + 1 + 2 * cfg.slots + 1;
     if (!meta_buf.alloc(meta_words * sizeof(uint64_t), err)) return false;
@@ -930,7 +936,7 @@ struct Dsv41RdmaRing::Impl {
     world = w;
     nd = static_cast<uint32_t>(s.devices.size());
 
-    if (!send_buf.alloc(cfg.slots * cfg.max_bytes, err)) return false;
+    if (!send_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     if (!recv_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     const size_t meta_words = static_cast<size_t>(cfg.slots) * world + 1 + 2 * cfg.slots + 1;
     if (!meta_buf.alloc(meta_words * sizeof(uint64_t), err)) return false;
@@ -1050,23 +1056,26 @@ struct Dsv41RdmaRing::Impl {
     send_buf.free_buf();
   }
 
-  bool gather_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, Stream stream,
-                       std::string& err) {
+  bool gather_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, int64_t dst_stride4,
+                       Stream stream, std::string& err) {
     if (failed.load(std::memory_order_acquire)) {
       err = "RDMA ring failed: " + fail_msg;
       return false;
     }
+    const int64_t p_stride4 = (dst_stride4 > 0) ? dst_stride4 : static_cast<int64_t>(n4);
     void* own_dst = cfg.own_early
-                        ? reinterpret_cast<void*>(dst_dev + static_cast<uint64_t>(rank) * n4 * 16ull)
+                        ? reinterpret_cast<void*>(dst_dev + static_cast<uint64_t>(rank) *
+                                                                static_cast<uint64_t>(p_stride4) *
+                                                                16ull)
                         : nullptr;
     auto* d_seq = static_cast<uint64_t*>(d_scalars);
     auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
     int rc = launch_rdma_stage(
         reinterpret_cast<const void*>(src_dev), static_cast<int>(n4), send_buf.dev,
-        meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq,
-        static_cast<int>(cfg.slots), cfg.max_bytes, nullptr, meta_dev(abort_word()), d_staged,
-        cfg.fence ? 1 : 0, own_dst, static_cast<int>(n4), static_cast<int64_t>(n4),
-        static_cast<int>(cfg.stage_blocks), cfg.pdl, stream);
+        meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
+        static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
+        meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, own_dst, static_cast<int>(n4),
+        static_cast<int64_t>(n4), static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, false);
     if (rc != 0) {
       err = "launch_rdma_stage failed (rc=" + std::to_string(rc) + ")";
       return false;
@@ -1076,9 +1085,40 @@ struct Dsv41RdmaRing::Impl {
         static_cast<int>(n4), recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
         static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
         meta_dev(abort_word()), cfg.own_early ? 1 : 0, cfg.unroll ? 1 : 0, cfg.collect_blocks,
-        cfg.collect_grain, cfg.pdl, stream);
+        cfg.collect_grain, cfg.pdl, stream, dst_stride4);
     if (rc != 0) {
       err = "launch_rdma_collect failed (rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    return true;
+  }
+
+  bool reduce_sum_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, bool bf16_wire,
+                           Stream stream, std::string& err) {
+    if (failed.load(std::memory_order_acquire)) {
+      err = "RDMA ring failed: " + fail_msg;
+      return false;
+    }
+    auto* d_seq = static_cast<uint64_t*>(d_scalars);
+    auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+    int rc = launch_rdma_stage(
+        reinterpret_cast<const void*>(src_dev), static_cast<int>(n4), send_buf.dev,
+        meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
+        static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
+        meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, nullptr, static_cast<int>(n4),
+        static_cast<int64_t>(n4), static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, bf16_wire);
+    if (rc != 0) {
+      err = "launch_rdma_stage(sum) failed (rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    rc = launch_rdma_collect_sum(
+        reinterpret_cast<const void*>(src_dev), reinterpret_cast<void*>(dst_dev),
+        static_cast<int>(n4), recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
+        static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
+        meta_dev(abort_word()), cfg.unroll ? 1 : 0, cfg.collect_blocks, cfg.collect_grain,
+        cfg.pdl, stream, bf16_wire);
+    if (rc != 0) {
+      err = "launch_rdma_collect_sum failed (rc=" + std::to_string(rc) + ")";
       return false;
     }
     return true;
@@ -1093,40 +1133,126 @@ struct Dsv41RdmaRing::Impl {
     }
     const size_t total_bytes = count_f32 * sizeof(float);
     if (total_bytes <= cfg.max_bytes) {
-      return gather_one_slot(src_dev, dst_dev, static_cast<uint32_t>(count_f32 / 4), stream, err);
+      return gather_one_slot(src_dev, dst_dev, static_cast<uint32_t>(count_f32 / 4), 0, stream,
+                             err);
     }
 
-    // Large prefill buffer: chunk over the RDMA ring in max_bytes-aligned slices!
-    // Each chunk gathers into a temporary contiguous [world, chunk_bytes] scratch and scatters
-    // into [world, total_bytes] at [rank * total_bytes + off].
+    // Large prefill buffer: pipeline directly into strided [world, total_bytes] with ZERO
+    // cudaMalloc/cudaFree/cudaMemcpyAsync/cudaStreamSynchronize!
     const size_t chunk_max = (cfg.max_bytes / 16ull) * 16ull;
-    void* tmp = nullptr;
-    cudaError_t ce = cudaMalloc(&tmp, world * chunk_max);
-    if (ce != cudaSuccess) {
-      err = std::string("cudaMalloc(chunk_gather) failed: ") + cudaGetErrorString(ce);
-      return false;
-    }
-    const uint64_t tmp_dev = reinterpret_cast<uint64_t>(tmp);
+    const int64_t total_n4 = static_cast<int64_t>(count_f32 / 4);
     for (size_t off = 0; off < total_bytes; off += chunk_max) {
       const size_t cbytes = std::min(chunk_max, total_bytes - off);
-      if (!gather_one_slot(src_dev + off, tmp_dev, static_cast<uint32_t>(cbytes / 16), stream,
-                           err)) {
-        cudaFree(tmp);
+      if (!gather_one_slot(src_dev + off, dst_dev + off, static_cast<uint32_t>(cbytes / 16),
+                           total_n4, stream, err)) {
         return false;
       }
-      for (uint32_t p = 0; p < world; ++p) {
-        ce = cudaMemcpyAsync(reinterpret_cast<void*>(dst_dev + p * total_bytes + off),
-                             reinterpret_cast<const void*>(tmp_dev + p * cbytes), cbytes,
-                             cudaMemcpyDeviceToDevice, stream);
-        if (ce != cudaSuccess) {
-          cudaFree(tmp);
-          err = std::string("chunk gather D2D failed: ") + cudaGetErrorString(ce);
+    }
+    return true;
+  }
+
+  bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
+                          std::string& err, bool allow_bf16_wire) {
+    if (count_f32 == 0) return true;
+    if ((count_f32 & 3u) != 0) {
+      err = "all_reduce_sum_f32 requires count_f32 multiple of 4";
+      return false;
+    }
+    static const bool bf16_env_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_BF16");
+      return !e || e[0] != '0';
+    }();
+    const bool use_bf16 = allow_bf16_wire && bf16_env_on && (count_f32 >= 32768) &&
+                          ((count_f32 & 7u) == 0);
+    const size_t wire_per_f4 = use_bf16 ? 8ull : 16ull;
+    const size_t max_n4 = ((cfg.max_bytes / wire_per_f4) / 2ull) * 2ull;  // even n4 -> 16B aligned
+    const size_t total_n4 = count_f32 / 4;
+    // 2-phase Reduce-Scatter + All-Gather for large world>=4 BF16 prefill payloads (2x less wire!).
+    // Automatically loops in world-aligned RS+AG blocks when payload exceeds 1 slot per shard.
+    if (use_bf16 && world >= 4 && (total_n4 % world) == 0) {
+      const size_t max_shard_n4 = ((cfg.max_bytes / 8ull) / 2ull) * 2ull;  // even n4 -> 16B aligned
+      const size_t max_block_n4 = max_shard_n4 * world;
+      if (max_shard_n4 >= 2) {
+        if (failed.load(std::memory_order_acquire)) {
+          err = "RDMA ring failed: " + fail_msg;
           return false;
         }
+        auto* d_seq = static_cast<uint64_t*>(d_scalars);
+        auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+        size_t off4 = 0;
+        bool rs_ok = true;
+        while (off4 < total_n4) {
+          size_t rem4 = total_n4 - off4;
+          size_t blk4 = std::min(rem4, max_block_n4);
+          // Ensure blk4 is a multiple of (world * 2) so shard_n4 is even (16B aligned on wire)
+          blk4 = (blk4 / (world * 2ull)) * (world * 2ull);
+          if (blk4 == 0) {
+            rs_ok = false;
+            break;
+          }
+          const size_t shard_n4 = blk4 / world;
+          const size_t off_bytes = off4 * 16ull;
+          int rc = launch_rdma_rs_stage_bf16(
+              reinterpret_cast<const void*>(src_dev + off_bytes), static_cast<int>(shard_n4),
+              send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq,
+              static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
+              cfg.max_bytes, meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+              static_cast<int>(cfg.stage_blocks), cfg.pdl, stream);
+          if (rc != 0) {
+            err = "launch_rdma_rs_stage_bf16 failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          rc = launch_rdma_rs_collect_ag_stage_bf16(
+              reinterpret_cast<const void*>(src_dev + off_bytes),
+              reinterpret_cast<void*>(dst_dev + off_bytes), static_cast<int>(shard_n4),
+              recv_buf.dev, send_buf.dev, meta_dev(flags()), meta_dev(sizes()),
+              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
+              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, cfg.collect_blocks, cfg.pdl,
+              stream);
+          if (rc != 0) {
+            err = "launch_rdma_rs_collect_ag_stage_bf16 failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          rc = launch_rdma_ag_collect_bf16(
+              reinterpret_cast<void*>(dst_dev + off_bytes), static_cast<int>(shard_n4),
+              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
+              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+              meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain, cfg.pdl, stream);
+          if (rc != 0) {
+            err = "launch_rdma_ag_collect_bf16 failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          off4 += blk4;
+        }
+        if (rs_ok && off4 == total_n4) return true;
+        // Tail fallback for any remainder not divisible by (world * 2)
+        if (off4 < total_n4) {
+          for (; off4 < total_n4; off4 += max_n4) {
+            const size_t cn4 = std::min(max_n4, total_n4 - off4);
+            const size_t off_bytes = off4 * 16ull;
+            if (!reduce_sum_one_slot(src_dev + off_bytes, dst_dev + off_bytes,
+                                     static_cast<uint32_t>(cn4), use_bf16, stream, err)) {
+              return false;
+            }
+          }
+          return true;
+        }
       }
-      cudaStreamSynchronize(stream);
     }
-    cudaFree(tmp);
+    if (total_n4 <= max_n4) {
+      return reduce_sum_one_slot(src_dev, dst_dev, static_cast<uint32_t>(total_n4), use_bf16,
+                                 stream, err);
+    }
+    // Pipeline across ring slots directly into dst_dev + off (zero malloc, zero host sync).
+    for (size_t off4 = 0; off4 < total_n4; off4 += max_n4) {
+      const size_t cn4 = std::min(max_n4, total_n4 - off4);
+      const size_t off_bytes = off4 * 16ull;
+      if (!reduce_sum_one_slot(src_dev + off_bytes, dst_dev + off_bytes,
+                               static_cast<uint32_t>(cn4), use_bf16, stream, err)) {
+        return false;
+      }
+    }
     return true;
   }
 };
@@ -1147,6 +1273,10 @@ struct Dsv41RdmaRing::Impl {
   void shutdown() {}
   void set_fail(const std::string&) {}
   bool all_gather_f32(uint64_t, uint64_t, size_t, Stream, std::string& err) {
+    err = "Dsv41RdmaRing unavailable";
+    return false;
+  }
+  bool all_reduce_sum_f32(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1177,6 +1307,10 @@ std::string Dsv41RdmaRing::failure_reason() const { return impl_->fail_msg; }
 bool Dsv41RdmaRing::all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32,
                                    Stream stream, std::string& err) {
   return impl_->all_gather_f32(src_dev, dst_dev, count_f32, stream, err);
+}
+bool Dsv41RdmaRing::all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32,
+                                       Stream stream, std::string& err, bool allow_bf16_wire) {
+  return impl_->all_reduce_sum_f32(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
 size_t Dsv41RdmaRing::max_slot_bytes() const { return impl_->cfg.max_bytes; }

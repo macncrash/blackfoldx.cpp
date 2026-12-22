@@ -43,6 +43,12 @@ __global__ void k_f16_to_f32(const __half* in, float* out, uint64_t n) {
     out[i] = __half2float(in[i]);
 }
 
+__global__ void k_f16_to_bf16(const __half* in, __nv_bfloat16* out, uint64_t n) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __float2bfloat16_rn(__half2float(in[i]));
+}
+
 __global__ void k_f32_to_bf16(const float* in, __nv_bfloat16* out, uint64_t n) {
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
        i += uint64_t(gridDim.x) * blockDim.x)
@@ -479,6 +485,13 @@ int launch_f16_to_f32(uint64_t in_f16, uint64_t out_f32, size_t count, Stream st
   return static_cast<int>(cudaGetLastError());
 }
 
+int launch_f16_to_bf16(uint64_t in_f16, uint64_t out_bf16, size_t count, Stream stream) {
+  if (count == 0) return 0;
+  k_f16_to_bf16<<<blk_cap(count, 256), 256, 0, stream>>>(
+      reinterpret_cast<const __half*>(in_f16), reinterpret_cast<__nv_bfloat16*>(out_bf16), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
 int launch_f32_to_bf16(uint64_t in_f32, uint64_t out_bf16, size_t count, Stream stream) {
   if (count == 0) return 0;
   k_f32_to_bf16<<<blk_cap(count, 256), 256, 0, stream>>>(
@@ -733,6 +746,50 @@ int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream) {
 // ============================================================================
 
 __global__ void __launch_bounds__(256)
+k_hc_post_sum_vec4(const float4* __restrict__ G4, const uint2* __restrict__ X4,
+                   uint2* __restrict__ XOUT4, const float* __restrict__ POST,
+                   const float* __restrict__ COMB, int rows, int d4) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int j4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows || j4 >= d4) return;
+
+  const float4 g = G4[static_cast<size_t>(r) * d4 + j4];
+  const size_t base_x = static_cast<size_t>(r) * 4 * d4 + j4;
+  const uint2 u0 = X4[base_x + 0 * d4];
+  const uint2 u1 = X4[base_x + 1 * d4];
+  const uint2 u2 = X4[base_x + 2 * d4];
+  const uint2 u3 = X4[base_x + 3 * d4];
+
+  const float x0[4] = {__uint_as_float(u0.x << 16), __uint_as_float(u0.x & 0xFFFF0000u),
+                       __uint_as_float(u0.y << 16), __uint_as_float(u0.y & 0xFFFF0000u)};
+  const float x1[4] = {__uint_as_float(u1.x << 16), __uint_as_float(u1.x & 0xFFFF0000u),
+                       __uint_as_float(u1.y << 16), __uint_as_float(u1.y & 0xFFFF0000u)};
+  const float x2[4] = {__uint_as_float(u2.x << 16), __uint_as_float(u2.x & 0xFFFF0000u),
+                       __uint_as_float(u2.y << 16), __uint_as_float(u2.y & 0xFFFF0000u)};
+  const float x3[4] = {__uint_as_float(u3.x << 16), __uint_as_float(u3.x & 0xFFFF0000u),
+                       __uint_as_float(u3.y << 16), __uint_as_float(u3.y & 0xFFFF0000u)};
+  const float gv[4] = {g.x, g.y, g.z, g.w};
+
+  const float* p = POST + static_cast<size_t>(r) * 4;
+  const float* c = COMB + static_cast<size_t>(r) * 16;
+#pragma unroll
+  for (int o = 0; o < 4; ++o) {
+    const float po = p[o];
+    const float c0 = c[0 * 4 + o], c1 = c[1 * 4 + o], c2 = c[2 * 4 + o], c3 = c[3 * 4 + o];
+    float y[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      y[k] = po * gv[k] + c0 * x0[k] + c1 * x1[k] + c2 * x2[k] + c3 * x3[k];
+    }
+    const __nv_bfloat162_raw a = __nv_bfloat162_raw(__floats2bfloat162_rn(y[0], y[1]));
+    const __nv_bfloat162_raw b = __nv_bfloat162_raw(__floats2bfloat162_rn(y[2], y[3]));
+    XOUT4[base_x + o * d4] =
+        make_uint2(static_cast<uint32_t>(a.x) | (static_cast<uint32_t>(a.y) << 16),
+                   static_cast<uint32_t>(b.x) | (static_cast<uint32_t>(b.y) << 16));
+  }
+}
+
+__global__ void __launch_bounds__(256)
 k_hc_post_world(const float* __restrict__ G, size_t rs, const __nv_bfloat16* __restrict__ X,
                 __nv_bfloat16* __restrict__ XOUT, const float* __restrict__ POST,
                 const float* __restrict__ COMB, int world, int rows, int d) {
@@ -766,6 +823,16 @@ k_hc_post_world(const float* __restrict__ G, size_t rs, const __nv_bfloat16* __r
 int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
                          uint64_t comb_f32, uint64_t out_bf16, size_t world, size_t rows,
                          size_t d, Stream stream) {
+  if (world == 1 && (d & 3u) == 0 && (gathered_f32 & 15u) == 0 && (h_bf16 & 7u) == 0 &&
+      (out_bf16 & 7u) == 0) {
+    const int d4 = static_cast<int>(d / 4);
+    dim3 grid(static_cast<uint32_t>((d4 + 255) / 256), static_cast<uint32_t>(rows));
+    k_hc_post_sum_vec4<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(gathered_f32), reinterpret_cast<const uint2*>(h_bf16),
+        reinterpret_cast<uint2*>(out_bf16), reinterpret_cast<const float*>(post_f32),
+        reinterpret_cast<const float*>(comb_f32), static_cast<int>(rows), d4);
+    return static_cast<int>(cudaGetLastError());
+  }
   dim3 grid(static_cast<uint32_t>((d + 255) / 256), static_cast<uint32_t>(rows));
   k_hc_post_world<<<grid, 256, 0, stream>>>(
       reinterpret_cast<const float*>(gathered_f32), rows * d,
@@ -773,6 +840,110 @@ int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f
       reinterpret_cast<__nv_bfloat16*>(out_bf16), reinterpret_cast<const float*>(post_f32),
       reinterpret_cast<const float*>(comb_f32), static_cast<int>(world), static_cast<int>(rows),
       static_cast<int>(d));
+  return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
+k_hc_post_sum_sq_vec4(const float4* __restrict__ G4, const uint2* __restrict__ X4,
+                      uint2* __restrict__ XOUT4, const float* __restrict__ POST,
+                      const float* __restrict__ COMB, float* __restrict__ PART,
+                      int rows, int d4) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int j4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float sq = 0.0f;
+  if (r < rows && j4 < d4) {
+    const float4 g = G4[static_cast<size_t>(r) * d4 + j4];
+    const size_t base_x = static_cast<size_t>(r) * 4 * d4 + j4;
+    const uint2 u0 = X4[base_x + 0 * d4];
+    const uint2 u1 = X4[base_x + 1 * d4];
+    const uint2 u2 = X4[base_x + 2 * d4];
+    const uint2 u3 = X4[base_x + 3 * d4];
+
+    const float x0[4] = {__uint_as_float(u0.x << 16), __uint_as_float(u0.x & 0xFFFF0000u),
+                         __uint_as_float(u0.y << 16), __uint_as_float(u0.y & 0xFFFF0000u)};
+    const float x1[4] = {__uint_as_float(u1.x << 16), __uint_as_float(u1.x & 0xFFFF0000u),
+                         __uint_as_float(u1.y << 16), __uint_as_float(u1.y & 0xFFFF0000u)};
+    const float x2[4] = {__uint_as_float(u2.x << 16), __uint_as_float(u2.x & 0xFFFF0000u),
+                         __uint_as_float(u2.y << 16), __uint_as_float(u2.y & 0xFFFF0000u)};
+    const float x3[4] = {__uint_as_float(u3.x << 16), __uint_as_float(u3.x & 0xFFFF0000u),
+                         __uint_as_float(u3.y << 16), __uint_as_float(u3.y & 0xFFFF0000u)};
+    const float gv[4] = {g.x, g.y, g.z, g.w};
+
+    const float* p = POST + static_cast<size_t>(r) * 4;
+    const float* c = COMB + static_cast<size_t>(r) * 16;
+#pragma unroll
+    for (int o = 0; o < 4; ++o) {
+      const float po = p[o];
+      const float c0 = c[0 * 4 + o], c1 = c[1 * 4 + o], c2 = c[2 * 4 + o], c3 = c[3 * 4 + o];
+      float y[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        y[k] = po * gv[k] + c0 * x0[k] + c1 * x1[k] + c2 * x2[k] + c3 * x3[k];
+      }
+      const __nv_bfloat162_raw a = __nv_bfloat162_raw(__floats2bfloat162_rn(y[0], y[1]));
+      const __nv_bfloat162_raw b = __nv_bfloat162_raw(__floats2bfloat162_rn(y[2], y[3]));
+      const uint2 out_u =
+          make_uint2(static_cast<uint32_t>(a.x) | (static_cast<uint32_t>(a.y) << 16),
+                     static_cast<uint32_t>(b.x) | (static_cast<uint32_t>(b.y) << 16));
+      XOUT4[base_x + o * d4] = out_u;
+      const float b0 = __uint_as_float(out_u.x << 16);
+      const float b1 = __uint_as_float(out_u.x & 0xFFFF0000u);
+      const float b2 = __uint_as_float(out_u.y << 16);
+      const float b3 = __uint_as_float(out_u.y & 0xFFFF0000u);
+      sq = fmaf(b0, b0, sq);
+      sq = fmaf(b1, b1, sq);
+      sq = fmaf(b2, b2, sq);
+      sq = fmaf(b3, b3, sq);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+  if ((threadIdx.x & 31) == 0 && r < rows) {
+    atomicAdd(&PART[static_cast<size_t>(r) * 1280 + 24], sq);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_row_sum_sq_bf16_vec4(const uint2* __restrict__ X4, float* __restrict__ PART,
+                       int rows, int wide4) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int j4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float sq = 0.0f;
+  if (r < rows && j4 < wide4) {
+    const uint2 u = X4[static_cast<size_t>(r) * wide4 + j4];
+    const float b0 = __uint_as_float(u.x << 16);
+    const float b1 = __uint_as_float(u.x & 0xFFFF0000u);
+    const float b2 = __uint_as_float(u.y << 16);
+    const float b3 = __uint_as_float(u.y & 0xFFFF0000u);
+    sq = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, b3 * b3)));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+  if ((threadIdx.x & 31) == 0 && r < rows) {
+    atomicAdd(&PART[static_cast<size_t>(r) * 1280 + 24], sq);
+  }
+}
+
+int launch_hc_post_sum_sq(uint64_t summed_f32, uint64_t h_bf16, uint64_t post_f32,
+                          uint64_t comb_f32, uint64_t out_bf16, uint64_t part_f32, size_t rows,
+                          size_t d, Stream stream) {
+  const int d4 = static_cast<int>(d / 4);
+  dim3 grid(static_cast<uint32_t>((d4 + 255) / 256), static_cast<uint32_t>(rows));
+  k_hc_post_sum_sq_vec4<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const float4*>(summed_f32), reinterpret_cast<const uint2*>(h_bf16),
+      reinterpret_cast<uint2*>(out_bf16), reinterpret_cast<const float*>(post_f32),
+      reinterpret_cast<const float*>(comb_f32), reinterpret_cast<float*>(part_f32),
+      static_cast<int>(rows), d4);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_row_sum_sq_bf16(uint64_t h_bf16, uint64_t part_f32, size_t rows, size_t wide,
+                           Stream stream) {
+  const int wide4 = static_cast<int>(wide / 4);
+  dim3 grid(static_cast<uint32_t>((wide4 + 255) / 256), static_cast<uint32_t>(rows));
+  k_row_sum_sq_bf16_vec4<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const uint2*>(h_bf16), reinterpret_cast<float*>(part_f32),
+      static_cast<int>(rows), wide4);
   return static_cast<int>(cudaGetLastError());
 }
 

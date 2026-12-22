@@ -336,8 +336,8 @@ inline bool hc_pre_pf(const Ctx& t, uint64_t h, uint64_t fn_w, uint64_t scale, u
       return false;
     }
     src_out = ps.h_out;
-    return hc_pre(t, ps.h_out, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out,
-                  post, comb, part, rows, d, err);
+    Posted no_ps{};
+    if (!hc_mix_part(t, ps.h_out, no_ps, post, comb, fn_w, part, rows, d, err)) return false;
   } else if (ps.active) {
     AotArg a[] = {AotArg::ptr("X", "*bf16", h),
                   AotArg::ptr("XO", "*bf16", ps.h_out),

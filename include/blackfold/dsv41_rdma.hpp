@@ -73,7 +73,7 @@ struct RdmaSettings {
   std::vector<std::string> devices;  // e.g. {"rocep1s0f1"} or {"rocep1s0f1", "roceP2p1s0f1"}
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
   uint32_t slots = 4;
-  size_t max_bytes = 4456448;  // 4.25 MiB (fits 16-row logits half, multiple of 64)
+  size_t max_bytes = 11534336;  // 11 MiB (fits single-slot RS+AG shards up to 2048x10240 BF16)
   uint32_t stage_blocks = 16;
   uint32_t collect_blocks = 48;
   uint32_t collect_grain = 4;
@@ -83,22 +83,53 @@ struct RdmaSettings {
   bool fence = true;
 };
 
+constexpr uint64_t kRdmaScatterFlag = 1ull << 63;
+
 // CUDA kernel launchers (implemented in kernels/cuda/dsv41_rdma.cu).
 int launch_rdma_stage(const void* src, int n4, void* send_ring, uint64_t* sizes, uint64_t* doorbell,
-                      const uint64_t* sent, uint64_t* seq, int slots, uint64_t max_bytes,
-                      uint64_t* probe, const uint64_t* abort_word, uint32_t* staged, int fence_mode,
-                      void* own_dst, int own_row4, int64_t own_stride4, int stage_blocks, bool pdl,
-                      Stream stream);
+                      const uint64_t* sent, uint64_t* seq, int rank, int world, int slots,
+                      uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word,
+                      uint32_t* staged, int fence_mode, void* own_dst, int own_row4,
+                      int64_t own_stride4, int stage_blocks, bool pdl, Stream stream,
+                      bool bf16_wire = false);
 
 int launch_rdma_collect(const void* own, void* dst, int n4, const void* recv_ring,
                         const uint64_t* flags, const uint64_t* seq, int rank, int world, int slots,
                         uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word,
                         int skip_own, int unroll, uint32_t collect_blocks, uint32_t collect_grain,
-                        bool pdl, Stream stream);
+                        bool pdl, Stream stream, int64_t dst_stride4 = 0);
 
-// Pure libibverbs + CUDA coherent-memory single/dual-rail RoCEv2 AllGather ring for TP=2.
-// CUDA-Graph capturable for single-slot payloads (<= max_bytes) and automatically chunks
-// larger prefill payloads over the same RDMA ring (zero NCCL dependency!).
+int launch_rdma_collect_sum(const void* own, void* dst, int n4, const void* recv_ring,
+                            const uint64_t* flags, const uint64_t* seq, int rank, int world,
+                            int slots, uint64_t max_bytes, uint64_t* probe,
+                            const uint64_t* abort_word, int unroll, uint32_t collect_blocks,
+                            uint32_t collect_grain, bool pdl, Stream stream,
+                            bool bf16_wire = false);
+
+// 2-phase Reduce-Scatter + All-Gather (BF16 wire, 2x less RDMA traffic on world >= 4):
+int launch_rdma_rs_stage_bf16(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,
+                              uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
+                              int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                              uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
+                              Stream stream);
+
+int launch_rdma_rs_collect_ag_stage_bf16(const void* src, void* dst, int shard_n4,
+                                         const void* recv_ring, void* send_ring,
+                                         const uint64_t* flags, uint64_t* sizes,
+                                         uint64_t* doorbell, const uint64_t* sent, uint64_t* seq,
+                                         int rank, int world, int slots, uint64_t max_bytes,
+                                         const uint64_t* abort_word, uint32_t* staged,
+                                         int fence_mode, uint32_t blocks, bool pdl, Stream stream);
+
+int launch_rdma_ag_collect_bf16(void* dst, int shard_n4, const void* recv_ring,
+                                const uint64_t* flags, const uint64_t* seq, int rank, int world,
+                                int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                                uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
+                                Stream stream);
+
+// Pure libibverbs + CUDA coherent-memory single/dual-rail RoCEv2 AllGather/AllReduce ring.
+// CUDA-Graph capturable for single-slot payloads (<= max_bytes) and automatically pipelines
+// larger prefill payloads over the same RDMA ring with zero host sync (zero NCCL dependency!).
 class Dsv41RdmaRing {
  public:
   Dsv41RdmaRing();
@@ -118,9 +149,16 @@ class Dsv41RdmaRing {
   // All-gather `count_f32` fp32 elements per rank from `src_dev` into `dst_dev` ([world, count_f32]).
   // `count_f32` must be a multiple of 4 (16-byte float4 units).
   // For count_f32 * 4 <= max_bytes, executes as a single CUDA-Graph-safe stage+collect pair!
-  // For larger prefill payloads, automatically chunks across multiple RDMA ring ops (eager).
+  // For larger prefill payloads, automatically pipelines across RDMA ring slots (zero host sync).
   bool all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
                       std::string& err);
+
+  // All-reduce SUM of `count_f32` fp32 elements across all ranks into `dst_dev` ([count_f32]).
+  // Eliminates [world, N] expansion and reduces DRAM traffic by 4x on TP=4.
+  // When `allow_bf16_wire` is true and count_f32 >= 32768 (prefill), transmits BF16 on the wire
+  // (2x network bandwidth) and accumulates in FP32 (toggleable via BLACKFOLD_DSV41_RDMA_BF16=0).
+  bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
+                          std::string& err, bool allow_bf16_wire = false);
 
   uint32_t num_rails() const;
   size_t max_slot_bytes() const;

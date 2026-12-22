@@ -12,6 +12,7 @@ using Stream = CUstream_st*;
 // Exact Blackwell CUDA helper kernels for DeepSeek-V4.1 (matching ops.zig & exact.zig).
 int launch_bf16_to_f32(uint64_t in_bf16, uint64_t out_f32, size_t count, Stream stream);
 int launch_f16_to_f32(uint64_t in_f16, uint64_t out_f32, size_t count, Stream stream);
+int launch_f16_to_bf16(uint64_t in_f16, uint64_t out_bf16, size_t count, Stream stream);
 int launch_f32_to_bf16(uint64_t in_f32, uint64_t out_bf16, size_t count, Stream stream);
 int launch_add2_bf16(uint64_t g0_f32, uint64_t g1_f32, uint64_t out_bf16, size_t count, Stream stream);
 
@@ -62,6 +63,11 @@ int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream);
 int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
                          uint64_t comb_f32, uint64_t out_bf16, size_t world, size_t rows,
                          size_t d, Stream stream);
+int launch_hc_post_sum_sq(uint64_t summed_f32, uint64_t h_bf16, uint64_t post_f32,
+                          uint64_t comb_f32, uint64_t out_bf16, uint64_t part_f32, size_t rows,
+                          size_t d, Stream stream);
+int launch_row_sum_sq_bf16(uint64_t h_bf16, uint64_t part_f32, size_t rows, size_t wide,
+                           Stream stream);
 int launch_sum_world_bf16(uint64_t gathered_f32, uint64_t out_bf16, size_t count, size_t world,
                           Stream stream);
 int launch_pick_world(uint64_t gathered_f32, size_t n_rows, size_t world, uint64_t out_i64,

@@ -147,10 +147,21 @@ void launch_dsp_qk(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t
                    uint64_t kc_bf16, uint64_t vc_bf16, int64_t ld, uint32_t rows,
                    int32_t hq, int32_t hk, int32_t ring, int32_t pos0, float eps,
                    float theta, Stream s);
+void launch_dsp_qk_dev(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t q_bf16,
+                       uint64_t kc_bf16, uint64_t vc_bf16, int64_t ld, uint32_t rows,
+                       int32_t hq, int32_t hk, int32_t ring, uint64_t pos_dev, float eps,
+                       float theta, Stream s);
 void launch_dsp_attend(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
                        uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
                        int32_t T, int32_t hq, int32_t hk, int32_t ring,
                        int32_t lo, int32_t hi, float scale, Stream s);
+void launch_dsp_attend_dev(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
+                           uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
+                           int32_t T, int32_t hq, int32_t hk, int32_t ring,
+                           uint64_t pos_dev, int32_t win, int32_t grid_chunks,
+                           float scale, Stream s);
+void launch_dsp_fill_mask(uint64_t mask_bf16, uint64_t dst_bf16, uint32_t n_rows,
+                          uint32_t width, Stream s);
 void launch_dsp_silu(uint64_t gu_bf16, uint64_t out_bf16, uint32_t rows, uint32_t inter,
                      Stream s);
 void launch_dsp_ctx(uint64_t hidden_bf16, uint64_t frnn_bf16, uint64_t w_bf16,
@@ -174,13 +185,13 @@ void launch_bf16_to_f32(uint64_t src_bf16, uint64_t dst_f32, size_t n, Stream s)
 void launch_reduce_ranks_f32_to_bf16(uint64_t gathered_f32, uint64_t dst_bf16,
                                      size_t count, uint32_t world, Stream s);
 
-// Optional online Q8_ROW (int8 + per-row f32 scale) dense attention compression (in ops.cu)
+// Optional online Q8_ROW (int8 + per-row f32 scale) dense attention & unembed compression (in ops.cu)
 void launch_quantize_q8_row(uint64_t src_bf16, uint64_t dst_i8, uint64_t dst_scales_f32,
                             uint32_t rows, uint32_t cols, Stream s);
 void launch_dequant_q8_row_to_bf16(uint64_t src_i8, uint64_t src_scales_f32, uint64_t dst_bf16,
                                    uint32_t rows, uint32_t cols, Stream s);
-void launch_rowdot_q8_row(uint64_t x_bf16, uint64_t w_i8, uint64_t w_scales_f32, uint64_t out_bf16,
-                          uint32_t rows, uint32_t n, uint32_t k, Stream s);
+void launch_rowdot_q8_row(uint64_t x_bf16, uint64_t w_i8, uint64_t w_scales_f32, uint64_t out,
+                          uint32_t rows, uint32_t n, uint32_t k, bool out_bf16, Stream s);
 
 // attention.cu & prompt_attention.cu launchers
 void launch_attn_prep(uint64_t q_raw, uint64_t k_raw, uint64_t v_raw, uint64_t rel_raw,

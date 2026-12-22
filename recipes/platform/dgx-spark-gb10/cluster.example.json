@@ -1,0 +1,95 @@
+{
+  "cluster_name": "dgx-spark-gb10-example",
+  "ssh_user": "operator",
+  "ssh_key": "~/.ssh/id_ed25519_spark",
+  "router": {
+    "host": "spark-01.example.internal",
+    "bind": "0.0.0.0",
+    "port": 8210,
+    "model_name": "GLM-5.3-Flash-EXL3-BLACKFOLDX",
+    "chat_template": "auto",
+    "routing": "sticky",
+    "spillover_slots": 1,
+    "binary": "/opt/blackfold/build/blackfold-router"
+  },
+  "groups": [
+    {
+      "name": "glm5-tp2",
+      "arch": "glm5",
+      "model_dir": "/srv/models/GLM-5.3-Flash-EXL3-TR3-4bpw",
+      "drafter_dir": "/srv/models/GLM-5.3-Flash-DFlash2",
+      "max_ctx": 2097152,
+      "max_slots": 1,
+      "prefill_chunk": 1024,
+      "kv_quant": "fp8",
+      "spec_mode": "dflash",
+      "w8a16_dense": true,
+      "rdma_devices": "rocep1s0f1,roceP2p1s0f1",
+      "tp_port": 29640,
+      "worker_port": 9150,
+      "min_free_gib": 96.0,
+      "nodes": [
+        {
+          "host": "spark-01.example.internal",
+          "fabric_ip": "198.51.100.11",
+          "rank": 0,
+          "device_id": 0,
+          "binary": "/opt/blackfold/build/blackfold-worker"
+        },
+        {
+          "host": "spark-02.example.internal",
+          "fabric_ip": "198.51.100.12",
+          "rank": 1,
+          "device_id": 0,
+          "binary": "/opt/blackfold/build/blackfold-worker"
+        }
+      ]
+    },
+    {
+      "name": "qwen4-dp0",
+      "arch": "qwen4",
+      "model_dir": "/srv/models/Qwen4-35B-A3B-NVFP4",
+      "drafter_dir": "/srv/models/Qwen4-35B-A3B-Dflash2",
+      "max_ctx": 262144,
+      "max_slots": 4,
+      "prefill_chunk": 2048,
+      "kv_quant": "fp8",
+      "spec_mode": "auto",
+      "w4a16_dense": true,
+      "worker_port": 9120,
+      "min_free_gib": 40.0,
+      "nodes": [
+        {
+          "host": "spark-03.example.internal",
+          "fabric_ip": "198.51.100.13",
+          "rank": 0,
+          "device_id": 0,
+          "binary": "/opt/blackfold/build/blackfold-worker"
+        }
+      ]
+    },
+    {
+      "name": "qwen4-dp1",
+      "arch": "qwen4",
+      "model_dir": "/srv/models/Qwen4-35B-A3B-NVFP4",
+      "drafter_dir": "/srv/models/Qwen4-35B-A3B-Dflash2",
+      "max_ctx": 262144,
+      "max_slots": 4,
+      "prefill_chunk": 2048,
+      "kv_quant": "fp8",
+      "spec_mode": "auto",
+      "w4a16_dense": true,
+      "worker_port": 9120,
+      "min_free_gib": 40.0,
+      "nodes": [
+        {
+          "host": "spark-04.example.internal",
+          "fabric_ip": "198.51.100.14",
+          "rank": 0,
+          "device_id": 0,
+          "binary": "/opt/blackfold/build/blackfold-worker"
+        }
+      ]
+    }
+  ]
+}

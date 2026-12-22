@@ -220,7 +220,7 @@ bool test_q8_row() {
                                               reinterpret_cast<uint64_t>(d_dq), N, K, nullptr);
   bf::inkling2::launch_rowdot_q8_row(reinterpret_cast<uint64_t>(d_x), reinterpret_cast<uint64_t>(d_q),
                                      reinterpret_cast<uint64_t>(d_sc), reinterpret_cast<uint64_t>(d_out),
-                                     1, N, K, nullptr);
+                                     1, N, K, /*out_bf16=*/true, nullptr);
   cudaDeviceSynchronize();
 
   std::vector<__nv_bfloat16> h_out(N);
@@ -237,9 +237,39 @@ bool test_q8_row() {
     err += (ref - got) * (ref - got);
   }
   const double sqnr = 10.0 * std::log10(sig / (err + 1e-30));
-  std::printf("Q8_ROW rowdot (N=%u, K=%u): SQNR=%.2f dB\n", N, K, sqnr);
+  std::printf("Q8_ROW rowdot (rows=1, N=%u, K=%u): SQNR=%.2f dB\n", N, K, sqnr);
+
+  // Also test multi-row TM=6 in FP32 output mode (verify/unembed path)
+  const uint32_t MR = 6;
+  std::vector<__nv_bfloat16> h_xm(MR * K);
+  for (auto& v : h_xm) v = __float2bfloat16_rn(dist(rng));
+  void *d_xm = nullptr, *d_out_f32 = nullptr;
+  cudaMalloc(&d_xm, MR * K * 2);
+  cudaMemcpy(d_xm, h_xm.data(), MR * K * 2, cudaMemcpyHostToDevice);
+  cudaMalloc(&d_out_f32, MR * N * 4);
+  bf::inkling2::launch_rowdot_q8_row(reinterpret_cast<uint64_t>(d_xm), reinterpret_cast<uint64_t>(d_q),
+                                     reinterpret_cast<uint64_t>(d_sc), reinterpret_cast<uint64_t>(d_out_f32),
+                                     MR, N, K, /*out_bf16=*/false, nullptr);
+  cudaDeviceSynchronize();
+  std::vector<float> h_out_f32(MR * N);
+  cudaMemcpy(h_out_f32.data(), d_out_f32, MR * N * 4, cudaMemcpyDeviceToHost);
+  double sig_m = 0.0, err_m = 0.0;
+  for (uint32_t r = 0; r < MR; ++r) {
+    for (uint32_t n = 0; n < N; ++n) {
+      double ref = 0.0;
+      for (uint32_t k = 0; k < K; ++k) {
+        ref += __bfloat162float(h_xm[r * K + k]) * __bfloat162float(h_w[n * K + k]);
+      }
+      const double got = h_out_f32[r * N + n];
+      sig_m += ref * ref;
+      err_m += (ref - got) * (ref - got);
+    }
+  }
+  const double sqnr_m = 10.0 * std::log10(sig_m / (err_m + 1e-30));
+  std::printf("Q8_ROW rowdot (rows=%u, FP32, N=%u, K=%u): SQNR=%.2f dB\n", MR, N, K, sqnr_m);
+  cudaFree(d_xm); cudaFree(d_out_f32);
   cudaFree(d_x); cudaFree(d_w); cudaFree(d_q); cudaFree(d_sc); cudaFree(d_dq); cudaFree(d_out);
-  return sqnr > 40.0;
+  return sqnr > 40.0 && sqnr_m > 40.0;
 }
 
 }  // namespace

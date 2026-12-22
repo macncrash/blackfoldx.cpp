@@ -25,12 +25,16 @@ struct Inkling2EngineOptions {
   std::vector<std::string> rdma_devices;
   bool use_nccl = false;
   bool q8_attn = false;
+  bool q8_unembed = false;
   bf::kv::KvQuantMode kv_quant = bf::kv::KvQuantMode::Bf16;
   bool use_vision = true;
   uint32_t vision_max_tokens = kVisionDefaultMaxTokens;
   bool use_graphs = true;
   bool use_dspark = true;
-  uint32_t draft_depth = 4;  // DSpark speculative lookahead (1..7)
+  bool dual_sam = true;
+  std::string spec_mode = "auto";  // "auto" | "dspark" | "copy" | "none"
+  uint32_t draft_depth = 4;        // DSpark speculative lookahead (1..7)
+  bool adaptive_draft = true;      // EWMA adaptive DSpark depth (2..6/7)
   bool prefix_cache = true;
   uint32_t max_batch_slots = 4;  // Concurrent KV slots for continuous batched decode (1..16)
 };
@@ -53,6 +57,8 @@ struct Inkling2GenerateStats {
   bool hit_eos = false;
   size_t draft_rounds = 0;
   size_t draft_accepted = 0;
+  size_t dual_sam_rounds = 0;
+  size_t dual_sam_accepted = 0;
   size_t prefix_cache_hit_tokens = 0;
 };
 
@@ -141,6 +147,12 @@ class Inkling2Engine {
                           const std::vector<Inkling2GenerateParams>& params,
                           std::vector<int32_t>& out_tokens,
                           std::string& err);
+  bool supports_single_slot_spec() const noexcept;
+  bool decode_single_slot_spec(int slot_id, int32_t input_token,
+                               const Inkling2GenerateParams& params, int max_steps,
+                               int32_t eos_id, int32_t im_end_id,
+                               std::vector<int32_t>& out_tokens,
+                               std::string& err);
   void release_slot(int slot_id);
 
  private:

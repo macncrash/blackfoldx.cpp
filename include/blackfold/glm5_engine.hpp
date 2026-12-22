@@ -27,6 +27,9 @@ struct Glm5EngineOptions {
   bool use_graphs = true;
   bool prefix_cache = true;
   bool w8a16_dense = true;
+  std::string spec_mode = "auto";  // "auto" | "dflash" | "copy" | "none"
+  bool dual_sam = true;
+  int dual_sam_min_match = 8;
 };
 
 struct Glm5GenerateParams {
@@ -46,6 +49,8 @@ struct Glm5GenerateStats {
   double total_ms = 0.0;
   bool hit_eos = false;
   size_t prefix_cache_hit_tokens = 0;
+  size_t dual_sam_rounds = 0;
+  size_t dual_sam_accepted = 0;
 };
 
 using TokenCallback = std::function<bool(int32_t token_id)>;

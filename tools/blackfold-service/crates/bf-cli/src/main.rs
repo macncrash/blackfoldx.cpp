@@ -1,3 +1,4 @@
+mod cluster;
 mod monitor;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -196,6 +197,9 @@ enum Commands {
         once: bool,
     },
 
+    /// Declarative multi-node cluster supervisor (validate, check, up, status, down, logs)
+    Cluster(cluster::ClusterArgs),
+
     /// Gracefully stop the blackfoldd daemon and all managed workers
     Shutdown,
 }
@@ -301,6 +305,7 @@ async fn main() -> Result<()> {
             model,
             once,
         } => monitor::cmd_monitor(interval, model, once).await,
+        Commands::Cluster(args) => cluster::cmd_cluster(args).await,
         Commands::Shutdown => cmd_shutdown().await,
     }
 }

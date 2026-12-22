@@ -25,6 +25,7 @@ add_library(blackfold_core STATIC
     src/engine/prefix_snapshot.cpp
     src/engine/session_pool.cpp
     src/engine/kv_quant_hadamard_host.cpp
+    src/engine/mem_planner.cpp
     src/quant/quant_planner.cpp
     src/router/anthropic_api.cpp
     src/dsv41/dsv41_config.cpp
@@ -286,6 +287,11 @@ if(BLACKFOLD_BUILD_TESTS)
     target_link_libraries(blackfold_quant_planner_test PRIVATE blackfold_core)
     target_compile_options(blackfold_quant_planner_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME quant_planner_test COMMAND blackfold_quant_planner_test)
+
+    add_executable(blackfold_mem_planner_test tests/mem_planner_test.cpp)
+    target_link_libraries(blackfold_mem_planner_test PRIVATE blackfold_core)
+    target_compile_options(blackfold_mem_planner_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME mem_planner_test COMMAND blackfold_mem_planner_test)
 
     if(BLACKFOLD_ENABLE_CUDA)
         add_executable(blackfold_qwen4_kernels_test tests/qwen4_kernels_test.cu)

@@ -28,6 +28,9 @@ struct Dsv41EngineOptions {
   bool use_graphs = true;
   bool use_side_stream = true;
   bool prefix_cache = true;
+  std::string spec_mode = "auto";  // "auto" | "dspark" | "copy" | "none"
+  bool dual_sam = true;
+  int dual_sam_min_match = 8;
 };
 
 struct Dsv41GenerateParams {
@@ -45,6 +48,8 @@ struct Dsv41GenerateStats {
   size_t verify_rounds = 0;
   size_t draft_accepted = 0;
   size_t draft_proposed = 0;
+  size_t dual_sam_rounds = 0;
+  size_t dual_sam_accepted = 0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   double total_ms = 0.0;

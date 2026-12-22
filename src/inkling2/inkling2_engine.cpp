@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "blackfold/dsv41_rdma.hpp"
+#include "blackfold/dual_sam.hpp"
 #include "blackfold/inkling2_kernels.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
 #include "blackfold/kv_quant_hadamard.hpp"
@@ -370,22 +371,39 @@ struct Inkling2Engine::Impl {
 
   void proj_attn_q8(uint64_t x, uint64_t w_q8, uint64_t w_sc, uint64_t out,
                     uint32_t rows, uint32_t n, uint32_t k) const {
-    if (rows <= 1u || !cublas) {
-      launch_rowdot_q8_row(x, w_q8, w_sc, out, rows, n, k, stream);
+    if (rows <= 8u || !cublas) {
+      launch_rowdot_q8_row(x, w_q8, w_sc, out, rows, n, k, /*out_bf16=*/true, stream);
       return;
     }
     launch_dequant_q8_row_to_bf16(w_q8, w_sc, attn_dequant_buf.addr(), n, k, stream);
     gemm_bf16(x, attn_dequant_buf.addr(), out, rows, n, k, true);
   }
 
+  bool use_q8_unembed() const {
+    return opts.q8_unembed && (opts.rank == 0u);
+  }
+  bool spec_none() const { return opts.spec_mode == "none"; }
+  bool spec_allow_dspark() const {
+    return has_dspark && opts.use_dspark && opts.world == 1u &&
+           (opts.spec_mode == "auto" || opts.spec_mode == "dspark" || opts.spec_mode.empty());
+  }
+  bool spec_allow_dual_sam() const {
+    return opts.dual_sam && opts.world == 1u &&
+           (opts.spec_mode == "auto" || opts.spec_mode == "copy" || opts.spec_mode.empty());
+  }
+
   // Single contiguous GPU weight arena uploaded in parallel across CPU threads.
   DevBuf weight_arena;
   size_t total_weight_bytes = 0;
+  DevBuf unembed_q8_buf;
+  DevBuf unembed_sc_buf;
+  DevBuf tmp_unembed_bf16;
 
   uint64_t embed = 0;
   uint64_t embed_norm = 0;
   uint64_t norm = 0;
   uint64_t unembed = 0;
+  uint64_t unembed_sc = 0;
   uint64_t output_query = 0;
   uint64_t cross_qm = 0;
   uint64_t cross_kv = 0;
@@ -419,12 +437,27 @@ struct Inkling2Engine::Impl {
   DevBuf conv_segs_buf;
   std::vector<uint32_t> slot_positions;
   std::vector<std::mt19937_64> slot_rngs;
+  std::vector<std::vector<int32_t>> slot_histories;
+  std::vector<int32_t> slot_prompt_lens;
+  std::vector<int> slot_sam_cooldowns;
+  std::vector<uint32_t> slot_cur_depths;
+  std::vector<double> slot_ewma_accs;
+  int dspark_owner_slot = -1;
+  uint32_t dspark_synced_pos = 0u;
+  bf::DualSamDrafter dual_sam;
+
   // Separate lightweight prefix tracker for batched slot 0 (saves sliding_batch_buf[0] + conv_batch_buf[0]).
   struct BatchPrefixPayload {
     std::vector<uint8_t> conv;
     std::vector<uint8_t> sliding_kv;
     std::vector<uint8_t> global_q4_kv;
     uint32_t global_q4_tokens = 0;
+    std::vector<uint8_t> dsp_k0;
+    std::vector<uint8_t> dsp_v0;
+    std::vector<uint8_t> dsp_k2;
+    std::vector<uint8_t> dsp_v2;
+    std::vector<uint8_t> dsp_newest;
+    uint32_t dsp_end = 0;
   };
   bf::KvPrefixTracker<BatchPrefixPayload> batch_prefix_cache{4};
 
@@ -475,6 +508,26 @@ struct Inkling2Engine::Impl {
 
   // Cached decode/verify CUDA Graphs keyed by (global_stride, rows, flags).
   std::map<uint64_t, cudaGraphExec_t> decode_graphs;
+  // Cached DSpark draft graphs keyed by (grid_chunks << 8) | depth.
+  std::map<uint64_t, cudaGraphExec_t> dsp_draft_graphs;
+  // Cached DSpark absorb graphs indexed by n in [1..kDspRows].
+  cudaGraphExec_t dsp_absorb_graphs[9]{};
+
+  struct PinnedHostScratch {
+    int32_t dsp_tok = 0;
+    int32_t dsp_pos = 0;
+    int32_t dsp_absorb_pos = 0;
+    int32_t walk[8]{};
+    int32_t target_ids[16]{};
+    int32_t ids[16]{};
+    int32_t pos[16]{};
+    int32_t seg_of[16]{};
+    SegPod segs[16]{};
+    SegPod segs_sl[16]{};
+    int4 conv_segs[16]{};
+    TilePod tiles[256]{};
+  };
+  PinnedHostScratch* h_pinned = nullptr;
 
   struct PrefixPayload {
     std::vector<uint8_t> conv;         // all conv states in cache_buf[conv_base_offset .. total_bytes)
@@ -530,6 +583,9 @@ struct Inkling2Engine::Impl {
 
   uint32_t dsp_rings[kDspLayers]{};
   uint32_t dsp_end = 0;
+  uint32_t dsp_maxc = 0;
+  DevBuf dsp_pos_dev;
+  DevBuf dsp_absorb_pos_dev;
   DevBuf dsp_k[kDspLayers];
   DevBuf dsp_v[kDspLayers];
   DevBuf dsp_newest;
@@ -556,6 +612,7 @@ struct Inkling2Engine::Impl {
   // Target tap + conv rewind buffers for speculative verification.
   DevBuf taps_buf;
   DevBuf conv_sites_buf;
+  DevBuf batch_conv_sites_buf;
   DevBuf conv_backup_buf;
   DevBuf conv_hist_buf;
   std::vector<int64_t> conv_hist_offsets;  // [visit_slot * 4 + site] byte offset into conv_hist_buf
@@ -572,6 +629,38 @@ struct Inkling2Engine::Impl {
       if (kv.second) cudaGraphExecDestroy(kv.second);
     }
     decode_graphs.clear();
+    for (auto& kv : dsp_draft_graphs) {
+      if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    dsp_draft_graphs.clear();
+    for (uint32_t i = 0; i <= kDspRows; ++i) {
+      if (dsp_absorb_graphs[i]) {
+        cudaGraphExecDestroy(dsp_absorb_graphs[i]);
+        dsp_absorb_graphs[i] = nullptr;
+      }
+    }
+  }
+
+  void update_adaptive_depth(uint32_t& cur_depth, double& ewma_acc, uint32_t k,
+                             uint32_t matched) const {
+    if (!opts.adaptive_draft || k != cur_depth) return;
+    const uint32_t base_d = std::clamp<uint32_t>(opts.draft_depth, 1u, kDspRows - 1u);
+    if (base_d <= 1u) return;
+    const uint32_t high_d = (base_d >= 4u)
+                                ? std::clamp<uint32_t>(std::max<uint32_t>(base_d, 6u), 4u, kDspRows - 1u)
+                                : base_d;
+    ewma_acc = 0.5 * static_cast<double>(matched) + 0.5 * ewma_acc;
+    if (cur_depth > 2u && ewma_acc < 1.35) {
+      cur_depth = 2u;
+    } else if (cur_depth == 2u && matched == 2u && ewma_acc >= 1.5) {
+      cur_depth = std::min<uint32_t>(4u, high_d);
+    } else if (cur_depth == 4u && matched == 4u && ewma_acc >= 3.2 && high_d > 4u) {
+      cur_depth = high_d;
+    } else if (cur_depth > 4u && cur_depth < high_d && matched == cur_depth && ewma_acc >= 4.0) {
+      cur_depth = high_d;
+    } else if (cur_depth > 4u && ewma_acc < 2.6) {
+      cur_depth = 4u;
+    }
   }
 
   uint64_t conv_addr(uint32_t visit_slot, uint32_t site) const {
@@ -729,8 +818,21 @@ struct Inkling2Engine::Impl {
     if (!q_tensor("model.llm.embed.weight", DType::BF16, embed)) return false;
     if (!q_tensor("model.llm.embed_norm.weight", DType::BF16, embed_norm)) return false;
     if (!q_tensor("model.llm.norm.weight", DType::BF16, norm)) return false;
+    unembed = 0;
+    unembed_sc = 0;
+    const TensorView* unembed_tv = nullptr;
     if (opts.rank == 0u) {
-      if (!q_tensor("model.llm.unembed.weight", DType::BF16, unembed)) return false;
+      if (use_q8_unembed()) {
+        unembed_tv = st.find("model.llm.unembed.weight");
+        if (!unembed_tv || unembed_tv->dtype != DType::BF16 || unembed_tv->shape.size() != 2 ||
+            static_cast<uint32_t>(unembed_tv->shape[0]) < cfg.unpadded_vocab_size ||
+            static_cast<uint32_t>(unembed_tv->shape[1]) != cfg.hidden_size) {
+          err = "missing/invalid BF16 model.llm.unembed.weight for q8_unembed";
+          return false;
+        }
+      } else {
+        if (!q_tensor("model.llm.unembed.weight", DType::BF16, unembed)) return false;
+      }
     }
     if (!q_tensor("model.llm.attn_res.output_query", DType::F32, output_query)) return false;
 
@@ -987,6 +1089,41 @@ struct Inkling2Engine::Impl {
       err = copy_err.empty() ? "parallel H2D upload failed" : copy_err;
       return false;
     }
+
+    // Online Q8_ROW quantization of model.llm.unembed.weight on GPU (~3 ms; saves ~512 MiB UMA
+    // and halves target unembed bandwidth on every decode/verify round). Keeps tmp_unembed_bf16
+    // until try_load_dspark() quantizes dsp_unembed_q4 from BF16, then frees it in load().
+    if (unembed_tv != nullptr) {
+      const size_t v_rows = cfg.unpadded_vocab_size;
+      const size_t h_cols = cfg.hidden_size;
+      const size_t bf16_bytes = v_rows * h_cols * sizeof(uint16_t);
+      if (!tmp_unembed_bf16.alloc(bf16_bytes, err)) return false;
+      if (!unembed_q8_buf.alloc(v_rows * h_cols, err)) return false;
+      if (!unembed_sc_buf.alloc(v_rows * sizeof(float), err)) return false;
+      const cudaError_t ce =
+          cudaMemcpyAsync(tmp_unembed_bf16.ptr, unembed_tv->data, bf16_bytes,
+                          cudaMemcpyHostToDevice, stream);
+      if (ce != cudaSuccess) {
+        err = std::string("unembed BF16 H2D failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+      launch_quantize_q8_row(tmp_unembed_bf16.addr(), unembed_q8_buf.addr(),
+                             unembed_sc_buf.addr(), cfg.unpadded_vocab_size, cfg.hidden_size,
+                             stream);
+      unembed = unembed_q8_buf.addr();
+      unembed_sc = unembed_sc_buf.addr();
+      total_weight_bytes += unembed_q8_buf.bytes + unembed_sc_buf.bytes;
+      const bool will_load_dspark =
+          opts.use_dspark && opts.spec_mode != "none" && opts.spec_mode != "copy" &&
+          opts.world == 1u && cfg.is_loop() && cfg.hidden_size == kDspH;
+      if (!will_load_dspark) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+          err = "cudaStreamSynchronize after q8_unembed quantization failed";
+          return false;
+        }
+        tmp_unembed_bf16.free();
+      }
+    }
     return true;
   }
 
@@ -1094,7 +1231,28 @@ struct Inkling2Engine::Impl {
     }
     slot_positions.assign(active_batch_slots, 0u);
     slot_rngs.resize(active_batch_slots);
+    slot_histories.assign(active_batch_slots, {});
+    slot_prompt_lens.assign(active_batch_slots, 0);
+    slot_sam_cooldowns.assign(active_batch_slots, 0);
+    const uint32_t init_depth = std::clamp<uint32_t>(opts.draft_depth, 1u, kDspRows - 1u);
+    slot_cur_depths.assign(active_batch_slots, init_depth);
+    slot_ewma_accs.assign(active_batch_slots, static_cast<double>(init_depth) * 0.5);
+    dspark_owner_slot = -1;
+    dspark_synced_pos = 0u;
     for (uint32_t s = 0; s < active_batch_slots; ++s) slot_rngs[s].seed(42ull + s);
+
+    if (h_pinned) {
+      cudaFreeHost(h_pinned);
+      h_pinned = nullptr;
+    }
+    if (cudaHostAlloc(reinterpret_cast<void**>(&h_pinned), sizeof(PinnedHostScratch),
+                      cudaHostAllocDefault) != cudaSuccess ||
+        !h_pinned) {
+      h_pinned = nullptr;
+      err = "cudaHostAlloc(PinnedHostScratch) failed";
+      return false;
+    }
+    std::memset(h_pinned, 0, sizeof(PinnedHostScratch));
 
     const uint32_t local_slots = attn_slots_for(false, cfg.sliding_window_size, opts.max_ctx);
     const uint32_t global_slots = attn_slots_for(true, cfg.sliding_window_size, opts.max_ctx);
@@ -1160,12 +1318,59 @@ struct Inkling2Engine::Impl {
     if (opts.q8_attn) {
       if (!attn_dequant_buf.alloc(static_cast<size_t>(q_w) * h * 2u, err)) return false;
     }
+
+    // Conv backup/rewind tables for single-rank speculative verification (DSpark & Dual-SAM).
+    if (opts.world == 1u) {
+      const uint32_t kv_w32 = kv_heads_local * kHeadDim;
+      const uint32_t h32 = cfg.hidden_size;
+      const uint32_t widths[4] = {kv_w32, kv_w32, h32, h32};
+      const uint32_t n_visits = static_cast<uint32_t>(plan.visits.size());
+      conv_n_sites = n_visits * 4u;
+      conv_max_c = std::max(kv_w32, h32);
+      conv_hist_offsets.assign(conv_n_sites, 0);
+
+      std::vector<RewindSitePod> sites(conv_n_sites);
+      int64_t backup_off = 0;
+      int64_t hist_off = 0;
+      for (uint32_t v = 0; v < n_visits; ++v) {
+        for (uint32_t s = 0; s < 4u; ++s) {
+          const uint32_t idx = v * 4u + s;
+          const uint32_t c = widths[s];
+          sites[idx].state = conv_addr(v, s);
+          sites[idx].backup = backup_off;
+          sites[idx].hist = hist_off;
+          sites[idx].c = static_cast<int32_t>(c);
+          sites[idx].pad = 0;
+          conv_hist_offsets[idx] = hist_off;
+          backup_off += static_cast<int64_t>(3u * c * sizeof(float));
+          hist_off += static_cast<int64_t>(kDspRows * c * sizeof(float));
+        }
+      }
+      if (!conv_sites_buf.alloc(sites.size() * sizeof(RewindSitePod), err)) return false;
+      if (!conv_backup_buf.alloc(static_cast<size_t>(backup_off), err)) return false;
+      if (!conv_hist_buf.alloc(static_cast<size_t>(hist_off), err)) return false;
+      cudaMemcpyAsync(conv_sites_buf.ptr, sites.data(), sites.size() * sizeof(RewindSitePod),
+                      cudaMemcpyHostToDevice, stream);
+
+      if (active_batch_slots > 1u) {
+        std::vector<RewindSitePod> bsites = sites;
+        for (uint32_t v = 0; v < n_visits; ++v) {
+          for (uint32_t s = 0; s < 4u; ++s) {
+            bsites[v * 4u + s].state = batch_conv_addr(v, s);
+          }
+        }
+        if (!batch_conv_sites_buf.alloc(bsites.size() * sizeof(RewindSitePod), err)) return false;
+        cudaMemcpyAsync(batch_conv_sites_buf.ptr, bsites.data(),
+                        bsites.size() * sizeof(RewindSitePod), cudaMemcpyHostToDevice, stream);
+      }
+    }
     return true;
   }
 
   bool try_load_dspark(std::string& err) {
     has_dspark = false;
-    if (!opts.use_dspark || opts.world != 1u || !cfg.is_loop() || cfg.hidden_size != kDspH) {
+    if (!opts.use_dspark || opts.spec_mode == "none" || opts.spec_mode == "copy" ||
+        opts.world != 1u || !cfg.is_loop() || cfg.hidden_size != kDspH) {
       return true;
     }
     const std::string mtp_path = opts.model_dir + "/mtp.safetensors";
@@ -1316,6 +1521,9 @@ struct Inkling2Engine::Impl {
       if (!dsp_v[i].alloc(kv_bytes, err)) return false;
     }
     const size_t maxc = (opts.max_ctx + kDspRows) / 1024u + 2u;
+    dsp_maxc = static_cast<uint32_t>(maxc);
+    if (!dsp_pos_dev.alloc(256u, err)) return false;
+    if (!dsp_absorb_pos_dev.alloc(256u, err)) return false;
     if (!dsp_newest.alloc(kDspH * 2u, err)) return false;
     if (!dsp_fused.alloc(4u * kDspAbsorbRows * kDspH * 2u, err)) return false;
     if (!dsp_ctx_kv.alloc(kDspAbsorbRows * 2u * kDspKV * 2u, err)) return false;
@@ -1336,83 +1544,92 @@ struct Inkling2Engine::Impl {
     if (!dsp_walk.alloc(kDspRows * 4u, err)) return false;
     if (!dsp_unembed_q4.alloc(static_cast<size_t>(cfg.unpadded_vocab_size) * (kDspH / 2u), err)) return false;
     if (!dsp_unembed_sc.alloc(static_cast<size_t>(cfg.unpadded_vocab_size) * (kDspH / 32u) * 2u, err)) return false;
-    launch_quantize_q4_g32(unembed, dsp_unembed_q4.addr(), dsp_unembed_sc.addr(),
+    const uint64_t bf16_unembed_addr = (unembed_sc != 0) ? tmp_unembed_bf16.addr() : unembed;
+    if (bf16_unembed_addr == 0) {
+      err = "dspark missing BF16 unembed source for Q4 quantization";
+      return false;
+    }
+    launch_quantize_q4_g32(bf16_unembed_addr, dsp_unembed_q4.addr(), dsp_unembed_sc.addr(),
                            cfg.unpadded_vocab_size, kDspH, stream);
 
-    // Target tap capture + conv rewind tables.
+    // Target tap capture buffer for speculative verification.
     if (!taps_buf.alloc(static_cast<size_t>(opts.max_prompt_rows) * 4u * kDspH * 2u, err)) return false;
-
-    const uint32_t kv_w = kv_heads_local * kHeadDim;
-    const uint32_t h = cfg.hidden_size;
-    const uint32_t widths[4] = {kv_w, kv_w, h, h};
-    const uint32_t n_visits = static_cast<uint32_t>(plan.visits.size());
-    conv_n_sites = n_visits * 4u;
-    conv_max_c = std::max(kv_w, h);
-    conv_hist_offsets.assign(conv_n_sites, 0);
-
-    std::vector<RewindSitePod> sites(conv_n_sites);
-    int64_t backup_off = 0;
-    int64_t hist_off = 0;
-    for (uint32_t v = 0; v < n_visits; ++v) {
-      for (uint32_t s = 0; s < 4u; ++s) {
-        const uint32_t idx = v * 4u + s;
-        const uint32_t c = widths[s];
-        sites[idx].state = conv_addr(v, s);
-        sites[idx].backup = backup_off;
-        sites[idx].hist = hist_off;
-        sites[idx].c = static_cast<int32_t>(c);
-        sites[idx].pad = 0;
-        conv_hist_offsets[idx] = hist_off;
-        backup_off += static_cast<int64_t>(3u * c * sizeof(float));
-        hist_off += static_cast<int64_t>(kDspRows * c * sizeof(float));
-      }
-    }
-    if (!conv_sites_buf.alloc(sites.size() * sizeof(RewindSitePod), err)) return false;
-    if (!conv_backup_buf.alloc(static_cast<size_t>(backup_off), err)) return false;
-    if (!conv_hist_buf.alloc(static_cast<size_t>(hist_off), err)) return false;
-    cudaMemcpyAsync(conv_sites_buf.ptr, sites.data(), sites.size() * sizeof(RewindSitePod),
-                    cudaMemcpyHostToDevice, stream);
 
     has_dspark = true;
     return true;
   }
 
-  void dspark_absorb(uint64_t taps_dev, uint32_t start, uint32_t n) {
-    if (!has_dspark || n == 0) return;
-    for (uint32_t at = 0; at < n; at += kDspAbsorbRows) {
-      const uint32_t cnt = std::min(kDspAbsorbRows, n - at);
-      const uint64_t in_ptr = taps_dev + static_cast<uint64_t>(at) * 4u * kDspH * 2u;
-      for (uint32_t f = 0; f < 4u; ++f) {
-        launch_dsp_mix(in_ptr, dsp_alpha + f * 4u * 4u, dsp_dflare + f * kDspH * 2u,
-                       dsp_fused.addr() + static_cast<uint64_t>(f) * cnt * kDspH * 2u,
-                       cnt, 4u, kDspH, 1e-6f, stream);
-      }
-      cudaMemcpyAsync(dsp_newest.ptr,
-                      reinterpret_cast<const void*>(dsp_fused.addr() +
-                                                    static_cast<uint64_t>(3u * cnt + cnt - 1u) * kDspH * 2u),
-                      kDspH * 2u, cudaMemcpyDeviceToDevice, stream);
-      for (uint32_t l = 0; l < kDspLayers; ++l) {
-        gemm_bf16(dsp_fused.addr() + static_cast<uint64_t>(l) * cnt * kDspH * 2u,
-                  dsp_layers[l].ctx_kv, dsp_ctx_kv.addr(), cnt, 2u * kDspKV, kDspH, true);
+  void launch_dspark_absorb_kernels(uint64_t in_ptr, uint32_t start, uint32_t cnt, bool dev_pos) {
+    for (uint32_t f = 0; f < 4u; ++f) {
+      launch_dsp_mix(in_ptr, dsp_alpha + f * 4u * 4u, dsp_dflare + f * kDspH * 2u,
+                     dsp_fused.addr() + static_cast<uint64_t>(f) * cnt * kDspH * 2u,
+                     cnt, 4u, kDspH, 1e-6f, stream);
+    }
+    cudaMemcpyAsync(dsp_newest.ptr,
+                    reinterpret_cast<const void*>(dsp_fused.addr() +
+                                                  static_cast<uint64_t>(3u * cnt + cnt - 1u) * kDspH * 2u),
+                    kDspH * 2u, cudaMemcpyDeviceToDevice, stream);
+    for (uint32_t l = 0; l < kDspLayers; ++l) {
+      gemm_bf16(dsp_fused.addr() + static_cast<uint64_t>(l) * cnt * kDspH * 2u,
+                dsp_layers[l].ctx_kv, dsp_ctx_kv.addr(), cnt, 2u * kDspKV, kDspH, true);
+      if (dev_pos) {
+        launch_dsp_qk_dev(dsp_ctx_kv.addr(), 0, dsp_layers[l].k_norm_ctx, 0,
+                          dsp_k[l].addr(), dsp_v[l].addr(), 2u * kDspKV, cnt,
+                          0, 8, static_cast<int32_t>(dsp_rings[l]),
+                          dsp_absorb_pos_dev.addr(), 1e-6f, 1e6f, stream);
+      } else {
         launch_dsp_qk(dsp_ctx_kv.addr(), 0, dsp_layers[l].k_norm_ctx, 0,
                       dsp_k[l].addr(), dsp_v[l].addr(), 2u * kDspKV, cnt,
                       0, 8, static_cast<int32_t>(dsp_rings[l]),
-                      static_cast<int32_t>(start + at), 1e-6f, 1e6f, stream);
+                      static_cast<int32_t>(start), 1e-6f, 1e6f, stream);
       }
+    }
+  }
+
+  void dspark_absorb(uint64_t taps_dev, uint32_t start, uint32_t n, bool use_graph = false) {
+    if (!has_dspark || n == 0) return;
+    if (use_graph && opts.use_graphs && taps_dev == taps_buf.addr() && n <= kDspRows) {
+      h_pinned->dsp_absorb_pos = static_cast<int32_t>(start);
+      cudaMemcpyAsync(dsp_absorb_pos_dev.ptr, &h_pinned->dsp_absorb_pos, sizeof(int32_t),
+                      cudaMemcpyHostToDevice, stream);
+      cudaGraphExec_t& exec = dsp_absorb_graphs[n];
+      if (!exec) {
+        cudaStreamSynchronize(stream);
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+          launch_dspark_absorb_kernels(taps_buf.addr(), 0u, n, /*dev_pos=*/true);
+          if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+              exec = nullptr;
+              (void)cudaGetLastError();
+            }
+            cudaGraphDestroy(graph);
+          } else {
+            if (graph) cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+          }
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
+      if (exec) {
+        cudaGraphLaunch(exec, stream);
+        dsp_end = start + n;
+        return;
+      }
+    }
+    for (uint32_t at = 0; at < n; at += kDspAbsorbRows) {
+      const uint32_t cnt = std::min(kDspAbsorbRows, n - at);
+      const uint64_t in_ptr = taps_dev + static_cast<uint64_t>(at) * 4u * kDspH * 2u;
+      launch_dspark_absorb_kernels(in_ptr, start + at, cnt, /*dev_pos=*/false);
     }
     dsp_end = start + n;
   }
 
-  void dspark_draft(int32_t pending_tok, uint32_t depth, int32_t out_walk[kDspRows]) {
+  void launch_dspark_draft_kernels(uint32_t depth, uint32_t global_grid_chunks) {
     const uint32_t T = kDspRows;
-    const uint32_t p = dsp_end;
-    cudaMemcpyAsync(dsp_walk.ptr, &pending_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     launch_embed(dsp_walk.addr(), embed, embed_norm, dsp_resid.addr(), 1u, kDspH, cfg.rms_norm_eps, stream);
-    for (uint32_t r = 1u; r < T; ++r) {
-      cudaMemcpyAsync(reinterpret_cast<void*>(dsp_resid.addr() + static_cast<uint64_t>(r) * kDspH * 2u),
-                      reinterpret_cast<const void*>(dsp_mask), kDspH * 2u,
-                      cudaMemcpyDeviceToDevice, stream);
-    }
+    launch_dsp_fill_mask(dsp_mask, dsp_resid.addr() + static_cast<uint64_t>(kDspH) * 2u, T - 1u, kDspH, stream);
     launch_dsp_addnorm(dsp_resid.addr(), 0, 0, static_cast<int64_t>(T * kDspH),
                        dsp_layers[0].input_norm, dsp_x.addr(), T, kDspH, 1e-6f, stream);
 
@@ -1420,17 +1637,16 @@ struct Inkling2Engine::Impl {
     for (uint32_t l = 0; l < kDspLayers; ++l) {
       const auto& dl = dsp_layers[l];
       gemm_bf16(dsp_x.addr(), dl.qkv, dsp_qkv.addr(), T, kDspQ + 2u * kDspKV, kDspH, true);
-      launch_dsp_qk(dsp_qkv.addr(), dl.q_norm, dl.k_norm, dsp_q.addr(),
-                    dsp_k[l].addr(), dsp_v[l].addr(), kDspQ + 2u * kDspKV, T,
-                    24, 8, static_cast<int32_t>(dsp_rings[l]), static_cast<int32_t>(p),
-                    1e-6f, 1e6f, stream);
-      const uint32_t win = (l == 1u) ? dsp_rings[1] : 1024u;
-      const uint32_t lo = (p + T > win) ? (p + T - win) : 0u;
-      const uint32_t hi = p + T - 1u;
-      launch_dsp_attend(dsp_q.addr(), dsp_k[l].addr(), dsp_v[l].addr(),
-                        dsp_po.addr(), dsp_pml.addr(), dsp_att.addr(),
-                        static_cast<int32_t>(T), 24, 8, static_cast<int32_t>(dsp_rings[l]),
-                        static_cast<int32_t>(lo), static_cast<int32_t>(hi), attn_scale, stream);
+      launch_dsp_qk_dev(dsp_qkv.addr(), dl.q_norm, dl.k_norm, dsp_q.addr(),
+                        dsp_k[l].addr(), dsp_v[l].addr(), kDspQ + 2u * kDspKV, T,
+                        24, 8, static_cast<int32_t>(dsp_rings[l]), dsp_pos_dev.addr(),
+                        1e-6f, 1e6f, stream);
+      const int32_t win = static_cast<int32_t>((l == 1u) ? dsp_rings[1] : 1024u);
+      const int32_t gchunks = (l == 1u) ? static_cast<int32_t>(global_grid_chunks) : 2;
+      launch_dsp_attend_dev(dsp_q.addr(), dsp_k[l].addr(), dsp_v[l].addr(),
+                            dsp_po.addr(), dsp_pml.addr(), dsp_att.addr(),
+                            static_cast<int32_t>(T), 24, 8, static_cast<int32_t>(dsp_rings[l]),
+                            dsp_pos_dev.addr(), win, gchunks, attn_scale, stream);
       gemm_bf16(dsp_att.addr(), dl.o, dsp_y_f32.addr(), T, kDspH, kDspQ, false);
       launch_dsp_addnorm(dsp_resid.addr(), dsp_y_f32.addr(), 1, static_cast<int64_t>(T * kDspH),
                          dl.post_norm, dsp_x.addr(), T, kDspH, 1e-6f, stream);
@@ -1454,13 +1670,65 @@ struct Inkling2Engine::Impl {
                          dsp_hidden_w, dsp_hidden_b, dsp_hidden.addr(), kDspH, kDspRank, stream);
       launch_dsp_unembed_q4(dsp_hidden.addr(), dsp_unembed_q4.addr(), dsp_unembed_sc.addr(),
                             logits_buf.addr(), cfg.unpadded_vocab_size, kDspH, stream);
-      launch_softcap(logits_buf.addr(), cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream);
+      // Omit redundant launch_softcap: tanh(x / cap) * cap is strictly increasing for cap > 0,
+      // so greedy argmax is identical while saving `depth` full 200K-vocab FP32 read+write passes.
       launch_top1(logits_buf.addr(), 1u, cfg.unpadded_vocab_size, cfg.unpadded_vocab_size, 0u,
                   top1_val_buf.addr(), dsp_walk.addr() + static_cast<uint64_t>(step + 1u) * 4u, stream);
     }
-    cudaMemcpyAsync(out_walk, dsp_walk.ptr, (depth + 1u) * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+  }
+
+  bool dspark_draft_async(int32_t pending_tok, uint32_t depth, std::string& err) {
+    const uint32_t T = kDspRows;
+    const uint32_t p = dsp_end;
+    const uint32_t actual_chunks = (p + T - 1u) / 1024u + 1u;
+    uint32_t grid_chunks = 1u;
+    while (grid_chunks < actual_chunks && grid_chunks < dsp_maxc) {
+      grid_chunks <<= 1u;
+    }
+    if (grid_chunks > dsp_maxc) grid_chunks = dsp_maxc;
+
+    h_pinned->dsp_tok = pending_tok;
+    h_pinned->dsp_pos = static_cast<int32_t>(p);
+    cudaMemcpyAsync(dsp_walk.ptr, &h_pinned->dsp_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dsp_pos_dev.ptr, &h_pinned->dsp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+    if (opts.use_graphs) {
+      const uint64_t gkey = (static_cast<uint64_t>(grid_chunks) << 8u) | static_cast<uint64_t>(depth);
+      auto it = dsp_draft_graphs.find(gkey);
+      if (it == dsp_draft_graphs.end()) {
+        cudaStreamSynchronize(stream);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce0 = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+        if (ce0 != cudaSuccess) {
+          err = std::string("dspark cudaStreamBeginCapture failed: ") + cudaGetErrorString(ce0);
+          return false;
+        }
+        launch_dspark_draft_kernels(depth, grid_chunks);
+        const cudaError_t ce1 = cudaStreamEndCapture(stream, &graph);
+        if (ce1 != cudaSuccess || !graph) {
+          if (graph) cudaGraphDestroy(graph);
+          err = std::string("dspark cudaStreamEndCapture failed: ") + cudaGetErrorString(ce1);
+          return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t ce2 = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (ce2 != cudaSuccess || !exec) {
+          err = std::string("dspark cudaGraphInstantiate failed: ") + cudaGetErrorString(ce2);
+          return false;
+        }
+        it = dsp_draft_graphs.emplace(gkey, exec).first;
+      }
+      const cudaError_t lerr = cudaGraphLaunch(it->second, stream);
+      if (lerr != cudaSuccess) {
+        err = std::string("dspark cudaGraphLaunch failed: ") + cudaGetErrorString(lerr);
+        return false;
+      }
+      return true;
+    }
+
+    launch_dspark_draft_kernels(depth, grid_chunks);
+    return true;
   }
 
   void reset_state() {
@@ -2185,51 +2453,97 @@ struct Inkling2Engine::Impl {
     if (!compute_last_logits && !compute_all_logits) return true;
 
     if (compute_all_logits) {
-      gemm_bf16(hidden_buf.addr(), unembed, logits_buf.addr(), rows, cfg.unpadded_vocab_size, h, false);
+      if (unembed_sc != 0) {
+        launch_rowdot_q8_row(hidden_buf.addr(), unembed, unembed_sc, logits_buf.addr(),
+                             rows, cfg.unpadded_vocab_size, h, /*out_bf16=*/false, stream);
+      } else {
+        gemm_bf16(hidden_buf.addr(), unembed, logits_buf.addr(), rows, cfg.unpadded_vocab_size, h, false);
+      }
       launch_loop_round_bf16(logits_buf.addr(), logits_buf.addr(),
                              static_cast<size_t>(rows) * cfg.unpadded_vocab_size, stream);
       launch_softcap(logits_buf.addr(), static_cast<size_t>(rows) * cfg.unpadded_vocab_size,
                      cfg.final_logit_softcapping, stream);
     } else {
       const uint64_t last_h = hidden_buf.addr() + static_cast<size_t>(rows - 1u) * h * 2u;
-      launch_rowdot(last_h, unembed, logits_buf.addr(), 1u, cfg.unpadded_vocab_size, h, false, false, stream);
+      if (unembed_sc != 0) {
+        launch_rowdot_q8_row(last_h, unembed, unembed_sc, logits_buf.addr(),
+                             1u, cfg.unpadded_vocab_size, h, /*out_bf16=*/false, stream);
+      } else {
+        launch_rowdot(last_h, unembed, logits_buf.addr(), 1u, cfg.unpadded_vocab_size, h, false, false, stream);
+      }
       launch_loop_round_bf16(logits_buf.addr(), logits_buf.addr(), cfg.unpadded_vocab_size, stream);
       launch_softcap(logits_buf.addr(), cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream);
     }
     return true;
   }
 
-  bool forward_chunk(const int32_t* tokens, uint32_t rows, uint32_t p0,
-                     bool compute_last_logits, std::string& err,
-                     bool compute_all_logits = false, bool capture_taps = false,
-                     bool record_hist = false) {
+  bool forward_chunk_impl(const int32_t* tokens, uint64_t dev_tokens_addr, uint32_t rows, uint32_t p0,
+                          bool compute_last_logits, std::string& err,
+                          bool compute_all_logits = false, bool capture_taps = false,
+                          bool record_hist = false) {
     if (rows == 0 || rows > opts.max_prompt_rows || p0 + rows > opts.max_ctx) {
       err = "invalid chunk range";
       return false;
     }
 
-    std::vector<int32_t> pos(rows);
-    std::vector<int32_t> seg_of(rows, 0);
-    for (uint32_t i = 0; i < rows; ++i) pos[i] = static_cast<int32_t>(p0 + i);
-    SegPod seg{};
-    seg.row0 = 0;
-    seg.n = static_cast<int32_t>(rows);
-    seg.p0 = static_cast<int32_t>(p0);
-    seg.off = 0;
-
-    TilePod tiles[2 * 256]{};
     const uint32_t group = q_heads_local / kv_heads_local;
-    const uint32_t n_tiles = build_tiles(&seg, 1, group, tiles, 256);
+    const bool use_pinned = (h_pinned != nullptr) && (rows <= 16u) &&
+                            (dev_tokens_addr != 0 || compute_last_logits || compute_all_logits);
 
-    cudaMemcpyAsync(ids_buf.ptr, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(pos_buf.ptr, pos.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(seg_of_buf.ptr, seg_of.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(segs_buf.ptr, &seg, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(tiles_buf.ptr, tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice, stream);
+    uint32_t n_tiles = 0;
+    if (use_pinned) {
+      for (uint32_t i = 0; i < rows; ++i) {
+        h_pinned->pos[i] = static_cast<int32_t>(p0 + i);
+        h_pinned->seg_of[i] = 0;
+      }
+      SegPod& seg = h_pinned->segs[0];
+      seg = SegPod{};
+      seg.row0 = 0;
+      seg.n = static_cast<int32_t>(rows);
+      seg.p0 = static_cast<int32_t>(p0);
+      seg.off = 0;
+      n_tiles = build_tiles(&seg, 1, group, h_pinned->tiles, 256);
+
+      if (dev_tokens_addr != 0) {
+        cudaMemcpyAsync(ids_buf.ptr, reinterpret_cast<const void*>(dev_tokens_addr),
+                        rows * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+      } else {
+        std::memcpy(h_pinned->ids, tokens, rows * sizeof(int32_t));
+        cudaMemcpyAsync(ids_buf.ptr, h_pinned->ids, rows * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream);
+      }
+      cudaMemcpyAsync(pos_buf.ptr, h_pinned->pos, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(seg_of_buf.ptr, h_pinned->seg_of, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(segs_buf.ptr, &seg, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(tiles_buf.ptr, h_pinned->tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice, stream);
+    } else {
+      std::vector<int32_t> pos(rows);
+      std::vector<int32_t> seg_of(rows, 0);
+      for (uint32_t i = 0; i < rows; ++i) pos[i] = static_cast<int32_t>(p0 + i);
+      SegPod seg{};
+      seg.row0 = 0;
+      seg.n = static_cast<int32_t>(rows);
+      seg.p0 = static_cast<int32_t>(p0);
+      seg.off = 0;
+
+      TilePod tiles[2 * 256]{};
+      n_tiles = build_tiles(&seg, 1, group, tiles, 256);
+
+      if (dev_tokens_addr != 0) {
+        cudaMemcpyAsync(ids_buf.ptr, reinterpret_cast<const void*>(dev_tokens_addr),
+                        rows * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+      } else {
+        cudaMemcpyAsync(ids_buf.ptr, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      }
+      cudaMemcpyAsync(pos_buf.ptr, pos.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(seg_of_buf.ptr, seg_of.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(segs_buf.ptr, &seg, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(tiles_buf.ptr, tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice, stream);
+    }
 
     // Collect any image placeholder runs in this chunk for BF16 vision embedding splice.
     std::vector<VisSplice> vis_splices;
-    if (vis_embeds_count > 0 && vis_cursor < vis_embeds_count) {
+    if (tokens != nullptr && vis_embeds_count > 0 && vis_cursor < vis_embeds_count) {
       uint32_t i = 0;
       while (i < rows) {
         if (tokens[i] != kImageTokenId) {
@@ -2301,10 +2615,127 @@ struct Inkling2Engine::Impl {
                                   /*max_kv_len=*/last_pos + 1u);
   }
 
+  bool forward_chunk(const int32_t* tokens, uint32_t rows, uint32_t p0,
+                     bool compute_last_logits, std::string& err,
+                     bool compute_all_logits = false, bool capture_taps = false,
+                     bool record_hist = false) {
+    return forward_chunk_impl(tokens, 0ull, rows, p0, compute_last_logits, err,
+                              compute_all_logits, capture_taps, record_hist);
+  }
+
+  bool forward_chunk_dev_ids(uint64_t dev_tokens_addr, uint32_t rows, uint32_t p0,
+                             bool compute_last_logits, std::string& err,
+                             bool compute_all_logits = false, bool capture_taps = false,
+                             bool record_hist = false) {
+    return forward_chunk_impl(nullptr, dev_tokens_addr, rows, p0, compute_last_logits, err,
+                              compute_all_logits, capture_taps, record_hist);
+  }
+
+  // CUDA-Graphed speculative verify forward pass for batched slot 0 (rows in 2..kDspRows).
+  bool forward_batch_slot0_verify(const int32_t* host_tokens, uint64_t dev_tokens_addr,
+                                  uint32_t rows, uint32_t p0, bool capture_taps,
+                                  std::string& err) {
+    if (rows == 0 || rows > kDspRows || p0 + rows > slot_ctx) {
+      err = "invalid slot-0 verify chunk range";
+      return false;
+    }
+    const uint32_t group = q_heads_local / kv_heads_local;
+    for (uint32_t i = 0; i < rows; ++i) {
+      h_pinned->pos[i] = static_cast<int32_t>(p0 + i);
+      h_pinned->seg_of[i] = 0;
+    }
+    SegPod& seg_g = h_pinned->segs[0];
+    seg_g = SegPod{};
+    seg_g.row0 = 0;
+    seg_g.n = static_cast<int32_t>(rows);
+    seg_g.p0 = static_cast<int32_t>(p0);
+    seg_g.off = 0;
+
+    SegPod& seg_sl = h_pinned->segs_sl[0];
+    seg_sl = seg_g;
+    seg_sl.off = 0;
+
+    h_pinned->conv_segs[0] = make_int4(0, static_cast<int>(rows), 0, 0);
+    const uint32_t n_tiles = build_tiles(&seg_g, 1u, group, h_pinned->tiles, 256u);
+
+    if (dev_tokens_addr != 0) {
+      cudaMemcpyAsync(ids_buf.ptr, reinterpret_cast<const void*>(dev_tokens_addr),
+                      rows * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+    } else {
+      std::memcpy(h_pinned->ids, host_tokens, rows * sizeof(int32_t));
+      cudaMemcpyAsync(ids_buf.ptr, h_pinned->ids, rows * sizeof(int32_t),
+                      cudaMemcpyHostToDevice, stream);
+    }
+    cudaMemcpyAsync(pos_buf.ptr, h_pinned->pos, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(seg_of_buf.ptr, h_pinned->seg_of, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(segs_buf.ptr, &seg_g, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(segs_sliding_buf.ptr, &seg_sl, sizeof(SegPod), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(conv_segs_buf.ptr, &h_pinned->conv_segs[0], sizeof(int4), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(tiles_buf.ptr, h_pinned->tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice, stream);
+
+    const uint32_t last_pos = p0 + rows - 1u;
+    const uint32_t global_stride = attn_slots_for(true, cfg.sliding_window_size, last_pos + 1u);
+
+    if (opts.use_graphs) {
+      const uint64_t gkey = (1ull << 62) |
+                            (static_cast<uint64_t>(global_stride) << 16u) |
+                            (static_cast<uint64_t>(rows) << 4u) |
+                            (capture_taps ? 4ull : 0ull);
+      auto it = decode_graphs.find(gkey);
+      if (it == decode_graphs.end()) {
+        cudaStreamSynchronize(stream);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce0 = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+        if (ce0 != cudaSuccess) {
+          err = std::string("slot0 verify cudaStreamBeginCapture failed: ") + cudaGetErrorString(ce0);
+          return false;
+        }
+        const bool ok = launch_forward_kernels(rows, n_tiles, global_stride,
+                                               /*compute_last_logits=*/false,
+                                               /*compute_all_logits=*/true,
+                                               capture_taps, /*record_hist=*/true,
+                                               nullptr, err, /*n_streams=*/1u,
+                                               /*use_batch_slots=*/true);
+        const cudaError_t ce1 = cudaStreamEndCapture(stream, &graph);
+        if (!ok || ce1 != cudaSuccess || !graph) {
+          if (graph) cudaGraphDestroy(graph);
+          if (err.empty()) err = std::string("slot0 verify cudaStreamEndCapture failed: ") + cudaGetErrorString(ce1);
+          return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t ce2 = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (ce2 != cudaSuccess || !exec) {
+          err = std::string("slot0 verify cudaGraphInstantiate failed: ") + cudaGetErrorString(ce2);
+          return false;
+        }
+        it = decode_graphs.emplace(gkey, exec).first;
+      }
+      const cudaError_t lerr = cudaGraphLaunch(it->second, stream);
+      if (lerr != cudaSuccess) {
+        err = std::string("slot0 verify cudaGraphLaunch failed: ") + cudaGetErrorString(lerr);
+        return false;
+      }
+      return true;
+    }
+
+    return launch_forward_kernels(rows, n_tiles, global_stride,
+                                  /*compute_last_logits=*/false, /*compute_all_logits=*/true,
+                                  capture_taps, /*record_hist=*/true, nullptr, err,
+                                  /*n_streams=*/1u, /*use_batch_slots=*/true,
+                                  /*max_kv_len=*/last_pos + 1u);
+  }
+
   int32_t sample_next_token(const Inkling2GenerateParams& params, std::mt19937_64& rng) {
     if (params.temperature <= 0.0f) {
       launch_top1(logits_buf.addr(), 1u, cfg.unpadded_vocab_size, cfg.unpadded_vocab_size, 0u,
                   top1_val_buf.addr(), top1_id_buf.addr(), stream);
+      if (h_pinned) {
+        cudaMemcpyAsync(&h_pinned->target_ids[0], top1_id_buf.ptr, sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        return h_pinned->target_ids[0];
+      }
       int32_t tok = 0;
       cudaMemcpyAsync(&tok, top1_id_buf.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
       cudaStreamSynchronize(stream);
@@ -2394,6 +2825,12 @@ std::string Inkling2Engine::format_chat_prompt(const std::string& system_prompt,
 bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
   unload();
   impl_->opts = opts;
+  if (impl_->opts.spec_mode.empty()) impl_->opts.spec_mode = "auto";
+  if (impl_->opts.spec_mode != "auto" && impl_->opts.spec_mode != "dspark" &&
+      impl_->opts.spec_mode != "copy" && impl_->opts.spec_mode != "none") {
+    err = "invalid spec_mode: " + impl_->opts.spec_mode + " (expected auto|dspark|copy|none)";
+    return false;
+  }
   if (opts.world == 0 || opts.world > 8 || opts.rank >= opts.world) {
     err = "invalid rank/world (expected 1..8)";
     return false;
@@ -2524,6 +2961,8 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
     unload();
     return false;
   }
+  // Free temporary BF16 unembed staging buffer once both Q8_ROW unembed and DSpark Q4 unembed are synced.
+  impl_->tmp_unembed_bf16.free();
 
   if (opts.world > 1u) {
     if (!impl_->mesh_link.barrier(err)) {
@@ -2539,12 +2978,15 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
             << ", transport=" << (opts.world <= 1u ? "single" : (impl_->use_nccl_active ? "nccl" : "rdma"))
             << ", tp_attn=" << (impl_->tp_attn ? 1 : 0)
             << ", q8_attn=" << (opts.q8_attn ? 1 : 0)
+            << ", q8_unembed=" << (impl_->unembed_sc != 0 ? 1 : 0)
             << ", kv_quant="
             << bf::kv::kv_quant_mode_name(impl_->q4_kv ? bf::kv::KvQuantMode::Q4Hadamard
                                                        : bf::kv::KvQuantMode::Bf16)
             << ", vision=" << (impl_->vision_enc.is_loaded() ? 1 : 0)
             << ", graphs=" << (opts.use_graphs ? 1 : 0)
             << ", dspark=" << (impl_->has_dspark ? 1 : 0)
+            << ", spec=" << impl_->opts.spec_mode
+            << ", adaptive_draft=" << (opts.adaptive_draft ? 1 : 0)
             << ", weights=" << (impl_->total_weight_bytes / (1024.0 * 1024.0 * 1024.0)) << " GiB"
             << ", cache=" << (impl_->cache_layout.total_bytes / (1024.0 * 1024.0 * 1024.0)) << " GiB"
             << ", max_ctx=" << opts.max_ctx << ")\n";
@@ -2554,6 +2996,7 @@ bool Inkling2Engine::load(const Inkling2EngineOptions& opts, std::string& err) {
 void Inkling2Engine::unload() {
   if (!impl_) return;
   impl_->prefix_cache.clear();
+  impl_->dual_sam.clear_all();
   impl_->clear_graphs();
   impl_->vision_enc.unload();
   impl_->vis_embeds_buf.free();
@@ -2574,6 +3017,12 @@ void Inkling2Engine::unload() {
     cudaStreamDestroy(impl_->stream);
     impl_->stream = nullptr;
   }
+  if (impl_->h_pinned) {
+    cudaFreeHost(impl_->h_pinned);
+    impl_->h_pinned = nullptr;
+  }
+  impl_->dsp_pos_dev.free();
+  impl_->dsp_absorb_pos_dev.free();
   impl_->dsp_unembed_q4.free();
   impl_->dsp_unembed_sc.free();
   impl_->dsp_weight_arena.free();
@@ -2583,9 +3032,17 @@ void Inkling2Engine::unload() {
   }
   impl_->taps_buf.free();
   impl_->conv_sites_buf.free();
+  impl_->batch_conv_sites_buf.free();
   impl_->conv_backup_buf.free();
   impl_->conv_hist_buf.free();
   impl_->has_dspark = false;
+  impl_->dspark_owner_slot = -1;
+  impl_->dspark_synced_pos = 0u;
+  impl_->tmp_unembed_bf16.free();
+  impl_->unembed_q8_buf.free();
+  impl_->unembed_sc_buf.free();
+  impl_->unembed = 0;
+  impl_->unembed_sc = 0;
   impl_->weight_arena.free();
   impl_->cache_buf.free();
   impl_->q4_kv = false;
@@ -2596,6 +3053,12 @@ void Inkling2Engine::unload() {
   impl_->conv_segs_buf.free();
   impl_->active_batch_slots = 1u;
   impl_->slot_ctx = 0u;
+  impl_->slot_positions.clear();
+  impl_->slot_histories.clear();
+  impl_->slot_prompt_lens.clear();
+  impl_->slot_sam_cooldowns.clear();
+  impl_->slot_cur_depths.clear();
+  impl_->slot_ewma_accs.clear();
   impl_->batch_prefix_cache.clear();
   impl_->loaded = false;
 }
@@ -2653,8 +3116,10 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
     err = "prompt exceeds max_ctx";
     return false;
   }
-  // Invalidate batched prefix cache since exclusive single-stream path writes into global ring.
+  // Invalidate batched prefix cache & slot-0 DSpark ownership since exclusive single-stream path writes into global ring.
   impl_->batch_prefix_cache.clear();
+  impl_->dspark_owner_slot = -1;
+  impl_->dspark_synced_pos = 0u;
 
   const uint32_t h = impl_->cfg.hidden_size;
   uint32_t n_vis_toks = 0;
@@ -2676,9 +3141,11 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   }
 
   const auto t_start = std::chrono::steady_clock::now();
-  const bool use_spec = impl_->has_dspark && params.temperature <= 0.0f &&
-                        params.max_tokens > 1 && impl_->opts.world == 1u;
-  const uint32_t spec_depth = std::clamp<uint32_t>(impl_->opts.draft_depth, 1u, Impl::kDspRows - 1u);
+  const bool use_dspark_spec = impl_->spec_allow_dspark() && params.temperature <= 0.0f &&
+                               params.max_tokens > 1;
+  const bool use_sam_spec = impl_->spec_allow_dual_sam() && params.temperature <= 0.0f &&
+                            params.max_tokens > 1;
+  const bool use_any_spec = use_dspark_spec || use_sam_spec;
 
   const uint64_t vis_digest =
       vis_embeds_bf16.empty()
@@ -2692,7 +3159,7 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   if (impl_->opts.prefix_cache) {
     const bf::KvPrefixMatch m = impl_->prefix_cache.match(
         prompt_ids.data(), prompt_ids.size(), /*align=*/1,
-        /*require_drafter=*/use_spec, vis_digest);
+        /*require_drafter=*/use_dspark_spec, vis_digest);
     if (m.kind == bf::KvPrefixMatch::Kind::LiveInPlace) {
       pos = static_cast<uint32_t>(m.resume_pos);
       impl_->prefix_cache.prepare_write_from(pos, vis_digest);
@@ -2702,7 +3169,7 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
         impl_->prefix_cache.clear();
         return false;
       }
-      if (!impl_->restore_prefix_checkpoint(m.checkpoint_slot, use_spec, err)) {
+      if (!impl_->restore_prefix_checkpoint(m.checkpoint_slot, use_dspark_spec, err)) {
         impl_->prefix_cache.clear();
         return false;
       }
@@ -2762,18 +3229,18 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       return false;
     }
     if (!impl_->forward_chunk(prompt_ids.data() + pos, chunk, pos, last_chunk, err,
-                              false, use_spec, false)) {
+                              false, use_dspark_spec, false)) {
       impl_->prefix_cache.clear();
       return false;
     }
-    if (use_spec) {
-      impl_->dspark_absorb(impl_->taps_buf.addr(), pos, chunk);
+    if (use_dspark_spec) {
+      impl_->dspark_absorb(impl_->taps_buf.addr(), pos, chunk, /*use_graph=*/false);
     }
     pos += chunk;
     if (hit_split && impl_->opts.prefix_cache) {
       const uint32_t slot = impl_->prefix_cache.choose_checkpoint_slot(pos);
       if (!impl_->bcast_cmd(MeshCmdType::SavePrefixCheckpoint, slot, pos, false, nullptr, err) ||
-          !impl_->save_prefix_checkpoint(slot, pos, use_spec, vis_digest, err)) {
+          !impl_->save_prefix_checkpoint(slot, pos, use_dspark_spec, vis_digest, err)) {
         impl_->prefix_cache.clear();
         return false;
       }
@@ -2795,7 +3262,7 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   if (impl_->opts.prefix_cache && n_prompt >= 16u) {
     const uint32_t slot = impl_->prefix_cache.choose_checkpoint_slot(n_prompt);
     if (!impl_->bcast_cmd(MeshCmdType::SavePrefixCheckpoint, slot, n_prompt, false, nullptr, err) ||
-        !impl_->save_prefix_checkpoint(slot, n_prompt, use_spec, vis_digest, err)) {
+        !impl_->save_prefix_checkpoint(slot, n_prompt, use_dspark_spec, vis_digest, err)) {
       impl_->prefix_cache.clear();
       return false;
     }
@@ -2825,11 +3292,22 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
   };
 
   std::vector<int32_t> live_seq = prompt_ids;
-  bool live_dsp_valid = use_spec;
+  bool live_dsp_valid = use_dspark_spec;
 
   if (!emit_tok(next_tok)) {
     // Stopped on first token (EOS or max_tokens==1 or cancelled).
-  } else if (use_spec) {
+  } else if (use_any_spec) {
+    std::vector<int32_t> sam_hist;
+    if (use_sam_spec) {
+      impl_->dual_sam.index_prompt(0, prompt_ids.data(), static_cast<int32_t>(n_prompt));
+      sam_hist.reserve(prompt_ids.size() + static_cast<size_t>(params.max_tokens));
+      sam_hist.assign(prompt_ids.begin(), prompt_ids.end());
+      sam_hist.push_back(next_tok);
+    }
+    uint32_t cur_depth = std::clamp<uint32_t>(impl_->opts.draft_depth, 1u, Impl::kDspRows - 1u);
+    double ewma_acc = static_cast<double>(cur_depth) * 0.5;
+    int sam_cooldown = 0;
+
     while (static_cast<int>(out_tokens.size()) < params.max_tokens && pos < impl_->opts.max_ctx) {
       const uint32_t rem_ctx = impl_->opts.max_ctx - pos;
       const uint32_t rem_tok = static_cast<uint32_t>(params.max_tokens - static_cast<int>(out_tokens.size()));
@@ -2842,57 +3320,167 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
         live_dsp_valid = false;
         ++pos;
         next_tok = impl_->sample_next_token(params, rng);
+        if (use_sam_spec) sam_hist.push_back(next_tok);
         if (!emit_tok(next_tok)) break;
         continue;
       }
-      const uint32_t k = std::min<uint32_t>(spec_depth, std::min<uint32_t>(rem_ctx - 1u, rem_tok));
-      int32_t walk[Impl::kDspRows]{};
-      impl_->dspark_draft(next_tok, k, walk);
 
-      const uint32_t verify_rows = k + 1u;
-      launch_conv_backup(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
-                         impl_->conv_n_sites, impl_->conv_max_c, impl_->stream);
-      if (!impl_->forward_chunk(walk, verify_rows, pos, false, err,
-                                /*compute_all_logits=*/true, /*capture_taps=*/true,
-                                /*record_hist=*/true)) {
+      // 1. Prompt-bounded Dual-SAM v2 suffix continuation drafter (0.04 us vs ~5 ms DSpark).
+      bool ran_sam = false;
+      if (sam_cooldown > 0) {
+        --sam_cooldown;
+      } else if (use_sam_spec && sam_hist.size() >= 4u) {
+        const uint32_t req_k =
+            std::min<uint32_t>(Impl::kDspRows - 1u, std::min<uint32_t>(rem_ctx - 1u, rem_tok - 1u));
+        if (req_k >= 2u) {
+          int32_t sam_draft[Impl::kDspRows]{};
+          const int32_t raw_k = impl_->dual_sam.query_from_tail(
+              0, sam_hist.data(), static_cast<int32_t>(sam_hist.size()),
+              /*min_match=*/8, /*max_match=*/64, static_cast<int32_t>(req_k),
+              static_cast<int32_t>(n_prompt), sam_draft);
+          int32_t sam_k = 0;
+          while (sam_k < raw_k && !is_stop(sam_draft[sam_k])) {
+            ++sam_k;
+          }
+          if (sam_k >= 2) {
+            ran_sam = true;
+            int32_t walk[Impl::kDspRows]{};
+            walk[0] = next_tok;
+            for (int32_t i = 0; i < sam_k; ++i) walk[i + 1] = sam_draft[i];
+            const uint32_t verify_rows = static_cast<uint32_t>(sam_k) + 1u;
+
+            launch_conv_backup(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                               impl_->conv_n_sites, impl_->conv_max_c, impl_->stream);
+            if (!impl_->forward_chunk(walk, verify_rows, pos, false, err,
+                                      /*compute_all_logits=*/true,
+                                      /*capture_taps=*/use_dspark_spec,
+                                      /*record_hist=*/true)) {
+              impl_->prefix_cache.clear();
+              return false;
+            }
+            launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
+                        impl_->cfg.unpadded_vocab_size, 0u,
+                        impl_->top1_val_buf.addr(), impl_->top1_id_buf.addr(), impl_->stream);
+            cudaMemcpyAsync(impl_->h_pinned->target_ids, impl_->top1_id_buf.ptr,
+                            verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+            cudaStreamSynchronize(impl_->stream);
+
+            uint32_t matched = 0;
+            while (matched < static_cast<uint32_t>(sam_k) &&
+                   impl_->h_pinned->target_ids[matched] == walk[matched + 1u]) {
+              ++matched;
+            }
+            const uint32_t keep_rows = matched + 1u;
+            const int32_t bonus_tok = impl_->h_pinned->target_ids[matched];
+            stats.dual_sam_rounds += 1;
+            stats.dual_sam_accepted += matched;
+            stats.draft_rounds += 1;
+            stats.draft_accepted += matched;
+
+            if (keep_rows < verify_rows) {
+              launch_conv_rewind(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                                 impl_->conv_hist_buf.addr(), impl_->conv_n_sites, impl_->conv_max_c,
+                                 0, 0, static_cast<int32_t>(keep_rows), impl_->stream);
+            }
+            if (use_dspark_spec) {
+              impl_->dspark_absorb(impl_->taps_buf.addr(), pos, keep_rows, /*use_graph=*/true);
+            }
+            for (uint32_t i = 0; i < keep_rows; ++i) live_seq.push_back(walk[i]);
+            pos += keep_rows;
+            if (keep_rows < 2u) {
+              sam_cooldown = 4;
+            }
+
+            bool keep_going = true;
+            for (uint32_t i = 0; i < matched; ++i) {
+              sam_hist.push_back(walk[i + 1u]);
+              if (!emit_tok(walk[i + 1u])) {
+                keep_going = false;
+                break;
+              }
+            }
+            if (!keep_going) break;
+            next_tok = bonus_tok;
+            sam_hist.push_back(next_tok);
+            if (!emit_tok(next_tok)) break;
+            continue;
+          }
+        }
+      }
+
+      // 2. DSpark CUDA-Graphed draft + verify with zero mid-round sync and zero walk roundtrip.
+      if (!ran_sam && use_dspark_spec) {
+        const uint32_t k =
+            std::min<uint32_t>(cur_depth, std::min<uint32_t>(rem_ctx - 1u, rem_tok - 1u));
+        if (!impl_->dspark_draft_async(next_tok, k, err)) {
+          impl_->prefix_cache.clear();
+          return false;
+        }
+
+        const uint32_t verify_rows = k + 1u;
+        launch_conv_backup(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                           impl_->conv_n_sites, impl_->conv_max_c, impl_->stream);
+        if (!impl_->forward_chunk_dev_ids(impl_->dsp_walk.addr(), verify_rows, pos, false, err,
+                                          /*compute_all_logits=*/true, /*capture_taps=*/true,
+                                          /*record_hist=*/true)) {
+          impl_->prefix_cache.clear();
+          return false;
+        }
+        launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
+                    impl_->cfg.unpadded_vocab_size, 0u,
+                    impl_->top1_val_buf.addr(), impl_->top1_id_buf.addr(), impl_->stream);
+        cudaMemcpyAsync(impl_->h_pinned->walk, impl_->dsp_walk.ptr,
+                        verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+        cudaMemcpyAsync(impl_->h_pinned->target_ids, impl_->top1_id_buf.ptr,
+                        verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+        cudaStreamSynchronize(impl_->stream);
+
+        const int32_t* walk = impl_->h_pinned->walk;
+        const int32_t* target_ids = impl_->h_pinned->target_ids;
+        uint32_t matched = 0;
+        while (matched < k && target_ids[matched] == walk[matched + 1u]) {
+          ++matched;
+        }
+        const uint32_t keep_rows = matched + 1u;
+        const int32_t bonus_tok = target_ids[matched];
+        stats.draft_rounds += 1;
+        stats.draft_accepted += matched;
+        impl_->update_adaptive_depth(cur_depth, ewma_acc, k, matched);
+
+        if (keep_rows < verify_rows) {
+          launch_conv_rewind(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                             impl_->conv_hist_buf.addr(), impl_->conv_n_sites, impl_->conv_max_c,
+                             0, 0, static_cast<int32_t>(keep_rows), impl_->stream);
+        }
+        impl_->dspark_absorb(impl_->taps_buf.addr(), pos, keep_rows, /*use_graph=*/true);
+        for (uint32_t i = 0; i < keep_rows; ++i) live_seq.push_back(walk[i]);
+        pos += keep_rows;
+
+        bool keep_going = true;
+        for (uint32_t i = 0; i < matched; ++i) {
+          if (use_sam_spec) sam_hist.push_back(walk[i + 1u]);
+          if (!emit_tok(walk[i + 1u])) {
+            keep_going = false;
+            break;
+          }
+        }
+        if (!keep_going) break;
+        next_tok = bonus_tok;
+        if (use_sam_spec) sam_hist.push_back(next_tok);
+        if (!emit_tok(next_tok)) break;
+        continue;
+      }
+
+      // 3. Serial fallback when spec_mode=="copy" (or no DSpark) and Dual-SAM had no match.
+      if (!impl_->forward_chunk(&next_tok, 1u, pos, true, err)) {
         impl_->prefix_cache.clear();
         return false;
       }
-      launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
-                  impl_->cfg.unpadded_vocab_size, 0u,
-                  impl_->top1_val_buf.addr(), impl_->top1_id_buf.addr(), impl_->stream);
-      int32_t target_ids[Impl::kDspRows]{};
-      cudaMemcpyAsync(target_ids, impl_->top1_id_buf.ptr, verify_rows * sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, impl_->stream);
-      cudaStreamSynchronize(impl_->stream);
-
-      uint32_t matched = 0;
-      while (matched < k && target_ids[matched] == walk[matched + 1u]) {
-        ++matched;
-      }
-      const uint32_t keep_rows = matched + 1u;
-      const int32_t bonus_tok = target_ids[matched];
-      stats.draft_rounds += 1;
-      stats.draft_accepted += matched;
-
-      if (keep_rows < verify_rows) {
-        launch_conv_rewind(impl_->conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
-                           impl_->conv_hist_buf.addr(), impl_->conv_n_sites, impl_->conv_max_c,
-                           0, 0, static_cast<int32_t>(keep_rows), impl_->stream);
-      }
-      impl_->dspark_absorb(impl_->taps_buf.addr(), pos, keep_rows);
-      for (uint32_t i = 0; i < keep_rows; ++i) live_seq.push_back(walk[i]);
-      pos += keep_rows;
-
-      bool keep_going = true;
-      for (uint32_t i = 0; i < matched; ++i) {
-        if (!emit_tok(walk[i + 1u])) {
-          keep_going = false;
-          break;
-        }
-      }
-      if (!keep_going) break;
-      next_tok = bonus_tok;
+      live_seq.push_back(next_tok);
+      live_dsp_valid = false;
+      ++pos;
+      next_tok = impl_->sample_next_token(params, rng);
+      if (use_sam_spec) sam_hist.push_back(next_tok);
       if (!emit_tok(next_tok)) break;
     }
   } else {
@@ -2918,6 +3506,15 @@ bool Inkling2Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
       impl_->prefix_cache.set_live(live_seq.data(), live_seq.size(), live_dsp_valid, vis_digest);
     } else {
       impl_->prefix_cache.invalidate_live_only();
+    }
+  }
+
+  if (use_any_spec) {
+    const cudaError_t se = cudaStreamSynchronize(impl_->stream);
+    if (se != cudaSuccess) {
+      err = std::string("CUDA stream sync error at end of speculative generate: ") +
+            cudaGetErrorString(se);
+      return false;
     }
   }
 
@@ -3009,6 +3606,8 @@ bool Inkling2Engine::dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
   impl_->reset_state();
   impl_->prefix_cache.clear();
   impl_->batch_prefix_cache.clear();
+  impl_->dspark_owner_slot = -1;
+  impl_->dspark_synced_pos = 0u;
   impl_->vis_embeds_count = 0;
   impl_->vis_cursor = 0;
 
@@ -3085,6 +3684,8 @@ bool Inkling2Engine::eval_teacher_forced_logits(
   impl_->reset_state();
   impl_->prefix_cache.clear();
   impl_->batch_prefix_cache.clear();
+  impl_->dspark_owner_slot = -1;
+  impl_->dspark_synced_pos = 0u;
   impl_->vis_embeds_count = 0;
   impl_->vis_cursor = 0;
 
@@ -3229,7 +3830,18 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
   const uint32_t s = static_cast<uint32_t>(slot_id);
   const size_t n_prompt = prompt_ids.size();
 
-  // Slot 0 supports host-side KV prefix caching (sliding KV + conv + active Q4 global prefix) for instant TTFT.
+  // Prepare per-slot speculative state (Dual-SAM prompt index + adaptive DSpark depth).
+  impl_->slot_histories[s].assign(prompt_ids.begin(), prompt_ids.end());
+  impl_->slot_prompt_lens[s] = static_cast<int32_t>(n_prompt);
+  impl_->slot_sam_cooldowns[s] = 0;
+  const uint32_t init_depth = std::clamp<uint32_t>(impl_->opts.draft_depth, 1u, Impl::kDspRows - 1u);
+  impl_->slot_cur_depths[s] = init_depth;
+  impl_->slot_ewma_accs[s] = static_cast<double>(init_depth) * 0.5;
+  if (impl_->spec_allow_dual_sam() && slot_id < bf::DualSamDrafter::kMaxSlots) {
+    impl_->dual_sam.index_prompt(slot_id, prompt_ids.data(), static_cast<int32_t>(n_prompt));
+  }
+
+  // Slot 0 supports host-side KV prefix caching (sliding KV + conv + active Q4 global prefix + optional DSpark) for instant TTFT.
   if (s == 0u && impl_->opts.prefix_cache && n_prompt >= 32u) {
     const bf::KvPrefixMatch m = impl_->batch_prefix_cache.match(prompt_ids.data(), n_prompt, 1u, false, 0ull);
     if (m.kind == bf::KvPrefixMatch::Kind::Checkpoint && m.resume_pos > 0 &&
@@ -3241,7 +3853,27 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
             !impl_->q4_kv ||
             (p.global_q4_tokens == static_cast<uint32_t>(m.resume_pos) &&
              impl_->copy_global_q4_prefix_h2d(p.global_q4_tokens, p.global_q4_kv, q4_err));
-        if (q4_ok &&
+        const bool want_dsp_restore =
+            ckpt->drafter_valid && impl_->spec_allow_dspark() &&
+            p.dsp_end == static_cast<uint32_t>(m.resume_pos) &&
+            p.dsp_k0.size() == impl_->dsp_k[0].bytes && p.dsp_v0.size() == impl_->dsp_v[0].bytes &&
+            p.dsp_k2.size() == impl_->dsp_k[2].bytes && p.dsp_v2.size() == impl_->dsp_v[2].bytes &&
+            p.dsp_newest.size() == impl_->dsp_newest.bytes;
+        bool dsp_ok = true;
+        if (want_dsp_restore) {
+          dsp_ok =
+              (cudaMemcpyAsync(impl_->dsp_k[0].ptr, p.dsp_k0.data(), p.dsp_k0.size(),
+                               cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess) &&
+              (cudaMemcpyAsync(impl_->dsp_v[0].ptr, p.dsp_v0.data(), p.dsp_v0.size(),
+                               cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess) &&
+              (cudaMemcpyAsync(impl_->dsp_k[2].ptr, p.dsp_k2.data(), p.dsp_k2.size(),
+                               cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess) &&
+              (cudaMemcpyAsync(impl_->dsp_v[2].ptr, p.dsp_v2.data(), p.dsp_v2.size(),
+                               cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess) &&
+              (cudaMemcpyAsync(impl_->dsp_newest.ptr, p.dsp_newest.data(), p.dsp_newest.size(),
+                               cudaMemcpyHostToDevice, impl_->stream) == cudaSuccess);
+        }
+        if (q4_ok && dsp_ok &&
             p.conv.size() == impl_->conv_slot_stride_bytes &&
             p.sliding_kv.size() == impl_->sliding_slot_stride_bytes &&
             cudaMemcpyAsync(impl_->conv_batch_buf.ptr, p.conv.data(), p.conv.size(),
@@ -3251,6 +3883,14 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
             cudaStreamSynchronize(impl_->stream) == cudaSuccess) {
           impl_->slot_positions[s] = static_cast<uint32_t>(m.resume_pos);
           impl_->batch_prefix_cache.prepare_write_from(m.resume_pos, 0ull);
+          if (want_dsp_restore) {
+            impl_->dsp_end = p.dsp_end;
+            impl_->dspark_owner_slot = 0;
+            impl_->dspark_synced_pos = static_cast<uint32_t>(m.resume_pos);
+          } else {
+            impl_->dspark_owner_slot = -1;
+            impl_->dspark_synced_pos = 0u;
+          }
           start_offset = static_cast<int>(m.resume_pos);
           return true;
         }
@@ -3260,6 +3900,12 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
                m.resume_pos < n_prompt) {
       impl_->slot_positions[s] = static_cast<uint32_t>(m.resume_pos);
       impl_->batch_prefix_cache.prepare_write_from(m.resume_pos, 0ull);
+      if (!(impl_->spec_allow_dspark() && impl_->dspark_owner_slot == 0 &&
+            impl_->dspark_synced_pos == static_cast<uint32_t>(m.resume_pos) &&
+            impl_->dsp_end == static_cast<uint32_t>(m.resume_pos))) {
+        impl_->dspark_owner_slot = -1;
+        impl_->dspark_synced_pos = 0u;
+      }
       start_offset = static_cast<int>(m.resume_pos);
       return true;
     } else {
@@ -3271,6 +3917,9 @@ bool Inkling2Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>&
   // since cold prefill will overwrite slot 0's global ring from pos 0.
   if (s == 0u) {
     impl_->batch_prefix_cache.prepare_write_from(0u, 0ull);
+    impl_->dsp_end = 0u;
+    impl_->dspark_owner_slot = impl_->spec_allow_dspark() ? 0 : -1;
+    impl_->dspark_synced_pos = 0u;
   }
   const uint64_t dst_conv =
       impl_->conv_batch_buf.addr() + static_cast<uint64_t>(s) * impl_->conv_slot_stride_bytes;
@@ -3342,13 +3991,26 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
   cudaMemcpyAsync(impl_->tiles_buf.ptr, tiles, n_tiles * sizeof(TilePod), cudaMemcpyHostToDevice,
                   impl_->stream);
 
+  const bool sync_dsp = (s == 0u && impl_->spec_allow_dspark() && impl_->dspark_owner_slot == 0 &&
+                         impl_->dspark_synced_pos == p0 && impl_->dsp_end == p0);
   const uint32_t global_stride =
       attn_slots_for(true, impl_->cfg.sliding_window_size, p0 + chunk);
-  if (!impl_->launch_forward_kernels(chunk, n_tiles, global_stride, is_last, false, false, false,
+  if (!impl_->launch_forward_kernels(chunk, n_tiles, global_stride, is_last, false, sync_dsp, false,
                                      nullptr, err, /*n_streams=*/1u, /*use_batch_slots=*/true,
                                      /*max_kv_len=*/p0 + chunk)) {
-    if (s == 0u) impl_->batch_prefix_cache.clear();
+    if (s == 0u) {
+      impl_->batch_prefix_cache.clear();
+      impl_->dspark_owner_slot = -1;
+      impl_->dspark_synced_pos = 0u;
+    }
     return false;
+  }
+  if (sync_dsp) {
+    impl_->dspark_absorb(impl_->taps_buf.addr(), p0, chunk, /*use_graph=*/false);
+    impl_->dspark_synced_pos = p0 + chunk;
+  } else if (s == 0u) {
+    impl_->dspark_owner_slot = -1;
+    impl_->dspark_synced_pos = 0u;
   }
 
   offset = static_cast<int>(p0 + chunk);
@@ -3357,7 +4019,7 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
   if (is_last) {
     if (s == 0u && impl_->opts.prefix_cache && n_prompt >= 64u) {
       const uint32_t ckpt_slot = impl_->batch_prefix_cache.choose_checkpoint_slot(n_prompt);
-      auto& ckpt = impl_->batch_prefix_cache.upsert_checkpoint(ckpt_slot, n_prompt, false, 0ull);
+      auto& ckpt = impl_->batch_prefix_cache.upsert_checkpoint(ckpt_slot, n_prompt, sync_dsp, 0ull);
       ckpt.payload.conv.resize(impl_->conv_slot_stride_bytes);
       ckpt.payload.sliding_kv.resize(impl_->sliding_slot_stride_bytes);
       std::string q4_err;
@@ -3366,7 +4028,39 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
           impl_->copy_global_q4_prefix_d2h(static_cast<uint32_t>(n_prompt),
                                            ckpt.payload.global_q4_kv, q4_err);
       ckpt.payload.global_q4_tokens = impl_->q4_kv ? static_cast<uint32_t>(n_prompt) : 0u;
-      if (q4_ok &&
+      bool dsp_ok = true;
+      if (sync_dsp) {
+        ckpt.payload.dsp_k0.resize(impl_->dsp_k[0].bytes);
+        ckpt.payload.dsp_v0.resize(impl_->dsp_v[0].bytes);
+        ckpt.payload.dsp_k2.resize(impl_->dsp_k[2].bytes);
+        ckpt.payload.dsp_v2.resize(impl_->dsp_v[2].bytes);
+        ckpt.payload.dsp_newest.resize(impl_->dsp_newest.bytes);
+        ckpt.payload.dsp_end = impl_->dsp_end;
+        dsp_ok =
+            (cudaMemcpyAsync(ckpt.payload.dsp_k0.data(), impl_->dsp_k[0].ptr,
+                             impl_->dsp_k[0].bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
+             cudaSuccess) &&
+            (cudaMemcpyAsync(ckpt.payload.dsp_v0.data(), impl_->dsp_v[0].ptr,
+                             impl_->dsp_v[0].bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
+             cudaSuccess) &&
+            (cudaMemcpyAsync(ckpt.payload.dsp_k2.data(), impl_->dsp_k[2].ptr,
+                             impl_->dsp_k[2].bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
+             cudaSuccess) &&
+            (cudaMemcpyAsync(ckpt.payload.dsp_v2.data(), impl_->dsp_v[2].ptr,
+                             impl_->dsp_v[2].bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
+             cudaSuccess) &&
+            (cudaMemcpyAsync(ckpt.payload.dsp_newest.data(), impl_->dsp_newest.ptr,
+                             impl_->dsp_newest.bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
+             cudaSuccess);
+      } else {
+        ckpt.payload.dsp_k0.clear();
+        ckpt.payload.dsp_v0.clear();
+        ckpt.payload.dsp_k2.clear();
+        ckpt.payload.dsp_v2.clear();
+        ckpt.payload.dsp_newest.clear();
+        ckpt.payload.dsp_end = 0u;
+      }
+      if (q4_ok && dsp_ok &&
           cudaMemcpyAsync(ckpt.payload.conv.data(), impl_->conv_batch_buf.ptr,
                           impl_->conv_slot_stride_bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
               cudaSuccess &&
@@ -3374,13 +4068,14 @@ bool Inkling2Engine::step_prefill_slot(int slot_id, const std::vector<int32_t>& 
                           impl_->sliding_slot_stride_bytes, cudaMemcpyDeviceToHost, impl_->stream) ==
               cudaSuccess &&
           cudaStreamSynchronize(impl_->stream) == cudaSuccess) {
-        impl_->batch_prefix_cache.set_live(prompt_ids.data(), n_prompt, false, 0ull);
+        impl_->batch_prefix_cache.set_live(prompt_ids.data(), n_prompt, sync_dsp, 0ull);
       } else {
         impl_->batch_prefix_cache.clear();
       }
     }
     impl_->slot_rngs[s].seed(params.seed != 0 ? params.seed : (42ull + s));
     first_token = impl_->sample_next_token(params, impl_->slot_rngs[s]);
+    impl_->slot_histories[s].push_back(first_token);
     done = true;
   }
   return true;
@@ -3397,18 +4092,14 @@ bool Inkling2Engine::decode_batch_slots(const std::vector<int>& slot_ids,
     return false;
   }
   const uint32_t B = static_cast<uint32_t>(slot_ids.size());
-  if (B == 0u || B > impl_->active_batch_slots || B > impl_->opts.max_prompt_rows ||
+  if (B == 0u || B > impl_->active_batch_slots || B > 16u || B > impl_->opts.max_prompt_rows ||
       input_tokens.size() != B || params.size() != B) {
     err = "invalid inkling2 decode_batch_slots arguments";
     return false;
   }
 
   uint32_t seen_slot_mask = 0u;
-  std::vector<int32_t> pos(B);
-  std::vector<int32_t> seg_of(B);
-  std::vector<SegPod> segs_g(B);
-  std::vector<SegPod> segs_sl(B);
-  std::vector<int4> conv_segs(B);
+  auto* hp = impl_->h_pinned;
   uint32_t max_pos = 0u;
   for (uint32_t i = 0; i < B; ++i) {
     const int sid = slot_ids[i];
@@ -3427,41 +4118,46 @@ bool Inkling2Engine::decode_batch_slots(const std::vector<int>& slot_ids,
       err = "inkling2 batched slot exceeded slot_max_ctx";
       return false;
     }
-    if (sid == 0) impl_->batch_prefix_cache.invalidate_live_only();
-    pos[i] = static_cast<int32_t>(p);
-    seg_of[i] = static_cast<int32_t>(i);
+    if (sid == 0) {
+      impl_->batch_prefix_cache.invalidate_live_only();
+      impl_->dspark_owner_slot = -1;
+      impl_->dspark_synced_pos = 0u;
+    }
+    hp->ids[i] = input_tokens[i];
+    hp->pos[i] = static_cast<int32_t>(p);
+    hp->seg_of[i] = static_cast<int32_t>(i);
     max_pos = std::max(max_pos, p);
 
-    segs_g[i].row0 = static_cast<int32_t>(i);
-    segs_g[i].n = 1;
-    segs_g[i].p0 = static_cast<int32_t>(p);
-    segs_g[i].off = static_cast<int64_t>(sid) * static_cast<int64_t>(impl_->slot_ctx) *
-                    static_cast<int64_t>(kHeadDim);
+    hp->segs[i] = SegPod{};
+    hp->segs[i].row0 = static_cast<int32_t>(i);
+    hp->segs[i].n = 1;
+    hp->segs[i].p0 = static_cast<int32_t>(p);
+    hp->segs[i].off = static_cast<int64_t>(sid) * static_cast<int64_t>(impl_->slot_ctx) *
+                      static_cast<int64_t>(kHeadDim);
 
-    segs_sl[i] = segs_g[i];
-    segs_sl[i].off =
+    hp->segs_sl[i] = hp->segs[i];
+    hp->segs_sl[i].off =
         static_cast<int64_t>(sid) * static_cast<int64_t>(impl_->sliding_slot_stride_bytes / 2u);
 
-    conv_segs[i] = make_int4(static_cast<int>(i), 1, sid, 0);
+    hp->conv_segs[i] = make_int4(static_cast<int>(i), 1, sid, 0);
   }
 
-  TilePod tiles[2 * 256]{};
   const uint32_t group = impl_->q_heads_local / impl_->kv_heads_local;
-  const uint32_t n_tiles = build_tiles(segs_g.data(), B, group, tiles, 256u);
+  const uint32_t n_tiles = build_tiles(hp->segs, B, group, hp->tiles, 256u);
 
-  cudaMemcpyAsync(impl_->ids_buf.ptr, input_tokens.data(), B * sizeof(int32_t),
+  cudaMemcpyAsync(impl_->ids_buf.ptr, hp->ids, B * sizeof(int32_t),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->pos_buf.ptr, pos.data(), B * sizeof(int32_t),
+  cudaMemcpyAsync(impl_->pos_buf.ptr, hp->pos, B * sizeof(int32_t),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->seg_of_buf.ptr, seg_of.data(), B * sizeof(int32_t),
+  cudaMemcpyAsync(impl_->seg_of_buf.ptr, hp->seg_of, B * sizeof(int32_t),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->segs_buf.ptr, segs_g.data(), B * sizeof(SegPod),
+  cudaMemcpyAsync(impl_->segs_buf.ptr, hp->segs, B * sizeof(SegPod),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->segs_sliding_buf.ptr, segs_sl.data(), B * sizeof(SegPod),
+  cudaMemcpyAsync(impl_->segs_sliding_buf.ptr, hp->segs_sl, B * sizeof(SegPod),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->conv_segs_buf.ptr, conv_segs.data(), B * sizeof(int4),
+  cudaMemcpyAsync(impl_->conv_segs_buf.ptr, hp->conv_segs, B * sizeof(int4),
                   cudaMemcpyHostToDevice, impl_->stream);
-  cudaMemcpyAsync(impl_->tiles_buf.ptr, tiles, n_tiles * sizeof(TilePod),
+  cudaMemcpyAsync(impl_->tiles_buf.ptr, hp->tiles, n_tiles * sizeof(TilePod),
                   cudaMemcpyHostToDevice, impl_->stream);
 
   const uint32_t global_stride =
@@ -3516,14 +4212,14 @@ bool Inkling2Engine::decode_batch_slots(const std::vector<int>& slot_ids,
   const uint32_t V = impl_->cfg.unpadded_vocab_size;
   launch_top1(impl_->logits_buf.addr(), B, V, V, 0u, impl_->top1_val_buf.addr(),
               impl_->top1_id_buf.addr(), impl_->stream);
-  out_tokens.resize(B, 0);
-  cudaMemcpyAsync(out_tokens.data(), impl_->top1_id_buf.ptr, B * sizeof(int32_t),
+  cudaMemcpyAsync(hp->target_ids, impl_->top1_id_buf.ptr, B * sizeof(int32_t),
                   cudaMemcpyDeviceToHost, impl_->stream);
   const cudaError_t sync_err = cudaStreamSynchronize(impl_->stream);
   if (sync_err != cudaSuccess) {
     err = std::string("inkling2 decode_batch_slots sync failed: ") + cudaGetErrorString(sync_err);
     return false;
   }
+  out_tokens.assign(hp->target_ids, hp->target_ids + B);
 
   std::vector<float> row_logits;
   for (uint32_t i = 0; i < B; ++i) {
@@ -3576,13 +4272,275 @@ bool Inkling2Engine::decode_batch_slots(const std::vector<int>& slot_ids,
     }
     out_tokens[i] = picked;
   }
+
+  for (uint32_t i = 0; i < B; ++i) {
+    const size_t sid = static_cast<size_t>(slot_ids[i]);
+    if (!impl_->slot_histories[sid].empty() && impl_->slot_histories[sid].back() == input_tokens[i]) {
+      impl_->slot_histories[sid].push_back(out_tokens[i]);
+    } else {
+      impl_->slot_histories[sid].clear();
+    }
+    if (impl_->slot_sam_cooldowns[sid] > 0) {
+      --impl_->slot_sam_cooldowns[sid];
+    }
+  }
+  return true;
+}
+
+bool Inkling2Engine::supports_single_slot_spec() const noexcept {
+  if (!impl_ || !impl_->loaded || impl_->opts.world != 1u || impl_->active_batch_slots <= 1u) {
+    return false;
+  }
+  return impl_->spec_allow_dspark() || impl_->spec_allow_dual_sam();
+}
+
+bool Inkling2Engine::decode_single_slot_spec(int slot_id, int32_t input_token,
+                                             const Inkling2GenerateParams& params, int max_steps,
+                                             int32_t eos_id, int32_t im_end_id,
+                                             std::vector<int32_t>& out_tokens,
+                                             std::string& err) {
+  out_tokens.clear();
+  if (!impl_ || !impl_->loaded || impl_->active_batch_slots <= 1u) {
+    err = "inkling2 batched slots not enabled";
+    return false;
+  }
+  if (slot_id < 0 || static_cast<uint32_t>(slot_id) >= impl_->active_batch_slots) {
+    err = "invalid slot_id for decode_single_slot_spec";
+    return false;
+  }
+  if (slot_id != 0 || impl_->opts.world != 1u || params.temperature > 0.0f || max_steps < 2) {
+    return true;  // clean fallback to decode_batch_slots
+  }
+
+  const uint32_t pos = impl_->slot_positions[0];
+  if (pos + 2u >= impl_->slot_ctx) {
+    return true;  // near slot_max_ctx: clean fallback to decode_batch_slots
+  }
+  const uint32_t rem_ctx = impl_->slot_ctx - pos;
+
+  const bool dsp_synced = impl_->spec_allow_dspark() && impl_->dspark_owner_slot == 0 &&
+                          impl_->dspark_synced_pos == pos && impl_->dsp_end == pos;
+  auto& hist = impl_->slot_histories[0];
+  const bool hist_synced = !hist.empty() && hist.back() == input_token;
+  const bool sam_candidate = impl_->spec_allow_dual_sam() && hist_synced && hist.size() >= 4u;
+  if (!dsp_synced && !sam_candidate) {
+    return true;  // clean fallback to decode_batch_slots
+  }
+
+  auto is_stop = [&](int32_t tok) {
+    return (eos_id >= 0 && tok == eos_id) || (im_end_id >= 0 && tok == im_end_id);
+  };
+
+  // 1. Prompt-bounded Dual-SAM v2 bypass (do NOT burn cooldown on empty fallback).
+  if (impl_->slot_sam_cooldowns[0] == 0 && sam_candidate) {
+    const uint32_t req_k = std::min<uint32_t>(
+        Impl::kDspRows - 1u,
+        std::min<uint32_t>(rem_ctx - 1u, static_cast<uint32_t>(max_steps - 1)));
+    if (req_k >= 2u) {
+      int32_t sam_draft[Impl::kDspRows]{};
+      const int32_t raw_k = impl_->dual_sam.query_from_tail(
+          0, hist.data(), static_cast<int32_t>(hist.size()), /*min_match=*/8, /*max_match=*/64,
+          static_cast<int32_t>(req_k), impl_->slot_prompt_lens[0], sam_draft);
+      int32_t sam_k = 0;
+      while (sam_k < raw_k && !is_stop(sam_draft[sam_k])) {
+        ++sam_k;
+      }
+      if (sam_k >= 2) {
+        impl_->batch_prefix_cache.invalidate_live_only();
+        int32_t walk[Impl::kDspRows]{};
+        walk[0] = input_token;
+        for (int32_t i = 0; i < sam_k; ++i) walk[i + 1] = sam_draft[i];
+        const uint32_t verify_rows = static_cast<uint32_t>(sam_k) + 1u;
+
+        launch_conv_backup(impl_->batch_conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                           impl_->conv_n_sites, impl_->conv_max_c, impl_->stream);
+        if (!impl_->forward_batch_slot0_verify(walk, 0ull, verify_rows, pos,
+                                               /*capture_taps=*/dsp_synced, err)) {
+          impl_->dspark_owner_slot = -1;
+          impl_->dspark_synced_pos = 0u;
+          return false;
+        }
+        launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
+                    impl_->cfg.unpadded_vocab_size, 0u,
+                    impl_->top1_val_buf.addr(), impl_->top1_id_buf.addr(), impl_->stream);
+        cudaMemcpyAsync(impl_->h_pinned->target_ids, impl_->top1_id_buf.ptr,
+                        verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+        const cudaError_t se = cudaStreamSynchronize(impl_->stream);
+        if (se != cudaSuccess) {
+          impl_->dspark_owner_slot = -1;
+          impl_->dspark_synced_pos = 0u;
+          err = std::string("inkling2 slot0 SAM verify sync failed: ") + cudaGetErrorString(se);
+          return false;
+        }
+
+        uint32_t matched = 0;
+        while (matched < static_cast<uint32_t>(sam_k) &&
+               impl_->h_pinned->target_ids[matched] == walk[matched + 1u]) {
+          ++matched;
+        }
+        const uint32_t keep_rows = matched + 1u;
+        const int32_t bonus_tok = impl_->h_pinned->target_ids[matched];
+
+        bool hit_stop_in_window = false;
+        const uint32_t max_emit = std::min<uint32_t>(keep_rows, static_cast<uint32_t>(max_steps));
+        out_tokens.reserve(max_emit);
+        for (uint32_t i = 0; i < matched && out_tokens.size() < max_emit; ++i) {
+          const int32_t t = walk[i + 1u];
+          out_tokens.push_back(t);
+          if (is_stop(t)) {
+            hit_stop_in_window = true;
+            break;
+          }
+        }
+        if (!hit_stop_in_window && out_tokens.size() < max_emit) {
+          out_tokens.push_back(bonus_tok);
+          if (is_stop(bonus_tok)) hit_stop_in_window = true;
+        }
+        const uint32_t emit_rows = static_cast<uint32_t>(out_tokens.size());
+
+        if (emit_rows < verify_rows) {
+          launch_conv_rewind(impl_->batch_conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                             impl_->conv_hist_buf.addr(), impl_->conv_n_sites, impl_->conv_max_c,
+                             0, 0, static_cast<int32_t>(emit_rows), impl_->stream);
+        }
+        impl_->slot_positions[0] = pos + emit_rows;
+
+        if (hist_synced) {
+          for (int32_t t : out_tokens) hist.push_back(t);
+        } else {
+          hist.clear();
+        }
+
+        if (dsp_synced) {
+          if (hit_stop_in_window || emit_rows < keep_rows) {
+            impl_->dspark_owner_slot = -1;
+            impl_->dspark_synced_pos = 0u;
+          } else {
+            impl_->dspark_absorb(impl_->taps_buf.addr(), pos, emit_rows, /*use_graph=*/true);
+            impl_->dspark_synced_pos = pos + emit_rows;
+          }
+        }
+        if (emit_rows < 2u) {
+          impl_->slot_sam_cooldowns[0] = 4;
+        }
+        return true;
+      }
+    }
+  }
+
+  // 2. DSpark CUDA-Graphed single-slot speculative round (slot 0 only).
+  if (!dsp_synced) {
+    return true;  // clean fallback to decode_batch_slots
+  }
+
+  const uint32_t cur_d = impl_->slot_cur_depths[0];
+  const uint32_t k = std::min<uint32_t>(
+      cur_d, std::min<uint32_t>(rem_ctx - 1u, static_cast<uint32_t>(max_steps - 1)));
+  if (k < 1u) {
+    return true;  // clean fallback to decode_batch_slots
+  }
+
+  impl_->batch_prefix_cache.invalidate_live_only();
+  if (!impl_->dspark_draft_async(input_token, k, err)) {
+    impl_->dspark_owner_slot = -1;
+    impl_->dspark_synced_pos = 0u;
+    return false;
+  }
+
+  const uint32_t verify_rows = k + 1u;
+  launch_conv_backup(impl_->batch_conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                     impl_->conv_n_sites, impl_->conv_max_c, impl_->stream);
+  if (!impl_->forward_batch_slot0_verify(nullptr, impl_->dsp_walk.addr(), verify_rows, pos,
+                                         /*capture_taps=*/true, err)) {
+    impl_->dspark_owner_slot = -1;
+    impl_->dspark_synced_pos = 0u;
+    return false;
+  }
+  launch_top1(impl_->logits_buf.addr(), verify_rows, impl_->cfg.unpadded_vocab_size,
+              impl_->cfg.unpadded_vocab_size, 0u,
+              impl_->top1_val_buf.addr(), impl_->top1_id_buf.addr(), impl_->stream);
+  cudaMemcpyAsync(impl_->h_pinned->walk, impl_->dsp_walk.ptr,
+                  verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+  cudaMemcpyAsync(impl_->h_pinned->target_ids, impl_->top1_id_buf.ptr,
+                  verify_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+  const cudaError_t se = cudaStreamSynchronize(impl_->stream);
+  if (se != cudaSuccess) {
+    impl_->dspark_owner_slot = -1;
+    impl_->dspark_synced_pos = 0u;
+    err = std::string("inkling2 slot0 DSpark verify sync failed: ") + cudaGetErrorString(se);
+    return false;
+  }
+
+  const int32_t* walk = impl_->h_pinned->walk;
+  const int32_t* target_ids = impl_->h_pinned->target_ids;
+  uint32_t matched = 0;
+  while (matched < k && target_ids[matched] == walk[matched + 1u]) {
+    ++matched;
+  }
+  const uint32_t keep_rows = matched + 1u;
+  const int32_t bonus_tok = target_ids[matched];
+
+  bool hit_stop_in_window = false;
+  const uint32_t max_emit = std::min<uint32_t>(keep_rows, static_cast<uint32_t>(max_steps));
+  out_tokens.reserve(max_emit);
+  for (uint32_t i = 0; i < matched && out_tokens.size() < max_emit; ++i) {
+    const int32_t t = walk[i + 1u];
+    out_tokens.push_back(t);
+    if (is_stop(t)) {
+      hit_stop_in_window = true;
+      break;
+    }
+  }
+  if (!hit_stop_in_window && out_tokens.size() < max_emit) {
+    out_tokens.push_back(bonus_tok);
+    if (is_stop(bonus_tok)) hit_stop_in_window = true;
+  }
+  const uint32_t emit_rows = static_cast<uint32_t>(out_tokens.size());
+
+  if (emit_rows < verify_rows) {
+    launch_conv_rewind(impl_->batch_conv_sites_buf.addr(), impl_->conv_backup_buf.addr(),
+                       impl_->conv_hist_buf.addr(), impl_->conv_n_sites, impl_->conv_max_c,
+                       0, 0, static_cast<int32_t>(emit_rows), impl_->stream);
+  }
+  impl_->slot_positions[0] = pos + emit_rows;
+  impl_->update_adaptive_depth(impl_->slot_cur_depths[0], impl_->slot_ewma_accs[0], k, matched);
+  if (impl_->slot_sam_cooldowns[0] > 0) {
+    --impl_->slot_sam_cooldowns[0];
+  }
+
+  if (hist_synced) {
+    for (int32_t t : out_tokens) hist.push_back(t);
+  } else {
+    hist.clear();
+  }
+
+  if (hit_stop_in_window || emit_rows < keep_rows) {
+    impl_->dspark_owner_slot = -1;
+    impl_->dspark_synced_pos = 0u;
+  } else {
+    impl_->dspark_absorb(impl_->taps_buf.addr(), pos, emit_rows, /*use_graph=*/true);
+    impl_->dspark_synced_pos = pos + emit_rows;
+  }
   return true;
 }
 
 void Inkling2Engine::release_slot(int slot_id) {
   if (!impl_ || !impl_->loaded) return;
   if (slot_id >= 0 && static_cast<uint32_t>(slot_id) < impl_->active_batch_slots) {
-    impl_->slot_positions[static_cast<size_t>(slot_id)] = 0u;
+    const size_t s = static_cast<size_t>(slot_id);
+    impl_->slot_positions[s] = 0u;
+    impl_->slot_histories[s].clear();
+    impl_->slot_prompt_lens[s] = 0;
+    impl_->slot_sam_cooldowns[s] = 0;
+    if (slot_id < bf::DualSamDrafter::kMaxSlots) {
+      impl_->dual_sam.clear(slot_id);
+    }
+    if (slot_id == 0 || impl_->dspark_owner_slot == slot_id) {
+      impl_->batch_prefix_cache.invalidate_live_only();
+      impl_->dspark_owner_slot = -1;
+      impl_->dspark_synced_pos = 0u;
+      impl_->dsp_end = 0u;
+    }
   }
 }
 

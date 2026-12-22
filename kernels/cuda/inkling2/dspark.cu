@@ -97,10 +97,10 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk(QkArgs a) {
     const int row = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     const bool isq = h < a.hq;
     const uint16_t* x = a.x + row * a.ld + static_cast<long long>(h) * kD;
-    const float x0 = bf(x[i]), x1 = bf(x[i + 64]);
+    const float x0 = ink2d::bf(x[i]), x1 = ink2d::bf(x[i + 64]);
     const float inv = 1.0f / sqrtf(blockSum(x0 * x0 + x1 * x1, sh) / kD + a.eps);
     const uint16_t* w = isq ? a.qw : a.kw;
-    const float y0 = bfr(x0 * inv * bf(w[i])), y1 = bfr(x1 * inv * bf(w[i + 64]));
+    const float y0 = bfr(x0 * inv * ink2d::bf(w[i])), y1 = bfr(x1 * inv * ink2d::bf(w[i + 64]));
     const int pos = a.pos0 + row;
     const float f = static_cast<float>(pos) * (1.0f / powf(a.theta, static_cast<float>(2 * i) / kD));
     const float co = cosf(f), si = sinf(f);
@@ -143,7 +143,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn(AttnArgs a) {
     const int k0 = max(a.lo, c * kChunk), k1 = min(a.hi + 1, (c + 1) * kChunk);
     for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
         const int qi = idx / kD, d = idx % kD;
-        sq[qi][d] = bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
+        sq[qi][d] = ink2d::bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
     }
     for (int qi = tid; qi < nq; qi += blockDim.x) {
         sm[qi] = -INFINITY;
@@ -167,7 +167,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn(AttnArgs a) {
             float s = -INFINITY;
             if (kk < nk) {
                 s = 0.0f;
-                for (int dd = 0; dd < kD; ++dd) s += sq[qi][dd] * bf(sk[kk][dd]);
+                for (int dd = 0; dd < kD; ++dd) s += sq[qi][dd] * ink2d::bf(sk[kk][dd]);
                 s *= a.scale;
             }
             sp[qi][kk] = s;
@@ -192,7 +192,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn(AttnArgs a) {
             const int qi = half * (kMaxQ / 2) + r;
             if (qi >= nq) break;
             float acc = o[r] * sa[qi];
-            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
+            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * ink2d::bf(sv[kk][d]);
             o[r] = acc;
         }
         __syncthreads();
@@ -440,6 +440,158 @@ bf_ink2_dsp_silu(const uint16_t* __restrict__ gu, uint16_t* __restrict__ out,
     out[static_cast<size_t>(row) * inter + c] = ink2d::tobf(s * u);
 }
 
+static __global__ void __launch_bounds__(256)
+bf_ink2_dsp_fill_mask(const uint16_t* __restrict__ mask, uint16_t* __restrict__ dst,
+                      int n_rows, int width) {
+    const int row = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < n_rows && c < width) {
+        dst[static_cast<size_t>(row) * width + c] = mask[c];
+    }
+}
+
+// Device-pos variant of tf_ink2_dsp_qk for zero-recapture CUDA Graph execution.
+extern "C" __global__ void __launch_bounds__(64)
+tf_ink2_dsp_qk_dev(QkArgs a, const int* __restrict__ pos_dev) {
+    using namespace ink2d;
+    __shared__ float sh[32];
+    const int row = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const bool isq = h < a.hq;
+    const uint16_t* x = a.x + row * a.ld + static_cast<long long>(h) * kD;
+    const float x0 = ink2d::bf(x[i]), x1 = ink2d::bf(x[i + 64]);
+    const float inv = 1.0f / sqrtf(blockSum(x0 * x0 + x1 * x1, sh) / kD + a.eps);
+    const uint16_t* w = isq ? a.qw : a.kw;
+    const float y0 = bfr(x0 * inv * ink2d::bf(w[i])), y1 = bfr(x1 * inv * ink2d::bf(w[i + 64]));
+    const int pos = (*pos_dev) + row;
+    const float f = static_cast<float>(pos) * (1.0f / powf(a.theta, static_cast<float>(2 * i) / kD));
+    const float co = cosf(f), si = sinf(f);
+    const uint16_t o0 = tobf(y0 * co - y1 * si), o1 = tobf(y1 * co + y0 * si);
+    if (isq) {
+        uint16_t* q = a.q + (static_cast<size_t>(row) * a.hq + h) * kD;
+        q[i] = o0;
+        q[i + 64] = o1;
+        return;
+    }
+    const int j = h - a.hq;
+    const size_t at = (static_cast<size_t>(pos % a.ring) * a.hk + j) * kD;
+    a.kc[at + i] = o0;
+    a.kc[at + i + 64] = o1;
+    const uint16_t* v = a.x + row * a.ld + static_cast<long long>(a.hq + a.hk + j) * kD;
+    a.vc[at + i] = v[i];
+    a.vc[at + i + 64] = v[i + 64];
+}
+
+// Device-pos variant of tf_ink2_dsp_attn for CUDA Graph execution across context buckets.
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_dsp_attn_dev(AttnArgs a, const int* __restrict__ pos_dev, int win) {
+    using namespace ink2d;
+    const int p = *pos_dev;
+    const int hi = p + a.T - 1;
+    const int lo = (p + a.T > win) ? (p + a.T - win) : 0;
+    const int c0 = lo / kChunk;
+    const int actual_chunks = hi / kChunk - c0 + 1;
+    if (static_cast<int>(blockIdx.x) >= actual_chunks) return;
+
+    __shared__ float sq[kMaxQ][kD];
+    __shared__ uint16_t sk[kKT][kD + 8];
+    __shared__ uint16_t sv[kKT][kD];
+    __shared__ float sp[kMaxQ][kKT];
+    __shared__ float sm[kMaxQ], sl[kMaxQ], sa[kMaxQ];
+    const int j = blockIdx.y, c = c0 + blockIdx.x, tid = threadIdx.x;
+    const int g = a.hq / a.hk, nq = a.T * g, nqt = a.T * a.hq;
+    const int k0 = max(lo, c * kChunk), k1 = min(hi + 1, (c + 1) * kChunk);
+    for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
+        const int qi = idx / kD, d = idx % kD;
+        sq[qi][d] = ink2d::bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
+    }
+    for (int qi = tid; qi < nq; qi += blockDim.x) {
+        sm[qi] = -INFINITY;
+        sl[qi] = 0.0f;
+    }
+    const int d = tid & (kD - 1), half = tid >> 7;
+    float o[kMaxQ / 2];
+    for (int r = 0; r < kMaxQ / 2; ++r) o[r] = 0.0f;
+    __syncthreads();
+    for (int kt = k0; kt < k1; kt += kKT) {
+        const int nk = min(kKT, k1 - kt);
+        for (int idx = tid; idx < nk * kD; idx += blockDim.x) {
+            const int kk = idx / kD, dd = idx % kD;
+            const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + dd;
+            sk[kk][dd] = a.kc[at];
+            sv[kk][dd] = a.vc[at];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < nq * kKT; idx += blockDim.x) {
+            const int qi = idx / kKT, kk = idx % kKT;
+            float s = -INFINITY;
+            if (kk < nk) {
+                s = 0.0f;
+                for (int dd = 0; dd < kD; ++dd) s += sq[qi][dd] * ink2d::bf(sk[kk][dd]);
+                s *= a.scale;
+            }
+            sp[qi][kk] = s;
+        }
+        __syncthreads();
+        for (int qi = tid; qi < nq; qi += blockDim.x) {
+            float mx = sm[qi];
+            for (int kk = 0; kk < nk; ++kk) mx = fmaxf(mx, sp[qi][kk]);
+            const float al = expf(sm[qi] - mx);
+            float sum = 0.0f;
+            for (int kk = 0; kk < nk; ++kk) {
+                const float p_w = expf(sp[qi][kk] - mx);
+                sp[qi][kk] = p_w;
+                sum += p_w;
+            }
+            sl[qi] = sl[qi] * al + sum;
+            sm[qi] = mx;
+            sa[qi] = al;
+        }
+        __syncthreads();
+        for (int r = 0; r < kMaxQ / 2; ++r) {
+            const int qi = half * (kMaxQ / 2) + r;
+            if (qi >= nq) break;
+            float acc = o[r] * sa[qi];
+            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * ink2d::bf(sv[kk][d]);
+            o[r] = acc;
+        }
+        __syncthreads();
+    }
+    for (int r = 0; r < kMaxQ / 2; ++r) {
+        const int qi = half * (kMaxQ / 2) + r;
+        if (qi >= nq) break;
+        const size_t rh = static_cast<size_t>(blockIdx.x) * nqt + (qi / g) * a.hq + j * g + qi % g;
+        a.po[rh * kD + d] = o[r];
+        if (d == 0) {
+            a.pml[rh * 2] = sm[qi];
+            a.pml[rh * 2 + 1] = sl[qi];
+        }
+    }
+}
+
+// Device-pos variant of tf_ink2_dsp_merge folding only active chunks [0, actual_chunks).
+extern "C" __global__ void __launch_bounds__(128)
+tf_ink2_dsp_merge_dev(const float* __restrict__ po, const float* __restrict__ pml,
+                      const int* __restrict__ pos_dev, int T, int win, int nqt,
+                      uint16_t* __restrict__ out) {
+    using namespace ink2d;
+    const int p = *pos_dev;
+    const int hi = p + T - 1;
+    const int lo = (p + T > win) ? (p + T - win) : 0;
+    const int chunks = hi / kChunk - (lo / kChunk) + 1;
+    const size_t rh = blockIdx.x;
+    const int d = threadIdx.x;
+    float mx = -INFINITY;
+    for (int c = 0; c < chunks; ++c) mx = fmaxf(mx, pml[(c * nqt + rh) * 2]);
+    float l = 0.0f, acc = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const float m = pml[(c * nqt + rh) * 2];
+        const float wt = m == -INFINITY ? 0.0f : expf(m - mx);
+        l += pml[(c * nqt + rh) * 2 + 1] * wt;
+        acc += po[(c * nqt + rh) * kD + d] * wt;
+    }
+    out[rh * kD + d] = tobf(acc / l);
+}
+
 namespace bf::inkling2 {
 
 void launch_mini_tap(uint64_t src_bf16, uint64_t taps_bf16, uint32_t rows, uint32_t channel,
@@ -492,6 +644,29 @@ void launch_dsp_qk(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t
     tf_ink2_dsp_qk<<<dim3(rows, static_cast<uint32_t>(hq + hk)), dim3(64), 0, s>>>(a);
 }
 
+void launch_dsp_qk_dev(uint64_t x_bf16, uint64_t qw_bf16, uint64_t kw_bf16, uint64_t q_bf16,
+                       uint64_t kc_bf16, uint64_t vc_bf16, int64_t ld, uint32_t rows,
+                       int32_t hq, int32_t hk, int32_t ring, uint64_t pos_dev, float eps,
+                       float theta, Stream s) {
+    if (rows == 0) return;
+    QkArgs a{};
+    a.x = reinterpret_cast<const uint16_t*>(x_bf16);
+    a.qw = reinterpret_cast<const uint16_t*>(qw_bf16);
+    a.kw = reinterpret_cast<const uint16_t*>(kw_bf16);
+    a.q = reinterpret_cast<uint16_t*>(q_bf16);
+    a.kc = reinterpret_cast<uint16_t*>(kc_bf16);
+    a.vc = reinterpret_cast<uint16_t*>(vc_bf16);
+    a.ld = static_cast<long long>(ld);
+    a.hq = hq;
+    a.hk = hk;
+    a.ring = ring;
+    a.pos0 = 0;
+    a.eps = eps;
+    a.theta = theta;
+    tf_ink2_dsp_qk_dev<<<dim3(rows, static_cast<uint32_t>(hq + hk)), dim3(64), 0, s>>>(
+        a, reinterpret_cast<const int*>(pos_dev));
+}
+
 void launch_dsp_attend(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
                        uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
                        int32_t T, int32_t hq, int32_t hk, int32_t ring,
@@ -516,6 +691,42 @@ void launch_dsp_attend(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
     tf_ink2_dsp_merge<<<dim3(static_cast<uint32_t>(T * hq)), dim3(128), 0, s>>>(
         reinterpret_cast<const float*>(po_f32), reinterpret_cast<const float*>(pml_f32),
         n_chunks, T * hq, reinterpret_cast<uint16_t*>(out_bf16));
+}
+
+void launch_dsp_attend_dev(uint64_t q_bf16, uint64_t kc_bf16, uint64_t vc_bf16,
+                           uint64_t po_f32, uint64_t pml_f32, uint64_t out_bf16,
+                           int32_t T, int32_t hq, int32_t hk, int32_t ring,
+                           uint64_t pos_dev, int32_t win, int32_t grid_chunks,
+                           float scale, Stream s) {
+    if (grid_chunks <= 0) return;
+    AttnArgs a{};
+    a.q = reinterpret_cast<const uint16_t*>(q_bf16);
+    a.kc = reinterpret_cast<const uint16_t*>(kc_bf16);
+    a.vc = reinterpret_cast<const uint16_t*>(vc_bf16);
+    a.po = reinterpret_cast<float*>(po_f32);
+    a.pml = reinterpret_cast<float*>(pml_f32);
+    a.T = T;
+    a.hq = hq;
+    a.hk = hk;
+    a.ring = ring;
+    a.lo = 0;
+    a.hi = 0;
+    a.c0 = 0;
+    a.scale = scale;
+    tf_ink2_dsp_attn_dev<<<dim3(static_cast<uint32_t>(grid_chunks), static_cast<uint32_t>(hk)), dim3(256), 0, s>>>(
+        a, reinterpret_cast<const int*>(pos_dev), win);
+    tf_ink2_dsp_merge_dev<<<dim3(static_cast<uint32_t>(T * hq)), dim3(128), 0, s>>>(
+        reinterpret_cast<const float*>(po_f32), reinterpret_cast<const float*>(pml_f32),
+        reinterpret_cast<const int*>(pos_dev), T, win, T * hq,
+        reinterpret_cast<uint16_t*>(out_bf16));
+}
+
+void launch_dsp_fill_mask(uint64_t mask_bf16, uint64_t dst_bf16, uint32_t n_rows,
+                          uint32_t width, Stream s) {
+    if (n_rows == 0 || width == 0) return;
+    bf_ink2_dsp_fill_mask<<<dim3((width + 255u) / 256u, n_rows), dim3(256), 0, s>>>(
+        reinterpret_cast<const uint16_t*>(mask_bf16), reinterpret_cast<uint16_t*>(dst_bf16),
+        static_cast<int>(n_rows), static_cast<int>(width));
 }
 
 void launch_dsp_silu(uint64_t gu_bf16, uint64_t out_bf16, uint32_t rows, uint32_t inter,

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <random>
@@ -26,6 +27,7 @@
 #include "blackfold/dsv41_rank_cache.hpp"
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/dsv41_tri.hpp"
+#include "blackfold/dual_sam.hpp"
 #include "blackfold/host_resources.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
 
@@ -509,6 +511,7 @@ struct DeepSeekV41Engine::Impl {
     uint32_t end_slot = 0;
   };
   bf::KvPrefixTracker<PrefixPayload> prefix_cache{4};
+  bf::DualSamDrafter dual_sam;  // Rank 0 only; followers execute lockstep kCmdVerifyRound
 
   void start_engram_worker() {
     eng_stop = false;
@@ -832,6 +835,7 @@ struct DeepSeekV41Engine::Impl {
     stop_engram_worker();
     if (stream) cudaStreamSynchronize(stream);
     prefix_cache.clear();
+    dual_sam.clear_all();
     clear_graphs();
     auto free_pin = [](auto*& p) {
       if (p) { cudaFreeHost(p); p = nullptr; }
@@ -1072,6 +1076,9 @@ struct DeepSeekV41Engine::Impl {
   bool load(const Dsv41EngineOptions& o, std::string& err) {
     unload();
     opts = o;
+    if (opts.spec_mode == "none" || opts.spec_mode == "copy") {
+      opts.use_dspark = false;
+    }
     split.rank = o.rank;
     split.world = o.world;
 
@@ -1083,7 +1090,7 @@ struct DeepSeekV41Engine::Impl {
     }
 
     // 1. Load 99 GB rank weights
-    if (!load_dsv41_weights(o.cache_dir, cfg, split, o.use_dspark, w, err)) return false;
+    if (!load_dsv41_weights(o.cache_dir, cfg, split, opts.use_dspark, w, err)) return false;
 
     // 2. Open TCP control link + pure libibverbs RoCEv2 RDMA ring (zero NCCL!)
     RdmaSettings rcfg;
@@ -1729,11 +1736,12 @@ struct DeepSeekV41Engine::Impl {
     loaded = true;
     std::fprintf(stderr,
                  "blackfold-dsv41: rank %u/%u READY | weights %.2f GiB | arena %.2f GiB | "
-                 "rdma_rails=%u | pool_cap=%zu | dspark=%d | graphs=%d | side=%d\n",
+                 "rdma_rails=%u | pool_cap=%zu | dspark=%d | spec=%s | dual_sam=%d | "
+                 "graphs=%d | side=%d\n",
                  split.rank, split.world, double(w.total_bytes) / (1024.0 * 1024.0 * 1024.0),
                  double(arena.used_bytes()) / (1024.0 * 1024.0 * 1024.0), rdma.num_rails(),
-                 opts.pool_cap, opts.use_dspark ? 1 : 0, opts.use_graphs ? 1 : 0,
-                 opts.use_side_stream ? 1 : 0);
+                 opts.pool_cap, opts.use_dspark ? 1 : 0, opts.spec_mode.c_str(),
+                 opts.dual_sam ? 1 : 0, opts.use_graphs ? 1 : 0, opts.use_side_stream ? 1 : 0);
     return true;
   }
 
@@ -2101,6 +2109,22 @@ struct DeepSeekV41Engine::Impl {
 
   bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
                          bool& reached_head, std::string& err, bool capture_hiddens = false) {
+    static const bool prof_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
+    double pf_eng = 0, pf_amix = 0, pf_attn = 0, pf_ga = 0, pf_fmix = 0, pf_route = 0, pf_exp = 0,
+           pf_gm = 0, pf_tail = 0;
+    auto pmark = [&](double& acc, auto&& fn) -> bool {
+      if (!prof_on || split.rank != 0) return fn();
+      cudaStreamSynchronize(stream);
+      auto t0 = Clock::now();
+      bool ok = fn();
+      cudaStreamSynchronize(stream);
+      acc += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      return ok;
+    };
+    const auto t_chunk0 = Clock::now();
     reached_head = false;
     ch.n = n;
     ch.start = start;
@@ -2118,16 +2142,29 @@ struct DeepSeekV41Engine::Impl {
     PromptShared sh{};
     size_t floor = 0;
     int kv_done = -1;
+    int ran_layers = 0;
     for (int li = 0; li < cfg.layers; ++li) {
       if (li == cfg.layers / 2) {
         bool keep = false;
         if (!prompt_replay_cut(li, replay, sh, keep, err)) return false;
-        if (!keep) return true;  // encoder-only chunk done
+        if (!keep) {
+          if (prof_on && split.rank == 0) {
+            double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+            std::fprintf(stderr,
+                         "DSV41_PREFILL_CHUNK(enc-only start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
+                         "engram=%.1f amix=%.1f attn=%.1f ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f\n",
+                         start, n, ran_layers, tot, n * 1000.0 / std::max(tot, 0.001),
+                         pf_eng, pf_amix, pf_attn, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm);
+          }
+          return true;  // encoder-only chunk done
+        }
         floor = replay;
         kv_done = li;
       }
+      ++ran_layers;
       if (w.layers[li].engram_wkv.present()) {
-        if (!prompt_engram_apply(li, seq, seq_len, err)) return false;
+        if (!pmark(pf_eng, [&]() { return prompt_engram_apply(li, seq, seq_len, err); }))
+          return false;
       }
       if (opts.use_dspark && w.dspark.present()) {
         for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
@@ -2143,55 +2180,62 @@ struct DeepSeekV41Engine::Impl {
           }
         }
       }
-      if (!prompt_attn_mixes(li, err)) return false;
-      if (!prompt_attention(li, floor, kv_done == li, sh, err)) return false;
-      if (!gather_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err)) return false;
-      {
-        const auto& lay = w.layers[li];
-        uint64_t src = 0;
-        tri::Posted ps{ch.ga, split.world, ch.h_alt, true};
-        if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a,
-                            lay.ffn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_f,
-                            ch.post, ch.comb, ch.part, ps, ch.n, cfg.hidden, src, err))
-          return false;
-        std::swap(ch.h, ch.h_alt);
-      }
+      if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err); })) return false;
+      if (!pmark(pf_attn, [&]() { return prompt_attention(li, floor, kv_done == li, sh, err); }))
+        return false;
+      if (!pmark(pf_ga, [&]() { return gather_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err); }))
+        return false;
+      if (!pmark(pf_fmix, [&]() {
+            const auto& lay = w.layers[li];
+            uint64_t src = 0;
+            tri::Posted ps{ch.ga, split.world, ch.h_alt, true};
+            if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2],
+                                ch.pre_a, lay.ffn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x,
+                                ch.pre_f, ch.post, ch.comb, ch.part, ps, ch.n, cfg.hidden, src,
+                                err))
+              return false;
+            std::swap(ch.h, ch.h_alt);
+            return true;
+          }))
+        return false;
       {
         const auto& lay = w.layers[li];
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
-        if (ch.n <= tri::kDecodeRowsDefault) {
-          size_t kc = 0;
-          if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
-                               cfg.experts, kc, err))
-            return false;
-          if (!tri::route(tctx(), ch.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling, shared_id,
-                          ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
-            return false;
-        } else {
-          launch_bf16_to_f32(ch.x, ch.xf, ch.n * cfg.hidden, cu_stream());
-          launch_f16_to_f32(lay.gate_w, ch.gate_f, cfg.experts * cfg.hidden, cu_stream());
-          if (!blas_xwT(ch.xf, ch.gate_f, ch.logits, ch.n, cfg.hidden, cfg.experts, err))
-            return false;
-          if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
-                          shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
-            return false;
-        }
-        if (lay.experts.is_native) {
-          if (!native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick, ch.wts, ch.pm,
-                              native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err, ch.ws_w))
-            return false;
-        } else if (ch.n < kExactRows) {
-          if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden, ch.pick,
-                                   ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err))
-            return false;
-        } else {
-          if (!exl3.experts_prompt(cu_stream(), lay.experts, ch.xs, ch.x, cfg.hidden, ch.pick,
-                                   ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err))
-            return false;
-        }
+        if (!pmark(pf_route, [&]() {
+              if (ch.n <= tri::kDecodeRowsDefault) {
+                size_t kc = 0;
+                if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
+                                     cfg.experts, kc, err))
+                  return false;
+                return tri::route(tctx(), ch.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                  shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err);
+              }
+              launch_bf16_to_f32(ch.x, ch.xf, ch.n * cfg.hidden, cu_stream());
+              launch_f16_to_f32(lay.gate_w, ch.gate_f, cfg.experts * cfg.hidden, cu_stream());
+              if (!blas_xwT(ch.xf, ch.gate_f, ch.logits, ch.n, cfg.hidden, cfg.experts, err))
+                return false;
+              return tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err);
+            }))
+          return false;
+        if (!pmark(pf_exp, [&]() {
+              if (lay.experts.is_native) {
+                return native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick, ch.wts,
+                                      ch.pm, native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err,
+                                      ch.ws_w);
+              }
+              if (ch.n < kExactRows) {
+                return exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden,
+                                           ch.pick, ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err);
+              }
+              return exl3.experts_prompt(cu_stream(), lay.experts, ch.xs, ch.x, cfg.hidden, ch.pick,
+                                         ch.wts, ch.pm, ch.n, cfg.swiglu_limit, err);
+            }))
+          return false;
       }
-      if (!gather_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err)) return false;
+      if (!pmark(pf_gm, [&]() { return gather_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err); }))
+        return false;
       std::swap(ch.pre, ch.pre_f);
       if (capture_hiddens) {
         if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, split.world, ch.n,
@@ -2229,12 +2273,26 @@ struct DeepSeekV41Engine::Impl {
     if (!gather_f32(ch.head_l, ch.head_g, w.head.n, err)) return false;
 
     if (opts.use_dspark && w.dspark.present()) {
+      const auto t_dr0 = Clock::now();
       const size_t dw = cfg.hidden;
       for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
         launch_copy_rows(ch.taps + j * ch.cap * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2,
                          dw * 2, ch.n, cu_stream());
       }
       if (!drafter_absorb(dr.at, ch.n, ch.start, err)) return false;
+      if (prof_on && split.rank == 0) {
+        cudaStreamSynchronize(stream);
+        pf_tail += std::chrono::duration<double, std::milli>(Clock::now() - t_dr0).count();
+      }
+    }
+    if (prof_on && split.rank == 0) {
+      cudaStreamSynchronize(stream);
+      double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+      std::fprintf(stderr,
+                   "DSV41_PREFILL_CHUNK(full start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
+                   "engram=%.1f amix=%.1f attn=%.1f ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f tail=%.1f\n",
+                   start, n, ran_layers, tot, n * 1000.0 / std::max(tot, 0.001),
+                   pf_eng, pf_amix, pf_attn, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm, pf_tail);
     }
     reached_head = true;
     return true;
@@ -3737,17 +3795,61 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
 
-    // 2. Decode loop with DSpark block-5 speculation
-    const bool use_spec = opts.use_dspark && w.dspark.present() && greedy;
+    // 2. Decode loop (Dual-SAM prompt-copy + DSpark speculation OR serial 1-token decode)
+    const bool mode_none = (opts.spec_mode == "none");
+    const bool mode_copy = (opts.spec_mode == "copy");
+    const bool mode_dspark = (opts.spec_mode == "dspark");
+    const bool use_dspark_spec =
+        !mode_none && !mode_copy && opts.use_dspark && w.dspark.present() && greedy;
+    const bool use_sam_spec = !mode_none && !mode_dspark && opts.dual_sam && greedy;
+
+    seq.reserve(prompt_ids.size() + static_cast<size_t>(eff_max_tokens) + kRoundMaxRows);
+    const int32_t prompt_bound = static_cast<int32_t>(prompt_ids.size());
+    if (use_sam_spec &&
+        prompt_ids.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      dual_sam.index_prompt(0, prompt_ids.data(), prompt_bound);
+    }
+
+    int sam_cooldown = 0;
     int64_t pending_tok = next_tok;
 
     while (static_cast<int>(out_tokens.size()) < eff_max_tokens) {
       size_t k_draft = 0;
+      bool used_sam = false;
       int64_t drafts[kMaxDraftBlock]{};
       float confs[kMaxDraftBlock]{};
       const size_t remaining = static_cast<size_t>(eff_max_tokens) - out_tokens.size();
 
-      if (use_spec && remaining > 1) {
+      // 2a. Prompt-bounded Dual-SAM v2 suffix bypass (0.04 us on Rank 0; skips DSpark draft pass)
+      if (use_sam_spec && remaining > 1) {
+        if (sam_cooldown > 0) {
+          --sam_cooldown;
+        } else {
+          const int32_t req_k = static_cast<int32_t>(
+              std::min<size_t>({kMaxDraftBlock, kRoundMaxRows - 1, remaining - 1}));
+          if (req_k >= 2 && seq.size() + 1 >= 4) {
+            seq.push_back(static_cast<int32_t>(pending_tok));
+            int32_t sam_draft[kMaxDraftBlock]{};
+            const int32_t raw_k = dual_sam.query_from_tail(
+                0, seq.data(), static_cast<int32_t>(seq.size()),
+                static_cast<int32_t>(std::max(4, opts.dual_sam_min_match)), /*max_match=*/64,
+                req_k, prompt_bound, sam_draft, nullptr);
+            seq.pop_back();
+            int32_t valid_k = 0;
+            while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params)) {
+              ++valid_k;
+            }
+            if (valid_k >= 2) {
+              k_draft = static_cast<size_t>(valid_k);
+              for (int32_t j = 0; j < valid_k; ++j) drafts[j] = static_cast<int64_t>(sam_draft[j]);
+              used_sam = true;
+            }
+          }
+        }
+      }
+
+      // 2b. DSpark neural drafter fallback when Dual-SAM did not match (or is on cooldown)
+      if (!used_sam && use_dspark_spec && remaining > 1) {
         const size_t steps = std::min<size_t>(cfg.dspark_block, remaining);
         const int64_t q0 = static_cast<int64_t>(seq.size());
         if (!send_draft_cmd(pending_tok, q0, steps, err)) return false;
@@ -3815,6 +3917,13 @@ struct DeepSeekV41Engine::Impl {
           break;
         }
       }
+      if (used_sam) {
+        ++stats.dual_sam_rounds;
+        stats.dual_sam_accepted += accepted;
+        if (accepted + 1 < 2) {
+          sam_cooldown = 4;
+        }
+      }
       // Trim rejected speculative tokens from seq (keep base_pos + 1 + accepted tokens)
       seq.resize(base_pos + 1 + accepted);
 
@@ -3833,6 +3942,26 @@ struct DeepSeekV41Engine::Impl {
     const auto t_end = Clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill_done).count();
     stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    static const bool prof_gen = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
+    if (prof_gen && split.rank == 0) {
+      const double tps = out_tokens.size() * 1000.0 / std::max(stats.decode_ms, 0.001);
+      const double ms_rnd =
+          stats.verify_rounds ? (stats.decode_ms / static_cast<double>(stats.verify_rounds)) : 0.0;
+      const double avg_tok =
+          stats.verify_rounds
+              ? (static_cast<double>(out_tokens.size()) / static_cast<double>(stats.verify_rounds))
+              : 0.0;
+      std::fprintf(stderr,
+                   "DSV41_GEN: prompt=%zu cached=%zu out=%zu prefill=%.1fms decode=%.1fms (%.1f tok/s) | "
+                   "rounds=%zu ms/rnd=%.2f tok/rnd=%.2f accepted=%zu/%zu sam_rnd=%zu sam_acc=%zu\n",
+                   prompt_ids.size(), stats.cached_prefix_tokens, out_tokens.size(),
+                   stats.prefill_ms, stats.decode_ms, tps, stats.verify_rounds, ms_rnd, avg_tok,
+                   stats.draft_accepted, stats.draft_proposed, stats.dual_sam_rounds,
+                   stats.dual_sam_accepted);
+    }
     return true;
   }
 

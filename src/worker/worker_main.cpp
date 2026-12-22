@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <sys/resource.h>
 
+#include "blackfold/mem_planner.hpp"
 #include "blackfold/pcore_pin.hpp"
 #include "blackfold/qwen4_config.hpp"
 #include "blackfold/transport.hpp"
@@ -61,6 +62,7 @@ struct WorkerOptions {
   int shortlist_size = 65536;
   std::string tap_mode = "hc_mix_next";
   int max_ctx = 8192;
+  bool max_ctx_explicit = false;
   int prefill_chunk = 0;  // 0 = auto (8192 on RTX PRO 6000 / high-SM Blackwell, 2048 on GB10)
   int upload_threads = 0; // 0 = auto (up to 32 on discrete workstations, 8 on GB10)
   int top_k = 0;
@@ -103,7 +105,12 @@ struct WorkerOptions {
   bool use_side = true;
   bool use_nccl = false;
   bool q8_attn = false;
+  bool q8_unembed = false;
+  bool adaptive_draft = true;
   bool use_vision = true;
+  std::string spec_mode = "auto";  // auto | dspark | dflash | copy | none
+  bool plan_mem = false;
+  bool strict_mem = false;
 };
 
 void handle_signal(int) {
@@ -416,6 +423,31 @@ class Inkling2BatchedBackend final : public bf::IBatchedModelBackend {
     }
     std::vector<int32_t> out32;
     if (!eng_.decode_batch_slots(slot_ids, in32, gps, out32, err)) return false;
+    out_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
+
+  bool supports_single_slot_spec() const noexcept override {
+    return eng_.supports_single_slot_spec();
+  }
+
+  bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                               const bf::SamplingParams& sampling, int max_steps,
+                               uint32_t eos_token_id, uint32_t im_end_token_id,
+                               std::vector<uint32_t>& out_tokens,
+                               std::string& err) override {
+    bf::inkling2::Inkling2GenerateParams gp;
+    gp.temperature = sampling.temperature;
+    gp.top_p = sampling.top_p;
+    gp.top_k = sampling.top_k;
+    gp.seed = sampling.seed != 0 ? sampling.seed : 42ull;
+    std::vector<int32_t> out32;
+    if (!eng_.decode_single_slot_spec(slot_id, static_cast<int32_t>(input_token), gp, max_steps,
+                                      static_cast<int32_t>(eos_token_id),
+                                      static_cast<int32_t>(im_end_token_id), out32, err)) {
+      return false;
+    }
     out_tokens.resize(out32.size());
     for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
     return true;
@@ -1442,6 +1474,9 @@ bool load_engine(const WorkerOptions& opt) {
     dopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
     dopt.pool_cap = opt.pool_cap;
     dopt.use_dspark = opt.use_dspark;
+    dopt.spec_mode = opt.spec_mode;
+    dopt.dual_sam = opt.dual_sam;
+    dopt.dual_sam_min_match = opt.dual_sam_min_match;
     dopt.use_graphs = opt.use_graphs;
     dopt.use_side_stream = opt.use_side;
     dopt.prefix_cache = opt.prefix_cache;
@@ -1486,11 +1521,15 @@ bool load_engine(const WorkerOptions& opt) {
     iopt.world = opt.tp_world > 0 ? opt.tp_world : 1u;
     iopt.use_nccl = opt.use_nccl;
     iopt.q8_attn = opt.q8_attn;
+    iopt.q8_unembed = opt.q8_unembed;
     iopt.kv_quant = (opt.kv_quant_mode == 2) ? bf::kv::KvQuantMode::Q4Hadamard
                                              : bf::kv::KvQuantMode::Bf16;
     iopt.use_vision = opt.use_vision;
     iopt.use_graphs = opt.use_graphs;
     iopt.use_dspark = opt.use_dspark;
+    iopt.spec_mode = opt.spec_mode;
+    iopt.dual_sam = opt.dual_sam;
+    iopt.adaptive_draft = opt.adaptive_draft;
     iopt.prefix_cache = opt.prefix_cache;
     iopt.max_batch_slots =
         (iopt.world <= 1u)
@@ -1553,6 +1592,9 @@ bool load_engine(const WorkerOptions& opt) {
     gopt.use_nccl = opt.use_nccl;
     gopt.fp8_kv = (opt.kv_quant_mode != 0);
     gopt.w8a16_dense = opt.w8a16_dense;
+    gopt.spec_mode = opt.spec_mode;
+    gopt.dual_sam = opt.dual_sam;
+    gopt.dual_sam_min_match = opt.dual_sam_min_match;
     gopt.use_graphs = opt.use_graphs;
     gopt.prefix_cache = opt.prefix_cache;
     size_t pos = 0;
@@ -1599,7 +1641,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.zero_copy_ple = opt.zero_copy_ple;
   eopt.enable_vision = opt.enable_vision;
   eopt.pin_pcores = true;
-  eopt.drafter_dir = opt.drafter_dir;
+  eopt.drafter_dir = (opt.spec_mode == "none" || opt.spec_mode == "copy") ? std::string() : opt.drafter_dir;
   eopt.draft_block_size = opt.draft_block;
   eopt.draft_shortlist_size = opt.shortlist_size;
   eopt.tap_mode = opt.tap_mode;
@@ -1610,7 +1652,7 @@ bool load_engine(const WorkerOptions& opt) {
   eopt.fp8_kv = (opt.kv_quant_mode == 1);
   eopt.lm_head_2pass = opt.lm_head_2pass;
   eopt.lm_head_pca32 = opt.lm_head_pca32;
-  eopt.dual_sam = opt.dual_sam;
+  eopt.dual_sam = (opt.spec_mode == "none" || opt.spec_mode == "dflash") ? false : opt.dual_sam;
   eopt.dual_sam_min_match = opt.dual_sam_min_match;
   eopt.dual_sam_max_k = opt.dual_sam_max_k;
   eopt.prefix_cache = opt.prefix_cache;
@@ -1751,6 +1793,7 @@ int main(int argc, char** argv) {
       opt.tap_mode = argv[++i];
     } else if (a == "--max-ctx" && i + 1 < argc) {
       opt.max_ctx = std::atoi(argv[++i]);
+      opt.max_ctx_explicit = true;
     } else if (a == "--prefill-chunk" && i + 1 < argc) {
       opt.prefill_chunk = std::atoi(argv[++i]);
     } else if (a == "--upload-threads" && i + 1 < argc) {
@@ -1763,6 +1806,7 @@ int main(int argc, char** argv) {
       opt.zero_copy_ple = true;
     } else if (a == "--no-vision") {
       opt.enable_vision = false;
+      opt.use_vision = false;
     } else if (a == "--thinking") {
       opt.thinking = true;
     } else if (a == "--w4a16-dense") {
@@ -1852,13 +1896,33 @@ int main(int argc, char** argv) {
       opt.use_nccl = true;
     } else if (a == "--q8-attn") {
       opt.q8_attn = true;
-    } else if (a == "--no-vision") {
-      opt.use_vision = false;
+    } else if (a == "--q8-unembed") {
+      opt.q8_unembed = true;
+    } else if (a == "--no-adaptive-draft") {
+      opt.adaptive_draft = false;
+    } else if (a == "--spec") {
+      if (i + 1 >= argc) {
+        std::cerr << "blackfold-worker: --spec requires an argument (auto|dspark|dflash|copy|none)\n";
+        return 2;
+      }
+      opt.spec_mode = argv[++i];
+      if (opt.spec_mode != "auto" && opt.spec_mode != "dspark" && opt.spec_mode != "dflash" &&
+          opt.spec_mode != "copy" && opt.spec_mode != "none") {
+        std::cerr << "blackfold-worker: unknown --spec mode '" << opt.spec_mode
+                  << "' (expected auto|dspark|dflash|copy|none)\n";
+        return 2;
+      }
+    } else if (a == "--plan-mem") {
+      opt.plan_mem = true;
+    } else if (a == "--strict-mem") {
+      opt.strict_mem = true;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "usage: blackfold-worker [--bind 127.0.0.1] [--port 9110] "
                    "[--model DIR] [--drafter DIR] [--draft-block 8] [--shortlist 65536] "
                    "[--tap-mode hc_mix_next] [--w4a16-dense] "
                    "[--w8a16-dense|--no-w8a16-dense (glm5 dense INT8, default ON)] [--no-adaptive-w] "
+                   "[--q8-attn] [--q8-unembed] [--no-adaptive-draft] [--spec auto|dspark|dflash|copy|none] "
+                   "[--plan-mem] [--strict-mem] "
                    "[--max-ctx 8192] [--prefill-chunk 0] [--upload-threads 0] [--top-k 0] [--thinking] "
                    "[--fp8-kv] [--bf16-kv] [--kv-quant auto|bf16|fp8|q4] [--lm-pca32] [--lm-2pass] [--no-dual-sam] [--dual-sam-min-match 6] "
                    "[--dual-sam-max-k 64] [--no-mxf4-prefill] [--no-prefix-cache] [--prefix-cache-gb 0] "
@@ -1869,6 +1933,61 @@ int main(int argc, char** argv) {
   if (opt.device_id == 0) {
     if (const char* env_dev = std::getenv("BLACKFOLD_DEVICE"); env_dev && *env_dev) {
       opt.device_id = std::atoi(env_dev);
+    }
+  }
+
+  if ((opt.spec_mode == "dflash" && (opt.arch == "dsv41" || opt.arch == "inkling2")) ||
+      (opt.spec_mode == "dspark" && (opt.arch == "glm5" || opt.arch == "qwen4"))) {
+    std::cerr << "blackfold-worker: --spec " << opt.spec_mode
+              << " is not compatible with --arch " << opt.arch << "\n";
+    return 2;
+  }
+
+  if (opt.plan_mem && opt.model_dir.empty()) {
+    std::cerr << "blackfold-worker: --plan-mem requires --model DIR\n";
+    return 2;
+  }
+
+  if (!opt.model_dir.empty() && (opt.plan_mem || opt.strict_mem)) {
+    bf::MemoryPlanRequest mreq;
+    (void)bf::parse_plan_arch(opt.arch, mreq.arch);
+    const bool spec_no_draft = (opt.spec_mode == "none" || opt.spec_mode == "copy");
+    mreq.model_dir = opt.model_dir;
+    mreq.cache_dir = opt.cache_dir;
+    mreq.drafter_dir = spec_no_draft ? std::string() : opt.drafter_dir;
+    mreq.tp_world = static_cast<int>(opt.tp_world > 0 ? opt.tp_world : (opt.arch == "glm5" || opt.arch == "dsv41" ? 2u : 1u));
+    mreq.tp_rank = static_cast<int>(opt.tp_rank);
+    if (opt.arch == "dsv41") {
+      mreq.max_ctx = static_cast<int>(opt.pool_cap);
+    } else if (opt.max_ctx_explicit) {
+      mreq.max_ctx = opt.max_ctx;
+    } else if (opt.arch == "glm5") {
+      mreq.max_ctx = 1048576;
+    } else if (opt.arch == "inkling2") {
+      mreq.max_ctx = 32768;
+    } else {
+      mreq.max_ctx = opt.max_ctx;
+    }
+    mreq.max_slots = opt.max_slots > 0 ? opt.max_slots : (opt.arch == "inkling2" && mreq.tp_world == 1 ? 4 : 1);
+    mreq.kv_quant = (opt.kv_quant_mode == 0) ? bf::PlanKvQuant::Bf16
+                    : (opt.kv_quant_mode == 1) ? bf::PlanKvQuant::Fp8
+                    : (opt.kv_quant_mode == 2) ? bf::PlanKvQuant::Q4
+                                               : bf::PlanKvQuant::Auto;
+    mreq.w4a16_dense = opt.w4a16_dense;
+    mreq.w8a16_dense = opt.w8a16_dense;
+    mreq.q8_attn = opt.q8_attn;
+    mreq.load_vision = opt.use_vision && opt.enable_vision;
+    mreq.load_drafter = !spec_no_draft &&
+                        ((opt.arch == "dsv41" || opt.arch == "inkling2") ? opt.use_dspark
+                                                                         : !opt.drafter_dir.empty());
+    const bf::MemoryPlanResult mres = bf::plan_model_memory(mreq);
+    std::cerr << mres.format_human_report();
+    if (opt.plan_mem) {
+      return mres.fits ? 0 : 1;
+    }
+    if (opt.strict_mem && !mres.fits) {
+      std::cerr << "blackfold-worker: aborting before GPU allocation (--strict-mem)\n";
+      return 1;
     }
   }
 

@@ -42,6 +42,34 @@ blackfold seed add qwen2.5:0.5b-instruct
 blackfold seed status
 ```
 
+## Multi-Node Cluster Supervisor (`blackfold cluster` / `bf cluster`)
+
+Declaratively validate, preflight-check, launch, monitor, inspect logs, and cleanly stop multi-node DGX Spark / GPU fleets (`DP=N` single-node workers and `TP=2`/`TP=4` RoCEv2/NCCL groups + `blackfold-router`) from a single JSON manifest (see [`recipes/platform/dgx-spark-gb10/cluster.example.json`](../../recipes/platform/dgx-spark-gb10/cluster.example.json)):
+
+```bash
+# 1. Offline schema & topology validation (prints topology table; --json supported)
+blackfold cluster -f recipes/platform/dgx-spark-gb10/cluster.example.json validate
+
+# 2. Read-only SSH preflight across all unique hosts (MemAvailable, GPU, RDMA/MTU 9000, binaries, conflicts)
+blackfold cluster -f cluster.json check
+
+# 3. Preview exact SSH launch plan without executing (--dry-run), then bring up the cluster
+#    Starts followers (rank > 0) -> leaders (rank == 0) -> router, and waits for /v1/models
+blackfold cluster -f cluster.json up --dry-run
+blackfold cluster -f cluster.json up
+
+# 4. Live fleet health (process/systemd state, nvidia-smi, MemAvailable, router /v1/models + /metrics)
+blackfold cluster -f cluster.json status
+
+# 5. Fetch trailing logs across all nodes (or filter to one host with --node)
+blackfold cluster -f cluster.json logs --lines 40
+blackfold cluster -f cluster.json logs --node spark-01.example.internal --lines 80
+
+# 6. Cleanly stop router then workers (supports --dry-run)
+blackfold cluster -f cluster.json down --dry-run
+blackfold cluster -f cluster.json down
+```
+
 ## Porting to Linux & Windows
 
 - `bf-common`, `bf-download`, `bf-p2p`, `bf-migrate`, `bf-daemon`, and `bf-cli` are pure Rust.

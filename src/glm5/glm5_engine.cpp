@@ -23,6 +23,7 @@
 #endif
 
 #include "blackfold/dsv41_rdma.hpp"
+#include "blackfold/dual_sam.hpp"
 #include "blackfold/glm5_kernels.hpp"
 #include "blackfold/host_resources.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
@@ -99,7 +100,9 @@ struct TpGenHeader {
   float top_p = 0.95f;
   int32_t top_k = 0;
   uint32_t use_dflash = 0;
+  uint32_t use_dual_sam = 0;
   uint32_t stop_count = 0;
+  uint32_t reserved = 0;
   uint64_t seed = 42;
 };
 
@@ -579,6 +582,7 @@ struct Glm5Engine::Impl {
   std::vector<uint16_t> h_logits_tmp;
 
   DFlashRuntime df;
+  bf::DualSamDrafter dual_sam;  // Rank 0 only; followers receive verified block via TP broadcast
   std::map<GraphKey, CapturedGraph> graphs;
 
   struct PrefixPayload {
@@ -611,6 +615,7 @@ struct Glm5Engine::Impl {
     if (stream) cudaStreamSynchronize(stream);
     if (comm_stream) cudaStreamSynchronize(comm_stream);
     prefix_cache.clear();
+    dual_sam.clear_all();
     clear_graphs();
     if (df.h_stage) { cudaFreeHost(df.h_stage); df.h_stage = nullptr; }
     if (df.h_cpos) { cudaFreeHost(df.h_cpos); df.h_cpos = nullptr; df.h_cpos_cap = 0; }
@@ -1939,7 +1944,7 @@ struct Glm5Engine::Impl {
                 << (static_cast<double>(total) / (1024.0 * 1024.0)) << " MiB\n";
     }
 
-    if (!opts.drafter_dir.empty()) {
+    if (!opts.drafter_dir.empty() && opts.spec_mode != "none" && opts.spec_mode != "copy") {
       if (!load_dflash(opts.drafter_dir, err)) return false;
     }
 
@@ -2800,7 +2805,7 @@ struct Glm5Engine::Impl {
   }
 
   bool run_generation_core(const std::vector<int32_t>& prompt_ids, const Glm5GenerateParams& params,
-                           bool use_dflash, std::vector<int32_t>& out_tokens,
+                           bool use_dflash, bool use_dual_sam, std::vector<int32_t>& out_tokens,
                            Glm5GenerateStats& stats, const TokenCallback& on_token,
                            const TickCallback& on_tick, std::string& err) {
     out_tokens.clear();
@@ -2818,6 +2823,7 @@ struct Glm5Engine::Impl {
     const auto t_start = std::chrono::steady_clock::now();
     const size_t total_p = prompt_ids.size();
     const bool want_df = use_dflash && df.loaded;
+    const bool want_sam = use_dual_sam && (params.temperature <= 0.0f);
 
     size_t start_off = 0;
     if (opts.prefix_cache) {
@@ -2971,40 +2977,109 @@ struct Glm5Engine::Impl {
       stop_now = (flag != 0u);
     }
 
-    // 2. Decode loop (DFlash2 speculative greedy OR standard 1-token CUDA-graphed decode)
+    // 2. Decode loop (Dual-SAM prompt-copy + DFlash2 speculative greedy OR serial 1-token decode)
     const auto t_dec_start = std::chrono::steady_clock::now();
-    std::vector<int32_t> live_seq = prompt_ids;
+    std::vector<int32_t> live_seq;
+    live_seq.reserve(prompt_ids.size() + static_cast<size_t>(std::max(params.max_tokens, 1)) + 8u);
+    live_seq.assign(prompt_ids.begin(), prompt_ids.end());
+    const int32_t prompt_bound = static_cast<int32_t>(prompt_ids.size());
+    if (!stop_now && want_sam && opts.rank == 0u &&
+        prompt_ids.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      dual_sam.index_prompt(0, prompt_ids.data(), prompt_bound);
+    }
+
     bool live_df_valid = want_df;
     int32_t anchor = first_tok;
     uint32_t prev_keep = 0;
     int64_t prev_pos0 = 0;
     uint32_t df_rounds = 0;
     uint32_t df_kept_sum = 0;
+    uint32_t sam_rounds = 0;
+    uint32_t sam_kept_sum = 0;
+    uint32_t sam_acc_sum = 0;
+    int sam_cooldown = 0;
 
     while (!stop_now && static_cast<int>(stats.generated_tokens) < params.max_tokens) {
       const int rem = params.max_tokens - static_cast<int>(stats.generated_tokens);
-      const bool spec = use_dflash && df.loaded && params.temperature <= 0.0f && rem >= 2 &&
-                        (cur_pos + kDfBlock < opts.max_ctx);
-      if (spec) {
-        if (prev_keep > 0) {
+      const bool can_spec_window =
+          (params.temperature <= 0.0f) && (rem >= 2) && (cur_pos + kWindowRows < opts.max_ctx);
+
+      bool do_verify_block = false;
+      bool used_sam = false;
+      uint32_t dk = 0;
+      int32_t drafts_buf[kWindowRows - 1]{};
+
+      // 2a. Prompt-bounded Dual-SAM v2 suffix bypass (0.04 us on Rank 0; broadcast to followers).
+      if (want_sam && can_spec_window) {
+        struct SamPacket {
+          uint32_t k = 0;
+          int32_t ids[kWindowRows - 1] = {};
+        } sam_pkt{};
+        if (opts.rank == 0u) {
+          if (sam_cooldown > 0) {
+            --sam_cooldown;
+          } else {
+            const int32_t req_k = std::min<int32_t>(
+                static_cast<int32_t>(kWindowRows - 1u), static_cast<int32_t>(rem - 1));
+            if (req_k >= 2 && live_seq.size() + 1u >= 4u) {
+              live_seq.push_back(anchor);
+              int32_t sam_draft[kWindowRows - 1]{};
+              const int32_t raw_k = dual_sam.query_from_tail(
+                  0, live_seq.data(), static_cast<int32_t>(live_seq.size()),
+                  static_cast<int32_t>(std::max(4, opts.dual_sam_min_match)), /*max_match=*/64,
+                  req_k, prompt_bound, sam_draft, nullptr);
+              live_seq.pop_back();
+              int32_t valid_k = 0;
+              while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params.stop_token_ids)) {
+                ++valid_k;
+              }
+              if (valid_k >= 2) {
+                sam_pkt.k = static_cast<uint32_t>(valid_k);
+                for (int32_t j = 0; j < valid_k; ++j) sam_pkt.ids[j] = sam_draft[j];
+              }
+            }
+          }
+        }
+        if (opts.world > 1u) {
+          if (!link.broadcast(&sam_pkt, sizeof(sam_pkt), err)) {
+            prefix_cache.clear();
+            return false;
+          }
+        }
+        if (sam_pkt.k >= 2u && sam_pkt.k < kWindowRows) {
+          used_sam = true;
+          do_verify_block = true;
+          dk = sam_pkt.k;
+          for (uint32_t j = 0; j < dk; ++j) drafts_buf[j] = sam_pkt.ids[j];
+        }
+      }
+
+      // 2b. Verify Dual-SAM block (skipping 5-layer Q4 DFlash2) OR run DFlash2 speculative round.
+      if (do_verify_block || (want_df && can_spec_window)) {
+        if (want_df && prev_keep > 0) {
           if (!df_ingest(df.taps_step, prev_keep, prev_pos0, err)) {
             prefix_cache.clear();
             return false;
           }
         }
-        std::array<int32_t, 7> drafts{};
-        uint32_t dk = 7u;
-        if (!df_draft_adaptive(anchor, cur_pos, drafts, dk, err)) {
-          prefix_cache.clear();
-          return false;
+        if (!used_sam) {
+          std::array<int32_t, 7> df_drafts{};
+          uint32_t df_k = 7u;
+          if (!df_draft_adaptive(anchor, cur_pos, df_drafts, df_k, err)) {
+            prefix_cache.clear();
+            return false;
+          }
+          dk = std::min<uint32_t>(df_k, static_cast<uint32_t>(rem - 1));
+          if (dk == 0u) dk = 1u;
+          for (uint32_t j = 0; j < dk; ++j) drafts_buf[j] = df_drafts[j];
         }
-        const uint32_t v_rows = dk + 1u;  // 2..8
-        int32_t v_in[kDfBlock];
+        const uint32_t v_rows = dk + 1u;  // 2..kWindowRows
+        int32_t v_in[kWindowRows];
         v_in[0] = anchor;
-        for (uint32_t k = 0; k < dk; ++k) v_in[k + 1u] = drafts[k];
+        for (uint32_t k = 0; k < dk; ++k) v_in[k + 1u] = drafts_buf[k];
 
         const int64_t step_pos0 = static_cast<int64_t>(cur_pos);
-        if (!run_target_step(v_in, v_rows, true, err)) {
+        if (!run_target_step(v_in, v_rows, want_df, err)) {
           prefix_cache.clear();
           return false;
         }
@@ -3014,12 +3089,23 @@ struct Glm5Engine::Impl {
           return false;
         }
 
-        // Lossless greedy acceptance: compare draft[k] against verified[k]
+        // Lossless greedy acceptance: compare drafts_buf[k] against verified[k]
         uint32_t acc = 0;
-        while (acc < dk && verified[acc] == drafts[acc]) ++acc;
+        while (acc < dk && verified[acc] == drafts_buf[acc]) ++acc;
         const uint32_t keep = acc + 1u;  // 1..v_rows
-        ++df_rounds;
-        df_kept_sum += keep;
+        if (used_sam) {
+          ++sam_rounds;
+          sam_kept_sum += keep;
+          sam_acc_sum += acc;
+          stats.dual_sam_rounds = sam_rounds;
+          stats.dual_sam_accepted = sam_acc_sum;
+          if (opts.rank == 0u && keep < 2u) {
+            sam_cooldown = 4;
+          }
+        } else {
+          ++df_rounds;
+          df_kept_sum += keep;
+        }
         if (!commit_decode_rows(keep, v_rows, err)) {
           prefix_cache.clear();
           return false;
@@ -3046,7 +3132,7 @@ struct Glm5Engine::Impl {
           }
         }
         anchor = verified[acc];
-        prev_keep = keep;
+        prev_keep = want_df ? keep : 0u;
         prev_pos0 = step_pos0;
       } else {
         if (!run_target_step(&anchor, 1u, false, err)) {
@@ -3103,10 +3189,18 @@ struct Glm5Engine::Impl {
     const auto t_end = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_dec_start).count();
     stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    const uint32_t spec_rounds = df_rounds + sam_rounds;
     if (df_rounds > 0 && opts.rank == 0u) {
       std::cerr << "[glm5 dflash] rounds=" << df_rounds
+                << " sam_rounds=" << sam_rounds
                 << " mean_tok_per_round=" << (static_cast<double>(df_kept_sum) / df_rounds)
-                << " ms_per_round=" << (stats.decode_ms / df_rounds) << "\n";
+                << " ms_per_round=" << (stats.decode_ms / spec_rounds) << "\n";
+    }
+    if (sam_rounds > 0 && opts.rank == 0u) {
+      std::cerr << "[glm5 dual_sam] rounds=" << sam_rounds
+                << " accepted=" << sam_acc_sum
+                << " mean_tok_per_round=" << (static_cast<double>(sam_kept_sum) / sam_rounds)
+                << " ms_per_round=" << (stats.decode_ms / spec_rounds) << "\n";
     }
     return true;
   }
@@ -3118,7 +3212,12 @@ struct Glm5Engine::Impl {
       err = "glm5 engine not loaded";
       return false;
     }
-    const bool use_df = df.loaded && params.temperature <= 0.0f;
+    const bool greedy = (params.temperature <= 0.0f);
+    const bool mode_none = (opts.spec_mode == "none");
+    const bool mode_copy = (opts.spec_mode == "copy");
+    const bool mode_dflash = (opts.spec_mode == "dflash");
+    const bool use_df = !mode_none && !mode_copy && df.loaded && greedy;
+    const bool use_sam = !mode_none && !mode_dflash && opts.dual_sam && greedy;
     if (opts.world > 1u && opts.rank == 0u) {
       TpGenHeader hdr{};
       hdr.cmd = static_cast<uint32_t>(TpCmd::Generate);
@@ -3128,6 +3227,7 @@ struct Glm5Engine::Impl {
       hdr.top_p = params.top_p;
       hdr.top_k = params.top_k;
       hdr.use_dflash = use_df ? 1u : 0u;
+      hdr.use_dual_sam = use_sam ? 1u : 0u;
       hdr.stop_count = static_cast<uint32_t>(params.stop_token_ids.size());
       hdr.seed = params.seed;
       if (!link.broadcast(&hdr, sizeof(hdr), err)) return false;
@@ -3140,7 +3240,8 @@ struct Glm5Engine::Impl {
         if (!link.broadcast(st.data(), st.size() * sizeof(int32_t), err)) return false;
       }
     }
-    return run_generation_core(prompt_ids, params, use_df, out_tokens, stats, on_token, on_tick, err);
+    return run_generation_core(prompt_ids, params, use_df, use_sam, out_tokens, stats, on_token,
+                               on_tick, err);
   }
 
   bool dump_prompt_hiddens_core(const std::vector<int32_t>& prompt_ids,
@@ -3360,8 +3461,8 @@ struct Glm5Engine::Impl {
       }
       std::vector<int32_t> dummy_out;
       Glm5GenerateStats dummy_stats{};
-      if (!run_generation_core(prompt_ids, params, hdr.use_dflash != 0u, dummy_out, dummy_stats,
-                               nullptr, nullptr, err)) {
+      if (!run_generation_core(prompt_ids, params, hdr.use_dflash != 0u, hdr.use_dual_sam != 0u,
+                               dummy_out, dummy_stats, nullptr, nullptr, err)) {
         return false;
       }
     }

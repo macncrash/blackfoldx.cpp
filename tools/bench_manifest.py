@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import math
+import re
 import socket
 import statistics
 import subprocess
@@ -187,6 +189,316 @@ def ci95_summary(vals: list[float]) -> dict[str, Any]:
 def extract_msg_text(j: dict[str, Any]) -> str:
     msg = (j.get("choices") or [{}])[0].get("message") or {}
     return str(msg.get("content") or msg.get("reasoning_content") or "")
+
+
+def extract_parity_payload(j: dict[str, Any]) -> str:
+    """Canonical parity string combining (reasoning_content, content, finish_reason).
+
+    Ensures divergence inside thinking/reasoning traces or finish_reason (e.g. 'stop' vs 'length')
+    is always hashed and diffed rather than silently masked by identical final content.
+    Returns empty string when both reasoning_content and content are empty.
+    """
+    choice = (j.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    reasoning = str(msg.get("reasoning_content") or "")
+    content = str(msg.get("content") or "")
+    finish_reason = str(choice.get("finish_reason") or "")
+    if not reasoning and not content:
+        return ""
+    if reasoning:
+        return f"<think>\n{reasoning}\n</think>\n{content}\n<finish_reason>{finish_reason}</finish_reason>"
+    return f"{content}\n<finish_reason>{finish_reason}</finish_reason>"
+
+
+_PARITY_PROMPTS: list[tuple[str, str]] = [
+    (
+        "primes_arithmetic",
+        "List the first 10 prime numbers and compute their exact sum. "
+        "Output only the comma-separated primes on line 1 and 'SUM=<n>' on line 2.",
+    ),
+    (
+        "short_code",
+        "Write a concise Python function named fib(n) that computes the n-th Fibonacci "
+        "number iteratively without recursion. Output code only.",
+    ),
+    (
+        "structured_json",
+        'Return a compact JSON object with keys "engine", "version", and "features" '
+        "(an array of 3 short strings) describing an LLM inference server. Output valid JSON only.",
+    ),
+]
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parity_tokens(text: str) -> list[str]:
+    return re.findall(r"\w+|[^\w\s]", text)
+
+
+def compute_parity_diff(expected: str, actual: str) -> dict[str, Any]:
+    exp_hash = _sha256_hex(expected)
+    act_hash = _sha256_hex(actual)
+    if expected == actual:
+        return {
+            "exact_match": True,
+            "expected_sha256": exp_hash,
+            "actual_sha256": act_hash,
+            "first_diff_char_offset": None,
+            "first_diff_token_offset": None,
+        }
+
+    # Find first differing character index.
+    min_len = min(len(expected), len(actual))
+    char_off = min_len
+    for i in range(min_len):
+        if expected[i] != actual[i]:
+            char_off = i
+            break
+
+    # Find first differing token index.
+    exp_toks = _parity_tokens(expected)
+    act_toks = _parity_tokens(actual)
+    min_toks = min(len(exp_toks), len(act_toks))
+    tok_off = min_toks
+    for i in range(min_toks):
+        if exp_toks[i] != act_toks[i]:
+            tok_off = i
+            break
+
+    lo = max(0, char_off - 20)
+    return {
+        "exact_match": False,
+        "expected_sha256": exp_hash,
+        "actual_sha256": act_hash,
+        "first_diff_char_offset": char_off,
+        "first_diff_token_offset": tok_off,
+        "expected_snippet": expected[lo : char_off + 40],
+        "actual_snippet": actual[lo : char_off + 40],
+    }
+
+
+def run_parity_gate(
+    base_url: str,
+    model: str,
+    ref_url: str | None = None,
+    ref_model: str | None = None,
+    max_tokens: int = 64,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Cross-Mode Bit-Exactness Parity Gate (SHA-256 greedy repeatability across execution modes).
+
+    Verifies exact SHA-256 identity of greedy (temperature=0.0, seed=42) replies across 3 deterministic
+    prompts (primes/arithmetic, short code function, structured JSON) for:
+      - Pass 1: Cold c=1 greedy
+      - Pass 2: Warm prefix-cache hit c=1 greedy (identical prompt & prefix)
+      - Pass 3: Concurrent c=2 batched greedy (same prompt alongside a distinct concurrent prompt)
+      - Pass 4 (optional): Reference server (--parity-ref-url, e.g. --spec none serial worker) vs target
+    """
+    target_url = base_url.rstrip("/")
+    clean_ref_url = ref_url.rstrip("/") if ref_url else None
+    resolved_ref_model = ref_model or ""
+    if clean_ref_url and not resolved_ref_model:
+        rc, _, rj = http_json(f"{clean_ref_url}/v1/models", timeout=30.0)
+        if rc == 200 and rj.get("data"):
+            resolved_ref_model = str(rj["data"][0].get("id") or model)
+        else:
+            resolved_ref_model = model
+
+    run_nonce = uuid.uuid4().hex[:10]
+    sys_msg = (
+        f"[parity-run:{run_nonce}] You are a deterministic verification oracle. "
+        "Follow formatting instructions exactly with no extra commentary."
+    )
+
+    def make_payload(mdl: str, user_prompt: str) -> dict[str, Any]:
+        return {
+            "model": mdl,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "seed": 42,
+        }
+
+    # Pass 1 & 2: Cold c=1 immediately followed by Warm prefix-cache c=1 per prompt
+    # (back-to-back ordering guarantees 1-slot live-cache engines hit the warm KV cache without eviction).
+    cold_results: dict[str, tuple[int, str]] = {}
+    warm_results: dict[str, tuple[int, str]] = {}
+    for name, prompt in _PARITY_PROMPTS:
+        payload = make_payload(model, prompt)
+        st_c, _, body_c = http_json(f"{target_url}/v1/chat/completions", payload, timeout=timeout)
+        cold_results[name] = (st_c, extract_parity_payload(body_c))
+        st_w, _, body_w = http_json(f"{target_url}/v1/chat/completions", payload, timeout=timeout)
+        warm_results[name] = (st_w, extract_parity_payload(body_w))
+
+    # Pass 3: Concurrent c=2 batched greedy (target prompt + distinct concurrent companion prompt)
+    conc_results: dict[str, tuple[int, str, int]] = {}
+    for idx, (name, prompt) in enumerate(_PARITY_PROMPTS):
+        companion_payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        f"[parity-companion:{run_nonce}:{idx}] "
+                        "Explain the difference between L1 cache and L2 cache in two concise sentences."
+                    ),
+                }
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "seed": 42,
+        }
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f_main = ex.submit(
+                http_json, f"{target_url}/v1/chat/completions", make_payload(model, prompt), timeout
+            )
+            f_comp = ex.submit(http_json, f"{target_url}/v1/chat/completions", companion_payload, timeout)
+            st_m, _, body_m = f_main.result()
+            st_c, _, _ = f_comp.result()
+        conc_results[name] = (st_m, extract_parity_payload(body_m), st_c)
+
+    # Optional Pass 4: Reference server comparison
+    ref_results: dict[str, tuple[int, str]] = {}
+    if clean_ref_url:
+        for name, prompt in _PARITY_PROMPTS:
+            st, _, body = http_json(
+                f"{clean_ref_url}/v1/chat/completions", make_payload(resolved_ref_model, prompt), timeout=timeout
+            )
+            ref_results[name] = (st, extract_parity_payload(body))
+
+    prompt_reports: dict[str, Any] = {}
+    warm_all_pass = True
+    conc_all_pass = True
+    ref_all_pass: bool | None = True if clean_ref_url else None
+    prompts_passed = 0
+
+    for name, _ in _PARITY_PROMPTS:
+        st_cold, txt_cold = cold_results[name]
+        st_warm, txt_warm = warm_results[name]
+        st_conc, txt_conc, st_comp = conc_results[name]
+
+        cold_ok = (st_cold == 200 and bool(txt_cold))
+        warm_diff = compute_parity_diff(txt_cold, txt_warm)
+        warm_ok = cold_ok and st_warm == 200 and bool(txt_warm) and warm_diff["exact_match"]
+
+        conc_diff = compute_parity_diff(txt_cold, txt_conc)
+        conc_ok = cold_ok and st_conc == 200 and st_comp == 200 and bool(txt_conc) and conc_diff["exact_match"]
+
+        warm_all_pass = warm_all_pass and warm_ok
+        conc_all_pass = conc_all_pass and conc_ok
+
+        entry: dict[str, Any] = {
+            "cold_c1": {
+                "status": st_cold,
+                "sha256": _sha256_hex(txt_cold),
+                "len": len(txt_cold),
+                "preview": txt_cold[:80],
+            },
+            "warm_prefix_c1": {
+                "status": st_warm,
+                "sha256": warm_diff["actual_sha256"],
+                "exact_match": warm_diff["exact_match"],
+                "pass": warm_ok,
+                "first_diff_char_offset": warm_diff["first_diff_char_offset"],
+                "first_diff_token_offset": warm_diff["first_diff_token_offset"],
+            },
+            "concurrent_c2": {
+                "status": st_conc,
+                "companion_status": st_comp,
+                "sha256": conc_diff["actual_sha256"],
+                "exact_match": conc_diff["exact_match"],
+                "pass": conc_ok,
+                "first_diff_char_offset": conc_diff["first_diff_char_offset"],
+                "first_diff_token_offset": conc_diff["first_diff_token_offset"],
+            },
+        }
+        if not warm_diff["exact_match"]:
+            entry["warm_prefix_c1"]["expected_snippet"] = warm_diff["expected_snippet"]
+            entry["warm_prefix_c1"]["actual_snippet"] = warm_diff["actual_snippet"]
+        if not conc_diff["exact_match"]:
+            entry["concurrent_c2"]["expected_snippet"] = conc_diff["expected_snippet"]
+            entry["concurrent_c2"]["actual_snippet"] = conc_diff["actual_snippet"]
+
+        prompt_ok = cold_ok and warm_ok and conc_ok
+
+        if clean_ref_url:
+            st_ref, txt_ref = ref_results[name]
+            ref_vs_cold = compute_parity_diff(txt_ref, txt_cold)
+            ref_vs_warm = compute_parity_diff(txt_ref, txt_warm)
+            ref_vs_conc = compute_parity_diff(txt_ref, txt_conc)
+            ref_ok = (
+                st_ref == 200
+                and bool(txt_ref)
+                and cold_ok
+                and ref_vs_cold["exact_match"]
+                and ref_vs_warm["exact_match"]
+                and ref_vs_conc["exact_match"]
+            )
+            assert ref_all_pass is not None
+            ref_all_pass = ref_all_pass and ref_ok
+            prompt_ok = prompt_ok and ref_ok
+
+            first_ref_diff = ref_vs_cold
+            first_ref_source: str | None = None
+            for src_name, d_obj in (
+                ("cold_c1", ref_vs_cold),
+                ("warm_prefix_c1", ref_vs_warm),
+                ("concurrent_c2", ref_vs_conc),
+            ):
+                if not d_obj["exact_match"]:
+                    first_ref_diff = d_obj
+                    first_ref_source = src_name
+                    break
+
+            ref_entry: dict[str, Any] = {
+                "status": st_ref,
+                "sha256": _sha256_hex(txt_ref),
+                "len": len(txt_ref),
+                "pass": ref_ok,
+                "matches_cold_c1": ref_vs_cold["exact_match"],
+                "matches_warm_prefix_c1": ref_vs_warm["exact_match"],
+                "matches_concurrent_c2": ref_vs_conc["exact_match"],
+                "first_diff_source": first_ref_source,
+                "first_diff_char_offset": first_ref_diff["first_diff_char_offset"],
+                "first_diff_token_offset": first_ref_diff["first_diff_token_offset"],
+            }
+            if not first_ref_diff["exact_match"]:
+                ref_entry["expected_snippet"] = first_ref_diff["expected_snippet"]
+                ref_entry["actual_snippet"] = first_ref_diff["actual_snippet"]
+            entry["ref_server"] = ref_entry
+
+        entry["pass"] = prompt_ok
+        if prompt_ok:
+            prompts_passed += 1
+        prompt_reports[name] = entry
+
+    all_pass = (prompts_passed == len(_PARITY_PROMPTS)) and warm_all_pass and conc_all_pass
+    if ref_all_pass is not None:
+        all_pass = all_pass and ref_all_pass
+
+    return {
+        "all_pass": all_pass,
+        "seed": 42,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "target_url": target_url,
+        "ref_url": clean_ref_url,
+        "ref_model": resolved_ref_model if clean_ref_url else None,
+        "run_nonce": run_nonce,
+        "summary": {
+            "warm_vs_cold_pass": warm_all_pass,
+            "concurrent_vs_cold_pass": conc_all_pass,
+            "ref_vs_target_pass": ref_all_pass,
+            "prompts_total": len(_PARITY_PROMPTS),
+            "prompts_passed": prompts_passed,
+        },
+        "prompts": prompt_reports,
+    }
 
 
 def run_correctness_gate(base_url: str, model: str, needle_tokens: int, steering_alias: str | None) -> dict[str, Any]:
@@ -468,7 +780,19 @@ def render_report(manifests_dir: Path, report_path: Path) -> None:
                 continue
         except Exception:
             continue
-        gate = "PASS" if (m.get("correctness") or {}).get("all_pass") else "FAIL"
+        corr_obj = m.get("correctness")
+        par_obj = m.get("parity")
+        has_gate = False
+        gate_ok = True
+        if isinstance(corr_obj, dict) and "all_pass" in corr_obj:
+            has_gate = True
+            gate_ok = gate_ok and bool(corr_obj.get("all_pass"))
+        if isinstance(par_obj, dict) and "all_pass" in par_obj:
+            has_gate = True
+            gate_ok = gate_ok and bool(par_obj.get("all_pass"))
+        if not has_gate:
+            gate_ok = False
+        gate = "PASS" if gate_ok else "FAIL"
         prose_c1_obj = (((m.get("decode") or {}).get("prose") or {}).get("c1") or {})
         code_c1_obj = (((m.get("decode") or {}).get("code") or {}).get("c1") or {})
         prose_dec = float((prose_c1_obj.get("decode_tps") or prose_c1_obj.get("tps") or {}).get("mean") or 0.0)
@@ -495,12 +819,20 @@ def render_report(manifests_dir: Path, report_path: Path) -> None:
             pc = (((m.get("correctness") or {}).get("checks") or {}).get("prefix_cache") or {})
             warm_s = float(pc.get("warm_ttft_s") or 0.0)
             pf_x = float(pc.get("speedup_x") or 0.0)
-            warm_str = f"{warm_s:.3f}s ({pf_x:.1f}x)" if warm_s > 0 else f"{pf_x:.1f}x"
+            if warm_s > 0:
+                warm_str = f"{warm_s:.3f}s ({pf_x:.1f}x)"
+            elif pf_x > 0:
+                warm_str = f"{pf_x:.1f}x"
+            else:
+                warm_str = "—"
+        prose_str = f"{prose_dec:.1f} / {prose_e2e:.1f}" if prose_c1_obj else "—"
+        code_str = f"{code_dec:.1f} / {code_e2e:.1f}" if code_c1_obj else "—"
+        peak_str = f"{peak:.1f} tok/s" if peak > 0 else "—"
         pf_str = f"{peak_pf:,.0f} tok/s" if peak_pf > 0 else "—"
         lines.append(
             f"| {m.get('date','')} | {m.get('host','')} | `{m.get('model','')}` | `{m.get('git_rev','')}` | "
-            f"**{gate}** | {prose_dec:.1f} / {prose_e2e:.1f} | {code_dec:.1f} / {code_e2e:.1f} | "
-            f"{peak:.1f} tok/s | {pf_str} | {warm_str} |"
+            f"**{gate}** | {prose_str} | {code_str} | "
+            f"{peak_str} | {pf_str} | {warm_str} |"
         )
     lines.append("")
     report_path.write_text("\n".join(lines), encoding="utf-8")
@@ -541,10 +873,17 @@ def main() -> int:
     ap.add_argument("--prefill-sizes", default="2048,8192", help="Comma-separated prefill sizes (empty to skip)")
     ap.add_argument("--warm-ttft-tokens", type=int, default=0, help="Exact repeated-prompt Warm TTFT size (0 to skip)")
     ap.add_argument("--busy-tokens", type=int, default=8192, help="Background prefill tokens for busy-TTFT test (0 to skip)")
-    ap.add_argument("--require-gate", action="store_true", help="Abort before perf benchmarks if Correctness Gate fails")
+    ap.add_argument("--require-gate", action="store_true", help="Abort before perf benchmarks if Correctness/Parity Gate fails")
+    ap.add_argument("--verify-parity", action="store_true", help="Run cross-mode SHA-256 bit-exactness parity gate (cold vs warm prefix vs concurrent c=2)")
+    ap.add_argument("--parity-ref-url", default="", help="Optional reference server URL (e.g. --spec none serial server) for cross-server parity verification")
+    ap.add_argument("--parity-ref-model", default="", help="Optional model ID for --parity-ref-url (auto-detected from /v1/models if omitted)")
+    ap.add_argument("--parity-max-tokens", type=int, default=64, help="Max generated tokens per parity prompt")
+    ap.add_argument("--parity-only", action="store_true", help="Run only the cross-mode parity gate (skip correctness gate & perf benchmarks)")
     ap.add_argument("--out", default="", help="Output JSON manifest path")
     ap.add_argument("--render-report", default="", help="Optional REPORT.md path to regenerate from manifests dir")
     args = ap.parse_args()
+
+    verify_parity = bool(args.verify_parity or args.parity_only or args.parity_ref_url.strip())
 
     base_url = args.url.rstrip("/")
     model = args.model
@@ -558,17 +897,70 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     git_rev = args.git_rev.strip() if args.git_rev.strip() else detect_git_rev(repo_root)
 
-    print(f"==> Running Correctness Gate on {base_url} (model={model})...")
-    correctness = run_correctness_gate(base_url, model, args.needle_tokens, args.steering_alias or None)
-    for k, v in correctness["checks"].items():
-        print(f"  [{'PASS' if v.get('pass') else 'FAIL'}] {k}: {json.dumps(v)}")
+    correctness: dict[str, Any] = {}
+    if not args.parity_only:
+        print(f"==> Running Correctness Gate on {base_url} (model={model})...")
+        correctness = run_correctness_gate(base_url, model, args.needle_tokens, args.steering_alias or None)
+        for k, v in correctness["checks"].items():
+            print(f"  [{'PASS' if v.get('pass') else 'FAIL'}] {k}: {json.dumps(v)}")
+
+    parity: dict[str, Any] = {}
+    if verify_parity:
+        ref_desc = f", ref={args.parity_ref_url.rstrip('/')}" if args.parity_ref_url.strip() else ""
+        print(f"==> Running Cross-Mode Parity Gate on {base_url} (model={model}{ref_desc})...")
+        parity = run_parity_gate(
+            base_url,
+            model,
+            ref_url=args.parity_ref_url.strip() or None,
+            ref_model=args.parity_ref_model.strip() or None,
+            max_tokens=args.parity_max_tokens,
+        )
+        for pname, pval in parity["prompts"].items():
+            cold_h = pval["cold_c1"]["sha256"][:12]
+            cold_st = pval["cold_c1"]["status"]
+            warm_ok = pval["warm_prefix_c1"]["pass"]
+            warm_st = pval["warm_prefix_c1"]["status"]
+            conc_ok = pval["concurrent_c2"]["pass"]
+            conc_st = pval["concurrent_c2"]["status"]
+            comp_st = pval["concurrent_c2"]["companion_status"]
+            ref_info = ""
+            if "ref_server" in pval:
+                ref_info = f" ref={'OK' if pval['ref_server']['pass'] else 'DIFF'}"
+            extra = ""
+            if cold_st != 200:
+                extra += f" [cold_http={cold_st}]"
+            if warm_st != 200:
+                extra += f" [warm_http={warm_st}]"
+            elif not warm_ok:
+                extra += f" [warm_diff@{pval['warm_prefix_c1'].get('first_diff_char_offset')}]"
+            if conc_st != 200 or comp_st != 200:
+                extra += f" [c2_http={conc_st}/{comp_st}]"
+            elif not conc_ok:
+                extra += f" [c2_diff@{pval['concurrent_c2'].get('first_diff_char_offset')}]"
+            if "ref_server" in pval and not pval["ref_server"]["pass"]:
+                ref_st = pval["ref_server"]["status"]
+                if ref_st != 200:
+                    extra += f" [ref_http={ref_st}]"
+                else:
+                    src = pval["ref_server"].get("first_diff_source") or "cold_c1"
+                    extra += f" [ref_diff({src})@{pval['ref_server'].get('first_diff_char_offset')}]"
+            print(
+                f"  [{'PASS' if pval['pass'] else 'FAIL'}] {pname}: sha256={cold_h} "
+                f"warm={'OK' if warm_ok else 'DIFF'} c2={'OK' if conc_ok else 'DIFF'}{ref_info}{extra}"
+            )
+
+    gates_pass = True
+    if correctness:
+        gates_pass = gates_pass and bool(correctness.get("all_pass"))
+    if parity:
+        gates_pass = gates_pass and bool(parity.get("all_pass"))
 
     decode_res: dict[str, dict[str, Any]] = {"prose": {}, "code": {}}
     prefill_res: list[dict[str, Any]] = []
     warm_res: dict[str, Any] = {}
     busy_res: dict[str, Any] = {}
 
-    if not (args.require_gate and not correctness["all_pass"]):
+    if not args.parity_only and not (args.require_gate and not gates_pass):
         concs = [int(x) for x in args.concurrency.split(",") if x.strip()]
         prose_prompt = "Explain why KV prefix caching and continuous batching improve tail latency in LLM serving."
         code_prompt = "Write a clean C++20 lock-free ring buffer with atomic head and tail indices and unit test."
@@ -603,7 +995,7 @@ def main() -> int:
             busy_res = bench_busy_ttft(base_url, model, args.busy_tokens)
             print(f"    short_ttft={busy_res['short_ttft_s']:.3f}s (bg_ttft={busy_res['bg_ttft_s']:.3f}s)")
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema": "blackfold.benchmark.v1",
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -617,6 +1009,8 @@ def main() -> int:
         "warm_ttft": warm_res,
         "busy_ttft": busy_res,
     }
+    if parity:
+        manifest["parity"] = parity
 
     if args.out:
         out_p = Path(args.out)
@@ -627,7 +1021,7 @@ def main() -> int:
             render_report(out_p.parent, Path(args.render_report))
             print(f"==> Updated report: {args.render_report}")
 
-    return 0 if correctness["all_pass"] else 1
+    return 0 if gates_pass else 1
 
 
 if __name__ == "__main__":

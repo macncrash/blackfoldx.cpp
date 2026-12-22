@@ -2109,6 +2109,7 @@ struct DeepSeekV41Engine::Impl {
 
   bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
                          bool& reached_head, std::string& err, bool capture_hiddens = false) {
+    using Clock = std::chrono::steady_clock;
     static const bool prof_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
       return e && e[0] == '1';
@@ -3957,7 +3958,7 @@ struct DeepSeekV41Engine::Impl {
       std::fprintf(stderr,
                    "DSV41_GEN: prompt=%zu cached=%zu out=%zu prefill=%.1fms decode=%.1fms (%.1f tok/s) | "
                    "rounds=%zu ms/rnd=%.2f tok/rnd=%.2f accepted=%zu/%zu sam_rnd=%zu sam_acc=%zu\n",
-                   prompt_ids.size(), stats.cached_prefix_tokens, out_tokens.size(),
+                   prompt_ids.size(), stats.prefix_cache_hit_tokens, out_tokens.size(),
                    stats.prefill_ms, stats.decode_ms, tps, stats.verify_rounds, ms_rnd, avg_tok,
                    stats.draft_accepted, stats.draft_proposed, stats.dual_sam_rounds,
                    stats.dual_sam_accepted);

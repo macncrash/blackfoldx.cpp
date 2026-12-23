@@ -66,6 +66,26 @@ bool in_ranges(uint32_t cp, const Range (&ranges)[N]) {
 bool is_letter(uint32_t cp) { return in_ranges(cp, kLetters); }
 bool is_number(uint32_t cp) { return in_ranges(cp, kNumbers); }
 
+bool is_ascii_alpha(uint32_t cp) {
+  return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+
+bool is_ascii_punct_or_sym(uint32_t cp) {
+  return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
+         (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+}
+
+bool is_mark(uint32_t cp) {
+  return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+         (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+         (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+bool is_deepseek_cjk_kana(uint32_t cp) {
+  return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) ||
+         (cp >= 0x30A0 && cp <= 0x30FF);
+}
+
 bool is_space(uint32_t cp) {
   switch (cp) {
     case 0x09:
@@ -655,15 +675,14 @@ size_t match_punct(std::string_view s, size_t i) {
 
 size_t match_newline_run(std::string_view s, size_t i) {
   size_t pos = i;
-  bool any_nl = false;
+  size_t last_nl_end = i;
   uint32_t cp = 0;
   size_t len = 0;
   while (utf8_next(s, pos, cp, len) && is_space(cp)) {
-    if (cp == '\n' || cp == '\r') any_nl = true;
     pos += len;
+    if (cp == '\n' || cp == '\r') last_nl_end = pos;
   }
-  if (!any_nl || pos == i) return 0;
-  return pos - i;
+  return last_nl_end - i;
 }
 
 size_t match_ws_endish(std::string_view s, size_t i) {
@@ -691,6 +710,82 @@ size_t match_ws(std::string_view s, size_t i) {
   return pos - i;
 }
 
+bool is_punct_or_symbol(uint32_t cp) {
+  if (cp < 0x80u) return is_ascii_punct_or_sym(cp);
+  if (cp <= 0x9Fu) return false;
+  return !is_space(cp) && !is_letter(cp) && !is_mark(cp) && !is_number(cp);
+}
+
+size_t next_piece_deepseek_stage3(std::string_view s, size_t i) {
+  uint32_t cp = 0;
+  size_t len = 0;
+  if (!utf8_next(s, i, cp, len)) return 0;
+
+  // 1. [!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~][A-Za-z]+
+  if (is_ascii_punct_or_sym(cp)) {
+    size_t pos = i + len;
+    uint32_t cp2 = 0;
+    size_t len2 = 0;
+    if (utf8_next(s, pos, cp2, len2) && is_ascii_alpha(cp2)) {
+      pos += len2;
+      while (utf8_next(s, pos, cp2, len2) && is_ascii_alpha(cp2)) pos += len2;
+      return pos - i;
+    }
+  }
+
+  // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+  {
+    size_t pos = i;
+    bool ok = false;
+    if (is_letter(cp) || is_mark(cp)) {
+      pos += len;
+      ok = true;
+    } else if (cp != '\r' && cp != '\n' && !is_punct_or_symbol(cp)) {
+      size_t p2 = i + len;
+      uint32_t cp2 = 0;
+      size_t len2 = 0;
+      if (utf8_next(s, p2, cp2, len2) && (is_letter(cp2) || is_mark(cp2))) {
+        pos = p2 + len2;
+        ok = true;
+      }
+    }
+    if (ok) {
+      uint32_t cp2 = 0;
+      size_t len2 = 0;
+      while (utf8_next(s, pos, cp2, len2) && (is_letter(cp2) || is_mark(cp2))) pos += len2;
+      return pos - i;
+    }
+  }
+
+  // 3.  ?[\p{P}\p{S}]+[\r\n]*
+  {
+    size_t pos = i;
+    uint32_t c0 = cp;
+    size_t l0 = len;
+    bool lead_space = (c0 == ' ');
+    if (lead_space) {
+      pos += l0;
+      if (!utf8_next(s, pos, c0, l0)) c0 = 0;
+    }
+    if (c0 != 0 && is_punct_or_symbol(c0)) {
+      pos += l0;
+      uint32_t cp2 = 0;
+      size_t len2 = 0;
+      while (utf8_next(s, pos, cp2, len2) && is_punct_or_symbol(cp2)) pos += len2;
+      while (pos < s.size() && (s[pos] == '\r' || s[pos] == '\n')) ++pos;
+      return pos - i;
+    }
+  }
+
+  // 4. \s*[\r\n]+
+  if (size_t m = match_newline_run(s, i); m != 0) return m;
+  // 5. \s+(?!\S)
+  if (size_t m = match_ws_endish(s, i); m != 0) return m;
+  // 6. \s+
+  if (size_t m = match_ws(s, i); m != 0) return m;
+  return len;
+}
+
 size_t next_piece(std::string_view s, size_t i) {
   size_t m = match_contraction(s, i);
   if (m == 0) m = match_word(s, i);
@@ -715,6 +810,7 @@ struct BpeTokenizer::Impl {
   std::array<std::vector<std::pair<std::string, uint32_t>>, 256> specials{};
   std::unordered_set<uint32_t> special_ids;
   std::unordered_set<uint32_t> eos_ids;
+  bool use_deepseek_pretok = false;
 
   Impl() {
     cp_to_byte.fill(-1);
@@ -912,7 +1008,17 @@ struct BpeTokenizer::Impl {
       if (step < 0) return false;
       bool ok = true;
       if (key == "added_tokens") ok = parse_added(c);
-      else if (key == "model") ok = parse_model(c);
+      else if (key == "pre_tokenizer") {
+        const size_t pt_start = c.i;
+        ok = c.skip_value();
+        if (ok) {
+          const std::string_view pt_raw = json.substr(pt_start, c.i - pt_start);
+          if (pt_raw.find("p{N}{1,3}") != std::string_view::npos &&
+              pt_raw.find("[A-Za-z]+") != std::string_view::npos) {
+            use_deepseek_pretok = true;
+          }
+        }
+      } else if (key == "model") ok = parse_model(c);
       else if (key == "vocab") ok = parse_vocab(c);
       else if (key == "merges") ok = parse_merges(c);
       else ok = c.skip_value();
@@ -1031,7 +1137,61 @@ struct BpeTokenizer::Impl {
     ids.insert(ids.end(), tmp.begin(), tmp.end());
   }
 
+  void encode_deepseek_stage3(std::string_view piece, std::vector<uint32_t>& ids) const {
+    size_t i = 0;
+    while (i < piece.size()) {
+      size_t m = next_piece_deepseek_stage3(piece, i);
+      if (m == 0) m = 1;
+      bpe(piece.substr(i, m), ids);
+      i += m;
+    }
+  }
+
+  void encode_deepseek_stage2(std::string_view piece, std::vector<uint32_t>& ids) const {
+    size_t i = 0;
+    while (i < piece.size()) {
+      uint32_t cp = 0;
+      size_t len = 0;
+      utf8_next(piece, i, cp, len);
+      if (is_deepseek_cjk_kana(cp)) {
+        size_t j = i + len;
+        while (utf8_next(piece, j, cp, len) && is_deepseek_cjk_kana(cp)) j += len;
+        bpe(piece.substr(i, j - i), ids);
+        i = j;
+      } else {
+        size_t j = i + len;
+        while (utf8_next(piece, j, cp, len) && !is_deepseek_cjk_kana(cp)) j += len;
+        encode_deepseek_stage3(piece.substr(i, j - i), ids);
+        i = j;
+      }
+    }
+  }
+
   void encode_plain(std::string_view text, std::vector<uint32_t>& ids) const {
+    if (use_deepseek_pretok) {
+      size_t i = 0;
+      while (i < text.size()) {
+        uint32_t cp = 0;
+        size_t len = 0;
+        utf8_next(text, i, cp, len);
+        if (is_number(cp)) {
+          size_t j = i + len;
+          int cnt = 1;
+          while (cnt < 3 && utf8_next(text, j, cp, len) && is_number(cp)) {
+            j += len;
+            ++cnt;
+          }
+          bpe(text.substr(i, j - i), ids);
+          i = j;
+        } else {
+          size_t j = i + len;
+          while (utf8_next(text, j, cp, len) && !is_number(cp)) j += len;
+          encode_deepseek_stage2(text.substr(i, j - i), ids);
+          i = j;
+        }
+      }
+      return;
+    }
     size_t i = 0;
     while (i < text.size()) {
       size_t m = next_piece(text, i);

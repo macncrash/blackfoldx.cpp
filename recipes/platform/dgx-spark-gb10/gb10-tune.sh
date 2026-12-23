@@ -13,6 +13,7 @@ WM_BOOST=0
 HEADLESS=1
 DISPLAY_HALF_GB=1
 TRIM_SERVICES=1
+NVME_LOW_LATENCY=0
 GPU_MHZ=""
 CPU_MHZ=""
 CLEAN_NOW=0
@@ -28,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --watermark) WM_SCALE="$2"; shift 2 ;;
     --keep-desktop) HEADLESS=0; DISPLAY_HALF_GB=0; shift ;;
     --skip-services) TRIM_SERVICES=0; shift ;;
+    --nvme-low-latency) NVME_LOW_LATENCY=1; shift ;;
     --gpu-mhz) GPU_MHZ="$2"; shift 2 ;;
     --cpu-mhz) CPU_MHZ="$2"; shift 2 ;;
     -h|--help)
@@ -42,6 +44,7 @@ Usage: sudo ./gb10-tune.sh [--dry-run | --apply] [--clean]
   --watermark N        vm.watermark_scale_factor (default: 100)
   --keep-desktop       Keep graphical.target and stock display reservation
   --skip-services      Skip disabling bluetooth/cups/snapd/dgx-dashboard
+  --nvme-low-latency   Disable NVMe interrupt coalescing, iostats, and PCIe ASPM (faster io_uring Engram)
   --gpu-mhz N|uncapped Optional persistent GPU clock cap (e.g. 2200) or uncapped
   --cpu-mhz N|uncapped Optional persistent P-core cap (e.g. 3000) or uncapped
 USAGE
@@ -90,6 +93,7 @@ else
 vm.min_free_kbytes = ${MIN_FREE_KB}
 vm.watermark_scale_factor = ${WM_SCALE}
 vm.watermark_boost_factor = ${WM_BOOST}
+vm.compaction_proactiveness = 0
 EOF
   sysctl -p /etc/sysctl.d/99-dgxgb10-memory.conf
 fi
@@ -209,6 +213,23 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable --now dgxgb10-cpu.service
+  fi
+fi
+
+# 8. Optional NVMe low-latency & PCIe ASPM disable (reduces tail latency on io_uring Engram reads)
+if [[ "$NVME_LOW_LATENCY" == "1" ]]; then
+  if [[ "$MODE" == "dry-run" ]]; then
+    echo "[dry-run] disable PCIe ASPM, set NVMe power/control=on, queue/iostats=0, disable nvme interrupt coalescing (feature 0x08=0), mask nvidia-nvme-interrupt-coalescing.service"
+  else
+    echo performance >/sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    for p in /sys/class/nvme/nvme*/device/power/control; do [ -w "$p" ] && echo on >"$p" 2>/dev/null || true; done
+    for q in /sys/block/nvme*/queue/iostats; do [ -w "$q" ] && echo 0 >"$q" 2>/dev/null || true; done
+    if command -v nvme >/dev/null 2>&1 && [[ -e /dev/nvme0 ]]; then
+      nvme set-feature /dev/nvme0 -f 0x08 -v 0x0 2>/dev/null || true
+    fi
+    systemctl disable --now nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+    systemctl mask nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+    echo "[apply]   NVMe low-latency tuning applied"
   fi
 fi
 

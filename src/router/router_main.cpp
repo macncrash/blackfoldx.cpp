@@ -285,6 +285,12 @@ struct ChatRequest {
   std::vector<std::vector<uint8_t>> images;
   std::optional<std::string> prompt;
   std::optional<std::string> content;
+  std::vector<uint32_t> prompt_ids;
+  bool has_prompt_ids = false;
+  bool echo = false;
+  int logprobs = 0;
+  int prompt_logprobs = -1;
+  bool ignore_eos = false;
 };
 
 constexpr const char* kImageMarker = "<|blackfold_image|>";
@@ -931,8 +937,12 @@ bool parse_chat_template_kwargs(Cursor& c, ChatRequest& req) {
     std::string key;
     if (!c.parse_string(key) || !c.consume(':')) return false;
     if (key == "enable_thinking") {
-      if (!c.parse_bool(req.enable_thinking)) return false;
-      req.has_enable_thinking = true;
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else {
+        if (!c.parse_bool(req.enable_thinking)) return false;
+        req.has_enable_thinking = true;
+      }
     } else if (!c.skip_value()) {
       return false;
     }
@@ -1207,12 +1217,55 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
         }
       }
     } else if (key == "enable_thinking") {
-      if (!c.parse_bool(req.enable_thinking)) return false;
-      req.has_enable_thinking = true;
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else {
+        if (!c.parse_bool(req.enable_thinking)) return false;
+        req.has_enable_thinking = true;
+      }
     } else if (key == "chat_template_kwargs") {
       if (c.peek() == '{') {
         if (!parse_chat_template_kwargs(c, req)) return false;
       } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "echo") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (!c.parse_bool(req.echo)) {
+        return false;
+      }
+    } else if (key == "logprobs") {
+      const char p = c.peek();
+      if (p == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (p == 't' || p == 'f') {
+        bool b = false;
+        if (!c.parse_bool(b)) return false;
+        req.logprobs = b ? 1 : 0;
+      } else {
+        int64_t v = 0;
+        if (!c.parse_i64(v)) return false;
+        req.logprobs = static_cast<int>(std::clamp<int64_t>(v, 0, INT32_MAX));
+      }
+    } else if (key == "prompt_logprobs") {
+      const char p = c.peek();
+      if (p == 'n') {
+        if (!c.skip_value()) return false;
+        req.prompt_logprobs = -1;
+      } else if (p == 't' || p == 'f') {
+        bool b = false;
+        if (!c.parse_bool(b)) return false;
+        req.prompt_logprobs = b ? 0 : -1;
+      } else {
+        int64_t v = 0;
+        if (!c.parse_i64(v)) return false;
+        req.prompt_logprobs = static_cast<int>(std::clamp<int64_t>(v, -1, INT32_MAX));
+      }
+    } else if (key == "ignore_eos") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (!c.parse_bool(req.ignore_eos)) {
         return false;
       }
     } else if (key == "messages") {
@@ -1224,19 +1277,74 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
         req.has_messages = true;
       }
     } else if (key == "prompt") {
-      if (c.peek() == '"') {
+      const char p = c.peek();
+      if (p == '"') {
         std::string value;
         if (!c.parse_string(value)) return false;
         req.prompt = std::move(value);
-      } else if (c.peek() == '[') {
-        std::vector<std::string> parts;
-        if (!parse_stop_sequences(c, parts)) return false;
-        std::string joined;
-        for (size_t pi = 0; pi < parts.size(); ++pi) {
-          if (pi > 0) joined.push_back('\n');
-          joined += parts[pi];
+        req.has_prompt_ids = false;
+        req.prompt_ids.clear();
+      } else if (p == '[') {
+        if (!c.consume('[')) return false;
+        if (c.try_consume(']')) {
+          req.prompt = std::string();
+        } else {
+          const char q = c.peek();
+          if (q >= '0' && q <= '9') {
+            req.prompt_ids.clear();
+            req.has_prompt_ids = true;
+            req.prompt.reset();
+            const size_t est = std::min<size_t>((c.s.size() - c.i) / 4u + 16u, 1048576u);
+            req.prompt_ids.reserve(est);
+            while (true) {
+              int64_t val = 0;
+              if (!c.parse_i64(val)) return false;
+              if (val < 0 || val > static_cast<int64_t>(UINT32_MAX)) {
+                return c.fail("prompt token id out of range");
+              }
+              req.prompt_ids.push_back(static_cast<uint32_t>(val));
+              if (c.try_consume(',')) {
+                if (c.try_consume(']')) break;
+                continue;
+              }
+              if (!c.consume(']')) return false;
+              break;
+            }
+          } else if (q == '"') {
+            std::string joined;
+            bool first = true;
+            while (true) {
+              if (c.peek() == '"') {
+                std::string part;
+                if (!c.parse_string(part)) return false;
+                if (!first) joined.push_back('\n');
+                joined += part;
+                first = false;
+              } else if (!c.skip_value()) {
+                return false;
+              }
+              if (c.try_consume(',')) {
+                if (c.try_consume(']')) break;
+                continue;
+              }
+              if (!c.consume(']')) return false;
+              break;
+            }
+            req.prompt = std::move(joined);
+            req.has_prompt_ids = false;
+            req.prompt_ids.clear();
+          } else {
+            while (true) {
+              if (!c.skip_value()) return false;
+              if (c.try_consume(',')) {
+                if (c.try_consume(']')) break;
+                continue;
+              }
+              if (!c.consume(']')) return false;
+              break;
+            }
+          }
         }
-        req.prompt = std::move(joined);
       } else if (!c.skip_value()) {
         return false;
       }
@@ -1928,8 +2036,17 @@ bool read_http(int fd, HttpRequest& req) {
       return false;
     }
   }
-  if (clen > (32u << 20)) return false;
+  if (clen > (64u << 20)) return false;
+  if (auto it = req.headers.find("expect"); it != req.headers.end()) {
+    if (lower_copy(it->second).find("100-continue") != std::string::npos) {
+      static constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+      (void)::send(fd, kCont, sizeof(kCont) - 1, 0);
+    }
+  }
   const size_t bstart = hend + 4;
+  if (bstart + clen > buf.capacity()) {
+    buf.reserve(bstart + clen);
+  }
   while (buf.size() - bstart < clen) {
     const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) return false;
@@ -2190,6 +2307,50 @@ void build_req_payload(const std::string& prompt,
   }
   payload_ptr = frame_buf.data();
   payload_len = frame_buf.size();
+}
+
+void build_token_ids_req_payload(const std::vector<uint32_t>& prompt_ids,
+                                 const bf::SamplingWireHeader* sampling,
+                                 const bf::SteeringWireHeader* steering,
+                                 std::vector<uint8_t>& frame_buf,
+                                 const uint8_t*& payload_ptr,
+                                 size_t& payload_len) {
+  const size_t samp_bytes = (sampling != nullptr) ? bf::kSamplingHeaderBytes : 0u;
+  const size_t steer_bytes = (steering != nullptr) ? bf::kSteeringHeaderBytes : 0u;
+  const size_t ids_bytes = prompt_ids.size() * 4u;
+  frame_buf.resize(samp_bytes + steer_bytes + ids_bytes);
+  size_t off = 0;
+  if (sampling != nullptr) {
+    const auto sh = bf::encode_sampling_header(*sampling);
+    std::memcpy(frame_buf.data() + off, sh.data(), sh.size());
+    off += sh.size();
+  }
+  if (steering != nullptr) {
+    const auto st = bf::encode_steering_header(*steering);
+    std::memcpy(frame_buf.data() + off, st.data(), st.size());
+    off += st.size();
+  }
+  for (uint32_t id : prompt_ids) {
+    bf::write_u32_le(frame_buf.data() + off, id);
+    off += 4u;
+  }
+  payload_ptr = frame_buf.data();
+  payload_len = frame_buf.size();
+}
+
+std::string format_usage_json(unsigned long long prompt_tokens,
+                              unsigned long long completion_tokens,
+                              bool has_cached_tokens,
+                              unsigned long long cached_tokens) {
+  const unsigned long long total = prompt_tokens + completion_tokens;
+  std::string s = ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                  ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+                  ",\"total_tokens\":" + std::to_string(total);
+  if (has_cached_tokens) {
+    s += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}";
+  }
+  s += "}";
+  return s;
 }
 
 class StopSequenceFilter {
@@ -2628,7 +2789,14 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   const std::string prompt =
       creq.prompt.has_value() ? *creq.prompt
                               : (creq.content.has_value() ? *creq.content : std::string());
+  if (creq.has_prompt_ids && creq.prompt_ids.empty()) {
+    send_http(fd, 400, "application/json", "{\"error\":\"empty prompt\"}");
+    ::close(fd);
+    return;
+  }
   const uint32_t max_tokens = request_max_tokens(creq);
+  const bool want_prompt_logprobs =
+      (creq.echo && creq.logprobs > 0) || (creq.prompt_logprobs >= 0);
 
   bf::SamplingWireHeader sampling{};
   if (creq.has_temperature && std::isfinite(creq.temperature) && creq.temperature > 0.0f) {
@@ -2654,9 +2822,15 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   std::vector<uint8_t> frame_buf;
   const uint8_t* payload_ptr = nullptr;
   size_t payload_len = 0;
-  build_req_payload(prompt, creq.images, max_tokens, creq.enable_thinking,
-                    has_sampling ? &sampling : nullptr, has_steering ? &steering : nullptr,
-                    frame_buf, payload_ptr, payload_len);
+  if (creq.has_prompt_ids) {
+    build_token_ids_req_payload(creq.prompt_ids, has_sampling ? &sampling : nullptr,
+                                has_steering ? &steering : nullptr, frame_buf, payload_ptr,
+                                payload_len);
+  } else {
+    build_req_payload(prompt, creq.images, max_tokens, creq.enable_thinking,
+                      has_sampling ? &sampling : nullptr, has_steering ? &steering : nullptr,
+                      frame_buf, payload_ptr, payload_len);
+  }
   if (payload_len > bf::kMaxFramePayloadBytes) {
     send_http(fd, 413, "application/json",
               "{\"error\":\"request payload exceeds 16 MiB wire limit\"}");
@@ -2665,10 +2839,20 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   }
 
   const std::string session_hdr = header_get(req, "x-session-id");
-  const std::string session_key = !session_hdr.empty()
-                                      ? session_hdr
-                                      : prompt.substr(0, std::min<size_t>(prompt.size(), 256));
-  uint32_t shash = bf::session_hash_fnv1a(session_key);
+  uint32_t shash = 0;
+  if (!session_hdr.empty()) {
+    shash = bf::session_hash_fnv1a(session_hdr);
+  } else if (creq.has_prompt_ids) {
+    const size_t n_hash = std::min<size_t>(256u, creq.prompt_ids.size());
+    std::vector<uint8_t> key_bytes(n_hash * 4u);
+    for (size_t i = 0; i < n_hash; ++i) {
+      bf::write_u32_le(key_bytes.data() + i * 4u, creq.prompt_ids[i]);
+    }
+    shash = bf::session_hash_fnv1a(
+        std::string_view(reinterpret_cast<const char*>(key_bytes.data()), key_bytes.size()));
+  } else {
+    shash = bf::session_hash_fnv1a(prompt.substr(0, std::min<size_t>(prompt.size(), 256)));
+  }
   if (has_steering) shash ^= (0x9E3779B9u ^ (steering.profile_id + 1u));
   WorkerEndpoint* worker = admit_worker(workers, shash);
   if (worker == nullptr) {
@@ -2684,13 +2868,19 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   const auto created = std::chrono::duration_cast<std::chrono::seconds>(
                            std::chrono::system_clock::now().time_since_epoch())
                            .count();
-  const auto prompt_tokens = static_cast<unsigned long long>(prompt.size() / 4);
+  const auto est_prompt_tokens =
+      creq.has_prompt_ids ? static_cast<unsigned long long>(creq.prompt_ids.size())
+                          : static_cast<unsigned long long>(prompt.size() / 4);
 
   bf::FrameHeader hdr{};
   hdr.opcode = bf::Opcode::Req;
-  hdr.flags = bf::wire_flags::kText;
+  hdr.flags = creq.has_prompt_ids ? bf::wire_flags::kNone : bf::wire_flags::kText;
   if (has_sampling) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
   if (has_steering) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSteering);
+  if (creq.ignore_eos) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kIgnoreEos);
+  if (want_prompt_logprobs) {
+    hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kPromptLogprobs);
+  }
   hdr.req_id = rid;
   hdr.session_hash = shash;
   hdr.seq = max_tokens;
@@ -2715,12 +2905,133 @@ void handle_openai_completions(int fd, const HttpRequest& req,
 
   const std::string id = "cmpl-bf-" + boot_nonce() + "-" + std::to_string(rid);
   const std::string created_s = std::to_string(created);
-  auto usage_json = [&](unsigned long long completion) {
-    const unsigned long long total = prompt_tokens + completion;
-    return std::string(",\"usage\":{\"prompt_tokens\":") + std::to_string(prompt_tokens) +
-           ",\"completion_tokens\":" + std::to_string(completion) +
-           ",\"total_tokens\":" + std::to_string(total) + "}";
-  };
+
+  if (want_prompt_logprobs) {
+    std::vector<float> prompt_lps;
+    std::string err_msg;
+    bool failed = false;
+    bool synced = false;
+    bool have_first = false;
+    auto t_first = t0;
+    bf::EosStatsWirePayload eos_stats{};
+    bool has_eos_stats = false;
+    bf::Frame frame;
+    while (conn.recv_frame(frame)) {
+      if (frame.header.opcode == bf::Opcode::Tick) continue;
+      if (frame.header.opcode == bf::Opcode::Token) {
+        if (!have_first) {
+          t_first = std::chrono::steady_clock::now();
+          have_first = true;
+        }
+        if ((frame.header.flags & bf::wire_flags::kPromptLogprobs) != 0) {
+          if (frame.payload.size() % 4u != 0u) {
+            failed = true;
+            err_msg = "malformed prompt logprobs payload";
+            break;
+          }
+          const size_t n_floats = frame.payload.size() / 4u;
+          const size_t old_n = prompt_lps.size();
+          prompt_lps.resize(old_n + n_floats);
+          for (size_t i = 0; i < n_floats; ++i) {
+            prompt_lps[old_n + i] = bf::read_f32_le(frame.payload.data() + i * 4u);
+          }
+        }
+      } else if (frame.header.opcode == bf::Opcode::Eos) {
+        synced = true;
+        has_eos_stats =
+            bf::decode_eos_stats(frame.payload.data(), frame.payload.size(), eos_stats);
+        break;
+      } else if (frame.header.opcode == bf::Opcode::Err) {
+        failed = true;
+        synced = true;
+        err_msg.assign(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
+        break;
+      } else {
+        break;
+      }
+    }
+    if (have_first) {
+      g_ttft.push(std::chrono::duration<double, std::milli>(t_first - t0).count());
+    }
+    recycle.reuse = synced && conn.is_open();
+    if (failed || !synced) {
+      send_http(fd, 502, "application/json",
+                "{\"error\":\"" +
+                    json_escape(err_msg.empty()
+                                    ? (failed ? "worker error" : "worker disconnected or timed out")
+                                    : err_msg) +
+                    "\"}");
+      acct.finish(false);
+      ::close(fd);
+      return;
+    }
+    if (prompt_lps.empty()) {
+      send_http(fd, 502, "application/json",
+                "{\"error\":\"worker returned empty prompt logprobs\"}");
+      acct.finish(false);
+      ::close(fd);
+      return;
+    }
+
+    const size_t n_lp = prompt_lps.size();
+    std::string resp;
+    resp.reserve(256u + n_lp * 40u);
+    resp += "{\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" + created_s +
+            ",\"model\":\"" + json_escape(model) +
+            "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"length\"";
+
+    char fbuf[48];
+    if (creq.echo) {
+      resp += ",\"logprobs\":{\"tokens\":[";
+      for (size_t i = 0; i < n_lp; ++i) {
+        if (i != 0) resp.push_back(',');
+        resp += "\"\"";
+      }
+      resp += "],\"token_logprobs\":[";
+      for (size_t i = 0; i < n_lp; ++i) {
+        if (i != 0) resp.push_back(',');
+        const float v = prompt_lps[i];
+        if (!std::isfinite(v)) {
+          resp += "null";
+        } else {
+          const int len = std::snprintf(fbuf, sizeof(fbuf), "%.6f", static_cast<double>(v));
+          resp.append(fbuf, static_cast<size_t>(std::max(0, len)));
+        }
+      }
+      resp += "],\"top_logprobs\":null,\"text_offset\":[";
+      for (size_t i = 0; i < n_lp; ++i) {
+        if (i != 0) resp.push_back(',');
+        resp += std::to_string(i);
+      }
+      resp += "]}";
+    }
+    if (creq.prompt_logprobs >= 0) {
+      resp += ",\"prompt_logprobs\":[";
+      for (size_t i = 0; i < n_lp; ++i) {
+        if (i != 0) resp.push_back(',');
+        const float v = prompt_lps[i];
+        if (!std::isfinite(v)) {
+          resp += "null";
+        } else {
+          resp += "{\"0\":{\"logprob\":";
+          const int len = std::snprintf(fbuf, sizeof(fbuf), "%.6f", static_cast<double>(v));
+          resp.append(fbuf, static_cast<size_t>(std::max(0, len)));
+          resp += "}}";
+        }
+      }
+      resp += "]";
+    }
+
+    const unsigned long long pt = has_eos_stats ? eos_stats.prompt_tokens
+                                                : static_cast<unsigned long long>(n_lp);
+    const unsigned long long ct = has_eos_stats ? eos_stats.completion_tokens : 0ull;
+    const unsigned long long cached = has_eos_stats ? eos_stats.cached_tokens : 0ull;
+    resp += "}]" + format_usage_json(pt, ct, true, cached) + "}";
+    send_http(fd, 200, "application/json", resp);
+    acct.finish(true);
+    ::close(fd);
+    return;
+  }
 
   bf::Utf8StreamBuffer utf8_buf;
   StopSequenceFilter stop_filter(creq.stop_sequences);
@@ -2734,6 +3045,19 @@ void handle_openai_completions(int fd, const HttpRequest& req,
       evs.push_back(std::move(ev));
     }
     return evs;
+  };
+
+  auto decode_token_frame = [&](const bf::Frame& f) -> std::string {
+    if ((f.header.flags & bf::wire_flags::kText) != 0) {
+      const std::string_view piece(reinterpret_cast<const char*>(f.payload.data()),
+                                   f.payload.size());
+      return utf8_buf.feed(piece);
+    }
+    if (f.payload.size() >= 4u) {
+      const uint32_t tid = bf::read_u32_le(f.payload.data());
+      return std::to_string(tid);
+    }
+    return {};
   };
 
   if (creq.stream) {
@@ -2773,6 +3097,8 @@ void handle_openai_completions(int fd, const HttpRequest& req,
     bool saw_err = false;
     bool have_first = false;
     auto t_first = t0;
+    bf::EosStatsWirePayload eos_stats{};
+    bool has_eos_stats = false;
     bf::Frame frame;
     while (conn.recv_frame(frame)) {
       if (frame.header.opcode == bf::Opcode::Tick) {
@@ -2793,9 +3119,7 @@ void handle_openai_completions(int fd, const HttpRequest& req,
           t_first = std::chrono::steady_clock::now();
           have_first = true;
         }
-        const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
-                                     frame.payload.size());
-        const std::string utf8_ready = utf8_buf.feed(piece);
+        const std::string utf8_ready = decode_token_frame(frame);
         ++chunks;
         if (!utf8_ready.empty()) {
           const auto evs = stop_filter.push(wrap_text_ev(utf8_ready));
@@ -2810,6 +3134,8 @@ void handle_openai_completions(int fd, const HttpRequest& req,
         }
       } else if (frame.header.opcode == bf::Opcode::Eos) {
         synced = true;
+        has_eos_stats =
+            bf::decode_eos_stats(frame.payload.data(), frame.payload.size(), eos_stats);
         break;
       } else if (frame.header.opcode == bf::Opcode::Err) {
         saw_err = true;
@@ -2836,12 +3162,14 @@ void handle_openai_completions(int fd, const HttpRequest& req,
           if (!stop_filter.stopped()) emit_text(stop_filter.flush());
         }
         if (client_ok) {
-          const char* fr = (!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop";
+          const unsigned long long pt = has_eos_stats ? eos_stats.prompt_tokens : est_prompt_tokens;
+          const unsigned long long ct = has_eos_stats ? eos_stats.completion_tokens : chunks;
+          const char* fr = (!stop_filter.stopped() && ct >= max_tokens) ? "length" : "stop";
           const std::string fin =
               "data: {\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" +
               created_s + ",\"model\":\"" + json_escape(model) +
               "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]" +
-              usage_json(chunks) + "}\n\n";
+              format_usage_json(pt, ct, has_eos_stats, eos_stats.cached_tokens) + "}\n\n";
           write_all(fd, fin.data(), fin.size());
           static constexpr char kDone[] = "data: [DONE]\n\n";
           write_all(fd, kDone, sizeof(kDone) - 1);
@@ -2864,6 +3192,8 @@ void handle_openai_completions(int fd, const HttpRequest& req,
   bool have_first = false;
   auto t_first = t0;
   unsigned long long chunks = 0;
+  bf::EosStatsWirePayload eos_stats{};
+  bool has_eos_stats = false;
   bf::Frame frame;
   while (conn.recv_frame(frame)) {
     if (frame.header.opcode == bf::Opcode::Tick) continue;
@@ -2872,9 +3202,7 @@ void handle_openai_completions(int fd, const HttpRequest& req,
         t_first = std::chrono::steady_clock::now();
         have_first = true;
       }
-      const std::string_view piece(reinterpret_cast<const char*>(frame.payload.data()),
-                                   frame.payload.size());
-      const std::string utf8_ready = utf8_buf.feed(piece);
+      const std::string utf8_ready = decode_token_frame(frame);
       ++chunks;
       if (!utf8_ready.empty()) {
         for (const auto& ev : stop_filter.push(wrap_text_ev(utf8_ready))) {
@@ -2887,6 +3215,8 @@ void handle_openai_completions(int fd, const HttpRequest& req,
       }
     } else if (frame.header.opcode == bf::Opcode::Eos) {
       synced = true;
+      has_eos_stats =
+          bf::decode_eos_stats(frame.payload.data(), frame.payload.size(), eos_stats);
       break;
     } else if (frame.header.opcode == bf::Opcode::Err) {
       failed = true;
@@ -2925,11 +3255,14 @@ void handle_openai_completions(int fd, const HttpRequest& req,
       }
     }
   }
-  const char* fr = (!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop";
+  const unsigned long long pt = has_eos_stats ? eos_stats.prompt_tokens : est_prompt_tokens;
+  const unsigned long long ct = has_eos_stats ? eos_stats.completion_tokens : chunks;
+  const char* fr = (!stop_filter.stopped() && ct >= max_tokens) ? "length" : "stop";
   const std::string resp = "{\"id\":\"" + id + "\",\"object\":\"text_completion\",\"created\":" +
                            created_s + ",\"model\":\"" + json_escape(model) +
                            "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(out_text) +
-                           "\",\"finish_reason\":\"" + fr + "\"}]" + usage_json(chunks) + "}";
+                           "\",\"finish_reason\":\"" + fr + "\"}]" +
+                           format_usage_json(pt, ct, has_eos_stats, eos_stats.cached_tokens) + "}";
   send_http(fd, 200, "application/json", resp);
   acct.finish(true);
   ::close(fd);
@@ -3040,14 +3373,62 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       ::close(fd);
       return;
     }
-    const int n = bf::anthropic::estimate_token_count(text);
     std::vector<int32_t> tokens;
-    tokens.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      const size_t off = static_cast<size_t>(i) * 4u;
-      const size_t len = std::min<size_t>(4u, text.size() - off);
-      const uint32_t h = bf::session_hash_fnv1a(std::string_view(text.data() + off, len));
-      tokens.push_back(static_cast<int32_t>(h & 0x3FFFFu));
+    bool tokenized_by_worker = false;
+    if (!workers.empty() && text.size() <= bf::kMaxFramePayloadBytes) {
+      WorkerEndpoint* worker = workers[0].get();
+      for (const auto& w : workers) {
+        if (w->healthy.load(std::memory_order_relaxed)) {
+          worker = w.get();
+          break;
+        }
+      }
+      bf::FrameHeader hdr{};
+      hdr.opcode = bf::Opcode::Req;
+      hdr.flags = static_cast<uint16_t>(bf::wire_flags::kText | bf::wire_flags::kTokenize);
+      hdr.req_id = g_req_id.fetch_add(1, std::memory_order_relaxed);
+      hdr.session_hash = bf::session_hash_fnv1a(text.substr(0, std::min<size_t>(text.size(), 64)));
+      bf::TcpTransport conn = worker->checkout();
+      Recycle recycle;
+      recycle.w = worker;
+      recycle.conn = &conn;
+      bool sent = conn.is_open() &&
+                  conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+      if (!sent) {
+        conn = bf::TcpTransport::connect(worker->host, worker->port, WorkerEndpoint::req_tcp_opts());
+        sent = conn.is_open() &&
+               conn.send_frame(hdr, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+      }
+      if (sent) {
+        bf::Frame frame;
+        while (conn.recv_frame(frame)) {
+          if (frame.header.opcode == bf::Opcode::Token) {
+            const size_t n_ids = frame.payload.size() / 4u;
+            tokens.reserve(tokens.size() + n_ids);
+            for (size_t i = 0; i < n_ids; ++i) {
+              tokens.push_back(static_cast<int32_t>(bf::read_u32_le(frame.payload.data() + i * 4u)));
+            }
+          } else if (frame.header.opcode == bf::Opcode::Eos) {
+            tokenized_by_worker = true;
+            recycle.reuse = true;
+            break;
+          } else if (frame.header.opcode == bf::Opcode::Err) {
+            recycle.reuse = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!tokenized_by_worker) {
+      const int n = bf::anthropic::estimate_token_count(text);
+      tokens.clear();
+      tokens.reserve(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        const size_t off = static_cast<size_t>(i) * 4u;
+        const size_t len = std::min<size_t>(4u, text.size() - off);
+        const uint32_t h = bf::session_hash_fnv1a(std::string_view(text.data() + off, len));
+        tokens.push_back(static_cast<int32_t>(100u + (h % 60000u)));
+      }
     }
     send_http(fd, 200, "application/json", bf::anthropic::format_tokenize_response(tokens));
     ::close(fd);
@@ -3148,6 +3529,7 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   if (chat.enable_thinking) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kReasoning);
   if (has_sampling) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSampling);
   if (has_steering) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kSteering);
+  if (chat.ignore_eos) hdr.flags = static_cast<uint16_t>(hdr.flags | bf::wire_flags::kIgnoreEos);
   hdr.req_id = rid;
   hdr.session_hash = shash;
   hdr.seq = max_tokens;
@@ -3179,13 +3561,6 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   const std::string id = "bf-" + boot_nonce() + "-" + std::to_string(rid);
   const std::string tool_prefix = "call_bf_" + boot_nonce() + "_" + std::to_string(rid) + "_";
   const std::string created_s = std::to_string(created);
-
-  auto usage_json = [&](unsigned long long completion) {
-    const unsigned long long total = prompt_tokens + completion;
-    return std::string(",\"usage\":{\"prompt_tokens\":") + std::to_string(prompt_tokens) +
-           ",\"completion_tokens\":" + std::to_string(completion) +
-           ",\"total_tokens\":" + std::to_string(total) + "}";
-  };
 
   const bool has_tools = !chat.tools.empty() && chat.tool_choice_type != "none";
   const bool use_tag_parser = has_tools || chat.enable_thinking ||
@@ -3236,6 +3611,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
     bool saw_err = false;
     bool have_first = false;
     auto t_first = t0;
+    bf::EosStatsWirePayload eos_stats{};
+    bool has_eos_stats = false;
 
     auto emit_openai_raw_text = [&](const std::string& text) {
       if (text.empty()) return true;
@@ -3323,6 +3700,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
         }
       } else if (frame.header.opcode == bf::Opcode::Eos) {
         synced = true;
+        has_eos_stats =
+            bf::decode_eos_stats(frame.payload.data(), frame.payload.size(), eos_stats);
         break;
       } else if (frame.header.opcode == bf::Opcode::Err) {
         saw_err = true;
@@ -3390,15 +3769,18 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
           }
         }
         if (client_ok) {
+          const unsigned long long pt = has_eos_stats ? eos_stats.prompt_tokens : prompt_tokens;
+          const unsigned long long ct = has_eos_stats ? eos_stats.completion_tokens : chunks;
           const char* finish_reason =
               saw_tool_call
                   ? "tool_calls"
-                  : ((!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop");
+                  : ((!stop_filter.stopped() && ct >= max_tokens) ? "length" : "stop");
           const std::string final_chunk =
               "data: {\"id\":\"" + id +
               "\",\"object\":\"chat.completion.chunk\",\"created\":" + created_s + ",\"model\":\"" +
               json_escape(model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-              finish_reason + "\"}]" + usage_json(chunks) + "}\n\n";
+              finish_reason + "\"}]" +
+              format_usage_json(pt, ct, has_eos_stats, eos_stats.cached_tokens) + "}\n\n";
           write_all(fd, final_chunk.data(), final_chunk.size());
           const std::string done = "data: [DONE]\n\n";
           write_all(fd, done.data(), done.size());
@@ -3420,6 +3802,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   bool have_first = false;
   auto t_first = t0;
   unsigned long long chunks = 0;
+  bf::EosStatsWirePayload eos_stats{};
+  bool has_eos_stats = false;
   bf::Frame frame;
   while (conn.recv_frame(frame)) {
     if (frame.header.opcode == bf::Opcode::Tick) continue;
@@ -3447,6 +3831,8 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
       }
     } else if (frame.header.opcode == bf::Opcode::Eos) {
       synced = true;
+      has_eos_stats =
+          bf::decode_eos_stats(frame.payload.data(), frame.payload.size(), eos_stats);
       break;
     } else if (frame.header.opcode == bf::Opcode::Err) {
       failed = true;
@@ -3524,16 +3910,18 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   }
   msg_json += "}";
 
+  const unsigned long long pt = has_eos_stats ? eos_stats.prompt_tokens : prompt_tokens;
+  const unsigned long long ct = has_eos_stats ? eos_stats.completion_tokens : chunks;
   const char* finish_reason =
       has_tool_calls
           ? "tool_calls"
-          : ((!stop_filter.stopped() && chunks >= max_tokens) ? "length" : "stop");
+          : ((!stop_filter.stopped() && ct >= max_tokens) ? "length" : "stop");
   const std::string resp = "{\"id\":\"" + id +
                            "\",\"object\":\"chat.completion\",\"created\":" + created_s +
                            ",\"model\":\"" + json_escape(model) +
                            "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
                            ",\"finish_reason\":\"" + finish_reason + "\"}]" +
-                           usage_json(chunks) + "}";
+                           format_usage_json(pt, ct, has_eos_stats, eos_stats.cached_tokens) + "}";
   send_http(fd, 200, "application/json", resp);
   acct.finish(true);
   ::close(fd);

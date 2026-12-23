@@ -355,6 +355,72 @@ __global__ void __launch_bounds__(1024) k_argmax_rows_f32(const float* logits, u
   }
 }
 
+__global__ void __launch_bounds__(256)
+k_row_target_logprob_f32(const float* __restrict__ logits, uint64_t ld, int vocab,
+                         const int32_t* __restrict__ targets, float* __restrict__ out_lp) {
+  const int r = static_cast<int>(blockIdx.x);
+  const float* row = logits + static_cast<uint64_t>(r) * ld;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  constexpr int kNumWarps = 8;  // 256 / 32
+
+  // Pass 1: exact max across [0, vocab)
+  float local_max = -__int_as_float(0x7f800000);
+  for (int i = tid; i < vocab; i += blockDim.x) {
+    const float v = row[i];
+    if (v > local_max) local_max = v;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, local_max, off);
+    if (ov > local_max) local_max = ov;
+  }
+  __shared__ float smax[kNumWarps];
+  if (lane == 0) smax[warp] = local_max;
+  __syncthreads();
+  if (warp == 0) {
+    float m = (lane < kNumWarps) ? smax[lane] : -__int_as_float(0x7f800000);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float om = __shfl_down_sync(0xffffffffu, m, off);
+      if (om > m) m = om;
+    }
+    if (lane == 0) smax[0] = m;
+  }
+  __syncthreads();
+  const float max_v = smax[0];
+
+  // Pass 2: double-precision sum_{i=0..vocab-1} exp(double(logits[r*ld + i] - max_v))
+  double local_sum = 0.0;
+  for (int i = tid; i < vocab; i += blockDim.x) {
+    local_sum += exp(static_cast<double>(row[i] - max_v));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sum += __shfl_down_sync(0xffffffffu, local_sum, off);
+  }
+  __shared__ double ssum[kNumWarps];
+  if (lane == 0) ssum[warp] = local_sum;
+  __syncthreads();
+  if (warp == 0) {
+    double s = (lane < kNumWarps) ? ssum[lane] : 0.0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      s += __shfl_down_sync(0xffffffffu, s, off);
+    }
+    if (lane == 0) {
+      const int32_t t = targets[r];
+      if (t >= 0 && t < vocab) {
+        const double lse = static_cast<double>(max_v) + log(s);
+        out_lp[r] = static_cast<float>(static_cast<double>(row[t]) - lse);
+      } else {
+        out_lp[r] = -100.0f;
+      }
+    }
+  }
+}
+
 __global__ void k_exact_rms_norm(const __nv_bfloat16* x, long long ldx, const __nv_bfloat16* w,
                                  __nv_bfloat16* out, long long ldo, int rows, int D, float factor,
                                  float eps) {
@@ -621,6 +687,17 @@ int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows
   k_argmax_rows_f32<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
       reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
       reinterpret_cast<uint32_t*>(out_u32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_row_target_logprob_f32(uint64_t logits_f32, size_t ld, size_t vocab,
+                                  const uint64_t targets_i32, uint64_t out_lp_f32, size_t rows,
+                                  Stream stream) {
+  if (rows == 0 || vocab == 0) return 0;
+  k_row_target_logprob_f32<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), static_cast<uint64_t>(ld),
+      static_cast<int>(vocab), reinterpret_cast<const int32_t*>(targets_i32),
+      reinterpret_cast<float*>(out_lp_f32));
   return static_cast<int>(cudaGetLastError());
 }
 

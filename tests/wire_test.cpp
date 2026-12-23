@@ -78,6 +78,31 @@ int main() {
   auto st_nan_raw = bf::encode_steering_header(st_nan);
   BF_CHECK(!bf::decode_steering_header(st_nan_raw.data(), st_nan_raw.size(), st_out));
 
+  // 6. SparkModelBench wire flags (kPromptLogprobs, kIgnoreEos) & EosStatsWirePayload round-trip.
+  BF_CHECK(bf::wire_flags::kPromptLogprobs == (1u << 8));
+  BF_CHECK(bf::wire_flags::kIgnoreEos == (1u << 9));
+  bf::FrameHeader fh_flags{};
+  fh_flags.opcode = bf::Opcode::Req;
+  fh_flags.flags = bf::wire_flags::kPromptLogprobs | bf::wire_flags::kIgnoreEos;
+  auto fh_flags_raw = bf::encode_header(fh_flags);
+  bf::FrameHeader fh_flags_out{};
+  BF_CHECK(bf::decode_header(fh_flags_raw.data(), fh_flags_out));
+  BF_CHECK((fh_flags_out.flags & bf::wire_flags::kPromptLogprobs) != 0);
+  BF_CHECK((fh_flags_out.flags & bf::wire_flags::kIgnoreEos) != 0);
+
+  bf::EosStatsWirePayload es_in{32768u, 16384u, 400u};
+  auto es_raw = bf::encode_eos_stats(es_in);
+  BF_CHECK(es_raw.size() == bf::kEosStatsBytes);
+  bf::EosStatsWirePayload es_out{};
+  BF_CHECK(bf::decode_eos_stats(es_raw.data(), es_raw.size(), es_out));
+  BF_CHECK(es_out.prompt_tokens == 32768u);
+  BF_CHECK(es_out.cached_tokens == 16384u);
+  BF_CHECK(es_out.completion_tokens == 400u);
+  // Backward-compatible rejection of legacy 0-byte / truncated EOS payloads.
+  BF_CHECK(!bf::decode_eos_stats(nullptr, 0, es_out));
+  BF_CHECK(!bf::decode_eos_stats(es_raw.data(), 0, es_out));
+  BF_CHECK(!bf::decode_eos_stats(es_raw.data(), bf::kEosStatsBytes - 1, es_out));
+
   std::printf("wire_test: PASS (header=%zuB, gdn_state=%.2f MiB)\n",
               bf::kFrameHeaderBytes,
               static_cast<double>(bf::Qwen4_35B_A3B_Config::gdn_state_bytes()) / (1024.0 * 1024.0));

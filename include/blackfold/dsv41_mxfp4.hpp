@@ -52,6 +52,10 @@ class Dsv41NativeKernels {
   static bool quantize_bf16_to_fp8_1x32(Stream stream, uint64_t w_bf16, uint64_t out_fp8,
                                         uint64_t out_s8, size_t n, size_t k, std::string& err);
 
+  // Thread-local override to force exact BF16 TC MoE (skipping W4A4 activations) during
+  // teacher-forced prompt NLL evaluation.
+  static void set_force_exact_moe(bool v) noexcept;
+
  private:
   struct MoeWorkspace;
   cublasContext* cublas_ = nullptr;

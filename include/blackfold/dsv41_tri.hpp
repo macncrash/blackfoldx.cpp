@@ -857,7 +857,8 @@ inline bool topk_select(const Ctx& t, uint64_t keys, size_t ks, size_t k, uint64
     AotArg a[] = {AotArg::ptr("KEYS", "*i64", keys), AotArg::ptr("VIS", "*i64", vis),
                   AotArg::ptr("OUT", "*i64", out)};
     AotConst c[] = {AotConst::ci("N", n), AotConst::ci("KK", k), t.pdl_const()};
-    return t.run("_topk_sel", u32(rows), 1, 1, a, 3, c, 3, err);
+    std::string sel_err;
+    if (t.run("_topk_sel", u32(rows), 1, 1, a, 3, c, 3, sel_err)) return true;
   }
   if (!topk_fn(keys, ks, rows, n, k, top_buf)) {
     err = "topk_i64 failed";

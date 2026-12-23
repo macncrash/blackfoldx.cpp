@@ -854,6 +854,67 @@ int main(int argc, char** argv) {
     BF_REQUIRE(http_body(cs_resp).find("\"object\":\"text_completion\"") != std::string::npos);
   }
 
+  // SparkModelBench parity: /v1/completions with integer token-ID array + prompt_tokens_details.cached_tokens.
+  {
+    const std::string tid_req =
+        R"json({"model":"Qwen4-35B-A3B","prompt":[100,101,102,103,104,105,106,107,108,109,110,111],"max_tokens":1,"temperature":0})json";
+    const std::string tid_resp = http_post_json(router_port, "/v1/completions", tid_req);
+    BF_REQUIRE(http_status(tid_resp) == 200);
+    const std::string tid_body = http_body(tid_resp);
+    BF_REQUIRE(tid_body.find("\"object\":\"text_completion\"") != std::string::npos);
+    BF_REQUIRE(tid_body.find("\"prompt_tokens_details\":{\"cached_tokens\":0}") != std::string::npos);
+    const auto pt = json_uint_last(tid_body, "prompt_tokens");
+    const auto ct = json_uint_last(tid_body, "completion_tokens");
+    BF_REQUIRE(pt.has_value() && *pt == 12u);
+    BF_REQUIRE(ct.has_value() && *ct == 1u);
+
+    // Streaming token-ID /v1/completions
+    const std::string tid_sreq =
+        R"json({"model":"Qwen4-35B-A3B","prompt":[100,101,102,103,104,105],"max_tokens":2,"temperature":0,"stream":true})json";
+    const std::string tid_sresp = http_post_json(router_port, "/v1/completions", tid_sreq);
+    BF_REQUIRE(http_status(tid_sresp) == 200);
+    const std::string tid_sbody = http_body(tid_sresp);
+    BF_REQUIRE(tid_sbody.find("data: [DONE]") != std::string::npos);
+    BF_REQUIRE(tid_sbody.find("\"prompt_tokens_details\":{\"cached_tokens\":0}") != std::string::npos);
+    const auto spt = json_uint_last(tid_sbody, "prompt_tokens");
+    const auto sct = json_uint_last(tid_sbody, "completion_tokens");
+    BF_REQUIRE(spt.has_value() && *spt == 6u);
+    BF_REQUIRE(sct.has_value() && *sct == 2u);
+  }
+
+  // SparkModelBench parity: /v1/completions prompt logprobs (echo=true+logprobs=1 AND prompt_logprobs=0).
+  {
+    const std::string echo_req =
+        R"json({"model":"Qwen4-35B-A3B","prompt":"The quick brown fox jumps over the lazy dog.","max_tokens":1,"temperature":0,"echo":true,"logprobs":1})json";
+    const std::string echo_resp = http_post_json(router_port, "/v1/completions", echo_req);
+    BF_REQUIRE(http_status(echo_resp) == 200);
+    const std::string echo_body = http_body(echo_resp);
+    BF_REQUIRE(echo_body.find("\"finish_reason\":\"length\"") != std::string::npos);
+    BF_REQUIRE(echo_body.find("\"logprobs\":{") != std::string::npos);
+    BF_REQUIRE(echo_body.find("\"token_logprobs\":[null,-1.") != std::string::npos);
+    BF_REQUIRE(echo_body.find("\"prompt_tokens_details\":{\"cached_tokens\":0}") != std::string::npos);
+
+    const std::string plp_req =
+        R"json({"model":"Qwen4-35B-A3B","prompt":"The quick brown fox jumps over the lazy dog.","max_tokens":1,"temperature":0,"prompt_logprobs":0})json";
+    const std::string plp_resp = http_post_json(router_port, "/v1/completions", plp_req);
+    BF_REQUIRE(http_status(plp_resp) == 200);
+    const std::string plp_body = http_body(plp_resp);
+    BF_REQUIRE(plp_body.find("\"prompt_logprobs\":[null,{\"0\":{\"logprob\":-1.") != std::string::npos);
+  }
+
+  // SparkModelBench parity: /v1/chat/completions SSE with ignore_eos=true + chat_template_kwargs.
+  {
+    const std::string ign_req =
+        R"json({"model":"Qwen4-35B-A3B","stream":true,"stream_options":{"include_usage":true},"max_tokens":24,"ignore_eos":true,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"Count to 5"}]})json";
+    const std::string ign_resp = http_post_json(router_port, "/v1/chat/completions", ign_req);
+    BF_REQUIRE(http_status(ign_resp) == 200);
+    const std::string ign_body = http_body(ign_resp);
+    BF_REQUIRE(ign_body.find("data: [DONE]") != std::string::npos);
+    BF_REQUIRE(ign_body.find("\"prompt_tokens_details\":{\"cached_tokens\":0}") != std::string::npos);
+    const auto ct = json_uint_last(ign_body, "completion_tokens");
+    BF_REQUIRE(ct.has_value() && *ct == 24u);
+  }
+
   // Legacy OpenAI `functions` + `role:"developer"` injects tools properly.
   {
     const std::string fn_req =

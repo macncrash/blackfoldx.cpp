@@ -2435,6 +2435,354 @@ void test_redteam_default_spec_fallback_failure_accounting_and_eos_release() {
   }
 }
 
+class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
+ public:
+  MultiSlotSpecMockBackend(int slots, int spec_burst, int cached_prefix = 0)
+      : max_slots_(slots),
+        spec_burst_(spec_burst),
+        cached_prefix_(cached_prefix),
+        slots_(static_cast<size_t>(slots)) {}
+
+  int max_slots() const noexcept override { return max_slots_; }
+  bool supports_chunked_prefill() const noexcept override { return true; }
+  bool supports_single_slot_spec() const noexcept override { return true; }
+  bool supports_multi_slot_spec() const noexcept override { return true; }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    int offset = 0;
+    if (!begin_prefill_slot(slot_id, prompt_tokens, offset, err)) return false;
+    bool done = false;
+    while (!done) {
+      if (!step_prefill_slot(slot_id, prompt_tokens, sampling, offset, done, first_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& start_offset, std::string& err) override {
+    (void)err;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    CHECK(!s.allocated);
+    s.allocated = true;
+    ++allocated_;
+    s.prompt = prompt_tokens;
+    s.step = 0;
+    if (prompt_tokens.size() >= 2 && prompt_tokens[0] == 777777u) {
+      s.stop_after_steps = static_cast<int>(prompt_tokens[1]);
+      s.stop_tok = (prompt_tokens.size() >= 3) ? prompt_tokens[2] : kEosToken;
+    } else {
+      s.stop_after_steps = -1;
+      s.stop_tok = kEosToken;
+    }
+    const int cap = std::max(0, static_cast<int>(prompt_tokens.size()) - 1);
+    start_offset = std::min(cached_prefix_, cap);
+    return true;
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    (void)err;
+    if (delay_us.load(std::memory_order_acquire) > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(delay_us.load(std::memory_order_acquire)));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.seed = sampling.seed;
+    offset = static_cast<int>(prompt_tokens.size());
+    done = true;
+    first_token = expected_token_at(s.prompt, s.seed, 0, s.stop_after_steps, s.stop_tok);
+    s.last_emitted = first_token;
+    s.step = 1;
+    return true;
+  }
+
+  bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                               const bf::SamplingParams& sampling, int max_steps,
+                               uint32_t eos_token_id, uint32_t im_end_token_id,
+                               std::vector<uint32_t>& out_tokens, std::string& err) override {
+    (void)sampling;
+    (void)err;
+    if (delay_us.load(std::memory_order_acquire) > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(delay_us.load(std::memory_order_acquire)));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    ++single_spec_calls_;
+    last_single_spec_eos_ = eos_token_id;
+    last_single_spec_im_end_ = im_end_token_id;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    CHECK(s.allocated && s.last_emitted == input_token);
+    out_tokens.clear();
+    const int n = std::min(spec_burst_, max_steps);
+    for (int k = 0; k < n; ++k) {
+      const uint32_t tok =
+          expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+      out_tokens.push_back(tok);
+      s.last_emitted = tok;
+      s.step += 1;
+      if (tok == eos_token_id || tok == im_end_token_id) break;
+    }
+    return true;
+  }
+
+  bool decode_batch_spec(const std::vector<int>& slot_ids,
+                         const std::vector<uint32_t>& input_tokens,
+                         const std::vector<bf::SamplingParams>& samplings,
+                         const std::vector<int>& max_steps,
+                         const std::vector<bool>& ignore_eos,
+                         uint32_t eos_token_id, uint32_t im_end_token_id,
+                         std::vector<std::vector<uint32_t>>& out_tokens,
+                         std::string& err) override {
+    (void)samplings;
+    (void)err;
+    if (delay_us.load(std::memory_order_acquire) > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(delay_us.load(std::memory_order_acquire)));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    ++multi_spec_calls_;
+    if (force_multi_spec_fallback.load(std::memory_order_acquire)) {
+      out_tokens.clear();
+      return true;
+    }
+    const size_t B = slot_ids.size();
+    out_tokens.assign(B, {});
+    for (size_t i = 0; i < B; ++i) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[i])];
+      CHECK(s.allocated && s.last_emitted == input_tokens[i]);
+      const int n = std::min(spec_burst_, max_steps[i]);
+      const bool ign = (i < ignore_eos.size()) && ignore_eos[i];
+      for (int k = 0; k < n; ++k) {
+        const uint32_t tok =
+            expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+        out_tokens[i].push_back(tok);
+        s.last_emitted = tok;
+        s.step += 1;
+        if (!ign && (tok == eos_token_id || tok == im_end_token_id)) break;
+      }
+    }
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens,
+                    std::string& err) override {
+    (void)samplings;
+    (void)err;
+    if (delay_us.load(std::memory_order_acquire) > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(delay_us.load(std::memory_order_acquire)));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    ++decode_batch_calls_;
+    out_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[i])];
+      CHECK(s.allocated && s.last_emitted == input_tokens[i]);
+      const uint32_t tok =
+          expected_token_at(s.prompt, s.seed, s.step, s.stop_after_steps, s.stop_tok);
+      out_tokens[i] = tok;
+      s.last_emitted = tok;
+      s.step += 1;
+    }
+    return true;
+  }
+
+  void release_slot(int slot_id) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.allocated) {
+      s.allocated = false;
+      --allocated_;
+    }
+  }
+
+  std::atomic<bool> force_multi_spec_fallback{false};
+  std::atomic<int> delay_us{0};
+
+  uint64_t single_spec_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return single_spec_calls_;
+  }
+  uint64_t multi_spec_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return multi_spec_calls_;
+  }
+  uint64_t decode_batch_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return decode_batch_calls_;
+  }
+  uint32_t last_single_spec_eos() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_single_spec_eos_;
+  }
+  uint32_t last_single_spec_im_end() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_single_spec_im_end_;
+  }
+  int allocated_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return allocated_;
+  }
+
+ private:
+  int max_slots_ = 0;
+  int spec_burst_ = 3;
+  int cached_prefix_ = 0;
+  mutable std::mutex mu_;
+  std::vector<MockSlotState> slots_;
+  int allocated_ = 0;
+  uint64_t single_spec_calls_ = 0;
+  uint64_t multi_spec_calls_ = 0;
+  uint64_t decode_batch_calls_ = 0;
+  uint32_t last_single_spec_eos_ = 0;
+  uint32_t last_single_spec_im_end_ = 0;
+};
+
+void test_ignore_eos_cached_prefix_and_multi_slot_spec() {
+  std::printf("[test] ignore_eos_cached_prefix_and_multi_slot_spec...\n");
+
+  // 1. Default IBatchedModelBackend::decode_batch_spec returns true with empty out_tokens.
+  {
+    MockBatchedBackend base(2);
+    std::vector<std::vector<uint32_t>> out = {{1, 2}};
+    std::string err;
+    CHECK(!base.supports_multi_slot_spec());
+    CHECK(base.decode_batch_spec({0, 1}, {10, 20}, {{}, {}}, {4, 4}, {false, true},
+                                 kEosToken, kImEndToken, out, err));
+    CHECK(out.empty());
+  }
+
+  // 2. ignore_eos on immediate EOS first_token (non-chunked MockBatchedBackend) continues to max_new_tokens.
+  {
+    MockBatchedBackend backend(2);
+    bf::SessionPool pool(backend);
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {kSentinelImmediateEos, 77};
+    req.max_new_tokens = 8;
+    req.ignore_eos = true;
+    req.sampling.seed = 901;
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.generated_tokens.size() == 8);
+    CHECK(res.generated_tokens[0] == kEosToken);
+    CHECK(backend.allocated_slots_count() == 0);
+  }
+
+  // 3. cached_prefix_tokens populated from begin_prefill_slot + single-slot spec passes UINT32_MAX when ignore_eos=true.
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/3, /*cached_prefix=*/5);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest req{};
+    req.prompt_tokens = {777777u, 3u, kEosToken, 10u, 11u, 12u, 13u, 14u};
+    req.max_new_tokens = 12;
+    req.ignore_eos = true;
+    req.sampling.seed = 902;
+    auto res = pool.run(req);
+    CHECK(res.ok);
+    CHECK(res.cached_prefix_tokens == 5);
+    CHECK(res.generated_tokens.size() == 12);
+    CHECK(res.generated_tokens[2] == kEosToken);
+    CHECK(backend.single_spec_calls() >= 1);
+    CHECK(backend.last_single_spec_eos() == UINT32_MAX);
+    CHECK(backend.last_single_spec_im_end() == UINT32_MAX);
+    CHECK(backend.allocated_count() == 0);
+  }
+
+  // 4. Multi-slot decode_batch_spec (B >= 2): slot 0 ignores EOS -> 16 tokens, slot 1 honors EOS -> 4 tokens.
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/3);
+    backend.delay_us.store(1500, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest req0{};
+    req0.prompt_tokens = {777777u, 4u, kEosToken, 1u, 2u, 3u};
+    req0.max_new_tokens = 16;
+    req0.ignore_eos = true;
+    req0.sampling.seed = 903;
+
+    bf::BatchedPrefillRequest req1{};
+    req1.prompt_tokens = {777777u, 4u, kEosToken, 4u, 5u, 6u};
+    req1.max_new_tokens = 16;
+    req1.ignore_eos = false;
+    req1.sampling.seed = 904;
+
+    StartLatch latch(2);
+    bf::SessionResult r0{}, r1{};
+    std::thread t0([&]() {
+      latch.arrive_and_wait();
+      r0 = pool.run(req0);
+    });
+    std::thread t1([&]() {
+      latch.arrive_and_wait();
+      r1 = pool.run(req1);
+    });
+    t0.join();
+    t1.join();
+
+    CHECK(r0.ok && r0.generated_tokens.size() == 16 && r0.generated_tokens[3] == kEosToken);
+    CHECK(r0.cached_prefix_tokens == 3);
+    CHECK(r1.ok && r1.generated_tokens.size() == 4 && r1.generated_tokens[3] == kEosToken);
+    CHECK(r1.cached_prefix_tokens == 3);
+    CHECK(backend.multi_spec_calls() >= 1);
+    CHECK(backend.decode_batch_calls() == 0);
+    CHECK(backend.allocated_count() == 0);
+  }
+
+  // 5. Multi-slot decode_batch_spec returning empty cleanly falls back to decode_batch!
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/0);
+    backend.force_multi_spec_fallback.store(true, std::memory_order_release);
+    backend.delay_us.store(1500, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest req0{};
+    req0.prompt_tokens = {10, 20, 30};
+    req0.max_new_tokens = 8;
+    req0.sampling.seed = 905;
+
+    bf::BatchedPrefillRequest req1{};
+    req1.prompt_tokens = {40, 50, 60};
+    req1.max_new_tokens = 8;
+    req1.sampling.seed = 906;
+
+    StartLatch latch(2);
+    bf::SessionResult r0{}, r1{};
+    std::thread t0([&]() {
+      latch.arrive_and_wait();
+      r0 = pool.run(req0);
+    });
+    std::thread t1([&]() {
+      latch.arrive_and_wait();
+      r1 = pool.run(req1);
+    });
+    t0.join();
+    t1.join();
+
+    CHECK(r0.ok && r0.generated_tokens == compute_serial_expected(req0));
+    CHECK(r1.ok && r1.generated_tokens == compute_serial_expected(req1));
+    CHECK(backend.multi_spec_calls() >= 1);
+    CHECK(backend.decode_batch_calls() >= 1);
+    CHECK(backend.allocated_count() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2460,6 +2808,7 @@ int main() {
   test_single_slot_spec_cancel_and_fatal_recovery();
   test_lowest_slot_id_preference_and_idle_burst();
   test_redteam_default_spec_fallback_failure_accounting_and_eos_release();
+  test_ignore_eos_cached_prefix_and_multi_slot_spec();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

@@ -44,7 +44,7 @@ namespace {
 constexpr size_t kChunkRows = 8192;
 constexpr size_t kRingExtra = 16;
 constexpr size_t kRawRows = 64;
-constexpr size_t kRoundMaxRows = 16;
+constexpr size_t kRoundMaxRows = 32;
 constexpr size_t kBucketMin = 1024;
 constexpr size_t kKeyElems = size_t(1) << 24;
 constexpr size_t kPrunedRows = 512;
@@ -97,6 +97,29 @@ size_t choose_k_single(const float* conf, size_t kmax) {
   return best;
 }
 
+size_t choose_k_batched(const float* conf, size_t kmax, size_t B) {
+  if (kmax == 0) return 0;
+  if (B <= 1) return choose_k_single(conf, kmax);
+  const double base_ms = 32.0 + 2.5 * static_cast<double>(B) + kDraftMs;
+  const double row_ms = 1.8;
+  size_t best = 0;
+  double best_v = -1.0;
+  double surv = 1.0;
+  double exp_toks = 1.0;
+  for (size_t kk = 0; kk <= kmax; ++kk) {
+    if (kk > 0) {
+      surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(conf[kk - 1])));
+      exp_toks += surv;
+    }
+    const double v = exp_toks / (base_ms + static_cast<double>(kk) * row_ms);
+    if (v > best_v) {
+      best = kk;
+      best_v = v;
+    }
+  }
+  return best;
+}
+
 size_t bucket_for(size_t n, size_t cap) {
   size_t b = kBucketMin;
   while (b < n) b *= 2;
@@ -139,6 +162,9 @@ enum : uint32_t {
   kCmdStepPrefillSlot = 7,
   kCmdBatchDecode = 8,
   kCmdVerifySlot = 9,
+  kCmdEvalPromptLogprobs = 10,
+  kCmdDraftBatch = 11,
+  kCmdBatchSpecVerify = 12,
 };
 
 struct ByteBuf {
@@ -444,6 +470,10 @@ struct DeepSeekV41Engine::Impl {
   uint64_t hid_tmp_bf16 = 0;
   uint64_t hid_layers_f32 = 0;
   uint64_t hid_final_f32 = 0;
+  uint64_t eval_targets_dev = 0;
+  uint64_t eval_lp_dev = 0;
+  Dsv41Linear head_bf16{};
+  bool dspark_batch_disabled = false;
 
   cudaStream_t stream = nullptr;
   cublasHandle_t blas = nullptr;
@@ -536,6 +566,9 @@ struct DeepSeekV41Engine::Impl {
     size_t prefill_replay = 0;
     FillPlan prefill_plan{};
     int sam_cooldown = 0;
+    bool sam_indexed = false;
+    bool dpool_valid = false;
+    size_t dpool_absorbed = 0;
     std::mt19937_64 rng{42};
     uint64_t rng_seed = 42;
     bool rng_seeded = false;
@@ -546,6 +579,10 @@ struct DeepSeekV41Engine::Impl {
 
   size_t ring_rows_per_slot() const { return static_cast<size_t>(cfg.window) + kRingExtra; }
   size_t slot_wbase(int s) const { return static_cast<size_t>(s) * ring_rows_per_slot(); }
+  size_t slot_dpool_wbase(int s) const { return static_cast<size_t>(s) * dpool.ring; }
+  uint64_t slot_dpool_ring_ptr(size_t j, int s) const {
+    return dpool.rings[j] + slot_dpool_wbase(s) * dpool.hd * 2ull;
+  }
   size_t slot_comp_stride(size_t r) const { return (r > 0) ? (slot_cap / r + 16) : 0; }
   size_t slot_cbase(int s, size_t r) const {
     return static_cast<size_t>(s) * slot_comp_stride(r);
@@ -985,6 +1022,10 @@ struct DeepSeekV41Engine::Impl {
     hid_tmp_bf16 = 0;
     hid_layers_f32 = 0;
     hid_final_f32 = 0;
+    eval_targets_dev = 0;
+    eval_lp_dev = 0;
+    head_bf16 = {};
+    dspark_batch_disabled = false;
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     loaded = false;
   }
@@ -1049,11 +1090,29 @@ struct DeepSeekV41Engine::Impl {
     }
     if (clear_dpool && opts.use_dspark && w.dspark.present()) {
       const size_t pbytes = dpool.ring * dpool.hd * 2;
-      for (size_t j = 0; j < dpool.stages; ++j) {
-        if (!memset8(dpool.rings[j], 0, pbytes, err)) return false;
+      if (slot_id < 0) {
+        for (size_t j = 0; j < dpool.stages; ++j) {
+          if (!memset8(dpool.rings[j], 0, pbytes * max_slots, err)) return false;
+        }
+        dpool.absorbed = 0;
+        dpool_owner_slot = -1;
+        for (auto& s : slots) {
+          s.dpool_valid = false;
+          s.dpool_absorbed = 0;
+        }
+      } else {
+        for (size_t j = 0; j < dpool.stages; ++j) {
+          if (!memset8(slot_dpool_ring_ptr(j, slot_id), 0, pbytes, err)) return false;
+        }
+        if (slot_id < static_cast<int>(slots.size())) {
+          slots[slot_id].dpool_valid = false;
+          slots[slot_id].dpool_absorbed = 0;
+        }
+        if (slot_id == 0) {
+          dpool.absorbed = 0;
+        }
+        if (dpool_owner_slot == slot_id) dpool_owner_slot = -1;
       }
-      dpool.absorbed = 0;
-      dpool_owner_slot = -1;
     }
     return true;
   }
@@ -1218,6 +1277,10 @@ struct DeepSeekV41Engine::Impl {
           }
         }
         dpool.absorbed = p.dpool_absorbed;
+        if (!slots.empty()) {
+          slots[0].dpool_valid = true;
+          slots[0].dpool_absorbed = p.dpool_absorbed;
+        }
       }
     }
 
@@ -1432,6 +1495,8 @@ struct DeepSeekV41Engine::Impl {
                            static_cast<size_t>(cfg.index_heads) * d, cu_stream());
       }
     }
+    // Preserve original BF16 lm_head weights (zero extra VRAM) for lossless cuBLAS eval_prompt_logprobs.
+    head_bf16 = w.head;
     // Optional lossless-grade FP8 1x32 UE8M0 quantization of lm_head (halves decode/draft head BW)
     static const bool fp8_head_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_FP8_HEAD");
@@ -1626,6 +1691,8 @@ struct DeepSeekV41Engine::Impl {
     hid_tmp_bf16 = take(d * 2);
     hid_layers_f32 = take(static_cast<size_t>(cfg.layers) * d * 4);
     hid_final_f32 = take(d * 4);
+    eval_targets_dev = take(cap * sizeof(int32_t));
+    eval_lp_dev = take(cap * sizeof(float));
 
     if (!w.is_native && opts.use_dspark && w.dspark.present()) {
       size_t kv_k = 0;
@@ -1814,7 +1881,7 @@ struct DeepSeekV41Engine::Impl {
       dpool.ring = cfg.window + kRingExtra;
       dpool.hd = hd;
       for (size_t j = 0; j < dpool.stages; ++j) {
-        dpool.rings[j] = take(dpool.ring * hd * 2);
+        dpool.rings[j] = take(static_cast<size_t>(max_slots) * dpool.ring * hd * 2);
       }
 
       const auto& b0 = ds.blocks[0];
@@ -1936,8 +2003,8 @@ struct DeepSeekV41Engine::Impl {
     eng_upload_armed[0] = eng_upload_armed[1] = false;
     cudaMallocHost(&pin_dr_hv, 6 * 20 * sizeof(int64_t));
     cudaMallocHost(&pin_dr_hb, 20 * kPickPad * sizeof(int64_t));
-    cudaMallocHost(&pin_dr_ho, (kMaxDraftBlock + 1) * sizeof(int64_t));
-    cudaMallocHost(&pin_dr_conf, kMaxDraftBlock * sizeof(float));
+    cudaMallocHost(&pin_dr_ho, 4 * (kMaxDraftBlock + 1) * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_conf, 4 * kMaxDraftBlock * sizeof(float));
     cudaMallocHost(&pin_amax, kRoundMaxRows * sizeof(uint32_t));
     start_engram_worker();
 
@@ -2134,7 +2201,8 @@ struct DeepSeekV41Engine::Impl {
 
     const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
     const bool keyed =
-        (li != cfg.candidate_source) && !(cfg.candidate_source < li) && ((kk & (kk - 1)) == 0);
+        (li != cfg.candidate_source) && !(cfg.candidate_source < li) &&
+        (kk == static_cast<size_t>(cfg.index_topk));
     size_t rb =
         std::max<size_t>(16, std::min(n, (size_t(1) << 26) / (4 * std::max<size_t>(n_comp_end, 1))));
     if (keyed && rb > kPrunedRows) rb = kPrunedRows;
@@ -2462,7 +2530,7 @@ struct DeepSeekV41Engine::Impl {
   bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
                          bool& reached_head, std::string& err, bool capture_hiddens = false,
                          PrefillEngramPlan* pf_engram = nullptr, int slot_id = 0,
-                         bool absorb_dpool = true) {
+                         bool absorb_dpool = true, bool skip_final_head = false) {
     using Clock = std::chrono::steady_clock;
     static const bool prof_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
@@ -2624,6 +2692,10 @@ struct DeepSeekV41Engine::Impl {
         return false;
       ch.pending = false;
     }
+    if (skip_final_head) {
+      reached_head = true;
+      return true;
+    }
     const uint64_t last_h = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
     const uint64_t last_pre = ch.pre + (ch.n - 1) * cfg.hc * 4;
     if (!tri::collapse_norm(tctx(), last_h, last_pre, w.norm, ch.head_x, cfg.eps, 1, cfg.hidden,
@@ -2644,7 +2716,7 @@ struct DeepSeekV41Engine::Impl {
         launch_copy_rows(ch.taps + j * ch.cap * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2,
                          dw * 2, ch.n, cu_stream());
       }
-      if (!drafter_absorb(dr.at, ch.n, ch.start, err)) return false;
+      if (!drafter_absorb_slot(slot_id, dr.at, ch.n, ch.start, err)) return false;
       dpool_owner_slot = slot_id;
       if (prof_on && split.rank == 0) {
         cudaStreamSynchronize(stream);
@@ -2748,16 +2820,54 @@ struct DeepSeekV41Engine::Impl {
     }
 
     auto last_tick = std::chrono::steady_clock::now();
+    const size_t p_align = prefix_align();
     for (size_t start = start_off; start < seq_len; ) {
       const size_t n = next_chunk_len(start);
       const bool last_chunk = (start + n == seq_len);
       const bool hit_split = (plan.split_pos > start_off && start + n == plan.split_pos);
-      pf_eng.next_start = start + n;
-      pf_eng.next_n = next_chunk_len(start + n);
-      bool reached = false;
-      if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err, false, &pf_eng)) {
-        prefix_cache.clear();
-        return false;
+      const bool rings_ready =
+          (start > 0) &&
+          (start == start_off || replay == 0 || start >= replay + static_cast<size_t>(cfg.window));
+      const bool use_fast_tail =
+          rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) && ((start % p_align) == 0);
+      if (use_fast_tail) {
+        if (pf_eng.in_flight) {
+          if (!wait_engram_job(err)) {
+            prefix_cache.clear();
+            return false;
+          }
+          pf_eng.in_flight = false;
+        }
+        int64_t rids[kRoundMaxRows]{};
+        int64_t rpos[kRoundMaxRows]{};
+        for (size_t j = 0; j < n; ++j) {
+          rids[j] = seq[start + j];
+          rpos[j] = static_cast<int64_t>(start + j);
+        }
+        if (!verify_round(seq, seq_len, rids, rpos, n, err, 0, 0, true, true)) {
+          prefix_cache.clear();
+          return false;
+        }
+        if (last_chunk) {
+          if (cudaMemcpyAsync(reinterpret_cast<void*>(ch.head_g),
+                              reinterpret_cast<const void*>(rd.logits +
+                                                            (n - 1) * static_cast<size_t>(cfg.vocab) *
+                                                                sizeof(float)),
+                              static_cast<size_t>(cfg.vocab) * sizeof(float),
+                              cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            err = "cudaMemcpyAsync(fast tail head_g) failed";
+            prefix_cache.clear();
+            return false;
+          }
+        }
+      } else {
+        pf_eng.next_start = start + n;
+        pf_eng.next_n = next_chunk_len(start + n);
+        bool reached = false;
+        if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err, false, &pf_eng)) {
+          prefix_cache.clear();
+          return false;
+        }
       }
       start += n;
       if (hit_split) {
@@ -2907,7 +3017,7 @@ struct DeepSeekV41Engine::Impl {
     const uint64_t ring = rings[li];
     const size_t ring_rows = cfg.window + kRingExtra;
     const uint64_t pos = rd.pos;
-    const tri::Ctx t = tctx();
+    const tri::Ctx t = tctx(kRoundMaxRows);
 
     // 1. attn_in group
     {
@@ -3094,7 +3204,7 @@ struct DeepSeekV41Engine::Impl {
           }
         } else {
           if (!tri::index_score(t, rd.iq4, caches.idx_codes[src], caches.idx_scales[src], rd.iw,
-                                vis, nb, rd.score, cbase, true, false, 0, false, false, R, ih, id,
+                                vis, nb, rd.score, cbase, true, false, 0, false, true, R, ih, id,
                                 err))
             return false;
           const size_t cb = cfg.candidate_block;
@@ -3301,9 +3411,26 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         if (!dmark(dp_route, [&]() {
-              if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
+              if (R <= tri::kDecodeRowsDefault) {
+                if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
+                  return false;
+                return tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                  lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err);
+              }
+              uint64_t gw_bf16 = gate_w_bf16[l];
+              if (!gw_bf16) {
+                launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * d, cu_stream());
+                gw_bf16 = ch.ws_w;
+              }
+              Dsv41Linear gate_lin{};
+              gate_lin.fmt = 2;
+              gate_lin.words = gw_bf16;
+              gate_lin.n = cfg.experts;
+              gate_lin.k = d;
+              if (!native.linear(cu_stream(), gate_lin, rd.x, d, rd.gl, cfg.experts,
+                                 Exl3DType::F32, R, /*ws_w_bf16=*/0, nullptr, err))
                 return false;
-              return tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+              return tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
                                 lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err);
             }))
           return false;
@@ -3583,9 +3710,9 @@ struct DeepSeekV41Engine::Impl {
       job_in_flight = false;
     }
 
-    // Eager absorb of all R verify rows into DSpark draft pool (only for single-slot DSpark owner)
+    // Eager absorb of all R verify rows into each row's per-slot DSpark draft pool
     if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
-      if (!drafter_absorb_many(rd.taps, R, static_cast<size_t>(row_pos[0]), err)) return false;
+      if (!drafter_absorb_batch(rd.taps, row_slots, row_pos, R, err)) return false;
     }
     return true;
   }
@@ -3626,41 +3753,58 @@ struct DeepSeekV41Engine::Impl {
     return grouped(n, ls, xs, ldxs, dr.ak, ldos, dts, S, err);
   }
 
-  bool drafter_absorb(uint64_t taps, size_t n, size_t start, std::string& err) {
+  bool drafter_absorb_slot(int slot_id, uint64_t taps, size_t n, size_t start, std::string& err) {
+    if (n == 0) return true;
     const size_t keep = std::min(n, dpool.ring);
     const size_t first = start + n - keep;
+    const size_t base = slot_dpool_wbase(slot_id);
     std::vector<int64_t> pos(keep), rows(keep);
     for (size_t r = 0; r < keep; ++r) {
       pos[r] = static_cast<int64_t>(first + r);
-      rows[r] = static_cast<int64_t>((first + r) % dpool.ring);
+      rows[r] = static_cast<int64_t>(base + ((first + r) % dpool.ring));
     }
     if (!upload(dr.apos, pos.data(), keep * 8, err)) return false;
     if (!upload(dr.arows, rows.data(), keep * 8, err)) return false;
     if (!drafter_main_keys(taps + (n - keep) * dr.taps_w * 2, keep, err)) return false;
+    const size_t total_rows = dpool.ring * static_cast<size_t>(max_slots);
     for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
       if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
-                             plain_rope.sin, dr.apos, dpool.rings[j], dpool.ring, dr.arows, cfg.eps,
-                             true, cfg.rope_dim, dr.ao, keep, cfg.head_dim, err))
+                             plain_rope.sin, dr.apos, dpool.rings[j], total_rows, dr.arows,
+                             cfg.eps, true, cfg.rope_dim, dr.ao, keep, cfg.head_dim, err))
         return false;
     }
-    dpool.absorbed = start + n;
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots.size()) {
+      slots[slot_id].dpool_valid = true;
+      slots[slot_id].dpool_absorbed = start + n;
+    }
+    if (slot_id == 0) dpool.absorbed = start + n;
     return true;
   }
 
-  bool drafter_absorb_many(uint64_t taps, size_t n, size_t start, std::string& err) {
-    if (n == 0) return true;
+  bool drafter_absorb_batch(uint64_t taps, const int* row_slots, const int64_t* row_pos, size_t R,
+                            std::string& err) {
+    if (R == 0) return true;
     int64_t pos[kRoundMaxRows], rows[kRoundMaxRows];
-    for (size_t r = 0; r < n; ++r) {
-      pos[r] = static_cast<int64_t>(start + r);
-      rows[r] = static_cast<int64_t>((start + r) % dpool.ring);
+    const int64_t dr_ring = static_cast<int64_t>(dpool.ring);
+    for (size_t i = 0; i < R; ++i) {
+      const int s = row_slots ? row_slots[i] : 0;
+      const int64_t p = row_pos[i];
+      pos[i] = p;
+      rows[i] = static_cast<int64_t>(slot_dpool_wbase(s)) + mod_pos(p, dr_ring);
+      if (s >= 0 && static_cast<size_t>(s) < slots.size()) {
+        slots[s].dpool_valid = true;
+        slots[s].dpool_absorbed = std::max(slots[s].dpool_absorbed, static_cast<size_t>(p + 1));
+      }
+      if (s == 0) dpool.absorbed = std::max(dpool.absorbed, static_cast<size_t>(p + 1));
     }
-    if (!upload(dr.apos, pos, n * 8, err)) return false;
-    if (!upload(dr.arows, rows, n * 8, err)) return false;
-    if (!drafter_main_keys(taps, n, err)) return false;
+    if (!upload(dr.apos, pos, R * 8, err)) return false;
+    if (!upload(dr.arows, rows, R * 8, err)) return false;
+    if (!drafter_main_keys(taps, R, err)) return false;
+    const size_t total_rows = dpool.ring * static_cast<size_t>(max_slots);
     for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
       if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
-                             plain_rope.sin, dr.apos, dpool.rings[j], dpool.ring, dr.arows, cfg.eps,
-                             true, cfg.rope_dim, dr.ao, n, cfg.head_dim, err))
+                             plain_rope.sin, dr.apos, dpool.rings[j], total_rows, dr.arows,
+                             cfg.eps, true, cfg.rope_dim, dr.ao, R, cfg.head_dim, err))
         return false;
     }
     return true;
@@ -3728,8 +3872,8 @@ struct DeepSeekV41Engine::Impl {
         }
 
         if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
-                               dpool.rings[j], dpool.ring, dr.row(5), cfg.eps, true, rd_dim, dr.kvb,
-                               R, hd, err))
+                               dpool.rings[j], dpool.ring * static_cast<size_t>(max_slots),
+                               dr.row(5), cfg.eps, true, rd_dim, dr.kvb, R, hd, err))
           return false;
 
         tri::AttnParams ap{};
@@ -3758,7 +3902,7 @@ struct DeepSeekV41Engine::Impl {
         ap.pm = dr.pm_;
         ap.pl = dr.pl_;
         ap.po = dr.po_;
-        if (!tri::sparse_attn(t, ap, err)) return false;
+        if (!tri::sparse_attn(tctx(dr.max_rows), ap, err)) return false;
         if (!tri::rope_heads(t, dr.o, plain_rope.cos, plain_rope.sin, pos, rd_dim, true, R, hl, hd,
                              err, hl_stride))
           return false;
@@ -3826,10 +3970,18 @@ struct DeepSeekV41Engine::Impl {
       {
         const size_t ne = lay.experts.count - 1;
         size_t kc = 0;
-        if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
-        if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
-                        R, ne, dr.slots_moe, err))
-          return false;
+        if (R <= tri::kDecodeRowsDefault) {
+          if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
+          if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
+                          R, ne, dr.slots_moe, err))
+            return false;
+        } else {
+          launch_bf16_to_f32(dr.x, dr.xf, R * d, cu_stream());
+          if (!blas_xwT(dr.xf, dr.gate_f[j], dr.gl, R, d, ne, err)) return false;
+          if (!tri::route(t, dr.gl, 0, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
+                          R, ne, dr.slots_moe, err))
+            return false;
+        }
         if (lay.experts.is_native) {
           if (!native.experts(cu_stream(), lay.experts, dr.x, d, dr.pick, dr.mw, dr.pm,
                               native_dr_moe_scratch, R, dr.slots_moe, cfg.swiglu_limit, err,
@@ -3879,18 +4031,20 @@ struct DeepSeekV41Engine::Impl {
     return blas_xv(dr.conf_in, dr.confw, dr.conf, N * steps, cw, err);
   }
 
-  bool draft_pass(int64_t token, int64_t q0, size_t steps, int64_t out_drafts[kMaxDraftBlock],
-                  float out_confs[kMaxDraftBlock], bool readback_host, std::string& err) {
+  bool draft_pass(int slot_id, int64_t token, int64_t q0, size_t steps,
+                  int64_t out_drafts[kMaxDraftBlock], float out_confs[kMaxDraftBlock],
+                  bool readback_host, std::string& err) {
     const size_t N = 1, n = dr.n, R = n;
     int64_t* hv = pin_dr_hv;
     int64_t* hb = pin_dr_hb;
     std::memset(hv, 0, 6 * 20 * sizeof(int64_t));
     for (size_t i = 0; i < R * n; ++i) hb[i] = -1;
+    const int64_t wbase = static_cast<int64_t>(slot_dpool_wbase(slot_id));
     for (size_t j = 0; j < n; ++j) {
       hv[0 * dr.max_rows + j] = (j == 0) ? token : dr.noise;
       hv[1 * dr.max_rows + j] = q0 + static_cast<int64_t>(j);
       hv[2 * dr.max_rows + j] = q0 - 1;
-      hv[3 * dr.max_rows + j] = 0;
+      hv[3 * dr.max_rows + j] = wbase;
       hv[4 * dr.max_rows + j] = 0;
       hv[5 * dr.max_rows + j] = -1;
       for (size_t k = 0; k < n; ++k) hb[j * n + k] = static_cast<int64_t>(k);
@@ -3962,6 +4116,135 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
+  bool draft_pass_batch(const int* slot_ids, const int64_t* tokens, const int64_t* q0s, size_t N,
+                        size_t steps, int64_t* out_drafts, float* out_confs, bool readback_host,
+                        std::string& err) {
+    if (N == 0 || N > 4 || steps == 0 || steps > kMaxDraftBlock) {
+      err = "invalid draft_pass_batch arguments";
+      return false;
+    }
+    if (N == 1 || dspark_batch_disabled) {
+      for (size_t s = 0; s < N; ++s) {
+        int64_t td[kMaxDraftBlock]{};
+        float tc[kMaxDraftBlock]{};
+        if (!draft_pass(slot_ids[s], tokens[s], q0s[s], steps, td, tc, readback_host, err))
+          return false;
+        if (readback_host) {
+          for (size_t j = 0; j < steps; ++j) {
+            out_drafts[s * kMaxDraftBlock + j] = td[j];
+            out_confs[s * kMaxDraftBlock + j] = tc[j];
+          }
+        }
+      }
+      return true;
+    }
+
+    const size_t n = dr.n, R = N * n;
+    int64_t* hv = pin_dr_hv;
+    int64_t* hb = pin_dr_hb;
+    std::memset(hv, 0, 6 * 20 * sizeof(int64_t));
+    for (size_t i = 0; i < R * n; ++i) hb[i] = -1;
+    for (size_t s = 0; s < N; ++s) {
+      const int64_t wbase = static_cast<int64_t>(slot_dpool_wbase(slot_ids[s]));
+      for (size_t j = 0; j < n; ++j) {
+        const size_t r = s * n + j;
+        hv[0 * dr.max_rows + r] = (j == 0) ? tokens[s] : dr.noise;
+        hv[1 * dr.max_rows + r] = q0s[s] + static_cast<int64_t>(j);
+        hv[2 * dr.max_rows + r] = q0s[s] - 1;
+        hv[3 * dr.max_rows + r] = wbase;
+        hv[4 * dr.max_rows + r] = 0;
+        hv[5 * dr.max_rows + r] = -1;
+        for (size_t k = 0; k < n; ++k) hb[r * n + k] = static_cast<int64_t>(s * n + k);
+      }
+    }
+    if (!upload(dr.rows, hv, 6 * dr.max_rows * 8, err)) return false;
+    if (!upload(dr.bidx, hb, R * n * 8, err)) return false;
+    const size_t ts = steps + 1;
+    int64_t* ho = pin_dr_ho;
+    std::memset(ho, 0, N * ts * sizeof(int64_t));
+    for (size_t s = 0; s < N; ++s) ho[s * ts] = tokens[s];
+    if (!upload(dr.out, ho, N * ts * 8, err)) return false;
+
+    bool batch_ran = false;
+    if (opts.use_graphs) {
+      DraftGraphKey key{static_cast<uint32_t>(N), static_cast<uint32_t>(steps)};
+      auto it = draft_graphs.find(key);
+      if (it != draft_graphs.end()) {
+        if (cudaGraphLaunch(it->second, stream) != cudaSuccess) {
+          err = "cudaGraphLaunch(draft_batch) failed";
+          return false;
+        }
+        batch_ran = true;
+      } else {
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+          err = "cudaStreamBeginCapture(draft_batch) failed";
+          return false;
+        }
+        std::string cap_err;
+        if (!drafter_body(N, steps, cap_err)) {
+          cudaGraph_t tmp = nullptr;
+          cudaStreamEndCapture(stream, &tmp);
+          if (tmp) cudaGraphDestroy(tmp);
+          dspark_batch_disabled = true;
+          if (split.rank == 0) {
+            std::fprintf(stderr,
+                         "blackfold-dsv41: batched DSpark N=%zu unavailable (%s); falling back to "
+                         "per-slot graphed DSpark\n",
+                         N, cap_err.c_str());
+          }
+          return draft_pass_batch(slot_ids, tokens, q0s, N, steps, out_drafts, out_confs,
+                                  readback_host, err);
+        }
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !graph) {
+          err = "cudaStreamEndCapture(draft_batch) failed";
+          return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+          cudaGraphDestroy(graph);
+          err = "cudaGraphInstantiate(draft_batch) failed";
+          return false;
+        }
+        cudaGraphDestroy(graph);
+        draft_graphs.emplace(key, exec);
+        if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+          err = "cudaGraphLaunch(draft_batch first) failed";
+          return false;
+        }
+        batch_ran = true;
+      }
+    } else {
+      std::string cap_err;
+      if (!drafter_body(N, steps, cap_err)) {
+        dspark_batch_disabled = true;
+        return draft_pass_batch(slot_ids, tokens, q0s, N, steps, out_drafts, out_confs,
+                                readback_host, err);
+      }
+      batch_ran = true;
+    }
+
+    if (!batch_ran || !readback_host) return true;
+    cudaError_t ce1 = cudaMemcpyAsync(ho, reinterpret_cast<const void*>(dr.out), N * ts * 8,
+                                      cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce2 = cudaMemcpyAsync(pin_dr_conf, reinterpret_cast<const void*>(dr.conf),
+                                      N * steps * 4, cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce3 = cudaStreamSynchronize(stream);
+    if (ce1 != cudaSuccess || ce2 != cudaSuccess || ce3 != cudaSuccess) {
+      err = std::string("cudaMemcpyAsync(draft_batch out) failed: ce1=") +
+            cudaGetErrorString(ce1) + " ce2=" + cudaGetErrorString(ce2) +
+            " ce3=" + cudaGetErrorString(ce3);
+      return false;
+    }
+    for (size_t s = 0; s < N; ++s) {
+      for (size_t j = 0; j < steps; ++j) {
+        out_drafts[s * kMaxDraftBlock + j] = ho[s * ts + 1 + j];
+        out_confs[s * kMaxDraftBlock + j] = pin_dr_conf[s * steps + j];
+      }
+    }
+    return true;
+  }
+
   // ==================== SAMPLING & GENERATION ====================
 
   int32_t sample_logits_host(const float* logits, const Dsv41GenerateParams& p,
@@ -4020,6 +4303,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool is_stop_token(int32_t tok, const Dsv41GenerateParams& p) const {
+    if (p.ignore_eos) return false;
     if (tok == static_cast<int32_t>(cfg.eos)) return true;
     for (int32_t s : p.stop_token_ids)
       if (tok == s) return true;
@@ -4060,12 +4344,47 @@ struct DeepSeekV41Engine::Impl {
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
-  bool send_draft_cmd(int64_t token, int64_t q0, size_t steps, std::string& err) {
+  bool send_draft_cmd(int slot_id, int64_t token, int64_t q0, size_t steps, std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdDraftPass);
+    buf.put<int32_t>(slot_id);
     buf.put<int64_t>(token);
     buf.put<int64_t>(q0);
     buf.put<uint32_t>(static_cast<uint32_t>(steps));
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_draft_batch_cmd(const int* slot_ids, const int64_t* tokens, const int64_t* q0s,
+                            size_t N, size_t steps, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdDraftBatch);
+    buf.put<uint32_t>(static_cast<uint32_t>(N));
+    buf.put<uint32_t>(static_cast<uint32_t>(steps));
+    buf.put_bytes(slot_ids, N * sizeof(int));
+    buf.put_bytes(tokens, N * sizeof(int64_t));
+    buf.put_bytes(q0s, N * sizeof(int64_t));
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_batch_spec_verify_cmd(const int* rslots, const int64_t* rids, const int64_t* rpos,
+                                  const int32_t* tails, size_t R, bool absorb_dpool,
+                                  std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdBatchSpecVerify);
+    buf.put<uint32_t>(static_cast<uint32_t>(R));
+    buf.put<uint32_t>(absorb_dpool ? 1u : 0u);
+    buf.put_bytes(rslots, R * sizeof(int));
+    buf.put_bytes(rids, R * sizeof(int64_t));
+    buf.put_bytes(rpos, R * sizeof(int64_t));
+    buf.put_bytes(tails, R * static_cast<size_t>(cfg.engram_ngram) * sizeof(int32_t));
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_eval_prompt_logprobs_cmd(const std::vector<int32_t>& tokens, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdEvalPromptLogprobs);
+    buf.put<uint32_t>(static_cast<uint32_t>(tokens.size()));
+    buf.put_bytes(tokens.data(), tokens.size() * sizeof(int32_t));
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
@@ -4097,14 +4416,16 @@ struct DeepSeekV41Engine::Impl {
 
   bool send_step_prefill_slot_cmd(int slot_id, size_t start, size_t n, size_t replay,
                                   bool save_split, uint32_t split_slot, bool save_end,
-                                  uint32_t end_slot, bool absorb_dpool, std::string& err) {
+                                  uint32_t end_slot, bool absorb_dpool, bool use_fast_tail,
+                                  std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdStepPrefillSlot);
     buf.put<int32_t>(slot_id);
     buf.put<uint32_t>(static_cast<uint32_t>(start));
     buf.put<uint32_t>(static_cast<uint32_t>(n));
     buf.put<uint32_t>(static_cast<uint32_t>(replay));
-    uint32_t flags = (save_split ? 1u : 0u) | (save_end ? 2u : 0u) | (absorb_dpool ? 4u : 0u);
+    uint32_t flags = (save_split ? 1u : 0u) | (save_end ? 2u : 0u) | (absorb_dpool ? 4u : 0u) |
+                     (use_fast_tail ? 8u : 0u);
     buf.put<uint32_t>(flags);
     buf.put<uint32_t>(split_slot);
     buf.put<uint32_t>(end_slot);
@@ -4112,10 +4433,11 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool send_batch_decode_cmd(const int* rslots, const int64_t* rids, const int64_t* rpos,
-                             const int32_t* tails, size_t B, std::string& err) {
+                             const int32_t* tails, size_t B, bool absorb_dpool, std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdBatchDecode);
     buf.put<uint32_t>(static_cast<uint32_t>(B));
+    buf.put<uint32_t>(absorb_dpool ? 1u : 0u);
     buf.put_bytes(rslots, B * sizeof(int));
     buf.put_bytes(rids, B * sizeof(int64_t));
     buf.put_bytes(rpos, B * sizeof(int64_t));
@@ -4165,14 +4487,20 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       prefix_cache.prepare_write_from(start_off, 0);
-      if (clear_dpool) dpool_owner_slot = 0;
+      if (clear_dpool) {
+        dpool_owner_slot = 0;
+        st.dpool_valid = true;
+      }
     } else if (slot_id == 0 && plan.mode == 1u && start_off > 0) {
       if (!clear_state_tail(start_off, err)) {
         prefix_cache.clear();
         return false;
       }
       prefix_cache.prepare_write_from(start_off, 0);
-      if (clear_dpool) dpool_owner_slot = 0;
+      if (clear_dpool) {
+        dpool_owner_slot = 0;
+        st.dpool_valid = true;
+      }
     } else {
       if (!clear_state_caches_slot(slot_id, false, clear_dpool, err)) {
         if (slot_id == 0) prefix_cache.clear();
@@ -4192,13 +4520,15 @@ struct DeepSeekV41Engine::Impl {
         (plan.split_pos > 0 && plan.split_pos < seq_len) ? size_t(plan.split_pos) : seq_len;
     st.prefill_replay = (replay_anchor > size_t(cfg.window)) ? (replay_anchor - cfg.window) : 0;
     st.sam_cooldown = 0;
+    st.sam_indexed = false;
     st.rng_seeded = false;
     return true;
   }
 
   bool apply_step_prefill_slot_local(int slot_id, size_t start, size_t n, size_t replay,
                                      bool save_split, uint32_t split_slot, bool save_end,
-                                     uint32_t end_slot, bool absorb_dpool, std::string& err) {
+                                     uint32_t end_slot, bool absorb_dpool, bool use_fast_tail,
+                                     std::string& err) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots.size()) {
       err = "invalid dsv41 slot_id in step_prefill";
       return false;
@@ -4209,33 +4539,59 @@ struct DeepSeekV41Engine::Impl {
       err = "invalid step_prefill_slot chunk range";
       return false;
     }
-    PrefillEngramPlan pf_eng{};
-    struct EngGuard {
-      Impl* self;
-      PrefillEngramPlan& plan;
-      ~EngGuard() {
-        if (plan.in_flight) {
-          std::string ign;
-          self->wait_engram_job(ign);
-          plan.in_flight = false;
+    if (use_fast_tail && n <= kRingExtra && n <= kRoundMaxRows) {
+      int64_t rids[kRoundMaxRows]{};
+      int64_t rpos[kRoundMaxRows]{};
+      for (size_t j = 0; j < n; ++j) {
+        rids[j] = st.seq[start + j];
+        rpos[j] = static_cast<int64_t>(start + j);
+      }
+      if (!verify_round(st.seq.data(), seq_len, rids, rpos, n, err, 0, slot_id, false,
+                        absorb_dpool)) {
+        if (slot_id == 0) prefix_cache.clear();
+        return false;
+      }
+      if (start + n == seq_len) {
+        if (cudaMemcpyAsync(reinterpret_cast<void*>(ch.head_g),
+                            reinterpret_cast<const void*>(rd.logits +
+                                                          (n - 1) * static_cast<size_t>(cfg.vocab) *
+                                                              sizeof(float)),
+                            static_cast<size_t>(cfg.vocab) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+          err = "cudaMemcpyAsync(step_prefill fast tail head_g) failed";
+          if (slot_id == 0) prefix_cache.clear();
+          return false;
         }
       }
-    } eng_guard{this, pf_eng};
-    if (!cfg.engram_layers.empty()) {
-      if (eng_upload_armed[0]) {
-        cudaEventSynchronize(eng_upload_ev[0]);
-        eng_upload_armed[0] = false;
+    } else {
+      PrefillEngramPlan pf_eng{};
+      struct EngGuard {
+        Impl* self;
+        PrefillEngramPlan& plan;
+        ~EngGuard() {
+          if (plan.in_flight) {
+            std::string ign;
+            self->wait_engram_job(ign);
+            plan.in_flight = false;
+          }
+        }
+      } eng_guard{this, pf_eng};
+      if (!cfg.engram_layers.empty()) {
+        if (eng_upload_armed[0]) {
+          cudaEventSynchronize(eng_upload_ev[0]);
+          eng_upload_armed[0] = false;
+        }
+        kick_engram_job(cfg.engram_layers[0], 0, st.seq.data(), seq_len, start, n);
+        pf_eng.in_flight = true;
+        pf_eng.in_flight_layer = cfg.engram_layers[0];
+        pf_eng.in_flight_slot = 0;
       }
-      kick_engram_job(cfg.engram_layers[0], 0, st.seq.data(), seq_len, start, n);
-      pf_eng.in_flight = true;
-      pf_eng.in_flight_layer = cfg.engram_layers[0];
-      pf_eng.in_flight_slot = 0;
-    }
-    bool reached = false;
-    if (!prompt_fill_chunk(st.seq.data(), seq_len, start, n, replay, reached, err, false, &pf_eng,
-                           slot_id, absorb_dpool)) {
-      if (slot_id == 0) prefix_cache.clear();
-      return false;
+      bool reached = false;
+      if (!prompt_fill_chunk(st.seq.data(), seq_len, start, n, replay, reached, err, false, &pf_eng,
+                             slot_id, absorb_dpool)) {
+        if (slot_id == 0) prefix_cache.clear();
+        return false;
+      }
     }
     if (slot_id == 0 && save_split) {
       if (!save_prefix_checkpoint(split_slot, start + n, err)) {
@@ -4266,8 +4622,7 @@ struct DeepSeekV41Engine::Impl {
       err = "prompt length out of bounds for slot_cap";
       return false;
     }
-    const bool solo_now = (active_slot_count() == 0);
-    const bool want_dpool = solo_now && opts.use_dspark && w.dspark.present();
+    const bool want_dpool = opts.use_dspark && w.dspark.present();
     FillPlan plan{};
     if (slot_id == 0 && opts.prefix_cache) {
       const size_t align = prefix_align();
@@ -4287,16 +4642,22 @@ struct DeepSeekV41Engine::Impl {
         plan.split_pos = static_cast<uint32_t>(sp);
         plan.split_slot = prefix_cache.choose_checkpoint_slot(sp);
       }
-      if (prompt_ids.size() >= 16 && (prompt_ids.size() % align) == 0) {
+      const bool warm_tail_hit =
+          (plan.mode != 0u) && (plan.resume_pos + 16u >= prompt_ids.size());
+      const bool split_covers_end =
+          (plan.split_pos > 0u) && (plan.split_pos + align >= prompt_ids.size());
+      if (!warm_tail_hit && !split_covers_end && prompt_ids.size() >= 16 &&
+          (prompt_ids.size() % align) == 0) {
         plan.end_pos = static_cast<uint32_t>(prompt_ids.size());
-        if (plan.split_pos > 0) {
-          uint32_t s = prefix_cache.choose_checkpoint_slot(prompt_ids.size());
-          const uint32_t max_ckpts = static_cast<uint32_t>(prefix_cache.max_checkpoints());
-          if (s == plan.split_slot && max_ckpts > 1u) s = (plan.split_slot + 1u) % max_ckpts;
-          plan.end_slot = s;
-        } else {
-          plan.end_slot = prefix_cache.choose_checkpoint_slot(prompt_ids.size());
+        const uint32_t max_ckpts = static_cast<uint32_t>(prefix_cache.max_checkpoints());
+        uint32_t s = prefix_cache.choose_checkpoint_slot(prompt_ids.size());
+        if (plan.split_pos > 0 && s == plan.split_slot && max_ckpts > 1u) {
+          s = (plan.split_slot + 1u) % max_ckpts;
         }
+        if (plan.mode == 2u && s == plan.ckpt_slot && max_ckpts > 1u) {
+          s = (plan.ckpt_slot + 1u) % max_ckpts;
+        }
+        plan.end_slot = s;
       }
     }
     if (!send_begin_prefill_slot_cmd(slot_id, plan, want_dpool, prompt_ids, err)) return false;
@@ -4349,17 +4710,24 @@ struct DeepSeekV41Engine::Impl {
          start + n == st.prefill_plan.split_pos);
     const bool hit_end =
         (slot_id == 0 && st.prefill_plan.end_pos == seq_len && start + n == seq_len);
-    const bool absorb_dpool = (other_active == 0) && opts.use_dspark && w.dspark.present();
-    if (other_active > 0 && dpool_owner_slot == slot_id) dpool_owner_slot = -1;
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
+    const bool rings_ready =
+        (start > 0) &&
+        (start == static_cast<size_t>(st.prefill_plan.resume_pos) || st.prefill_replay == 0 ||
+         start >= st.prefill_replay + static_cast<size_t>(cfg.window));
+    const bool use_fast_tail =
+        rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) &&
+        ((start % prefix_align()) == 0);
 
     if (!send_step_prefill_slot_cmd(slot_id, start, n, st.prefill_replay, hit_split,
                                     st.prefill_plan.split_slot, hit_end, st.prefill_plan.end_slot,
-                                    absorb_dpool, err)) {
+                                    absorb_dpool, use_fast_tail, err)) {
       return false;
     }
     if (!apply_step_prefill_slot_local(slot_id, start, n, st.prefill_replay, hit_split,
                                        st.prefill_plan.split_slot, hit_end,
-                                       st.prefill_plan.end_slot, absorb_dpool, err)) {
+                                       st.prefill_plan.end_slot, absorb_dpool, use_fast_tail,
+                                       err)) {
       return false;
     }
 
@@ -4396,10 +4764,6 @@ struct DeepSeekV41Engine::Impl {
 
     st.prefilling = false;
     st.active = true;
-    if (opts.dual_sam && opts.spec_mode != "none" && opts.spec_mode != "dspark" &&
-        st.seq.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      dual_sam.index_prompt(slot_id, st.seq.data(), static_cast<int32_t>(st.seq.size()));
-    }
     done = true;
     return true;
   }
@@ -4445,11 +4809,13 @@ struct DeepSeekV41Engine::Impl {
             (p >= static_cast<size_t>(sh)) ? st.seq[p - static_cast<size_t>(sh)] : -1;
       }
       if (params[i].temperature > 1e-5f) all_greedy = false;
-      if (dpool_owner_slot == s) dpool_owner_slot = -1;
     }
 
-    if (!send_batch_decode_cmd(rslots, rids, rpos, tails.data(), B, err)) return false;
-    if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, B, false, false, err)) {
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
+    if (!send_batch_decode_cmd(rslots, rids, rpos, tails.data(), B, absorb_dpool, err))
+      return false;
+    if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, B, false, absorb_dpool,
+                           err)) {
       return false;
     }
 
@@ -4501,7 +4867,7 @@ struct DeepSeekV41Engine::Impl {
     const bool mode_copy = (opts.spec_mode == "copy");
     const bool mode_dspark = (opts.spec_mode == "dspark");
     const bool use_dspark_spec = !mode_none && !mode_copy && opts.use_dspark &&
-                                 w.dspark.present() && (dpool_owner_slot == slot_id);
+                                 w.dspark.present() && slots[slot_id].dpool_valid;
     const bool use_sam_spec = !mode_none && !mode_dspark && opts.dual_sam;
     if (!use_dspark_spec && !use_sam_spec) {
       return true;  // clean fallback
@@ -4518,7 +4884,12 @@ struct DeepSeekV41Engine::Impl {
     int64_t drafts[kMaxDraftBlock]{};
     float confs[kMaxDraftBlock]{};
 
-    if (use_sam_spec) {
+    if (use_sam_spec && remaining >= 8) {
+      if (!st.sam_indexed &&
+          st.prompt_len < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        dual_sam.index_prompt(slot_id, st.seq.data(), static_cast<int32_t>(st.prompt_len));
+        st.sam_indexed = true;
+      }
       if (st.sam_cooldown > 0) {
         --st.sam_cooldown;
       } else {
@@ -4547,8 +4918,8 @@ struct DeepSeekV41Engine::Impl {
       const size_t steps = std::min<size_t>(cfg.dspark_block, remaining - 1);
       if (steps >= 1) {
         const int64_t q0 = static_cast<int64_t>(base_pos);
-        if (!send_draft_cmd(input_token, q0, steps, err)) return false;
-        if (!draft_pass(input_token, q0, steps, drafts, confs, true, err)) return false;
+        if (!send_draft_cmd(slot_id, input_token, q0, steps, err)) return false;
+        if (!draft_pass(slot_id, input_token, q0, steps, drafts, confs, true, err)) return false;
         k_draft = choose_k_single(confs, steps);
         if (k_draft >= remaining) k_draft = remaining - 1;
       }
@@ -4569,7 +4940,7 @@ struct DeepSeekV41Engine::Impl {
     }
     for (size_t j = 0; j < R; ++j) st.seq.push_back(static_cast<int32_t>(rids[j]));
 
-    const bool absorb_dpool = (dpool_owner_slot == slot_id) && opts.use_dspark && w.dspark.present();
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
     if (!send_verify_slot_cmd(slot_id, absorb_dpool, st.seq, rids, rpos, R, err)) return false;
     if (!verify_round(st.seq.data(), st.seq.size(), rids, rpos, R, err, 0, slot_id, false,
                       absorb_dpool)) {
@@ -4612,22 +4983,452 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
+  bool decode_batch_slots_spec(const std::vector<int>& slot_ids,
+                               const std::vector<int32_t>& input_tokens,
+                               const std::vector<Dsv41GenerateParams>& params,
+                               const std::vector<int>& max_steps,
+                               std::vector<std::vector<int32_t>>& out_tokens, std::string& err) {
+    out_tokens.clear();
+    if (split.rank != 0) {
+      err = "decode_batch_slots_spec must be called on rank 0";
+      return false;
+    }
+    const size_t B = slot_ids.size();
+    if (B == 0 || B > kRoundMaxRows || input_tokens.size() != B || params.size() != B ||
+        max_steps.size() != B) {
+      err = "invalid decode_batch_slots_spec arguments";
+      return false;
+    }
+    if (B == 1) {
+      std::vector<int32_t> single_out;
+      if (!decode_single_slot_spec(slot_ids[0], input_tokens[0], params[0], max_steps[0],
+                                   single_out, err)) {
+        return false;
+      }
+      if (!single_out.empty()) {
+        out_tokens.resize(1);
+        out_tokens[0] = std::move(single_out);
+      }
+      return true;
+    }
+
+    const bool mode_none = (opts.spec_mode == "none");
+    const bool mode_copy = (opts.spec_mode == "copy");
+    const bool mode_dspark = (opts.spec_mode == "dspark");
+    const bool use_dspark_spec = !mode_none && !mode_copy && opts.use_dspark && w.dspark.present();
+    const bool use_sam_spec = !mode_none && !mode_dspark && opts.dual_sam;
+    if (!use_dspark_spec && !use_sam_spec) {
+      return true;  // clean fallback to decode_batch_slots
+    }
+
+    std::vector<size_t> base_pos(B, 0);
+    std::vector<size_t> remaining(B, 0);
+    std::vector<bool> greedy(B, false);
+    std::vector<bool> spec_eligible(B, false);
+    bool all_greedy = true;
+    size_t n_spec = 0;
+
+    for (size_t b = 0; b < B; ++b) {
+      const int s = slot_ids[b];
+      if (s < 0 || static_cast<size_t>(s) >= slots.size() || !slots[s].active) {
+        err = "decode_batch_slots_spec inactive or invalid slot_id";
+        return false;
+      }
+      const auto& st = slots[s];
+      if (st.seq.size() + 1 > slot_cap) {
+        err = "slot_cap exceeded during decode_batch_slots_spec";
+        return false;
+      }
+      base_pos[b] = st.seq.size();
+      const size_t ctx_rem = slot_cap - base_pos[b];
+      remaining[b] = std::min<size_t>(static_cast<size_t>(std::max(1, max_steps[b])), ctx_rem);
+      greedy[b] = (params[b].temperature <= 1e-5f);
+      if (!greedy[b]) all_greedy = false;
+      const bool can_slot_spec =
+          greedy[b] && remaining[b] >= 2 && (use_sam_spec || (use_dspark_spec && st.dpool_valid));
+      spec_eligible[b] = can_slot_spec;
+      if (can_slot_spec) ++n_spec;
+    }
+    if (n_spec == 0 || kRoundMaxRows <= B) {
+      return true;  // clean fallback to decode_batch_slots
+    }
+
+    const size_t extra_budget = kRoundMaxRows - B;
+    const size_t base_share = extra_budget / n_spec;
+    size_t rem_share = extra_budget % n_spec;
+    std::vector<size_t> k_cap(B, 0);
+    for (size_t b = 0; b < B; ++b) {
+      if (!spec_eligible[b]) continue;
+      size_t share = base_share + (rem_share > 0 ? 1u : 0u);
+      if (rem_share > 0) --rem_share;
+      k_cap[b] = std::min<size_t>({kMaxDraftBlock, kRingExtra - 1, remaining[b] - 1, share});
+    }
+
+    std::vector<size_t> k_draft(B, 0);
+    std::vector<bool> used_sam(B, false);
+    std::vector<std::array<int64_t, kMaxDraftBlock>> drafts(B);
+
+    // 1. Prompt-bounded Dual-SAM v2 per-slot suffix check (0.04 us/slot on Rank 0)
+    if (use_sam_spec) {
+      for (size_t b = 0; b < B; ++b) {
+        if (!spec_eligible[b] || k_cap[b] < 2 || remaining[b] < 8) continue;
+        const int s = slot_ids[b];
+        auto& st = slots[s];
+        if (!st.sam_indexed &&
+            st.prompt_len < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+          dual_sam.index_prompt(s, st.seq.data(), static_cast<int32_t>(st.prompt_len));
+          st.sam_indexed = true;
+        }
+        if (st.sam_cooldown > 0) {
+          --st.sam_cooldown;
+          continue;
+        }
+        if (st.seq.size() + 1 < 4) continue;
+        st.seq.push_back(input_tokens[b]);
+        int32_t sam_draft[kMaxDraftBlock]{};
+        const int32_t raw_k = dual_sam.query_from_tail(
+            s, st.seq.data(), static_cast<int32_t>(st.seq.size()),
+            static_cast<int32_t>(std::max(4, opts.dual_sam_min_match)), 64,
+            static_cast<int32_t>(k_cap[b]), static_cast<int32_t>(st.prompt_len), sam_draft,
+            nullptr);
+        st.seq.pop_back();
+        int32_t valid_k = 0;
+        while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params[b])) ++valid_k;
+        if (valid_k >= 2) {
+          k_draft[b] = static_cast<size_t>(valid_k);
+          for (int32_t j = 0; j < valid_k; ++j) drafts[b][j] = static_cast<int64_t>(sam_draft[j]);
+          used_sam[b] = true;
+        }
+      }
+    }
+
+    // 2. Batched DSpark drafting (up to 4 streams per CUDA graph call) for remaining greedy slots
+    if (use_dspark_spec) {
+      std::vector<size_t> ds_idx;
+      ds_idx.reserve(B);
+      for (size_t b = 0; b < B; ++b) {
+        if (!spec_eligible[b] || used_sam[b] || k_cap[b] == 0) continue;
+        if (!slots[slot_ids[b]].dpool_valid) continue;
+        ds_idx.push_back(b);
+      }
+      for (size_t off = 0; off < ds_idx.size(); off += 4) {
+        const size_t N = std::min<size_t>(4, ds_idx.size() - off);
+        int g_slots[4]{};
+        int64_t g_toks[4]{};
+        int64_t g_q0[4]{};
+        size_t g_steps = 1;
+        for (size_t j = 0; j < N; ++j) {
+          const size_t b = ds_idx[off + j];
+          g_slots[j] = slot_ids[b];
+          g_toks[j] = input_tokens[b];
+          g_q0[j] = static_cast<int64_t>(base_pos[b]);
+          g_steps = std::max(g_steps, std::min<size_t>(cfg.dspark_block, k_cap[b]));
+        }
+        int64_t g_drafts[4 * kMaxDraftBlock]{};
+        float g_confs[4 * kMaxDraftBlock]{};
+        if (!send_draft_batch_cmd(g_slots, g_toks, g_q0, N, g_steps, err)) return false;
+        if (!draft_pass_batch(g_slots, g_toks, g_q0, N, g_steps, g_drafts, g_confs, true, err))
+          return false;
+        for (size_t j = 0; j < N; ++j) {
+          const size_t b = ds_idx[off + j];
+          const size_t kmax = std::min<size_t>({g_steps, k_cap[b], remaining[b] - 1});
+          const size_t kk = choose_k_batched(g_confs + j * kMaxDraftBlock, kmax, B);
+          k_draft[b] = kk;
+          for (size_t t = 0; t < kk; ++t) drafts[b][t] = g_drafts[j * kMaxDraftBlock + t];
+        }
+      }
+    }
+
+    size_t total_drafts = 0;
+    for (size_t b = 0; b < B; ++b) total_drafts += k_draft[b];
+    if (total_drafts == 0) {
+      return true;  // clean fallback to 1-token decode_batch_slots
+    }
+
+    // 3. Pack all R = sum(1 + k_draft[b]) <= kRoundMaxRows rows into ONE verify_round_core call
+    const size_t R = B + total_drafts;
+    int rslots[kRoundMaxRows]{};
+    int64_t rids[kRoundMaxRows]{};
+    int64_t rpos[kRoundMaxRows]{};
+    const int ng = cfg.engram_ngram;
+    std::vector<int32_t> tails(R * static_cast<size_t>(ng), -1);
+    std::vector<size_t> row_off(B, 0);
+
+    size_t cursor = 0;
+    for (size_t b = 0; b < B; ++b) {
+      row_off[b] = cursor;
+      const int s = slot_ids[b];
+      auto& st = slots[s];
+      const size_t cnt = 1 + k_draft[b];
+      for (size_t j = 0; j < cnt; ++j) {
+        const int64_t tok = (j == 0) ? static_cast<int64_t>(input_tokens[b]) : drafts[b][j - 1];
+        const size_t p = base_pos[b] + j;
+        st.seq.push_back(static_cast<int32_t>(tok));
+        rslots[cursor] = s;
+        rids[cursor] = tok;
+        rpos[cursor] = static_cast<int64_t>(p);
+        for (int sh = 0; sh < ng; ++sh) {
+          tails[cursor * static_cast<size_t>(ng) + static_cast<size_t>(sh)] =
+              (p >= static_cast<size_t>(sh)) ? st.seq[p - static_cast<size_t>(sh)] : -1;
+        }
+        ++cursor;
+      }
+    }
+
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
+    if (!send_batch_spec_verify_cmd(rslots, rids, rpos, tails.data(), R, absorb_dpool, err))
+      return false;
+    if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false, absorb_dpool,
+                           err)) {
+      return false;
+    }
+
+    // 4. GPU argmax (zero logit copies when all_greedy) or mixed host sampling
+    int32_t picked[kRoundMaxRows]{};
+    if (all_greedy) {
+      launch_argmax_rows_f32(rd.logits, cfg.vocab, cfg.vocab, R, amax_dev, cu_stream());
+      if (cudaMemcpyAsync(pin_amax, reinterpret_cast<const void*>(amax_dev), R * 4,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after decode_batch_slots_spec failed";
+        return false;
+      }
+      for (size_t i = 0; i < R; ++i) picked[i] = static_cast<int32_t>(pin_amax[i]);
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after decode_batch_slots_spec failed";
+        return false;
+      }
+      cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(rd.logits),
+                 R * cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+      for (size_t b = 0; b < B; ++b) {
+        auto& st = slots[slot_ids[b]];
+        const size_t cnt = 1 + k_draft[b];
+        if (!greedy[b] && !st.rng_seeded) {
+          st.rng.seed(params[b].seed);
+          st.rng_seeded = true;
+        }
+        for (size_t j = 0; j < cnt; ++j) {
+          const size_t idx = row_off[b] + j;
+          picked[idx] =
+              sample_logits_host(host_logits.data() + idx * cfg.vocab, params[b], st.rng);
+        }
+      }
+    }
+
+    // 5. Per-slot draft verification & sequence trim
+    out_tokens.resize(B);
+    for (size_t b = 0; b < B; ++b) {
+      const int s = slot_ids[b];
+      auto& st = slots[s];
+      auto& out_b = out_tokens[b];
+      const size_t ro = row_off[b];
+      const size_t kd = k_draft[b];
+      size_t accepted = 0;
+      bool stop_now = false;
+      int32_t next_pending = picked[ro];
+      for (size_t j = 0; j < kd; ++j) {
+        const int32_t tok = picked[ro + j];
+        if (tok == static_cast<int32_t>(drafts[b][j])) {
+          ++accepted;
+          out_b.push_back(tok);
+          if (is_stop_token(tok, params[b]) ||
+              static_cast<int>(out_b.size()) >= max_steps[b]) {
+            stop_now = true;
+            break;
+          }
+          next_pending = picked[ro + j + 1];
+        } else {
+          next_pending = tok;
+          break;
+        }
+      }
+      if (used_sam[b] && accepted + 1 < 2) {
+        st.sam_cooldown = 4;
+      }
+      st.seq.resize(base_pos[b] + 1 + accepted);
+      if (!stop_now && static_cast<int>(out_b.size()) < max_steps[b]) {
+        out_b.push_back(next_pending);
+      }
+    }
+    return true;
+  }
+
   void release_slot(int slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots.size()) return;
     auto& st = slots[slot_id];
     if (slot_id == 0 && opts.prefix_cache && st.active && !st.seq.empty()) {
       const size_t align = prefix_align();
       const size_t committed_aligned = (st.seq.size() / align) * align;
-      const bool dp_ok = (dpool_owner_slot == 0) && opts.use_dspark && w.dspark.present();
+      const bool dp_ok = st.dpool_valid && opts.use_dspark && w.dspark.present();
       prefix_cache.set_live(st.seq.data(), committed_aligned, dp_ok, 0);
     }
     st.active = false;
     st.prefilling = false;
     st.seq.clear();
     st.prompt_len = 0;
+    st.dpool_valid = false;
+    st.dpool_absorbed = 0;
     if (dpool_owner_slot == slot_id && slot_id != 0) {
       dpool_owner_slot = -1;
     }
+  }
+
+  bool run_eval_prompt_logprobs_local(const int32_t* seq, size_t seq_len,
+                                      std::vector<float>* out_logprobs, std::string& err) {
+    if (seq_len < 2 || seq_len + 8 > opts.pool_cap) {
+      err = "eval_prompt_logprobs length out of bounds";
+      return false;
+    }
+    struct ExactMoeGuard {
+      ExactMoeGuard() { Dsv41NativeKernels::set_force_exact_moe(true); }
+      ~ExactMoeGuard() { Dsv41NativeKernels::set_force_exact_moe(false); }
+    } exact_moe_guard;
+    prefix_cache.clear();
+    if (!clear_state_caches(false, err)) return false;
+    dirty_pos = seq_len;
+    if (!slots.empty()) slots[0].dirty_pos = seq_len;
+
+    if (out_logprobs) {
+      out_logprobs->assign(seq_len, std::numeric_limits<float>::quiet_NaN());
+    }
+
+    const size_t p_align = std::max<size_t>(1, prefix_align());
+    static const size_t raw_eval_chunk = [] {
+      size_t v = 2048;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_EVAL_CHUNK")) {
+        long parsed = std::strtol(e, nullptr, 10);
+        if (parsed >= 64 && parsed <= static_cast<long>(kChunkRows)) {
+          v = static_cast<size_t>(parsed);
+        }
+      }
+      return v;
+    }();
+    const size_t eval_chunk =
+        std::max<size_t>(p_align, (std::min(raw_eval_chunk, kChunkRows) / p_align) * p_align);
+
+    PrefillEngramPlan pf_eng{};
+    struct EvalEngGuard {
+      Impl* self;
+      PrefillEngramPlan& plan;
+      ~EvalEngGuard() {
+        if (plan.in_flight) {
+          std::string ign;
+          self->wait_engram_job(ign);
+          plan.in_flight = false;
+        }
+      }
+    } eng_guard{this, pf_eng};
+
+    if (!cfg.engram_layers.empty()) {
+      const size_t n0 = std::min(eval_chunk, seq_len);
+      if (eng_upload_armed[0]) {
+        cudaEventSynchronize(eng_upload_ev[0]);
+        eng_upload_armed[0] = false;
+      }
+      kick_engram_job(cfg.engram_layers[0], 0, seq, seq_len, 0, n0);
+      pf_eng.in_flight = true;
+      pf_eng.in_flight_layer = cfg.engram_layers[0];
+      pf_eng.in_flight_slot = 0;
+    }
+
+    const Dsv41Linear& eval_head = head_bf16.present() ? head_bf16 : w.head;
+    const size_t hh = eval_head.n;
+    const size_t row_h_bytes = static_cast<size_t>(cfg.hc) * static_cast<size_t>(cfg.hidden) * 2ull;
+    const size_t row_p_bytes = static_cast<size_t>(cfg.hc) * 4ull;
+
+    for (size_t start = 0; start < seq_len;) {
+      const size_t n = std::min(eval_chunk, seq_len - start);
+      pf_eng.next_start = start + n;
+      pf_eng.next_n = (start + n < seq_len) ? std::min(eval_chunk, seq_len - (start + n)) : 0;
+      bool reached = false;
+      // replay=0 runs ALL 40 layers (encoder + decoder) causally on ALL n rows of every chunk;
+      // skip_final_head=true stops right after final hc_post so ch.h/ch.pre hold all n rows.
+      if (!prompt_fill_chunk(seq, seq_len, start, n, /*replay=*/0, reached, err,
+                             /*capture_hiddens=*/false, &pf_eng, /*slot_id=*/0,
+                             /*absorb_dpool=*/false, /*skip_final_head=*/true)) {
+        prefix_cache.clear();
+        return false;
+      }
+
+      const size_t end_eval = std::min(start + n, seq_len - 1);
+      const size_t n_eval = (end_eval > start) ? (end_eval - start) : 0;
+      if (n_eval > 0) {
+        if (out_logprobs) {
+          if (!upload(eval_targets_dev, seq + start + 1, n_eval * sizeof(int32_t), err)) {
+            prefix_cache.clear();
+            return false;
+          }
+        }
+        for (size_t r0 = 0; r0 < n_eval; r0 += kRoundMaxRows) {
+          const size_t m = std::min<size_t>(kRoundMaxRows, n_eval - r0);
+          if (!tri::collapse_norm(tctx(), ch.h + r0 * row_h_bytes, ch.pre + r0 * row_p_bytes,
+                                  w.norm, rd.xc, cfg.eps, m, cfg.hidden, err)) {
+            prefix_cache.clear();
+            return false;
+          }
+          if (!mm_rows(m, eval_head, rd.xc, cfg.hidden, rd.hl, true, hh, err)) {
+            prefix_cache.clear();
+            return false;
+          }
+          if (!gather_f32(rd.hl, rd.hg, m * hh, err)) {
+            prefix_cache.clear();
+            return false;
+          }
+          if (out_logprobs) {
+            for (uint32_t k = 0; k < split.world; ++k) {
+              launch_copy_rows(rd.hg + k * m * hh * 4, hh * 4, rd.logits + k * hh * 4,
+                               split.world * hh * 4, hh * 4, m, cu_stream());
+            }
+            if (launch_row_target_logprob_f32(
+                    rd.logits, cfg.vocab, cfg.vocab,
+                    eval_targets_dev + r0 * sizeof(int32_t),
+                    eval_lp_dev + r0 * sizeof(float), m, cu_stream()) != 0) {
+              err = "launch_row_target_logprob_f32 failed";
+              prefix_cache.clear();
+              return false;
+            }
+          }
+        }
+        if (out_logprobs) {
+          if (cudaMemcpyAsync(out_logprobs->data() + start + 1,
+                              reinterpret_cast<const void*>(eval_lp_dev),
+                              n_eval * sizeof(float), cudaMemcpyDeviceToHost, stream) !=
+                  cudaSuccess ||
+              cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "D2H copy / sync failed in eval_prompt_logprobs";
+            prefix_cache.clear();
+            return false;
+          }
+        }
+      }
+      start += n;
+    }
+
+    prefix_cache.clear();
+    return true;
+  }
+
+  bool eval_prompt_logprobs(const std::vector<int32_t>& tokens,
+                            std::vector<float>& out_logprobs, std::string& err) {
+    if (split.rank != 0) {
+      err = "eval_prompt_logprobs must be called on rank 0";
+      return false;
+    }
+    if (tokens.empty()) {
+      out_logprobs.clear();
+      return true;
+    }
+    if (tokens.size() == 1) {
+      out_logprobs.assign(1, std::numeric_limits<float>::quiet_NaN());
+      return true;
+    }
+    if (tokens.size() + 8 > opts.pool_cap) {
+      err = "eval_prompt_logprobs length exceeds pool_cap";
+      return false;
+    }
+    if (!send_eval_prompt_logprobs_cmd(tokens, err)) return false;
+    return run_eval_prompt_logprobs_local(tokens.data(), tokens.size(), &out_logprobs, err);
   }
 
   bool run_dump_hiddens_local(const int32_t* seq, size_t seq_len,
@@ -4732,10 +5533,10 @@ struct DeepSeekV41Engine::Impl {
                cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
     record_row(0, host_logits.data(), tokens[prompt_len]);
 
-    // 2. Teacher-forced verify rounds in chunks of up to kRoundMaxRows (16)
+    // 2. Teacher-forced verify rounds in chunks of up to kRingExtra (single-slot window safety)
     size_t pos = prompt_len;
     while (pos + 1 < tokens.size()) {
-      const size_t R = std::min<size_t>(kRoundMaxRows, (tokens.size() - 1) - pos);
+      const size_t R = std::min<size_t>({kRingExtra, kRoundMaxRows, (tokens.size() - 1) - pos});
       int64_t rids[kRoundMaxRows]{};
       int64_t rpos[kRoundMaxRows]{};
       for (size_t j = 0; j < R; ++j) {
@@ -4888,7 +5689,7 @@ struct DeepSeekV41Engine::Impl {
 
     seq.reserve(prompt_ids.size() + static_cast<size_t>(eff_max_tokens) + kRoundMaxRows);
     const int32_t prompt_bound = static_cast<int32_t>(prompt_ids.size());
-    if (use_sam_spec &&
+    if (use_sam_spec && eff_max_tokens >= 16 &&
         prompt_ids.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
       dual_sam.index_prompt(0, prompt_ids.data(), prompt_bound);
     }
@@ -4942,8 +5743,8 @@ struct DeepSeekV41Engine::Impl {
         const auto td0 = prof_gen ? Clock::now() : Clock::time_point{};
         const size_t steps = std::min<size_t>(cfg.dspark_block, remaining);
         const int64_t q0 = static_cast<int64_t>(seq.size());
-        if (!send_draft_cmd(pending_tok, q0, steps, err)) return false;
-        if (!draft_pass(pending_tok, q0, steps, drafts, confs, true, err)) return false;
+        if (!send_draft_cmd(0, pending_tok, q0, steps, err)) return false;
+        if (!draft_pass(0, pending_tok, q0, steps, drafts, confs, true, err)) return false;
         k_draft = choose_k_single(confs, steps);
         if (k_draft >= remaining) k_draft = remaining - 1;
         if (prof_gen) {
@@ -5098,18 +5899,39 @@ struct DeepSeekV41Engine::Impl {
                           static_cast<size_t>(win_off)))
           return false;
       } else if (cmd == kCmdDraftPass) {
+        int32_t slot_id = 0;
         int64_t tok = 0, q0 = 0;
         uint32_t steps = 0;
-        if (!r.get(tok) || !r.get(q0) || !r.get(steps)) return false;
+        if (!r.get(slot_id) || !r.get(tok) || !r.get(q0) || !r.get(steps)) return false;
         int64_t drafts[kMaxDraftBlock]{};
         float confs[kMaxDraftBlock]{};
-        if (!draft_pass(tok, q0, steps, drafts, confs, false, err)) return false;
+        if (!draft_pass(slot_id, tok, q0, steps, drafts, confs, false, err)) return false;
+      } else if (cmd == kCmdDraftBatch) {
+        uint32_t N = 0, steps = 0;
+        if (!r.get(N) || !r.get(steps) || N == 0 || N > 4) return false;
+        int g_slots[4]{};
+        int64_t g_toks[4]{};
+        int64_t g_q0[4]{};
+        if (!r.get_bytes(g_slots, N * sizeof(int)) ||
+            !r.get_bytes(g_toks, N * sizeof(int64_t)) ||
+            !r.get_bytes(g_q0, N * sizeof(int64_t)))
+          return false;
+        int64_t g_drafts[4 * kMaxDraftBlock]{};
+        float g_confs[4 * kMaxDraftBlock]{};
+        if (!draft_pass_batch(g_slots, g_toks, g_q0, N, steps, g_drafts, g_confs, false, err))
+          return false;
       } else if (cmd == kCmdDumpHiddens) {
         uint32_t n = 0;
         if (!r.get(n)) return false;
         std::vector<int32_t> seq(n);
         if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
         if (!run_dump_hiddens_local(seq.data(), seq.size(), nullptr, nullptr, err)) return false;
+      } else if (cmd == kCmdEvalPromptLogprobs) {
+        uint32_t n = 0;
+        if (!r.get(n)) return false;
+        std::vector<int32_t> seq(n);
+        if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
+        if (!run_eval_prompt_logprobs_local(seq.data(), seq.size(), nullptr, err)) return false;
       } else if (cmd == kCmdBeginPrefillSlot) {
         int32_t slot_id = 0;
         FillPlan plan{};
@@ -5130,11 +5952,11 @@ struct DeepSeekV41Engine::Impl {
           return false;
         if (!apply_step_prefill_slot_local(slot_id, start, n, replay, (flags & 1u) != 0u,
                                            split_slot, (flags & 2u) != 0u, end_slot,
-                                           (flags & 4u) != 0u, err))
+                                           (flags & 4u) != 0u, (flags & 8u) != 0u, err))
           return false;
       } else if (cmd == kCmdBatchDecode) {
-        uint32_t B = 0;
-        if (!r.get(B) || B == 0 || B > kRoundMaxRows) return false;
+        uint32_t B = 0, absorb_u = 0;
+        if (!r.get(B) || !r.get(absorb_u) || B == 0 || B > kRoundMaxRows) return false;
         int rslots[kRoundMaxRows]{};
         int64_t rids[kRoundMaxRows]{};
         int64_t rpos[kRoundMaxRows]{};
@@ -5144,7 +5966,23 @@ struct DeepSeekV41Engine::Impl {
             !r.get_bytes(rpos, B * sizeof(int64_t)) ||
             !r.get_bytes(tails.data(), tails.size() * sizeof(int32_t)))
           return false;
-        if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, B, false, false, err))
+        if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, B, false,
+                               absorb_u != 0u, err))
+          return false;
+      } else if (cmd == kCmdBatchSpecVerify) {
+        uint32_t R = 0, absorb_u = 0;
+        if (!r.get(R) || !r.get(absorb_u) || R == 0 || R > kRoundMaxRows) return false;
+        int rslots[kRoundMaxRows]{};
+        int64_t rids[kRoundMaxRows]{};
+        int64_t rpos[kRoundMaxRows]{};
+        std::vector<int32_t> tails(static_cast<size_t>(R) * static_cast<size_t>(cfg.engram_ngram));
+        if (!r.get_bytes(rslots, R * sizeof(int)) ||
+            !r.get_bytes(rids, R * sizeof(int64_t)) ||
+            !r.get_bytes(rpos, R * sizeof(int64_t)) ||
+            !r.get_bytes(tails.data(), tails.size() * sizeof(int32_t)))
+          return false;
+        if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false,
+                               absorb_u != 0u, err))
           return false;
       } else if (cmd == kCmdVerifySlot) {
         int32_t slot_id = 0;
@@ -5218,7 +6056,17 @@ struct DeepSeekV41Engine::Impl {
     err = "DeepSeekV41Engine requires CUDA build";
     return false;
   }
+  bool decode_batch_slots_spec(const std::vector<int>&, const std::vector<int32_t>&,
+                               const std::vector<Dsv41GenerateParams>&, const std::vector<int>&,
+                               std::vector<std::vector<int32_t>>&, std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
   void release_slot(int) {}
+  bool eval_prompt_logprobs(const std::vector<int32_t>&, std::vector<float>&, std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
   bool dump_prompt_hiddens(const std::vector<int32_t>&, std::vector<float>&, std::vector<float>&,
                            std::string& err) {
     err = "DeepSeekV41Engine requires CUDA build";
@@ -5261,6 +6109,15 @@ bool DeepSeekV41Engine::supports_single_slot_spec() const {
   return false;
 #endif
 }
+bool DeepSeekV41Engine::supports_multi_slot_spec() const {
+#ifdef BLACKFOLD_HAS_CUDA
+  if (!impl_->loaded) return false;
+  if (impl_->opts.spec_mode == "none") return false;
+  return (impl_->opts.use_dspark && impl_->w.dspark.present()) || impl_->opts.dual_sam;
+#else
+  return false;
+#endif
+}
 bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                  const Dsv41GenerateParams& params,
                                  std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
@@ -5289,7 +6146,19 @@ bool DeepSeekV41Engine::decode_single_slot_spec(int slot_id, int32_t input_token
                                                 std::string& err) {
   return impl_->decode_single_slot_spec(slot_id, input_token, params, max_steps, out_tokens, err);
 }
+bool DeepSeekV41Engine::decode_batch_slots_spec(const std::vector<int>& slot_ids,
+                                                const std::vector<int32_t>& input_tokens,
+                                                const std::vector<Dsv41GenerateParams>& params,
+                                                const std::vector<int>& max_steps,
+                                                std::vector<std::vector<int32_t>>& out_tokens,
+                                                std::string& err) {
+  return impl_->decode_batch_slots_spec(slot_ids, input_tokens, params, max_steps, out_tokens, err);
+}
 void DeepSeekV41Engine::release_slot(int slot_id) { impl_->release_slot(slot_id); }
+bool DeepSeekV41Engine::eval_prompt_logprobs(const std::vector<int32_t>& tokens,
+                                             std::vector<float>& out_logprobs, std::string& err) {
+  return impl_->eval_prompt_logprobs(tokens, out_logprobs, err);
+}
 bool DeepSeekV41Engine::dump_prompt_hiddens(const std::vector<int32_t>& prompt_ids,
                                             std::vector<float>& out_layer_hiddens,
                                             std::vector<float>& out_final_hidden,

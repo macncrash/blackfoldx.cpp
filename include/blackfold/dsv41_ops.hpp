@@ -38,6 +38,9 @@ int launch_apply_pool(uint64_t score_f32, size_t ss, size_t width, size_t bsize,
                       size_t ms, size_t rows, Stream stream);
 int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows, uint64_t out_u32,
                            Stream stream);
+int launch_row_target_logprob_f32(uint64_t logits_f32, size_t ld, size_t vocab,
+                                  const uint64_t targets_i32, uint64_t out_lp_f32, size_t rows,
+                                  Stream stream);
 
 // Torch-exact math helpers (exact.zig)
 int launch_exact_rms_norm(uint64_t x_bf16, size_t ldx, uint64_t w_bf16, uint64_t out_bf16,

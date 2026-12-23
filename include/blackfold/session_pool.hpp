@@ -21,6 +21,7 @@ struct BatchedPrefillRequest {
   SamplingParams sampling{};
   uint32_t eos_token_id = 248044;
   uint32_t im_end_token_id = 248046;
+  bool ignore_eos = false;
 };
 
 class IBatchedModelBackend {
@@ -96,6 +97,29 @@ class IBatchedModelBackend {
     return true;
   }
 
+  // Optional multi-slot speculative decoding fast-path for B >= 2 active decode slots.
+  // Returning true with `out_tokens.empty()` cleanly falls back to decode_batch().
+  virtual bool supports_multi_slot_spec() const noexcept { return false; }
+  virtual bool decode_batch_spec(const std::vector<int>& slot_ids,
+                                 const std::vector<uint32_t>& input_tokens,
+                                 const std::vector<SamplingParams>& samplings,
+                                 const std::vector<int>& max_steps,
+                                 const std::vector<bool>& ignore_eos,
+                                 uint32_t eos_token_id, uint32_t im_end_token_id,
+                                 std::vector<std::vector<uint32_t>>& out_tokens,
+                                 std::string& err) {
+    (void)slot_ids;
+    (void)input_tokens;
+    (void)samplings;
+    (void)max_steps;
+    (void)ignore_eos;
+    (void)eos_token_id;
+    (void)im_end_token_id;
+    out_tokens.clear();
+    (void)err;
+    return true;
+  }
+
   // Reset/free KV/GDN/PLE state for `slot_id`.
   virtual void release_slot(int slot_id) = 0;
 
@@ -146,6 +170,7 @@ struct SessionResult {
   double queue_ms = 0.0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
+  int cached_prefix_tokens = 0;
 };
 
 // Continuous-batching scheduler that multiplexes up to `max_active_slots` concurrent

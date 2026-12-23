@@ -24,6 +24,12 @@
 #include <string>
 
 namespace bf::dsv41 {
+
+namespace {
+thread_local bool g_force_exact_moe = false;
+}  // namespace
+
+void Dsv41NativeKernels::set_force_exact_moe(bool v) noexcept { g_force_exact_moe = v; }
 namespace {
 
 constexpr int kMaxGroupedExperts = 1024;
@@ -2810,8 +2816,8 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                          ws_->ensure_mxfp8(m * static_cast<size_t>(l.k),
                                            m * static_cast<size_t>(l.k >> 5), cu_s);
   const bool use_cublas =
-      !use_mxfp8 && (m > 8) && (cublas_ != nullptr) &&
-      (l.fmt == 2 || (l.fmt == 1 && ws_w_bf16 != 0) || (l.fmt == 3 && m > 32 && ws_w_bf16 != 0));
+      !use_mxfp8 && (m > 32) && (cublas_ != nullptr) &&
+      ((l.fmt == 2) || (l.fmt == 1 && ws_w_bf16 != 0) || (l.fmt == 3 && ws_w_bf16 != 0));
   if (use_mxfp8) {
     dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
     k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
@@ -2942,8 +2948,9 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
       const char* e = std::getenv("BLACKFOLD_DSV41_W4A4");
       return !e || e[0] != '0';
     }();
-    const bool use_w4a4_prefill = w4a4_env_on && (r >= 128) && ((hidden & 63) == 0) &&
-                                  ((width & 63) == 0) && dsv41_device_is_sm120();
+    const bool use_w4a4_prefill = !g_force_exact_moe && w4a4_env_on && (r >= 128) &&
+                                  ((hidden & 63) == 0) && ((width & 63) == 0) &&
+                                  dsv41_device_is_sm120();
     const bool use_tc_prefill = (r >= 64);
     const int tile_m = use_w4a4_prefill ? kW4A4BM : (use_tc_prefill ? kPrefillBM : kDecodeTileM);
     const size_t max_u = std::min<size_t>(P, static_cast<size_t>(n_routed));
@@ -3090,7 +3097,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   // 3. Shared FP8 32x32 expert (cuBLAS BF16 Tensor Cores for R > 8; multi-row vec GEMV for R <= 8)
   if (ex.sh_w1.present()) {
     bool ran_cublas_shared = false;
-    if (r > 8 && cublas_ != nullptr) {
+    if (r > 32 && cublas_ != nullptr) {
       uint64_t eff_ws_w = ws_w_bf16;
       if (eff_ws_w == 0 && ws_ != nullptr) {
         const size_t max_sh = static_cast<size_t>(width) * static_cast<size_t>(hidden);

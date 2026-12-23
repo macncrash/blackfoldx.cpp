@@ -40,6 +40,7 @@ struct Dsv41GenerateParams {
   float top_p = 0.95f;
   int top_k = 0;
   uint64_t seed = 42;
+  bool ignore_eos = false;
   std::vector<int32_t> stop_token_ids;
 };
 
@@ -79,6 +80,7 @@ class DeepSeekV41Engine {
   int max_batch_slots() const;
   size_t slot_max_ctx() const;
   bool supports_single_slot_spec() const;
+  bool supports_multi_slot_spec() const;
 
   // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with followers.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
@@ -98,7 +100,18 @@ class DeepSeekV41Engine {
                           std::vector<int32_t>& out_tokens, std::string& err);
   bool decode_single_slot_spec(int slot_id, int32_t input_token, const Dsv41GenerateParams& params,
                                int max_steps, std::vector<int32_t>& out_tokens, std::string& err);
+  bool decode_batch_slots_spec(const std::vector<int>& slot_ids,
+                               const std::vector<int32_t>& input_tokens,
+                               const std::vector<Dsv41GenerateParams>& params,
+                               const std::vector<int>& max_steps,
+                               std::vector<std::vector<int32_t>>& out_tokens, std::string& err);
   void release_slot(int slot_id);
+
+  // Rank 0 only: fast GPU teacher-forced prompt logprobs over `tokens[0..N-1]`.
+  // Returns `out_logprobs` of length `tokens.size()` with out_logprobs[0] = NaN
+  // and out_logprobs[i] = log P(tokens[i] | tokens[0..i-1]) for i >= 1.
+  bool eval_prompt_logprobs(const std::vector<int32_t>& tokens,
+                            std::vector<float>& out_logprobs, std::string& err);
 
   // Rank 0 only: runs lockstep prefill on `prompt_ids` and returns last-token collapsed hidden
   // states after each layer ([layers * hidden] FP32) and final collapse_norm output ([hidden] FP32).

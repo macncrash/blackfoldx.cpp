@@ -955,6 +955,66 @@ int main() {
     cudaFree(dG); cudaFree(dX); cudaFree(dP); cudaFree(dC); cudaFree(dO);
   }
 
+  // 6. Test launch_row_target_logprob_f32 (strided ld, extreme logit shifts, out-of-range targets)
+  {
+    const size_t rows = 6;
+    const size_t vocab = 4099;
+    const size_t ld = 4128;
+    std::vector<float> hLogits(rows * ld, 0.0f);
+    std::vector<int32_t> hTargets = {0, 137, static_cast<int32_t>(vocab - 1), 2048, -1,
+                                     static_cast<int32_t>(vocab)};
+    std::vector<float> ref(rows, 0.0f);
+    for (size_t r = 0; r < rows; ++r) {
+      const float shift = (r == 1) ? 85.0f : ((r == 2) ? -90.0f : 0.0f);
+      float max_v = -1e38f;
+      for (size_t j = 0; j < vocab; ++j) {
+        const float v = uf(rng) * 8.0f + shift;
+        hLogits[r * ld + j] = v;
+        if (v > max_v) max_v = v;
+      }
+      double sum_exp = 0.0;
+      for (size_t j = 0; j < vocab; ++j) {
+        sum_exp += std::exp(static_cast<double>(hLogits[r * ld + j] - max_v));
+      }
+      const int32_t t = hTargets[r];
+      ref[r] = (t >= 0 && t < static_cast<int32_t>(vocab))
+                   ? static_cast<float>(static_cast<double>(hLogits[r * ld + t]) -
+                                        (static_cast<double>(max_v) + std::log(sum_exp)))
+                   : -100.0f;
+    }
+
+    float *dL = nullptr, *dOut = nullptr;
+    int32_t* dT = nullptr;
+    cudaMalloc(&dL, hLogits.size() * sizeof(float));
+    cudaMalloc(&dT, hTargets.size() * sizeof(int32_t));
+    cudaMalloc(&dOut, rows * sizeof(float));
+    cudaMemcpy(dL, hLogits.data(), hLogits.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dT, hTargets.data(), hTargets.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    if (launch_row_target_logprob_f32(reinterpret_cast<uint64_t>(dL), ld, vocab,
+                                      reinterpret_cast<uint64_t>(dT),
+                                      reinterpret_cast<uint64_t>(dOut), rows, nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_row_target_logprob_f32 returned error\n");
+      return 6;
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> got(rows, 0.0f);
+    cudaMemcpy(got.data(), dOut, rows * sizeof(float), cudaMemcpyDeviceToHost);
+    float max_err = 0.0f;
+    for (size_t r = 0; r < rows; ++r) {
+      max_err = std::max(max_err, std::fabs(got[r] - ref[r]));
+    }
+    std::printf("[row_target_logprob_f32] rows=%zu vocab=%zu max_abs=%.2e\n", rows, vocab,
+                max_err);
+    cudaFree(dL);
+    cudaFree(dT);
+    cudaFree(dOut);
+    if (max_err > 1e-5f) {
+      std::fprintf(stderr, "FAIL: row_target_logprob_f32 max_abs=%.2e > 1e-5\n", max_err);
+      return 6;
+    }
+  }
+
   std::printf("ALL DSV41 NATIVE MXFP4 + FP8 + BF16 + TC MOE + CUDA GRAPH + ROPE + TP=4 TESTS PASS!\n");
   return 0;
 }

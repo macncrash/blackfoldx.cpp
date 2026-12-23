@@ -59,6 +59,7 @@ struct SessionPool::RequestState {
   double queue_ms = 0.0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
+  int cached_prefix_tokens = 0;
 
   // Scheduler-thread-only state (never accessed by caller thread):
   int slot_id = -1;
@@ -390,6 +391,7 @@ SessionResult SessionPool::run(const BatchedPrefillRequest& req, const SessionCa
     result.queue_ms = state->queue_ms;
     result.prefill_ms = state->prefill_ms;
     result.decode_ms = state->decode_ms;
+    result.cached_prefix_tokens = state->cached_prefix_tokens;
     if (state->done && !state->stopped_by_cancel && state->ok) {
       result.ok = true;
       result.cancelled = false;
@@ -605,11 +607,17 @@ void SessionPool::scheduler_loop() {
   std::vector<SamplingParams> samplings;
   std::vector<uint32_t> out_tokens;
   std::vector<uint32_t> spec_out;
+  std::vector<int> batch_spec_max_steps;
+  std::vector<bool> batch_spec_ignore_eos;
+  std::vector<std::vector<uint32_t>> batch_spec_out;
   slot_ids.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
   input_tokens.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
   samplings.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
   out_tokens.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
   spec_out.reserve(64);
+  batch_spec_max_steps.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
+  batch_spec_ignore_eos.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
+  batch_spec_out.reserve(static_cast<size_t>(std::max(0, max_active_slots_)));
 
   while (true) {
     if (stop_requested_.load(std::memory_order_acquire)) {
@@ -751,6 +759,10 @@ void SessionPool::scheduler_loop() {
               }
               break;
             } else {
+              {
+                std::lock_guard<std::mutex> rlock(next_req->mu);
+                next_req->cached_prefix_tokens = std::max(0, next_req->prefill_offset);
+              }
               prefilling_req = std::move(next_req);
             }
           }
@@ -796,8 +808,9 @@ void SessionPool::scheduler_loop() {
           const double p_ms = elapsed_ms(st->prefill_start_time);
           st->last_token = first_token;
           st->emitted_count = 1;
-          const bool is_stop_tok = (first_token == st->req.eos_token_id ||
-                                    first_token == st->req.im_end_token_id);
+          const bool is_stop_tok =
+              !st->req.ignore_eos &&
+              (first_token == st->req.eos_token_id || first_token == st->req.im_end_token_id);
           const bool finished_on_first =
               is_stop_tok || (st->emitted_count >= st->req.max_new_tokens);
           if (finished_on_first) {
@@ -969,7 +982,8 @@ void SessionPool::scheduler_loop() {
       next_req->last_token = first_token;
       next_req->emitted_count = 1;
 
-      const bool is_stop_tok = (first_token == next_req->req.eos_token_id ||
+      const bool is_stop_tok = !next_req->req.ignore_eos &&
+                               (first_token == next_req->req.eos_token_id ||
                                 first_token == next_req->req.im_end_token_id);
       const bool finished_on_first =
           is_stop_tok || (next_req->emitted_count >= next_req->req.max_new_tokens);
@@ -1036,9 +1050,11 @@ void SessionPool::scheduler_loop() {
         std::string spec_err;
         bool spec_ok = false;
         try {
+          const uint32_t eff_eos = st->req.ignore_eos ? UINT32_MAX : st->req.eos_token_id;
+          const uint32_t eff_im_end = st->req.ignore_eos ? UINT32_MAX : st->req.im_end_token_id;
           spec_ok = backend_.decode_single_slot_spec(
-              st->slot_id, st->last_token, st->req.sampling, remaining, st->req.eos_token_id,
-              st->req.im_end_token_id, spec_out, spec_err);
+              st->slot_id, st->last_token, st->req.sampling, remaining, eff_eos,
+              eff_im_end, spec_out, spec_err);
         } catch (const std::exception& e) {
           spec_ok = false;
           spec_err = std::string("decode_single_slot_spec exception: ") + e.what();
@@ -1088,7 +1104,8 @@ void SessionPool::scheduler_loop() {
           for (uint32_t tok : spec_out) {
             if (static_cast<int>(emit_n) >= remaining) break;
             ++emit_n;
-            if (tok == st->req.eos_token_id || tok == st->req.im_end_token_id) {
+            if (!st->req.ignore_eos &&
+                (tok == st->req.eos_token_id || tok == st->req.im_end_token_id)) {
               hit_stop = true;
               break;
             }
@@ -1145,6 +1162,185 @@ void SessionPool::scheduler_loop() {
         }
         // spec_out.empty(): clean fallback to decode_batch() below.
       }
+    }
+
+    // B >= 2 Multi-Slot Speculative Decoding Fast-Path:
+    if (active.size() >= 2 && backend_.supports_multi_slot_spec() &&
+        !stop_requested_.load(std::memory_order_acquire)) {
+      slot_ids.clear();
+      input_tokens.clear();
+      samplings.clear();
+      batch_spec_max_steps.clear();
+      batch_spec_ignore_eos.clear();
+      batch_spec_out.clear();
+      const int max_ctx = backend_.max_ctx();
+      for (const auto& st : active) {
+        slot_ids.push_back(st->slot_id);
+        input_tokens.push_back(st->last_token);
+        samplings.push_back(st->req.sampling);
+        const int rem_tok = std::max(1, st->req.max_new_tokens - st->emitted_count);
+        int step_lim = rem_tok;
+        if (max_ctx > 0) {
+          const int cur_len = static_cast<int>(st->req.prompt_tokens.size()) + st->emitted_count;
+          const int rem_ctx = std::max(1, max_ctx - cur_len);
+          step_lim = std::min(step_lim, rem_ctx);
+        }
+        batch_spec_max_steps.push_back(step_lim);
+        batch_spec_ignore_eos.push_back(st->req.ignore_eos);
+      }
+
+      std::string bspec_err;
+      bool bspec_ok = false;
+      try {
+        bspec_ok = backend_.decode_batch_spec(
+            slot_ids, input_tokens, samplings, batch_spec_max_steps, batch_spec_ignore_eos,
+            active[0]->req.eos_token_id, active[0]->req.im_end_token_id, batch_spec_out,
+            bspec_err);
+      } catch (const std::exception& e) {
+        bspec_ok = false;
+        bspec_err = std::string("decode_batch_spec exception: ") + e.what();
+      } catch (...) {
+        bspec_ok = false;
+        bspec_err = "decode_batch_spec unknown exception";
+      }
+
+      if (!bspec_ok || (!batch_spec_out.empty() && batch_spec_out.size() != slot_ids.size())) {
+        if (bspec_err.empty()) {
+          bspec_err = bspec_ok ? "decode_batch_spec returned mismatched slot count"
+                               : "decode_batch_spec failed";
+        }
+        if (prefilling_req) {
+          release_prefilling(prefilling_req->cancelled.load(std::memory_order_acquire), bspec_err);
+        }
+        std::vector<std::shared_ptr<RequestState>> failed_batch;
+        failed_batch.swap(active);
+        for (auto& st : failed_batch) {
+          safe_release_slot(st->slot_id);
+          return_free_slot(free_slots, st->slot_id);
+        }
+        const size_t rel = failed_batch.size();
+        {
+          std::lock_guard<std::mutex> plock(pool_mu_);
+          active_count_ = (active_count_ >= rel) ? (active_count_ - rel) : 0;
+        }
+        std::string rec_err;
+        try {
+          (void)backend_.recover(rec_err);
+        } catch (...) {
+        }
+        for (auto& st : failed_batch) {
+          const bool was_cancelled = st->cancelled.load(std::memory_order_acquire);
+          {
+            std::lock_guard<std::mutex> rlock(st->mu);
+            st->decode_ms = elapsed_ms(st->decode_start_time);
+            st->phase = RequestState::Phase::Finished;
+            st->done = true;
+            if (was_cancelled) {
+              st->stopped_by_cancel = true;
+              st->ok = false;
+            } else {
+              st->ok = false;
+              st->err = bspec_err;
+            }
+          }
+          st->cv.notify_one();
+        }
+        continue;
+      }
+
+      if (!batch_spec_out.empty()) {
+        size_t write_idx = 0;
+        uint64_t step_emitted = 0;
+        struct FinishedSpecEntry {
+          std::shared_ptr<RequestState> st;
+          std::vector<uint32_t> toks;
+        };
+        std::vector<FinishedSpecEntry> finished_spec;
+        for (size_t i = 0; i < active.size(); ++i) {
+          auto& st = active[i];
+          const auto& slot_toks = batch_spec_out[i];
+          const int remaining = st->req.max_new_tokens - st->emitted_count;
+          size_t emit_n = 0;
+          bool hit_stop = false;
+          for (uint32_t tok : slot_toks) {
+            if (static_cast<int>(emit_n) >= remaining) break;
+            ++emit_n;
+            if (!st->req.ignore_eos &&
+                (tok == st->req.eos_token_id || tok == st->req.im_end_token_id)) {
+              hit_stop = true;
+              break;
+            }
+          }
+          if (emit_n > 0) {
+            st->last_token = slot_toks[emit_n - 1];
+            st->emitted_count += static_cast<int>(emit_n);
+            step_emitted += static_cast<uint64_t>(emit_n);
+          }
+
+          const bool was_cancelled = st->cancelled.load(std::memory_order_acquire);
+          const bool finished =
+              was_cancelled || hit_stop || (st->emitted_count >= st->req.max_new_tokens);
+          if (finished) {
+            safe_release_slot(st->slot_id);
+            return_free_slot(free_slots, st->slot_id);
+            FinishedSpecEntry entry;
+            entry.st = std::move(st);
+            if (!was_cancelled && emit_n > 0) {
+              entry.toks.assign(slot_toks.begin(),
+                                slot_toks.begin() + static_cast<std::ptrdiff_t>(emit_n));
+            }
+            finished_spec.push_back(std::move(entry));
+          } else {
+            if (emit_n > 0) {
+              {
+                std::lock_guard<std::mutex> rlock(st->mu);
+                for (size_t k = 0; k < emit_n; ++k) {
+                  st->pending_tokens.push_back(slot_toks[k]);
+                }
+              }
+              st->cv.notify_one();
+            }
+            if (write_idx != i) {
+              active[write_idx] = std::move(st);
+            }
+            ++write_idx;
+          }
+        }
+        active.resize(write_idx);
+        batched_decode_steps_.fetch_add(1, std::memory_order_relaxed);
+        batched_tokens_emitted_.fetch_add(step_emitted, std::memory_order_relaxed);
+        if (!finished_spec.empty()) {
+          const size_t rel = finished_spec.size();
+          {
+            std::lock_guard<std::mutex> plock(pool_mu_);
+            active_count_ = (active_count_ >= rel) ? (active_count_ - rel) : 0;
+          }
+          for (auto& entry : finished_spec) {
+            auto& st = entry.st;
+            const bool was_cancelled = st->cancelled.load(std::memory_order_acquire);
+            {
+              std::lock_guard<std::mutex> rlock(st->mu);
+              if (!was_cancelled) {
+                for (uint32_t t : entry.toks) {
+                  st->pending_tokens.push_back(t);
+                }
+              }
+              st->decode_ms = elapsed_ms(st->decode_start_time);
+              st->phase = RequestState::Phase::Finished;
+              st->done = true;
+              if (was_cancelled) {
+                st->stopped_by_cancel = true;
+                st->ok = false;
+              } else {
+                st->ok = true;
+              }
+            }
+            st->cv.notify_one();
+          }
+        }
+        continue;
+      }
+      // batch_spec_out.empty(): clean fallback to decode_batch() below.
     }
 
     // Execute ONE batched decode step across all active slots simultaneously.
@@ -1228,6 +1424,7 @@ void SessionPool::scheduler_loop() {
 
       const bool was_cancelled = st->cancelled.load(std::memory_order_acquire);
       const bool is_stop_tok =
+          !st->req.ignore_eos &&
           (tok == st->req.eos_token_id || tok == st->req.im_end_token_id);
       const bool finished =
           was_cancelled || is_stop_tok || (st->emitted_count >= st->req.max_new_tokens);

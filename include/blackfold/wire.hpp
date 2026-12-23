@@ -33,8 +33,11 @@ inline constexpr uint16_t kHeartbeat = 1u << 2;
 inline constexpr uint16_t kDelta = 1u << 3;      // Suffix-only turn reusing resident KV/GDN
 inline constexpr uint16_t kText = 1u << 4;       // Payload is UTF-8 text (else packed u32 IDs)
 inline constexpr uint16_t kReasoning = 1u << 5;  // Reasoning/thinking token delta
-inline constexpr uint16_t kSampling = 1u << 6;   // Req payload prefixed with 24B SamplingWireHeader
-inline constexpr uint16_t kSteering = 1u << 7;   // Req payload prefixed with 8B SteeringWireHeader (after Sampling)
+inline constexpr uint16_t kSampling = 1u << 6;        // Req payload prefixed with 24B SamplingWireHeader
+inline constexpr uint16_t kSteering = 1u << 7;        // Req payload prefixed with 8B SteeringWireHeader (after Sampling)
+inline constexpr uint16_t kPromptLogprobs = 1u << 8;  // Prompt teacher-forced logprobs mode / float32 payload
+inline constexpr uint16_t kIgnoreEos = 1u << 9;       // Do not terminate generation on EOS/stop tokens
+inline constexpr uint16_t kTokenize = 1u << 10;       // Tokenize UTF-8 text via worker BPE into u32 IDs
 }  // namespace wire_flags
 
 // Fixed 32-byte little-endian frame header.
@@ -217,6 +220,34 @@ inline bool decode_steering_header(const uint8_t* bytes, size_t len,
   if (!std::isfinite(scale)) return false;
   out.scale = (scale < -64.0f) ? -64.0f : ((scale > 64.0f) ? 64.0f : scale);
   out.profile_id = read_u32_le(bytes + 4);
+  return true;
+}
+
+inline constexpr size_t kEosStatsBytes = 12u;
+
+// Optional 12-byte little-endian token usage payload on Opcode::Eos.
+// Backward-compatible with legacy 0-byte Opcode::Eos frames.
+struct EosStatsWirePayload {
+  uint32_t prompt_tokens = 0;
+  uint32_t cached_tokens = 0;
+  uint32_t completion_tokens = 0;
+};
+
+inline std::array<uint8_t, kEosStatsBytes> encode_eos_stats(
+    const EosStatsWirePayload& s) noexcept {
+  std::array<uint8_t, kEosStatsBytes> out{};
+  write_u32_le(out.data() + 0, s.prompt_tokens);
+  write_u32_le(out.data() + 4, s.cached_tokens);
+  write_u32_le(out.data() + 8, s.completion_tokens);
+  return out;
+}
+
+inline bool decode_eos_stats(const uint8_t* bytes, size_t len,
+                             EosStatsWirePayload& out) noexcept {
+  if (bytes == nullptr || len < kEosStatsBytes) return false;
+  out.prompt_tokens = read_u32_le(bytes + 0);
+  out.cached_tokens = read_u32_le(bytes + 4);
+  out.completion_tokens = read_u32_le(bytes + 8);
   return true;
 }
 

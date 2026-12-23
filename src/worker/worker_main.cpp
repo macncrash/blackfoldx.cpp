@@ -200,10 +200,50 @@ bool strip_sampling_prefix(const bf::Frame& req, PayloadSlice& out) {
 bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
   const bool is_delta = (req.header.flags & bf::wire_flags::kDelta) != 0;
+  const bool ignore_eos = (req.header.flags & bf::wire_flags::kIgnoreEos) != 0;
+  const bool want_prompt_logprobs = (req.header.flags & bf::wire_flags::kPromptLogprobs) != 0;
   PayloadSlice slice;
   if (!strip_sampling_prefix(req, slice)) {
     send_err(conn, req, "truncated sampling header");
     return conn.is_open();
+  }
+
+  if (want_prompt_logprobs) {
+    uint32_t n_tok = 0;
+    if (is_text) {
+      n_tok = std::max<uint32_t>(2u, static_cast<uint32_t>((slice.size + 3u) / 4u));
+    } else {
+      if (slice.size % 4u != 0u) {
+        send_err(conn, req, "token payload is not a multiple of 4");
+        return conn.is_open();
+      }
+      n_tok = static_cast<uint32_t>(slice.size / 4u);
+      if (n_tok == 0u) {
+        send_err(conn, req, "empty prompt");
+        return conn.is_open();
+      }
+    }
+    std::vector<uint8_t> lp_bytes(static_cast<size_t>(n_tok) * 4u);
+    bf::write_f32_le(lp_bytes.data(), std::numeric_limits<float>::quiet_NaN());
+    for (uint32_t i = 1u; i < n_tok; ++i) {
+      const float lp = -1.25f - 0.01f * static_cast<float>(i % 10u);
+      bf::write_f32_le(lp_bytes.data() + static_cast<size_t>(i) * 4u, lp);
+    }
+    bf::FrameHeader tok{};
+    tok.opcode = bf::Opcode::Token;
+    tok.flags = bf::wire_flags::kPromptLogprobs;
+    tok.req_id = req.header.req_id;
+    tok.session_hash = req.header.session_hash;
+    tok.seq = 0u;
+    if (!conn.send_frame(tok, lp_bytes.data(), lp_bytes.size())) return false;
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = 0u;
+    const auto eos_raw = bf::encode_eos_stats(bf::EosStatsWirePayload{n_tok, 0u, 0u});
+    return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
   }
 
   if (is_text) {
@@ -215,6 +255,7 @@ bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
         " bytes.";
     uint32_t seq = 0;
     constexpr size_t kChunk = 12;
+    const uint32_t max_tok = req.header.seq;
     for (size_t off = 0; off < reply.size(); off += kChunk) {
       const size_t n = std::min(kChunk, reply.size() - off);
       bf::FrameHeader tok{};
@@ -226,6 +267,21 @@ bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
       if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(reply.data() + off), n)) {
         return false;
       }
+      if (ignore_eos && max_tok > 0u && seq >= max_tok) break;
+    }
+    if (ignore_eos && max_tok > 0u && max_tok <= 4096u) {
+      while (seq < max_tok) {
+        static constexpr char kPad[] = " .";
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(kPad), sizeof(kPad) - 1)) {
+          return false;
+        }
+      }
     }
     bf::FrameHeader eos{};
     eos.opcode = bf::Opcode::Eos;
@@ -233,11 +289,25 @@ bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
     eos.req_id = req.header.req_id;
     eos.session_hash = req.header.session_hash;
     eos.seq = seq;
-    return conn.send_frame(eos, nullptr, 0);
+    const auto eos_raw = bf::encode_eos_stats(
+        bf::EosStatsWirePayload{static_cast<uint32_t>(slice.size / 4u), 0u, seq});
+    return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
   }
 
-  constexpr uint32_t kTokens = 16;
-  for (uint32_t i = 0; i < kTokens; ++i) {
+  if (slice.size % 4u != 0u) {
+    send_err(conn, req, "token payload is not a multiple of 4");
+    return conn.is_open();
+  }
+  const uint32_t prompt_toks = static_cast<uint32_t>(slice.size / 4u);
+  if (prompt_toks == 0u) {
+    send_err(conn, req, "empty prompt");
+    return conn.is_open();
+  }
+  const uint32_t n_tokens =
+      (req.header.seq > 0u && req.header.seq <= 4096u)
+          ? (ignore_eos ? req.header.seq : std::min<uint32_t>(req.header.seq, 16u))
+          : 16u;
+  for (uint32_t i = 0; i < n_tokens; ++i) {
     uint8_t body[12]{};
     bf::write_u32_le(body + 0, 1000u + i);
     bf::write_u64_le(body + 4, bf::steady_now_ns());
@@ -253,8 +323,10 @@ bool serve_fixture(bf::TcpTransport& conn, const bf::Frame& req) {
   eos.flags = bf::wire_flags::kEos;
   eos.req_id = req.header.req_id;
   eos.session_hash = req.header.session_hash;
-  eos.seq = kTokens;
-  return conn.send_frame(eos, nullptr, 0);
+  eos.seq = n_tokens;
+  const auto eos_raw =
+      bf::encode_eos_stats(bf::EosStatsWirePayload{prompt_toks, 0u, n_tokens});
+  return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
 }
 
 #ifdef BLACKFOLD_HAS_ENGINE
@@ -532,6 +604,10 @@ class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
     return eng_.supports_single_slot_spec();
   }
 
+  bool supports_multi_slot_spec() const noexcept override {
+    return eng_.supports_multi_slot_spec();
+  }
+
   bool decode_single_slot_spec(int slot_id, uint32_t input_token,
                                const bf::SamplingParams& sampling, int max_steps,
                                uint32_t eos_token_id, uint32_t im_end_token_id,
@@ -542,9 +618,15 @@ class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
     gp.top_p = sampling.top_p;
     gp.top_k = sampling.top_k;
     gp.seed = sampling.seed != 0 ? sampling.seed : 42ull;
-    gp.stop_token_ids = {static_cast<int32_t>(eos_token_id)};
-    if (im_end_token_id != eos_token_id) {
-      gp.stop_token_ids.push_back(static_cast<int32_t>(im_end_token_id));
+    if (eos_token_id == UINT32_MAX && im_end_token_id == UINT32_MAX) {
+      gp.ignore_eos = true;
+      gp.stop_token_ids.clear();
+    } else {
+      gp.ignore_eos = false;
+      gp.stop_token_ids = {static_cast<int32_t>(eos_token_id)};
+      if (im_end_token_id != eos_token_id) {
+        gp.stop_token_ids.push_back(static_cast<int32_t>(im_end_token_id));
+      }
     }
     std::vector<int32_t> out32;
     if (!eng_.decode_single_slot_spec(slot_id, static_cast<int32_t>(input_token), gp, max_steps,
@@ -553,6 +635,46 @@ class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
     }
     out_tokens.resize(out32.size());
     for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
+
+  bool decode_batch_spec(const std::vector<int>& slot_ids,
+                         const std::vector<uint32_t>& input_tokens,
+                         const std::vector<bf::SamplingParams>& samplings,
+                         const std::vector<int>& max_steps,
+                         const std::vector<bool>& ignore_eos,
+                         uint32_t eos_token_id, uint32_t im_end_token_id,
+                         std::vector<std::vector<uint32_t>>& out_tokens,
+                         std::string& err) override {
+    const size_t B = slot_ids.size();
+    std::vector<int32_t> in32(B);
+    std::vector<bf::dsv41::Dsv41GenerateParams> gps(B);
+    for (size_t i = 0; i < B; ++i) {
+      in32[i] = static_cast<int32_t>(input_tokens[i]);
+      gps[i].temperature = samplings[i].temperature;
+      gps[i].top_p = samplings[i].top_p;
+      gps[i].top_k = samplings[i].top_k;
+      gps[i].seed = samplings[i].seed != 0 ? samplings[i].seed : 42ull;
+      const bool ign = (i < ignore_eos.size()) && ignore_eos[i];
+      gps[i].ignore_eos = ign;
+      if (!ign) {
+        gps[i].stop_token_ids = {static_cast<int32_t>(eos_token_id)};
+        if (im_end_token_id != eos_token_id) {
+          gps[i].stop_token_ids.push_back(static_cast<int32_t>(im_end_token_id));
+        }
+      }
+    }
+    std::vector<std::vector<int32_t>> out32;
+    if (!eng_.decode_batch_slots_spec(slot_ids, in32, gps, max_steps, out32, err)) {
+      return false;
+    }
+    out_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) {
+      out_tokens[i].resize(out32[i].size());
+      for (size_t j = 0; j < out32[i].size(); ++j) {
+        out_tokens[i][j] = static_cast<uint32_t>(out32[i][j]);
+      }
+    }
     return true;
   }
 
@@ -676,13 +798,16 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     return conn.is_open();
   }
 
+  const bool ignore_eos = (req.header.flags & bf::wire_flags::kIgnoreEos) != 0;
   if (gpu().session_pool != nullptr && !is_multimodal) {
     SlotGuard slot(g_active_slots);
+    const uint32_t prompt_tok_count = static_cast<uint32_t>(ids.size());
     bf::BatchedPrefillRequest breq{};
     breq.prompt_tokens = std::move(ids);
     breq.max_new_tokens = max_tokens;
     breq.sampling = sp;
     breq.eos_token_id = gpu().eos_token_id;
+    breq.ignore_eos = ignore_eos;
 
     uint32_t seq = 0;
     uint32_t tick_seq = 0;
@@ -693,7 +818,7 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
         return false;
       }
       if (is_text) {
-        if (gpu().tok.is_eos(tid)) return true;
+        if (!ignore_eos && gpu().tok.is_eos(tid)) return true;
         const std::string piece = gpu().tok.decode_token(tid);
         bf::FrameHeader tok{};
         tok.opcode = bf::Opcode::Token;
@@ -757,8 +882,10 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
     eos.flags = bf::wire_flags::kEos;
     eos.req_id = req.header.req_id;
     eos.session_hash = req.header.session_hash;
-    eos.seq = static_cast<uint32_t>(res.generated_tokens.size());
-    return conn.send_frame(eos, nullptr, 0);
+    eos.seq = seq;
+    const auto eos_raw = bf::encode_eos_stats(bf::EosStatsWirePayload{
+        prompt_tok_count, static_cast<uint32_t>(std::max(0, res.cached_prefix_tokens)), seq});
+    return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
   }
 
   bool dropped = false;
@@ -976,6 +1103,8 @@ bool serve_engine(bf::TcpTransport& conn, const bf::Frame& req) {
 #ifdef BLACKFOLD_HAS_CUDA
 bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
+  const bool ignore_eos = (req.header.flags & bf::wire_flags::kIgnoreEos) != 0;
+  const bool want_prompt_logprobs = (req.header.flags & bf::wire_flags::kPromptLogprobs) != 0;
   PayloadSlice slice;
   if (!strip_sampling_prefix(req, slice)) {
     send_err(conn, req, "truncated sampling header");
@@ -1006,11 +1135,74 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     send_err(conn, req, "empty prompt");
     return conn.is_open();
   }
+  const uint32_t vocab_limit = static_cast<uint32_t>(gpu().dsv41_engine.config().vocab);
   std::vector<int32_t> p_ids;
   p_ids.reserve(u_ids.size());
-  for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
+  for (uint32_t id : u_ids) {
+    if (vocab_limit > 0 && id >= vocab_limit) {
+      send_err(conn, req, "token_id out of vocab range");
+      return conn.is_open();
+    }
+    p_ids.push_back(static_cast<int32_t>(id));
+  }
+  const uint32_t prompt_tok_count = static_cast<uint32_t>(p_ids.size());
 
   bool dropped = false;
+  if (want_prompt_logprobs) {
+    std::vector<float> lps;
+    std::string lp_err;
+    bool lp_ok = false;
+    auto run_prompt_lp = [&]() {
+      SlotGuard slot(g_active_slots);
+      lp_ok = gpu().dsv41_engine.eval_prompt_logprobs(p_ids, lps, lp_err);
+    };
+    if (gpu().session_pool) {
+      if (!gpu().session_pool->run_exclusive(run_prompt_lp)) {
+        lp_err = "dsv41 session pool stopped";
+        lp_ok = false;
+      }
+    } else {
+      std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+      if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+        return false;
+      }
+      run_prompt_lp();
+    }
+    if (dropped || !conn.is_open()) return false;
+    if (!lp_ok) {
+      send_err(conn, req, lp_err.empty() ? "dsv41 eval_prompt_logprobs failed" : lp_err);
+      if (is_fatal_tp_peer_error(lp_err)) {
+        std::cerr << "blackfold-worker: fatal dsv41 TP peer error (" << lp_err
+                  << "); requesting exit for systemd recovery\n";
+        g_stop.store(true, std::memory_order_release);
+        bf::dsv41::request_tp_stop();
+        ::raise(SIGTERM);
+        return false;
+      }
+      return conn.is_open();
+    }
+    std::vector<uint8_t> lp_bytes(lps.size() * 4u);
+    for (size_t i = 0; i < lps.size(); ++i) {
+      bf::write_f32_le(lp_bytes.data() + i * 4u, lps[i]);
+    }
+    bf::FrameHeader tok{};
+    tok.opcode = bf::Opcode::Token;
+    tok.flags = bf::wire_flags::kPromptLogprobs;
+    tok.req_id = req.header.req_id;
+    tok.session_hash = req.header.session_hash;
+    tok.seq = 0u;
+    if (!conn.send_frame(tok, lp_bytes.data(), lp_bytes.size())) return false;
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = 0u;
+    const auto eos_raw =
+        bf::encode_eos_stats(bf::EosStatsWirePayload{prompt_tok_count, 0u, 0u});
+    return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
+  }
+
   std::string err;
   std::vector<int32_t> generated;
   bf::dsv41::Dsv41GenerateStats st;
@@ -1032,6 +1224,7 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     }
     breq.eos_token_id = eos_tid;
     breq.im_end_token_id = eos_tid;
+    breq.ignore_eos = ignore_eos;
 
     uint32_t seq = 0;
     uint32_t tick_seq = 0;
@@ -1041,7 +1234,7 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
         dropped = true;
         return false;
       }
-      if (tid == eos_tid) return true;
+      if (!ignore_eos && tid == eos_tid) return true;
       if (is_text) {
         const std::string piece = gpu().tok.decode_token(tid);
         bf::FrameHeader tok{};
@@ -1116,9 +1309,12 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     eos.req_id = req.header.req_id;
     eos.session_hash = req.header.session_hash;
     eos.seq = seq;
-    return conn.send_frame(eos, nullptr, 0);
+    const auto eos_raw = bf::encode_eos_stats(bf::EosStatsWirePayload{
+        prompt_tok_count, static_cast<uint32_t>(std::max(0, sres.cached_prefix_tokens)), seq});
+    return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
   }
 
+  uint32_t direct_seq = 0;
   auto run_dsv41_direct = [&]() {
     SlotGuard slot(g_active_slots);
     uint32_t seq = 0;
@@ -1176,8 +1372,19 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     bf::dsv41::Dsv41GenerateParams gp;
     gp.max_tokens = max_tokens;
     gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
-    gp.stop_token_ids = {static_cast<int32_t>(eos_tid)};
+    if (slice.has_sampling) {
+      gp.top_p = slice.sampling.top_p;
+      gp.top_k = slice.sampling.top_k;
+      if (slice.sampling.seed != 0) gp.seed = slice.sampling.seed;
+    }
+    gp.ignore_eos = ignore_eos;
+    if (ignore_eos) {
+      gp.stop_token_ids.clear();
+    } else {
+      gp.stop_token_ids = {static_cast<int32_t>(eos_tid)};
+    }
     gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
+    direct_seq = seq;
     if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
       note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
     }
@@ -1213,8 +1420,10 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   eos.flags = bf::wire_flags::kEos;
   eos.req_id = req.header.req_id;
   eos.session_hash = req.header.session_hash;
-  eos.seq = static_cast<uint32_t>(generated.size());
-  return conn.send_frame(eos, nullptr, 0);
+  eos.seq = direct_seq;
+  const auto eos_raw = bf::encode_eos_stats(bf::EosStatsWirePayload{
+      prompt_tok_count, static_cast<uint32_t>(st.prefix_cache_hit_tokens), direct_seq});
+  return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
 }
 
 // Translates Inkling-2 native channel tokens into standard `<think>...</think>` and
@@ -1633,9 +1842,16 @@ bool serve_glm5(bf::TcpTransport& conn, const bf::Frame& req) {
     send_err(conn, req, "empty prompt");
     return conn.is_open();
   }
+  const uint32_t vocab_limit = static_cast<uint32_t>(gpu().dsv41_engine.config().vocab);
   std::vector<int32_t> p_ids;
   p_ids.reserve(u_ids.size());
-  for (uint32_t id : u_ids) p_ids.push_back(static_cast<int32_t>(id));
+  for (uint32_t id : u_ids) {
+    if (vocab_limit > 0 && id >= vocab_limit) {
+      send_err(conn, req, "token_id out of vocab range");
+      return conn.is_open();
+    }
+    p_ids.push_back(static_cast<int32_t>(id));
+  }
 
   bool dropped = false;
   std::string err;
@@ -2034,6 +2250,43 @@ void serve_router_conn(bf::TcpTransport conn) {
     }
     if (op != bf::Opcode::Req) {
       if (!send_err(conn, req, "unsupported opcode")) break;
+      continue;
+    }
+    if ((req.header.flags & bf::wire_flags::kTokenize) != 0) {
+      const std::string_view text(reinterpret_cast<const char*>(req.payload.data()),
+                                  req.payload.size());
+      std::vector<uint32_t> ids;
+#ifdef BLACKFOLD_HAS_ENGINE
+      if (gpu().ready) {
+        ids = gpu().tok.encode(text, false);
+      } else
+#endif
+      {
+        const size_t n = std::max<size_t>(1u, (text.size() + 3u) / 4u);
+        ids.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          const size_t off = i * 4u;
+          const size_t len = off < text.size() ? std::min<size_t>(4u, text.size() - off) : 0u;
+          const uint32_t h = bf::session_hash_fnv1a(text.substr(off, len));
+          ids.push_back(100u + (h % 60000u));
+        }
+      }
+      std::vector<uint8_t> raw(ids.size() * 4u);
+      for (size_t i = 0; i < ids.size(); ++i) bf::write_u32_le(raw.data() + i * 4u, ids[i]);
+      bf::FrameHeader tok{};
+      tok.opcode = bf::Opcode::Token;
+      tok.flags = bf::wire_flags::kTokenize;
+      tok.req_id = req.header.req_id;
+      tok.session_hash = req.header.session_hash;
+      tok.seq = 0;
+      if (!conn.send_frame(tok, raw.data(), raw.size())) break;
+      bf::FrameHeader eos{};
+      eos.opcode = bf::Opcode::Eos;
+      eos.flags = bf::wire_flags::kEos;
+      eos.req_id = req.header.req_id;
+      eos.session_hash = req.header.session_hash;
+      eos.seq = static_cast<uint32_t>(ids.size());
+      if (!conn.send_frame(eos, nullptr, 0)) break;
       continue;
     }
 #ifdef BLACKFOLD_HAS_ENGINE

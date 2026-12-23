@@ -47,6 +47,11 @@ class Dsv41NativeKernels {
                size_t r, size_t slots, float swiglu_limit, std::string& err,
                uint64_t ws_w_bf16 = 0) const;
 
+  // Quantize BF16 [N, K] weight matrix to lossless-grade FP8 E4M3 + per-row 1x32 UE8M0 scales
+  // (Dsv41Linear::fmt = 3). Used to halve lm_head bandwidth on decode + drafter passes.
+  static bool quantize_bf16_to_fp8_1x32(Stream stream, uint64_t w_bf16, uint64_t out_fp8,
+                                        uint64_t out_s8, size_t n, size_t k, std::string& err);
+
  private:
   struct MoeWorkspace;
   cublasContext* cublas_ = nullptr;

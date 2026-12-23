@@ -31,6 +31,12 @@ class Dsv41Engram {
   bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
                   std::vector<uint16_t>& out_bf16, std::string& err);
 
+  // Batched variant for multi-slot continuous batching: fetches `n` independent rows whose
+  // recent n-gram windows are packed into `tails[r * ngram + shift]` (token at `pos[r] - shift`,
+  // or -1 if `pos[r] < shift`). All `n` rows are deduplicated and submitted in one io_uring batch.
+  bool fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions, size_t n,
+                        std::vector<uint16_t>& out_bf16, std::string& err);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

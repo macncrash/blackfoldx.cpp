@@ -68,6 +68,7 @@ int launch_hc_post_sum_sq(uint64_t summed_f32, uint64_t h_bf16, uint64_t post_f3
                           size_t d, Stream stream);
 int launch_row_sum_sq_bf16(uint64_t h_bf16, uint64_t part_f32, size_t rows, size_t wide,
                            Stream stream);
+int launch_zero_part_sq(uint64_t part_f32, size_t rows, Stream stream);
 int launch_sum_world_bf16(uint64_t gathered_f32, uint64_t out_bf16, size_t count, size_t world,
                           Stream stream);
 int launch_pick_world(uint64_t gathered_f32, size_t n_rows, size_t world, uint64_t out_i64,

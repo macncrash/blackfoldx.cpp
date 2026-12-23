@@ -458,6 +458,109 @@ class Inkling2BatchedBackend final : public bf::IBatchedModelBackend {
  private:
   bf::inkling2::Inkling2Engine& eng_;
 };
+
+class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit Dsv41BatchedBackend(bf::dsv41::DeepSeekV41Engine& eng) : eng_(eng) {}
+
+  int max_slots() const noexcept override { return eng_.max_batch_slots(); }
+  bool supports_chunked_prefill() const noexcept override { return true; }
+  int max_ctx() const noexcept override { return static_cast<int>(eng_.slot_max_ctx()); }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    int offset = 0;
+    if (!begin_prefill_slot(slot_id, prompt_tokens, offset, err)) return false;
+    bool done = false;
+    while (!done) {
+      if (!step_prefill_slot(slot_id, prompt_tokens, sampling, offset, done, first_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& start_offset, std::string& err) override {
+    std::vector<int32_t> p32(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+    return eng_.begin_prefill_slot(slot_id, p32, start_offset, err);
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    std::vector<int32_t> p32(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+    bf::dsv41::Dsv41GenerateParams gp;
+    gp.temperature = sampling.temperature;
+    gp.top_p = sampling.top_p;
+    gp.top_k = sampling.top_k;
+    gp.seed = sampling.seed != 0 ? sampling.seed : 42ull;
+    gp.stop_token_ids = {static_cast<int32_t>(eng_.config().eos)};
+    int32_t tok32 = 0;
+    if (!eng_.step_prefill_slot(slot_id, p32, gp, offset, done, tok32, err)) return false;
+    first_token = static_cast<uint32_t>(tok32);
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens,
+                    std::string& err) override {
+    std::vector<int32_t> in32(input_tokens.size());
+    std::vector<bf::dsv41::Dsv41GenerateParams> gps(samplings.size());
+    const int32_t eos = static_cast<int32_t>(eng_.config().eos);
+    for (size_t i = 0; i < input_tokens.size(); ++i) {
+      in32[i] = static_cast<int32_t>(input_tokens[i]);
+      gps[i].temperature = samplings[i].temperature;
+      gps[i].top_p = samplings[i].top_p;
+      gps[i].top_k = samplings[i].top_k;
+      gps[i].seed = samplings[i].seed != 0 ? samplings[i].seed : 42ull;
+      gps[i].stop_token_ids = {eos};
+    }
+    std::vector<int32_t> out32;
+    if (!eng_.decode_batch_slots(slot_ids, in32, gps, out32, err)) return false;
+    out_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
+
+  bool supports_single_slot_spec() const noexcept override {
+    return eng_.supports_single_slot_spec();
+  }
+
+  bool decode_single_slot_spec(int slot_id, uint32_t input_token,
+                               const bf::SamplingParams& sampling, int max_steps,
+                               uint32_t eos_token_id, uint32_t im_end_token_id,
+                               std::vector<uint32_t>& out_tokens,
+                               std::string& err) override {
+    bf::dsv41::Dsv41GenerateParams gp;
+    gp.temperature = sampling.temperature;
+    gp.top_p = sampling.top_p;
+    gp.top_k = sampling.top_k;
+    gp.seed = sampling.seed != 0 ? sampling.seed : 42ull;
+    gp.stop_token_ids = {static_cast<int32_t>(eos_token_id)};
+    if (im_end_token_id != eos_token_id) {
+      gp.stop_token_ids.push_back(static_cast<int32_t>(im_end_token_id));
+    }
+    std::vector<int32_t> out32;
+    if (!eng_.decode_single_slot_spec(slot_id, static_cast<int32_t>(input_token), gp, max_steps,
+                                      out32, err)) {
+      return false;
+    }
+    out_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) out_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
+
+  void release_slot(int slot_id) override { eng_.release_slot(slot_id); }
+
+ private:
+  bf::dsv41::DeepSeekV41Engine& eng_;
+};
 #endif
 
 GpuRuntime& gpu() {
@@ -912,11 +1015,111 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   std::vector<int32_t> generated;
   bf::dsv41::Dsv41GenerateStats st;
   bool gen_ok = false;
-  {
-    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
-    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
-      return false;
+
+  const uint32_t eos_tid = gpu().dsv41_engine.config().eos;
+  const size_t slot_lim = gpu().dsv41_engine.slot_max_ctx();
+  if (gpu().session_pool && slot_lim > 0 &&
+      p_ids.size() + static_cast<size_t>(std::max(1, max_tokens)) <= slot_lim) {
+    SlotGuard slot(g_active_slots);
+    bf::BatchedPrefillRequest breq;
+    breq.prompt_tokens = u_ids;
+    breq.max_new_tokens = max_tokens;
+    if (slice.has_sampling) {
+      breq.sampling.temperature = slice.sampling.temperature;
+      breq.sampling.top_p = slice.sampling.top_p;
+      breq.sampling.top_k = slice.sampling.top_k;
+      breq.sampling.seed = slice.sampling.seed;
     }
+    breq.eos_token_id = eos_tid;
+    breq.im_end_token_id = eos_tid;
+
+    uint32_t seq = 0;
+    uint32_t tick_seq = 0;
+    bf::SessionCallbacks scb;
+    scb.on_token = [&](uint32_t tid) -> bool {
+      if (consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
+      if (tid == eos_tid) return true;
+      if (is_text) {
+        const std::string piece = gpu().tok.decode_token(tid);
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(piece.data()), piece.size())) {
+          dropped = true;
+          return false;
+        }
+      } else {
+        uint8_t body[12]{};
+        bf::write_u32_le(body + 0, tid);
+        bf::write_u64_le(body + 4, bf::steady_now_ns());
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, body, sizeof(body))) {
+          dropped = true;
+          return false;
+        }
+      }
+      return true;
+    };
+    scb.on_tick = [&]() -> bool {
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
+    };
+    scb.is_cancelled = [&]() -> bool {
+      return dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+             consume_cancel(conn);
+    };
+
+    const bf::SessionResult sres = gpu().session_pool->run(breq, scb);
+    if (sres.cancelled || dropped || !conn.is_open()) return false;
+    if (!sres.ok) {
+      send_err(conn, req, sres.err.empty() ? "dsv41 generation failed" : sres.err);
+      if (is_fatal_tp_peer_error(sres.err)) {
+        std::cerr << "blackfold-worker: fatal dsv41 TP peer error (" << sres.err
+                  << "); requesting exit for systemd recovery\n";
+        g_stop.store(true, std::memory_order_release);
+        bf::dsv41::request_tp_stop();
+        ::raise(SIGTERM);
+        return false;
+      }
+      return conn.is_open();
+    }
+    if (sres.generated_tokens.size() > 1 && sres.decode_ms > 0.0) {
+      note_ewma_tps((static_cast<double>(sres.generated_tokens.size()) - 1.0) * 1000.0 /
+                    sres.decode_ms);
+    }
+    bf::FrameHeader eos{};
+    eos.opcode = bf::Opcode::Eos;
+    eos.flags = bf::wire_flags::kEos;
+    eos.req_id = req.header.req_id;
+    eos.session_hash = req.header.session_hash;
+    eos.seq = seq;
+    return conn.send_frame(eos, nullptr, 0);
+  }
+
+  auto run_dsv41_direct = [&]() {
     SlotGuard slot(g_active_slots);
     uint32_t seq = 0;
     auto on_token = [&](int32_t tid32) -> bool {
@@ -973,11 +1176,24 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     bf::dsv41::Dsv41GenerateParams gp;
     gp.max_tokens = max_tokens;
     gp.temperature = slice.has_sampling ? slice.sampling.temperature : 0.0f;
-    gp.stop_token_ids = {static_cast<int32_t>(gpu().dsv41_engine.config().eos)};
+    gp.stop_token_ids = {static_cast<int32_t>(eos_tid)};
     gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
     if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
       note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);
     }
+  };
+
+  if (gpu().session_pool) {
+    if (!gpu().session_pool->run_exclusive(run_dsv41_direct)) {
+      err = "dsv41 session pool stopped";
+      gen_ok = false;
+    }
+  } else {
+    std::unique_lock<std::mutex> lock(gpu().mu, std::defer_lock);
+    if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
+      return false;
+    }
+    run_dsv41_direct();
   }
   if (dropped || !conn.is_open()) return false;
   if (!gen_ok) {
@@ -1473,6 +1689,7 @@ bool load_engine(const WorkerOptions& opt) {
     dopt.rank = opt.tp_rank;
     dopt.world = opt.tp_world > 0 ? opt.tp_world : 2u;
     dopt.pool_cap = opt.pool_cap;
+    dopt.max_batch_slots = (opt.max_slots > 0) ? static_cast<uint32_t>(opt.max_slots) : 8u;
     dopt.use_dspark = opt.use_dspark;
     dopt.spec_mode = opt.spec_mode;
     dopt.dual_sam = opt.dual_sam;
@@ -1498,6 +1715,16 @@ bool load_engine(const WorkerOptions& opt) {
     if (!gpu().dsv41_engine.load(dopt, err)) {
       std::cerr << "blackfold-worker: dsv41 engine: " << err << "\n";
       return false;
+    }
+    if (opt.tp_rank == 0 && gpu().dsv41_engine.max_batch_slots() > 1) {
+      gpu().custom_backend = std::make_unique<Dsv41BatchedBackend>(gpu().dsv41_engine);
+      bf::SessionPoolOptions popts;
+      popts.max_active_slots = gpu().dsv41_engine.max_batch_slots();
+      popts.max_queued_requests = std::max(1, opt.max_queued);
+      gpu().session_pool = std::make_unique<bf::SessionPool>(*gpu().custom_backend, popts);
+      std::cerr << "blackfold-worker: dsv41 SessionPool active (max_slots="
+                << gpu().session_pool->max_active_slots()
+                << ", slot_max_ctx=" << gpu().dsv41_engine.slot_max_ctx() << ")\n";
     }
     gpu().cli_thinking = opt.thinking;
     gpu().is_dsv41 = true;

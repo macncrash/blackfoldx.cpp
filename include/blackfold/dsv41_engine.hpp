@@ -24,6 +24,7 @@ struct Dsv41EngineOptions {
   uint32_t rank = 0;
   uint32_t world = 2;
   size_t pool_cap = 65536;
+  uint32_t max_batch_slots = 8;
   bool use_dspark = true;
   bool use_graphs = true;
   bool use_side_stream = true;
@@ -75,12 +76,29 @@ class DeepSeekV41Engine {
   uint32_t world() const;
   uint32_t num_rdma_rails() const;
   bool is_loaded() const;
+  int max_batch_slots() const;
+  size_t slot_max_ctx() const;
+  bool supports_single_slot_spec() const;
 
   // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with followers.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
                 const TickCallback& on_tick = nullptr);
+
+  // Rank 0 only: continuous-batching multi-slot interface (lockstep across all TP ranks).
+  bool begin_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids, int& start_offset,
+                          std::string& err);
+  bool step_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids,
+                         const Dsv41GenerateParams& params, int& offset, bool& done,
+                         int32_t& first_token, std::string& err);
+  bool decode_batch_slots(const std::vector<int>& slot_ids,
+                          const std::vector<int32_t>& input_tokens,
+                          const std::vector<Dsv41GenerateParams>& params,
+                          std::vector<int32_t>& out_tokens, std::string& err);
+  bool decode_single_slot_spec(int slot_id, int32_t input_token, const Dsv41GenerateParams& params,
+                               int max_steps, std::vector<int32_t>& out_tokens, std::string& err);
+  void release_slot(int slot_id);
 
   // Rank 0 only: runs lockstep prefill on `prompt_ids` and returns last-token collapsed hidden
   // states after each layer ([layers * hidden] FP32) and final collapse_norm output ([hidden] FP32).

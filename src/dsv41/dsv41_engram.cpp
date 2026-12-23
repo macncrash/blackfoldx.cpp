@@ -1014,49 +1014,9 @@ struct Dsv41Engram::Impl {
   }
 #endif
 
-  bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
-                  std::vector<uint16_t>& out_bf16, std::string& err) {
-    if (!ready) {
-      err = "Dsv41Engram not initialized";
-      return false;
-    }
-    const int lslot = cfg.engram_slot(layer_idx);
-    if (lslot < 0) {
-      err = "invalid Engram layer: " + std::to_string(layer_idx);
-      return false;
-    }
+  bool fetch_req_ids(int layer_idx, size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
     auto& tab = tables.at(layer_idx);
     const size_t total_reads = n * static_cast<size_t>(col_count);
-    req_ids.resize(total_reads);
-
-    for (size_t r = 0; r < n; ++r) {
-      const size_t pos = start + r;
-      int64_t toks[kMaxNgram]{};
-      bool blocked = false;
-      for (int shift = 0; shift < cfg.engram_ngram; ++shift) {
-        const int32_t raw_id = (pos >= static_cast<size_t>(shift))
-                                   ? seq_ids[pos - shift]
-                                   : (seq_len > 0 ? seq_ids[0] : -1);
-        const int64_t comp =
-            (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) ? -1 : token_map[raw_id];
-        blocked = blocked || (pos < static_cast<size_t>(shift)) || (comp < 0);
-        toks[shift] = blocked ? pad_id : comp;
-      }
-      uint64_t rolling =
-          static_cast<uint64_t>(toks[0]) * static_cast<uint64_t>(mult[lslot][0]);
-      for (int i = 1; i < cfg.engram_ngram; ++i) {
-        rolling ^= static_cast<uint64_t>(toks[i]) * static_cast<uint64_t>(mult[lslot][i]);
-        for (int h = 0; h < cfg.engram_heads; ++h) {
-          const int c = (i - 1) * cfg.engram_heads + h;
-          if (c < col_lo || c >= col_lo + col_count) continue;
-          const int64_t sroll = static_cast<int64_t>(rolling);
-          const int64_t p = primes[lslot][c];
-          int64_t mod = sroll % p;
-          if (mod < 0) mod += p;
-          req_ids[r * col_count + (c - col_lo)] = mod + offsets[lslot][c];
-        }
-      }
-    }
 
     raw_w.resize(total_reads * tab.row_w);
     const bool need_scale = tab.scale_ram.empty();
@@ -1205,6 +1165,95 @@ struct Dsv41Engram::Impl {
     }
     return true;
   }
+
+  bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
+                  std::vector<uint16_t>& out_bf16, std::string& err) {
+    if (!ready) {
+      err = "Dsv41Engram not initialized";
+      return false;
+    }
+    const int lslot = cfg.engram_slot(layer_idx);
+    if (lslot < 0) {
+      err = "invalid Engram layer: " + std::to_string(layer_idx);
+      return false;
+    }
+    const size_t total_reads = n * static_cast<size_t>(col_count);
+    req_ids.resize(total_reads);
+
+    for (size_t r = 0; r < n; ++r) {
+      const size_t pos = start + r;
+      int64_t toks[kMaxNgram]{};
+      bool blocked = false;
+      for (int shift = 0; shift < cfg.engram_ngram; ++shift) {
+        const int32_t raw_id = (pos >= static_cast<size_t>(shift))
+                                   ? seq_ids[pos - shift]
+                                   : (seq_len > 0 ? seq_ids[0] : -1);
+        const int64_t comp =
+            (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) ? -1 : token_map[raw_id];
+        blocked = blocked || (pos < static_cast<size_t>(shift)) || (comp < 0);
+        toks[shift] = blocked ? pad_id : comp;
+      }
+      uint64_t rolling =
+          static_cast<uint64_t>(toks[0]) * static_cast<uint64_t>(mult[lslot][0]);
+      for (int i = 1; i < cfg.engram_ngram; ++i) {
+        rolling ^= static_cast<uint64_t>(toks[i]) * static_cast<uint64_t>(mult[lslot][i]);
+        for (int h = 0; h < cfg.engram_heads; ++h) {
+          const int c = (i - 1) * cfg.engram_heads + h;
+          if (c < col_lo || c >= col_lo + col_count) continue;
+          const int64_t sroll = static_cast<int64_t>(rolling);
+          const int64_t p = primes[lslot][c];
+          int64_t mod = sroll % p;
+          if (mod < 0) mod += p;
+          req_ids[r * col_count + (c - col_lo)] = mod + offsets[lslot][c];
+        }
+      }
+    }
+    return fetch_req_ids(layer_idx, n, out_bf16, err);
+  }
+
+  bool fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions, size_t n,
+                        std::vector<uint16_t>& out_bf16, std::string& err) {
+    if (!ready) {
+      err = "Dsv41Engram not initialized";
+      return false;
+    }
+    const int lslot = cfg.engram_slot(layer_idx);
+    if (lslot < 0) {
+      err = "invalid Engram layer: " + std::to_string(layer_idx);
+      return false;
+    }
+    const int ng = cfg.engram_ngram;
+    const size_t total_reads = n * static_cast<size_t>(col_count);
+    req_ids.resize(total_reads);
+
+    for (size_t r = 0; r < n; ++r) {
+      const int64_t pos = positions[r];
+      int64_t toks[kMaxNgram]{};
+      bool blocked = false;
+      for (int shift = 0; shift < ng; ++shift) {
+        const int32_t raw_id = tails[r * static_cast<size_t>(ng) + static_cast<size_t>(shift)];
+        const int64_t comp =
+            (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) ? -1 : token_map[raw_id];
+        blocked = blocked || (pos < static_cast<int64_t>(shift)) || (comp < 0);
+        toks[shift] = blocked ? pad_id : comp;
+      }
+      uint64_t rolling =
+          static_cast<uint64_t>(toks[0]) * static_cast<uint64_t>(mult[lslot][0]);
+      for (int i = 1; i < ng; ++i) {
+        rolling ^= static_cast<uint64_t>(toks[i]) * static_cast<uint64_t>(mult[lslot][i]);
+        for (int h = 0; h < cfg.engram_heads; ++h) {
+          const int c = (i - 1) * cfg.engram_heads + h;
+          if (c < col_lo || c >= col_lo + col_count) continue;
+          const int64_t sroll = static_cast<int64_t>(rolling);
+          const int64_t p = primes[lslot][c];
+          int64_t mod = sroll % p;
+          if (mod < 0) mod += p;
+          req_ids[r * col_count + (c - col_lo)] = mod + offsets[lslot][c];
+        }
+      }
+    }
+    return fetch_req_ids(layer_idx, n, out_bf16, err);
+  }
 };
 
 Dsv41Engram::Dsv41Engram() : impl_(std::make_unique<Impl>()) {}
@@ -1218,6 +1267,10 @@ bool Dsv41Engram::is_ready() const { return impl_->ready; }
 bool Dsv41Engram::fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start,
                              size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
   return impl_->fetch_rows(layer_idx, seq_ids, seq_len, start, n, out_bf16, err);
+}
+bool Dsv41Engram::fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions,
+                                   size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
+  return impl_->fetch_batch_rows(layer_idx, tails, positions, n, out_bf16, err);
 }
 
 }  // namespace bf::dsv41

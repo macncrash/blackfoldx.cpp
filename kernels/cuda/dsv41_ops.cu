@@ -948,6 +948,19 @@ int launch_row_sum_sq_bf16(uint64_t h_bf16, uint64_t part_f32, size_t rows, size
 }
 
 __global__ void __launch_bounds__(256)
+k_zero_part_sq(float* __restrict__ PART, int rows) {
+  const int r = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r < rows) PART[static_cast<size_t>(r) * 1280 + 24] = 0.0f;
+}
+
+int launch_zero_part_sq(uint64_t part_f32, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  k_zero_part_sq<<<static_cast<uint32_t>((rows + 255) / 256), 256, 0, stream>>>(
+      reinterpret_cast<float*>(part_f32), static_cast<int>(rows));
+  return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
 k_sum_world_bf16(const float* __restrict__ G, __nv_bfloat16* __restrict__ out, uint64_t count,
                  int world) {
   for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;

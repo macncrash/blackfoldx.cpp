@@ -39,10 +39,11 @@ class Utf8StreamBuffer {
   std::string pending_;
 };
 
-// Incremental streaming parser for Qwen4 `<think>...</think>` reasoning blocks
-// and `<tool_call>...</tool_call>` tool invocations (supporting both standard
-// Qwen JSON `{"name": "...", "arguments": {...}}` and Qwen XML-style
-// `<function=name><parameter=k>v</parameter></function>` formats).
+// Incremental streaming parser for `<think>...</think>` reasoning blocks and
+// tool invocations across Qwen4 JSON/XML (`<tool_call>...</tool_call>`),
+// GLM-5 XML (`<tool_call>fn<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`),
+// Inkling-2 JSON (`{"name": "...", "args": {...}}`), and DeepSeek-V4.1 DSML
+// (`<｜DSML｜ calls>`, `<｜DSML｜function_calls>`, `<dsml:calls>`, `<dsml:function_calls>`).
 //
 // Safe under arbitrary chunk boundaries (including 1-byte feeding), unclosed
 // tags at EOS, and malformed tool_call payloads (clean fallback to TextDelta).
@@ -77,6 +78,10 @@ class StreamTagParser {
   void flush_pending_ws(std::vector<StreamEvent>& out);
   void handle_completed_tool_call(std::vector<StreamEvent>& out,
                                   std::string_view body);
+  void handle_completed_dsml_calls(std::vector<StreamEvent>& out,
+                                   std::string_view open_tag,
+                                   std::string_view close_tag,
+                                   std::string_view body);
   std::string next_tool_id();
 
   State state_ = State::Normal;
@@ -84,10 +89,13 @@ class StreamTagParser {
   bool just_closed_block_ = false;
   bool tool_mode_decided_ = false;
   bool tool_is_json_ = false;
+  bool tool_is_dsml_ = false;
   bool tool_json_in_string_ = false;
   bool tool_json_escape_ = false;
   int tool_json_depth_ = 0;
   size_t tool_scan_pos_ = 0;
+  std::string_view tool_open_tag_;
+  std::string_view tool_close_tag_;
   std::string carry_;
   std::string pending_ws_;
   std::string tool_buf_;

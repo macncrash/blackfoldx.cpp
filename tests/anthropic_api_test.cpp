@@ -827,12 +827,94 @@ int test_utf8_stream_buffer_and_hardening() {
   return 0;
 }
 
+int test_dsml_and_inkling2_tool_calls() {
+  // 1. DeepSeek-V4.1 native `<｜DSML｜ calls>` with parallel invokes + string/non-string params.
+  const std::string dsml_parallel =
+      "Thinking first.</think>\n\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"run_cmd\">\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"cmd\" string=\"true\">ls -la /tmp; uptime</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"timeout\" string=\"false\">30</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"get_weather\">\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"city\" string=\"true\">Boston</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"opts\" string=\"false\">{\"units\":\"c\",\"days\":[1,2]}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>\n"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>";
+  for (const std::vector<size_t>& splits :
+       {std::vector<size_t>{}, std::vector<size_t>{1}, std::vector<size_t>{3, 7, 2}}) {
+    const CoalescedResult r = run_parser(dsml_parallel, splits, /*initial_in_think=*/true);
+    BF_CHECK(r.thinking == "Thinking first.");
+    BF_CHECK(r.text.empty());
+    BF_CHECK(r.tools.size() == 2);
+    BF_CHECK(r.tools[0].name == "run_cmd");
+    BF_CHECK(is_valid_json(r.tools[0].arguments_json));
+    BF_CHECK(r.tools[0].arguments_json == "{\"cmd\":\"ls -la /tmp; uptime\",\"timeout\":30}");
+    BF_CHECK(r.tools[1].name == "get_weather");
+    BF_CHECK(is_valid_json(r.tools[1].arguments_json));
+    BF_CHECK(r.tools[1].arguments_json ==
+             "{\"city\":\"Boston\",\"opts\":{\"units\":\"c\",\"days\":[1,2]}}");
+  }
+
+  // 2. DeepSeek-V3.2 `<｜DSML｜function_calls>` and `<dsml:calls>` variants.
+  const std::string dsml_variants =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"ping\">"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"host\" string=\"true\">10.0.0.1</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>\n"
+      "<dsml:calls><dsml:invoke name=\"uptime\"></dsml:invoke></dsml:calls>";
+  for (const std::vector<size_t>& splits : {std::vector<size_t>{}, std::vector<size_t>{1}}) {
+    const CoalescedResult r = run_parser(dsml_variants, splits);
+    BF_CHECK(r.text.empty());
+    BF_CHECK(r.tools.size() == 2);
+    BF_CHECK(r.tools[0].name == "ping");
+    BF_CHECK(r.tools[0].arguments_json == "{\"host\":\"10.0.0.1\"}");
+    BF_CHECK(r.tools[1].name == "uptime");
+    BF_CHECK(r.tools[1].arguments_json == "{}");
+  }
+
+  // 3. Unclosed DSML block at EOS with completed invoke emits ToolCall cleanly.
+  const std::string dsml_unclosed =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"df\">\n"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"path\" string=\"true\">/</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>";
+  {
+    const CoalescedResult r = run_parser(dsml_unclosed, {1});
+    BF_CHECK(r.text.empty());
+    BF_CHECK(r.tools.size() == 1);
+    BF_CHECK(r.tools[0].name == "df");
+    BF_CHECK(r.tools[0].arguments_json == "{\"path\":\"/\"}");
+  }
+
+  // 4. Inkling-2 JSON `{"name":"...","args":{...}}`, flattened keys, and stray trailing `}`.
+  const std::string inkling_args =
+      "<tool_call>{\"name\":\"terminal\",\"args\":{\"command\":\"ls -la\",\"workdir\":\"/tmp\"}}</tool_call>\n"
+      "<tool_call>{\"name\":\"terminal\",\"description\":\"Check config\",\"workdir\":\"/Users/zachary\"}}</tool_call>";
+  for (const std::vector<size_t>& splits : {std::vector<size_t>{}, std::vector<size_t>{1}}) {
+    const CoalescedResult r = run_parser(inkling_args, splits);
+    BF_CHECK(r.text.empty());
+    BF_CHECK(r.tools.size() == 2);
+    BF_CHECK(r.tools[0].name == "terminal");
+    BF_CHECK(is_valid_json(r.tools[0].arguments_json));
+    BF_CHECK(r.tools[0].arguments_json == "{\"command\":\"ls -la\",\"workdir\":\"/tmp\"}");
+    BF_CHECK(r.tools[1].name == "terminal");
+    BF_CHECK(is_valid_json(r.tools[1].arguments_json));
+    BF_CHECK(r.tools[1].arguments_json ==
+             "{\"description\":\"Check config\",\"workdir\":\"/Users/zachary\"}");
+  }
+
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (test_wire_sampling_header() != 0) return 1;
   if (test_stream_tag_parser_basic_and_chunking() != 0) return 1;
   if (test_stream_tag_parser_xml_and_edge_cases() != 0) return 1;
+  if (test_dsml_and_inkling2_tool_calls() != 0) return 1;
   if (test_anthropic_request_parsing_and_prompt() != 0) return 1;
   if (test_anthropic_sse_encoder_and_responses() != 0) return 1;
   if (test_utf8_stream_buffer_and_hardening() != 0) return 1;

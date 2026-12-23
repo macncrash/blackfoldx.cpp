@@ -1217,6 +1217,75 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
   return conn.send_frame(eos, nullptr, 0);
 }
 
+// Translates Inkling-2 native channel tokens into standard `<think>...</think>` and
+// `<tool_call>...</tool_call>` markers for StreamTagParser in blackfold-router.
+struct Inkling2TokenDecoder {
+  enum class Channel { None, Header, Thinking, Text, ToolJson, ToolText };
+  Channel ch = Channel::None;
+  std::string header_buf;
+
+  std::string close_open_tag() {
+    if (ch == Channel::Thinking) {
+      ch = Channel::None;
+      return "</think>";
+    }
+    if (ch == Channel::ToolJson || ch == Channel::ToolText) {
+      ch = Channel::None;
+      return "</tool_call>";
+    }
+    ch = Channel::None;
+    header_buf.clear();
+    return {};
+  }
+
+  std::string feed(uint32_t tid, uint32_t eos_tid, const bf::BpeTokenizer& tok) {
+    if (tid == eos_tid || tid == 199999u) {
+      return close_open_tag();
+    }
+    if (tid == 200001u) {  // <|message_model|>
+      std::string out = close_open_tag();
+      ch = Channel::Header;
+      header_buf.clear();
+      return out;
+    }
+    if (tid == 200008u) {  // <|content_thinking|>
+      std::string out = close_open_tag();
+      ch = Channel::Thinking;
+      out += "<think>";
+      return out;
+    }
+    if (tid == 200004u) {  // <|content_text|>
+      std::string out = close_open_tag();
+      ch = Channel::Text;
+      return out;
+    }
+    if (tid == 200049u || tid == 200057u) {  // <|content_invoke_tool_json|>, <|content_invoke_tool_text|>
+      std::string out = close_open_tag();
+      ch = (tid == 200049u) ? Channel::ToolJson : Channel::ToolText;
+      out += "<tool_call>";
+      return out;
+    }
+    if (tid == 200010u) {  // <|end_message|>
+      return close_open_tag();
+    }
+    std::string piece = tok.decode_token(tid);
+    if (ch == Channel::Header) {
+      // Buffer tool/role header name between <|message_model|> and <|content_*|>.
+      header_buf += piece;
+      if (header_buf.size() > 128u) {
+        ch = Channel::Text;
+        std::string flushed = std::move(header_buf);
+        header_buf.clear();
+        return flushed;
+      }
+      return {};
+    }
+    return piece;
+  }
+
+  std::string finish() { return close_open_tag(); }
+};
+
 bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
   PayloadSlice slice;
@@ -1285,7 +1354,7 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
 
     uint32_t seq = 0;
     uint32_t tick_seq = 0;
-    bool in_thinking = false;
+    Inkling2TokenDecoder ink_dec;
     bf::SessionCallbacks scb;
     scb.on_token = [&](uint32_t tid) -> bool {
       if (consume_cancel(conn)) {
@@ -1293,23 +1362,7 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
         return false;
       }
       if (is_text) {
-        std::string piece;
-        if (tid == breq.eos_token_id || tid == breq.im_end_token_id ||
-            tid == 200001u || tid == 200004u) {
-          return true;
-        } else if (tid == 200008u) {
-          in_thinking = true;
-          piece = "<think>";
-        } else if (tid == 200010u) {
-          if (in_thinking) {
-            in_thinking = false;
-            piece = "</think>";
-          } else {
-            return true;
-          }
-        } else {
-          piece = gpu().tok.decode_token(tid);
-        }
+        const std::string piece = ink_dec.feed(tid, breq.eos_token_id, gpu().tok);
         if (piece.empty()) return true;
         bf::FrameHeader tok{};
         tok.opcode = bf::Opcode::Token;
@@ -1368,6 +1421,20 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
     if (sres.generated_tokens.size() > 1 && sres.decode_ms > 0.0) {
       note_ewma_tps((static_cast<double>(sres.generated_tokens.size()) - 1.0) * 1000.0 /
                     sres.decode_ms);
+    }
+    if (is_text) {
+      const std::string tail = ink_dec.finish();
+      if (!tail.empty()) {
+        bf::FrameHeader tok{};
+        tok.opcode = bf::Opcode::Token;
+        tok.flags = bf::wire_flags::kText;
+        tok.req_id = req.header.req_id;
+        tok.session_hash = req.header.session_hash;
+        tok.seq = seq++;
+        if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(tail.data()), tail.size())) {
+          return false;
+        }
+      }
     }
     bf::FrameHeader eos{};
     eos.opcode = bf::Opcode::Eos;
@@ -1439,29 +1506,14 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
 
     if (err.empty()) {
       uint32_t seq = 0;
-      bool in_thinking = false;
+      Inkling2TokenDecoder ink_dec;
+      const uint32_t ink_eos =
+          static_cast<uint32_t>(gpu().inkling2_engine.config().eos_token_id);
       auto on_token = [&](int32_t tid32) -> bool {
         if (consume_cancel(conn)) return false;
         const uint32_t tid = static_cast<uint32_t>(tid32);
         if (is_text) {
-          std::string piece;
-          const uint32_t ink_eos =
-              static_cast<uint32_t>(gpu().inkling2_engine.config().eos_token_id);
-          if (tid == ink_eos || tid == 199999u || tid == 200001u || tid == 200004u) {
-            return true;
-          } else if (tid == 200008u) {
-            in_thinking = true;
-            piece = "<think>";
-          } else if (tid == 200010u) {
-            if (in_thinking) {
-              in_thinking = false;
-              piece = "</think>";
-            } else {
-              return true;
-            }
-          } else {
-            piece = gpu().tok.decode_token(tid);
-          }
+          const std::string piece = ink_dec.feed(tid, ink_eos, gpu().tok);
           if (piece.empty()) return true;
           bf::FrameHeader tok{};
           tok.opcode = bf::Opcode::Token;
@@ -1521,6 +1573,20 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
                                                            on_token, err, on_tick);
       } else {
         gen_ok = gpu().inkling2_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
+      }
+      if (gen_ok && is_text && !dropped) {
+        const std::string tail = ink_dec.finish();
+        if (!tail.empty()) {
+          bf::FrameHeader tok{};
+          tok.opcode = bf::Opcode::Token;
+          tok.flags = bf::wire_flags::kText;
+          tok.req_id = req.header.req_id;
+          tok.session_hash = req.header.session_hash;
+          tok.seq = seq++;
+          if (!conn.send_frame(tok, reinterpret_cast<const uint8_t*>(tail.data()), tail.size())) {
+            dropped = true;
+          }
+        }
       }
       if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
         note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);

@@ -1382,62 +1382,195 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
   return out;
 }
 
+std::string deepseek_effort_budget(const std::string& reasoning_effort) {
+  const std::string eff = lower_copy(reasoning_effort);
+  if (eff == "minimal" || eff == "low") return "50";
+  if (eff == "max") return "100";
+  return "75";
+}
+
+std::string build_deepseek_tools_block(const std::vector<bf::anthropic::ToolDefinition>& tools,
+                                       const std::string& tool_choice_type,
+                                       const std::string& tool_choice_name) {
+  std::string s;
+  s += "## Tools\n\n"
+       "You have access to a set of tools to help answer the user's question. You can invoke "
+       "tools by writing a \"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\" block like the "
+       "following:\n\n"
+       "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\n"
+       "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"$TOOL_NAME\">\n"
+       "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"$PARAMETER_NAME\" "
+       "string=\"true|false\">$PARAMETER_VALUE</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n"
+       "...\n"
+       "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>\n"
+       "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"$TOOL_NAME2\">\n"
+       "...\n"
+       "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>\n"
+       "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\n\n"
+       "String parameters should be specified as is and set `string=\"true\"`. For all other "
+       "types (numbers, booleans, arrays, objects), pass the value in JSON format and set "
+       "`string=\"false\"`.\n\n"
+       "If thinking_mode is enabled (triggered by <think>), you MUST output your complete "
+       "reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+       "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+       "### Available Tool Schemas\n\n";
+  for (size_t i = 0; i < tools.size(); ++i) {
+    const auto& td = tools[i];
+    if (i > 0) s.push_back('\n');
+    s += "{\"name\":\"";
+    s += bf::anthropic::json_escape(td.name);
+    s += "\",\"description\":\"";
+    s += bf::anthropic::json_escape(td.description);
+    s += "\",\"parameters\":";
+    s += td.input_schema_json.empty() ? "{}" : td.input_schema_json;
+    s += "}";
+  }
+  s += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke "
+       "tool calls.";
+  if (tool_choice_type == "required" || tool_choice_type == "any") {
+    s += "\n\nYou MUST call at least one of the provided tools.";
+  } else if ((tool_choice_type == "function" || tool_choice_type == "tool") &&
+             !tool_choice_name.empty()) {
+    s += "\n\nYou MUST call the tool named \"" + tool_choice_name + "\".";
+  }
+  return s;
+}
+
+void append_dsml_tool_calls(std::string& out, const ChatMessage& m) {
+  if (m.tool_calls.empty()) return;
+  out.append("\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>\n");
+  for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+    const OpenAiToolCall& tc = m.tool_calls[ti];
+    if (ti > 0) out.push_back('\n');
+    out.append("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke name=\"");
+    out.append(tc.name);
+    out.append("\">\n");
+
+    const std::string& args = tc.arguments_json;
+    Cursor c;
+    c.s = args;
+    c.i = 0;
+    if (c.try_consume('{') && !c.try_consume('}')) {
+      while (true) {
+        std::string key;
+        if (!c.parse_string(key) || !c.try_consume(':')) break;
+        c.skip_ws();
+        bool is_str = false;
+        std::string val;
+        if (c.i < c.s.size() && c.s[c.i] == '"') {
+          is_str = true;
+          if (!c.parse_string(val)) break;
+        } else {
+          const size_t vs = c.i;
+          if (!c.skip_value()) break;
+          val.assign(c.s.substr(vs, c.i - vs));
+        }
+        out.append("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter name=\"");
+        out.append(key);
+        out.append("\" string=\"");
+        out.append(is_str ? "true" : "false");
+        out.append("\">");
+        out.append(val);
+        out.append("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>\n");
+        if (c.try_consume(',')) continue;
+        c.try_consume('}');
+        break;
+      }
+    }
+    out.append("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>");
+  }
+  out.append("\n</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>");
+}
+
 std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool enable_thinking,
                                  const std::vector<bf::anthropic::ToolDefinition>& tools,
                                  const std::string& tool_choice_type,
-                                 const std::string& tool_choice_name) {
+                                 const std::string& tool_choice_name,
+                                 const std::string& reasoning_effort) {
   const bool inject_tools = !tools.empty() && tool_choice_type != "none";
   const std::string tools_block =
-      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
+      inject_tools ? build_deepseek_tools_block(tools, tool_choice_type, tool_choice_name)
                    : std::string();
+  const bool has_leading_sys = !messages.empty() && is_system_role(messages.front().role);
+
   std::string out = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
-  bool injected = false;
-  if (inject_tools && (messages.empty() || !is_system_role(messages.front().role))) {
-    out.append(tools_block);
-    out.append("\n\n");
-    injected = true;
+  if (enable_thinking || has_leading_sys || inject_tools) {
+    out.append("<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+    if (enable_thinking) {
+      out.append("Reasoning Effort: ");
+      out.append(deepseek_effort_budget(reasoning_effort));
+      out.append(" (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+    }
+    if (has_leading_sys) {
+      out.append(messages.front().content);
+    }
+    if (inject_tools) {
+      if (has_leading_sys && !messages.front().content.empty()) out.append("\n\n");
+      out.append(tools_block);
+    }
   }
-  for (size_t idx = 0; idx < messages.size(); ++idx) {
+
+  size_t idx = has_leading_sys ? 1 : 0;
+  while (idx < messages.size()) {
     const ChatMessage& m = messages[idx];
-    if (is_system_role(m.role)) {
-      out.append(m.content);
-      if (inject_tools && !injected && idx == 0) {
-        if (!m.content.empty()) out.append("\n\n");
-        out.append(tools_block);
-        injected = true;
-      }
-    } else if (m.role == "user") {
+    if (m.role == "tool") {
       out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
-      out.append(m.content);
-    } else if (m.role == "tool") {
-      out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C><tool_response>\n");
-      out.append(m.content);
-      out.append("\n</tool_response>");
-    } else if (m.role == "assistant") {
-      out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+      bool first_tool = true;
+      while (idx < messages.size() && messages[idx].role == "tool") {
+        if (!first_tool) out.append("\n\n");
+        first_tool = false;
+        out.append("<tool_result>");
+        out.append(messages[idx].content);
+        out.append("</tool_result>");
+        ++idx;
+      }
+      continue;
+    }
+    if (m.role == "assistant") {
+      out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>");
       out.append(m.content);
       if (!m.tool_calls.empty()) {
-        append_tool_calls_xml(out, m);
+        append_dsml_tool_calls(out, m);
       }
       out.append("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
     } else {
       out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
       out.append(m.content);
     }
+    ++idx;
   }
   out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-  if (!enable_thinking) out.append("</think>");
+  out.append(enable_thinking ? "<think>" : "</think>");
   return out;
 }
 
 std::string inkling2_effort_str(bool enable_thinking, const std::string& reasoning_effort) {
   if (!enable_thinking) return "0";
   const std::string eff = lower_copy(reasoning_effort);
-  if (eff == "minimal" || eff == "low") return "0.3";
-  if (eff == "medium") return "0.5";
-  if (eff == "high") return "0.7";
-  if (eff == "max") return "1.0";
-  return "0.7";
+  if (eff == "none") return "0";
+  if (eff == "minimal") return "0.1";
+  if (eff == "low") return "0.2";
+  if (eff == "medium") return "0.7";
+  if (eff == "high") return "0.9";
+  if (eff == "xhigh" || eff == "max") return "0.99";
+  return "0.9";
+}
+
+std::string build_inkling2_tool_declare(const std::vector<bf::anthropic::ToolDefinition>& tools) {
+  std::string out = "<|message_system|>tool_declare<|content_xml|>[";
+  for (size_t i = 0; i < tools.size(); ++i) {
+    const auto& td = tools[i];
+    if (i > 0) out.push_back(',');
+    out += "{\"description\":\"";
+    out += bf::anthropic::json_escape(td.description);
+    out += "\",\"name\":\"";
+    out += bf::anthropic::json_escape(td.name);
+    out += "\",\"parameters\":";
+    out += td.input_schema_json.empty() ? "{}" : td.input_schema_json;
+    out += ",\"type\":\"function\"}";
+  }
+  out += "]<|end_message|>";
+  return out;
 }
 
 std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enable_thinking,
@@ -1446,50 +1579,72 @@ std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enab
                                  const std::string& tool_choice_name,
                                  const std::string& reasoning_effort) {
   const bool inject_tools = !tools.empty() && tool_choice_type != "none";
-  const std::string tools_block =
-      inject_tools ? build_qwen4_tools_block(tools, tool_choice_type, tool_choice_name)
-                   : std::string();
 
   std::string out;
-  bool effort_emitted = false;
-  bool injected = false;
-  auto emit_effort = [&]() {
-    if (inject_tools && !injected) {
-      out.append("<|message_system|><|content_text|>");
-      out.append(tools_block);
-      out.append("<|end_message|>");
-      injected = true;
+  if (inject_tools) {
+    out.append(build_inkling2_tool_declare(tools));
+    if (tool_choice_type == "required" || tool_choice_type == "any") {
+      out.append("<|message_system|><|content_text|>You MUST call at least one of the declared "
+                 "tools.<|end_message|>");
+    } else if ((tool_choice_type == "function" || tool_choice_type == "tool") &&
+               !tool_choice_name.empty()) {
+      out.append("<|message_system|><|content_text|>You MUST call the tool named \"");
+      out.append(tool_choice_name);
+      out.append("\".<|end_message|>");
     }
+  }
+
+  bool effort_emitted = false;
+  auto emit_effort = [&]() {
     out.append("<|message_system|><|content_text|>Thinking effort level: ");
     out.append(inkling2_effort_str(enable_thinking, reasoning_effort));
     out.append("<|end_message|>");
     effort_emitted = true;
   };
+  auto resolve_tool_name = [&](size_t up_to, const ChatMessage& tm) -> std::string {
+    if (!tm.name.empty()) return tm.name;
+    if (!tm.tool_call_id.empty()) {
+      for (size_t k = up_to; k > 0; --k) {
+        const auto& prev = msgs[k - 1];
+        if (prev.role == "assistant") {
+          for (const auto& tc : prev.tool_calls) {
+            if (tc.id == tm.tool_call_id && !tc.name.empty()) return tc.name;
+          }
+        }
+      }
+    }
+    return {};
+  };
+
   for (size_t idx = 0; idx < msgs.size(); ++idx) {
     const ChatMessage& m = msgs[idx];
     if (!effort_emitted && !is_system_role(m.role)) emit_effort();
     if (is_system_role(m.role)) {
       out.append("<|message_system|><|content_text|>");
       out.append(m.content);
-      if (inject_tools && !injected && idx == 0) {
-        if (!m.content.empty()) out.append("\n\n");
-        out.append(tools_block);
-        injected = true;
-      }
       out.append("<|end_message|>");
     } else if (m.role == "assistant") {
-      out.append("<|message_model|><|content_text|>");
-      out.append(m.content);
-      if (!m.tool_calls.empty()) {
-        append_tool_calls_xml(out, m);
+      if (!m.content.empty() || m.tool_calls.empty()) {
+        out.append("<|message_model|><|content_text|>");
+        out.append(m.content);
+        out.append("<|end_message|>");
       }
-      out.append("<|end_message|>");
+      for (const auto& tc : m.tool_calls) {
+        out.append("<|message_model|>");
+        out.append(tc.name);
+        out.append("<|content_invoke_tool_json|>{\"name\":\"");
+        out.append(bf::anthropic::json_escape(tc.name));
+        out.append("\",\"args\":");
+        out.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+        out.append("}<|end_message|>");
+      }
+      out.append("<|content_model_end_sampling|>");
     } else if (m.role == "tool") {
       out.append("<|message_tool|>");
-      if (!m.name.empty()) out.append(m.name);
-      out.append("<|content_text|><tool_response>\n");
+      out.append(resolve_tool_name(idx, m));
+      out.append("<|content_text|>");
       out.append(m.content);
-      out.append("\n</tool_response><|end_message|>");
+      out.append("<|end_message|>");
     } else {
       const std::string_view marker(kImageMarker);
       if (m.content.find(marker) != std::string::npos) {
@@ -1523,7 +1678,7 @@ std::string format_inkling2_chat(const std::vector<ChatMessage>& msgs, bool enab
     }
   }
   if (!effort_emitted) emit_effort();
-  if (!enable_thinking) {
+  if (!enable_thinking && !inject_tools) {
     out.append("<|message_model|><|content_text|>");
   }
   return out;
@@ -1640,7 +1795,8 @@ std::string prompt_from_request(const ChatRequest& req) {
     }
     if (use_deepseek_template()) {
       return format_deepseek_chat(req.messages, req.enable_thinking, req.tools,
-                                  req.tool_choice_type, req.tool_choice_name);
+                                  req.tool_choice_type, req.tool_choice_name,
+                                  req.reasoning_effort);
     }
     return format_qwen4_chatml(req.messages, req.enable_thinking, req.tools, req.tool_choice_type,
                                req.tool_choice_name);
@@ -1714,7 +1870,8 @@ std::string prompt_from_anthropic_request(const bf::anthropic::AnthropicRequest&
     }
   }
   if (starts_in_think != nullptr) {
-    *starts_in_think = areq.thinking.enabled && use_glm5_template();
+    *starts_in_think =
+        areq.thinking.enabled && (use_glm5_template() || use_deepseek_template());
   }
   return prompt_from_request(creq);
 }
@@ -3031,8 +3188,11 @@ void handle_client(int fd, std::vector<std::unique_ptr<WorkerEndpoint>>& workers
   };
 
   const bool has_tools = !chat.tools.empty() && chat.tool_choice_type != "none";
-  const bool use_tag_parser = has_tools || chat.enable_thinking;
-  const bool starts_in_think = chat.enable_thinking && use_glm5_template();
+  const bool use_tag_parser = has_tools || chat.enable_thinking ||
+                              use_deepseek_template() || use_inkling2_template() ||
+                              use_glm5_template();
+  const bool starts_in_think =
+      chat.enable_thinking && (use_glm5_template() || use_deepseek_template());
   bf::Utf8StreamBuffer utf8_buf;
   bf::StreamTagParser parser(starts_in_think, tool_prefix, has_tools);
   StopSequenceFilter stop_filter(chat.stop_sequences);

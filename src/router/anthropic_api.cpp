@@ -19,6 +19,19 @@ constexpr std::string_view kThinkClose = "</think>";
 constexpr std::string_view kToolOpen = "<tool_call>";
 constexpr std::string_view kToolClose = "</tool_call>";
 
+struct DsmlBlockTag {
+  std::string_view open;
+  std::string_view close;
+};
+
+constexpr DsmlBlockTag kDsmlBlockTags[] = {
+    {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>"},
+    {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>",
+     "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>"},
+    {"<dsml:calls>", "</dsml:calls>"},
+    {"<dsml:function_calls>", "</dsml:function_calls>"},
+};
+
 bool is_ascii_ws(char c) noexcept {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
@@ -447,9 +460,10 @@ std::string sanitize_json_tool_body(std::string_view in) {
   return out;
 }
 
-// Parse JSON-format Qwen tool call: `{"name": "...", "arguments": {...}}`
-// (also accepts stringified JSON object for `arguments`, `null`/omitted -> `"{}"`,
-// and `"parameters"` alias if `"arguments"` is absent).
+// Parse JSON-format tool call: `{"name": "...", "arguments": {...}}`
+// (accepts `"args"` for Inkling-2 and `"parameters"` alias, stringified JSON
+// object for arguments, `null`/omitted -> `"{}"`, and falls back to collecting
+// extra top-level keys if no explicit arguments/args/parameters object is present).
 bool parse_json_tool_call_strict(std::string_view body,
                                  std::string& name_out,
                                  std::string& args_json_out) {
@@ -461,8 +475,12 @@ bool parse_json_tool_call_strict(std::string_view body,
   bool has_name = false;
   std::string args_raw;
   bool has_args = false;
+  std::string short_args_raw;
+  bool has_short_args = false;
   std::string params_raw;
   bool has_params = false;
+  std::string extra_json = "{";
+  bool has_extra = false;
 
   if (!c.try_consume('}')) {
     while (true) {
@@ -471,7 +489,7 @@ bool parse_json_tool_call_strict(std::string_view body,
       if (key == "name") {
         if (!c.parse_string(name)) return false;
         has_name = true;
-      } else if (key == "arguments" || key == "parameters") {
+      } else if (key == "arguments" || key == "args" || key == "parameters") {
         const char p = c.peek();
         std::string parsed_args;
         if (p == '{') {
@@ -501,12 +519,24 @@ bool parse_json_tool_call_strict(std::string_view body,
         if (key == "arguments") {
           args_raw = std::move(parsed_args);
           has_args = true;
+        } else if (key == "args") {
+          short_args_raw = std::move(parsed_args);
+          has_short_args = true;
         } else {
           params_raw = std::move(parsed_args);
           has_params = true;
         }
       } else {
-        if (!c.skip_value()) return false;
+        std::string raw_val;
+        if (!c.capture_raw_value(raw_val)) return false;
+        if (key != "type" && key != "id" && key != "index") {
+          if (has_extra) extra_json.push_back(',');
+          extra_json.push_back('"');
+          extra_json += anthropic::json_escape(key);
+          extra_json += "\":";
+          extra_json += raw_val;
+          has_extra = true;
+        }
       }
       if (c.try_consume(',')) continue;
       if (!c.consume('}')) return false;
@@ -520,8 +550,13 @@ bool parse_json_tool_call_strict(std::string_view body,
   name_out = std::move(name);
   if (has_args) {
     args_json_out = std::move(args_raw);
+  } else if (has_short_args) {
+    args_json_out = std::move(short_args_raw);
   } else if (has_params) {
     args_json_out = std::move(params_raw);
+  } else if (has_extra) {
+    extra_json.push_back('}');
+    args_json_out = std::move(extra_json);
   } else {
     args_json_out = "{}";
   }
@@ -533,8 +568,17 @@ bool parse_json_tool_call(std::string_view body,
                           std::string& args_json_out) {
   if (parse_json_tool_call_strict(body, name_out, args_json_out)) return true;
   const std::string sanitized = sanitize_json_tool_body(body);
-  if (sanitized == body) return false;
-  return parse_json_tool_call_strict(sanitized, name_out, args_json_out);
+  if (sanitized != body && parse_json_tool_call_strict(sanitized, name_out, args_json_out)) {
+    return true;
+  }
+  // Recover from a single stray trailing `}` occasionally emitted by models.
+  const std::string_view trimmed = trim_ascii_ws(sanitized);
+  if (trimmed.size() >= 4 && trimmed[trimmed.size() - 1] == '}' &&
+      trimmed[trimmed.size() - 2] == '}') {
+    const std::string_view stripped = trimmed.substr(0, trimmed.size() - 1);
+    if (parse_json_tool_call_strict(stripped, name_out, args_json_out)) return true;
+  }
+  return false;
 }
 
 // Parse Qwen XML-format tool call:
@@ -694,6 +738,170 @@ bool parse_glm5_xml_tool_call(std::string_view body,
   name_out.assign(func_name);
   args_json_out = std::move(json);
   return true;
+}
+
+bool extract_xml_attr(std::string_view attrs, std::string_view key, std::string& val_out) {
+  size_t pos = 0;
+  while (pos < attrs.size()) {
+    while (pos < attrs.size() && is_ascii_ws(attrs[pos])) ++pos;
+    if (pos >= attrs.size()) break;
+    const size_t kstart = pos;
+    while (pos < attrs.size() && !is_ascii_ws(attrs[pos]) && attrs[pos] != '=') ++pos;
+    const std::string_view k = attrs.substr(kstart, pos - kstart);
+    while (pos < attrs.size() && is_ascii_ws(attrs[pos])) ++pos;
+    if (pos >= attrs.size() || attrs[pos] != '=') {
+      while (pos < attrs.size() && !is_ascii_ws(attrs[pos])) ++pos;
+      continue;
+    }
+    ++pos;
+    while (pos < attrs.size() && is_ascii_ws(attrs[pos])) ++pos;
+    if (pos >= attrs.size()) break;
+    std::string_view v;
+    if (attrs[pos] == '"' || attrs[pos] == '\'') {
+      const char q = attrs[pos++];
+      const size_t vstart = pos;
+      while (pos < attrs.size() && attrs[pos] != q) ++pos;
+      v = attrs.substr(vstart, pos - vstart);
+      if (pos < attrs.size() && attrs[pos] == q) ++pos;
+    } else {
+      const size_t vstart = pos;
+      while (pos < attrs.size() && !is_ascii_ws(attrs[pos])) ++pos;
+      v = attrs.substr(vstart, pos - vstart);
+    }
+    if (k == key) {
+      val_out.assign(v);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Parse DeepSeek-V4.1 / V3.2 DSML `<｜DSML｜ calls>` body containing one or more:
+//   <｜DSML｜ invoke name="fn">
+//   <｜DSML｜ parameter name="k" string="true|false">val</｜DSML｜ parameter>
+//   </｜DSML｜ invoke>
+// Also supports `<｜DSML｜invoke ...>` (no space) and `<dsml:invoke ...>` variants.
+bool parse_dsml_tool_calls(std::string_view body,
+                           std::vector<std::pair<std::string, std::string>>& calls_out) {
+  calls_out.clear();
+  struct TagPair {
+    std::string_view open_prefix;
+    std::string_view close_tag;
+  };
+  constexpr TagPair kInvokeTags[] = {
+      {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " invoke>"},
+      {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>"},
+      {"<dsml:invoke", "</dsml:invoke>"},
+  };
+  constexpr TagPair kParamTags[] = {
+      {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter",
+       "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " parameter>"},
+      {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter",
+       "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter>"},
+      {"<dsml:parameter", "</dsml:parameter>"},
+  };
+
+  auto find_next = [](std::string_view s, size_t from, const TagPair* tags, size_t ntags,
+                      size_t& matched_idx) -> size_t {
+    size_t best = std::string_view::npos;
+    for (size_t i = 0; i < ntags; ++i) {
+      const size_t p = s.find(tags[i].open_prefix, from);
+      if (p != std::string_view::npos && p < best) {
+        const size_t after = p + tags[i].open_prefix.size();
+        if (after < s.size() && (is_ascii_ws(s[after]) || s[after] == '>')) {
+          best = p;
+          matched_idx = i;
+        }
+      }
+    }
+    return best;
+  };
+
+  size_t pos = 0;
+  while (pos < body.size()) {
+    size_t inv_idx = 0;
+    const size_t inv_pos = find_next(body, pos, kInvokeTags, 3, inv_idx);
+    if (inv_pos == std::string_view::npos) break;
+
+    const auto& itag = kInvokeTags[inv_idx];
+    const size_t attr_start = inv_pos + itag.open_prefix.size();
+    const size_t gt = body.find('>', attr_start);
+    if (gt == std::string_view::npos) break;
+
+    const size_t inv_end = body.find(itag.close_tag, gt + 1);
+    if (inv_end == std::string_view::npos) break;
+
+    std::string fn_name;
+    if (!extract_xml_attr(body.substr(attr_start, gt - attr_start), "name", fn_name) ||
+        fn_name.empty()) {
+      pos = inv_end + itag.close_tag.size();
+      continue;
+    }
+
+    const std::string_view inner = body.substr(gt + 1, inv_end - (gt + 1));
+    std::string json = "{";
+    bool first = true;
+    size_t ppos = 0;
+    while (ppos < inner.size()) {
+      size_t pidx = 0;
+      const size_t pstart = find_next(inner, ppos, kParamTags, 3, pidx);
+      if (pstart == std::string_view::npos) break;
+      const auto& ptag = kParamTags[pidx];
+      const size_t pattr_start = pstart + ptag.open_prefix.size();
+      const size_t pgt = inner.find('>', pattr_start);
+      if (pgt == std::string_view::npos) break;
+      const size_t pend = inner.find(ptag.close_tag, pgt + 1);
+      if (pend == std::string_view::npos) break;
+
+      const std::string_view pattrs = inner.substr(pattr_start, pgt - pattr_start);
+      std::string pname;
+      if (extract_xml_attr(pattrs, "name", pname) && !pname.empty()) {
+        std::string str_flag;
+        const bool has_str_flag = extract_xml_attr(pattrs, "string", str_flag);
+        const std::string_view raw_val = inner.substr(pgt + 1, pend - (pgt + 1));
+
+        if (!first) json.push_back(',');
+        first = false;
+        json.push_back('"');
+        json += anthropic::json_escape(pname);
+        json += "\":";
+
+        if (has_str_flag && str_flag == "true") {
+          json.push_back('"');
+          json += anthropic::json_escape(raw_val);
+          json.push_back('"');
+        } else if (has_str_flag && str_flag == "false") {
+          const std::string_view tv = trim_ascii_ws(raw_val);
+          if (!tv.empty() && is_valid_json_value(tv)) {
+            json.append(tv);
+          } else {
+            json.push_back('"');
+            json += anthropic::json_escape(raw_val);
+            json.push_back('"');
+          }
+        } else {
+          const std::string_view tv = trim_ascii_ws(raw_val);
+          const bool looks_structured =
+              !tv.empty() &&
+              (tv == "true" || tv == "false" || tv == "null" || tv.front() == '{' ||
+               tv.front() == '[' || tv.front() == '-' ||
+               (tv.front() >= '0' && tv.front() <= '9'));
+          if (looks_structured && is_valid_json_value(tv)) {
+            json.append(tv);
+          } else {
+            json.push_back('"');
+            json += anthropic::json_escape(raw_val);
+            json.push_back('"');
+          }
+        }
+      }
+      ppos = pend + ptag.close_tag.size();
+    }
+    json.push_back('}');
+    calls_out.emplace_back(std::move(fn_name), std::move(json));
+    pos = inv_end + itag.close_tag.size();
+  }
+  return !calls_out.empty();
 }
 
 std::string sse_frame(std::string_view event_type, std::string_view json_data) {
@@ -1163,10 +1371,13 @@ StreamTagParser::StreamTagParser(bool initial_in_think,
 void StreamTagParser::reset_tool_scan_state() noexcept {
   tool_mode_decided_ = false;
   tool_is_json_ = false;
+  tool_is_dsml_ = false;
   tool_json_in_string_ = false;
   tool_json_escape_ = false;
   tool_json_depth_ = 0;
   tool_scan_pos_ = 0;
+  tool_open_tag_ = {};
+  tool_close_tag_ = {};
 }
 
 void StreamTagParser::reset(bool initial_in_think) {
@@ -1243,6 +1454,34 @@ void StreamTagParser::handle_completed_tool_call(std::vector<StreamEvent>& out,
   emit_text(out, fallback);
 }
 
+void StreamTagParser::handle_completed_dsml_calls(std::vector<StreamEvent>& out,
+                                                  std::string_view open_tag,
+                                                  std::string_view close_tag,
+                                                  std::string_view body) {
+  std::vector<std::pair<std::string, std::string>> calls;
+  if (parse_dsml_tool_calls(body, calls)) {
+    pending_ws_.clear();
+    just_closed_block_ = true;
+    for (auto& kv : calls) {
+      StreamEvent ev;
+      ev.type = StreamEventType::ToolCall;
+      ev.id = next_tool_id();
+      ev.name = std::move(kv.first);
+      ev.arguments_json = std::move(kv.second);
+      out.push_back(std::move(ev));
+    }
+    return;
+  }
+
+  flush_pending_ws(out);
+  std::string fallback;
+  fallback.reserve(open_tag.size() + body.size() + close_tag.size());
+  fallback.append(open_tag);
+  fallback.append(body);
+  fallback.append(close_tag);
+  emit_text(out, fallback);
+}
+
 std::vector<StreamEvent> StreamTagParser::feed(std::string_view chunk) {
   std::vector<StreamEvent> out;
   if (chunk.empty()) return out;
@@ -1303,11 +1542,38 @@ std::vector<StreamEvent> StreamTagParser::feed(std::string_view chunk) {
         state_ = State::InToolCall;
         tool_buf_.clear();
         reset_tool_scan_state();
+        tool_open_tag_ = kToolOpen;
+        tool_close_tag_ = kToolClose;
         pos += kToolOpen.size();
         continue;
       }
-      if (is_proper_prefix(rem, kThinkOpen) ||
-          (parse_tool_calls_ && is_proper_prefix(rem, kToolOpen))) {
+      if (parse_tool_calls_) {
+        bool matched_dsml = false;
+        for (const auto& dt : kDsmlBlockTags) {
+          if (rem.size() >= dt.open.size() && rem.substr(0, dt.open.size()) == dt.open) {
+            just_closed_block_ = false;
+            state_ = State::InToolCall;
+            tool_buf_.clear();
+            reset_tool_scan_state();
+            tool_is_dsml_ = true;
+            tool_open_tag_ = dt.open;
+            tool_close_tag_ = dt.close;
+            pos += dt.open.size();
+            matched_dsml = true;
+            break;
+          }
+        }
+        if (matched_dsml) continue;
+      }
+      bool partial_tag = is_proper_prefix(rem, kThinkOpen);
+      if (!partial_tag && parse_tool_calls_) {
+        partial_tag = is_proper_prefix(rem, kToolOpen);
+        for (const auto& dt : kDsmlBlockTags) {
+          if (partial_tag) break;
+          if (is_proper_prefix(rem, dt.open)) partial_tag = true;
+        }
+      }
+      if (partial_tag) {
         carry_.assign(rem);
         break;
       }
@@ -1346,74 +1612,90 @@ std::vector<StreamEvent> StreamTagParser::feed(std::string_view chunk) {
       tool_buf_.append(work.data() + pos, work.size() - pos);
       pos = work.size();
 
-      if (!tool_mode_decided_) {
-        while (tool_scan_pos_ < tool_buf_.size() && is_ascii_ws(tool_buf_[tool_scan_pos_])) {
-          ++tool_scan_pos_;
-        }
-        if (tool_scan_pos_ < tool_buf_.size()) {
-          tool_mode_decided_ = true;
-          tool_is_json_ = (tool_buf_[tool_scan_pos_] == '{');
-        }
-      }
+      const std::string_view close_tag =
+          tool_close_tag_.empty() ? kToolClose : tool_close_tag_;
+      const std::string_view open_tag =
+          tool_open_tag_.empty() ? kToolOpen : tool_open_tag_;
 
       size_t close_pos = std::string::npos;
-      if (tool_mode_decided_ && tool_is_json_) {
-        // Track JSON string/escape/brace state so a literal `</tool_call>`
-        // inside a JSON string argument never closes the tool call early.
-        while (tool_scan_pos_ < tool_buf_.size()) {
-          if (tool_json_in_string_) {
-            const char c = tool_buf_[tool_scan_pos_++];
-            if (tool_json_escape_) {
-              tool_json_escape_ = false;
-            } else if (c == '\\') {
-              tool_json_escape_ = true;
-            } else if (c == '"') {
-              tool_json_in_string_ = false;
-            }
-            continue;
-          }
-          const char c = tool_buf_[tool_scan_pos_];
-          if (c == '<') {
-            const std::string_view rem(tool_buf_.data() + tool_scan_pos_,
-                                       tool_buf_.size() - tool_scan_pos_);
-            if (rem.size() >= kToolClose.size() &&
-                rem.substr(0, kToolClose.size()) == kToolClose) {
-              close_pos = tool_scan_pos_;
-              break;
-            }
-            if (is_proper_prefix(rem, kToolClose)) {
-              break;
-            }
-          } else if (c == '"') {
-            tool_json_in_string_ = true;
-          } else if (c == '{') {
-            ++tool_json_depth_;
-          } else if (c == '}') {
-            if (tool_json_depth_ > 0) --tool_json_depth_;
-          }
-          ++tool_scan_pos_;
-        }
-      } else {
+      if (tool_is_dsml_) {
         const size_t search_from =
-            prev_len >= (kToolClose.size() - 1) ? (prev_len - (kToolClose.size() - 1)) : 0;
-        close_pos = tool_buf_.find(kToolClose, search_from);
+            prev_len >= (close_tag.size() - 1) ? (prev_len - (close_tag.size() - 1)) : 0;
+        close_pos = tool_buf_.find(close_tag, search_from);
+      } else {
+        if (!tool_mode_decided_) {
+          while (tool_scan_pos_ < tool_buf_.size() && is_ascii_ws(tool_buf_[tool_scan_pos_])) {
+            ++tool_scan_pos_;
+          }
+          if (tool_scan_pos_ < tool_buf_.size()) {
+            tool_mode_decided_ = true;
+            tool_is_json_ = (tool_buf_[tool_scan_pos_] == '{');
+          }
+        }
+
+        if (tool_mode_decided_ && tool_is_json_) {
+          // Track JSON string/escape/brace state so a literal `</tool_call>`
+          // inside a JSON string argument never closes the tool call early.
+          while (tool_scan_pos_ < tool_buf_.size()) {
+            if (tool_json_in_string_) {
+              const char c = tool_buf_[tool_scan_pos_++];
+              if (tool_json_escape_) {
+                tool_json_escape_ = false;
+              } else if (c == '\\') {
+                tool_json_escape_ = true;
+              } else if (c == '"') {
+                tool_json_in_string_ = false;
+              }
+              continue;
+            }
+            const char c = tool_buf_[tool_scan_pos_];
+            if (c == '<') {
+              const std::string_view rem(tool_buf_.data() + tool_scan_pos_,
+                                         tool_buf_.size() - tool_scan_pos_);
+              if (rem.size() >= kToolClose.size() &&
+                  rem.substr(0, kToolClose.size()) == kToolClose) {
+                close_pos = tool_scan_pos_;
+                break;
+              }
+              if (is_proper_prefix(rem, kToolClose)) {
+                break;
+              }
+            } else if (c == '"') {
+              tool_json_in_string_ = true;
+            } else if (c == '{') {
+              ++tool_json_depth_;
+            } else if (c == '}') {
+              if (tool_json_depth_ > 0) --tool_json_depth_;
+            }
+            ++tool_scan_pos_;
+          }
+        } else {
+          const size_t search_from =
+              prev_len >= (kToolClose.size() - 1) ? (prev_len - (kToolClose.size() - 1)) : 0;
+          close_pos = tool_buf_.find(kToolClose, search_from);
+        }
       }
 
       if (close_pos != std::string::npos) {
+        const bool was_dsml = tool_is_dsml_;
         std::string body = tool_buf_.substr(0, close_pos);
-        std::string tail = tool_buf_.substr(close_pos + kToolClose.size());
+        std::string tail = tool_buf_.substr(close_pos + close_tag.size());
         tool_buf_.clear();
         reset_tool_scan_state();
         state_ = State::Normal;
-        handle_completed_tool_call(out, body);
+        if (was_dsml) {
+          handle_completed_dsml_calls(out, open_tag, close_tag, body);
+        } else {
+          handle_completed_tool_call(out, body);
+        }
         if (!tail.empty()) {
           work = std::move(tail);
           pos = 0;
         }
       } else if (tool_buf_.size() > kMaxToolBufferBytes) {
-        // Safety valve against runaway unclosed <tool_call>.
+        // Safety valve against runaway unclosed tool block.
         flush_pending_ws(out);
-        emit_text(out, kToolOpen);
+        emit_text(out, open_tag);
         emit_text(out, tool_buf_);
         tool_buf_.clear();
         reset_tool_scan_state();
@@ -1443,6 +1725,9 @@ std::vector<StreamEvent> StreamTagParser::finish() {
     }
     state_ = State::Normal;
   } else if (state_ == State::InToolCall) {
+    const bool was_dsml = tool_is_dsml_;
+    const std::string_view open_tag =
+        tool_open_tag_.empty() ? kToolOpen : tool_open_tag_;
     std::string body = std::move(tool_buf_);
     body.append(carry_);
     tool_buf_.clear();
@@ -1450,24 +1735,47 @@ std::vector<StreamEvent> StreamTagParser::finish() {
     reset_tool_scan_state();
     state_ = State::Normal;
 
-    std::string name;
-    std::string args_json;
-    if (try_parse_tool_call_body(body, name, args_json)) {
-      pending_ws_.clear();
-      just_closed_block_ = true;
-      StreamEvent ev;
-      ev.type = StreamEventType::ToolCall;
-      ev.id = next_tool_id();
-      ev.name = std::move(name);
-      ev.arguments_json = std::move(args_json);
-      out.push_back(std::move(ev));
+    if (was_dsml) {
+      std::vector<std::pair<std::string, std::string>> calls;
+      if (parse_dsml_tool_calls(body, calls)) {
+        pending_ws_.clear();
+        just_closed_block_ = true;
+        for (auto& kv : calls) {
+          StreamEvent ev;
+          ev.type = StreamEventType::ToolCall;
+          ev.id = next_tool_id();
+          ev.name = std::move(kv.first);
+          ev.arguments_json = std::move(kv.second);
+          out.push_back(std::move(ev));
+        }
+      } else {
+        flush_pending_ws(out);
+        std::string fallback;
+        fallback.reserve(open_tag.size() + body.size());
+        fallback.append(open_tag);
+        fallback.append(body);
+        emit_text(out, fallback);
+      }
     } else {
-      flush_pending_ws(out);
-      std::string fallback;
-      fallback.reserve(kToolOpen.size() + body.size());
-      fallback.append(kToolOpen);
-      fallback.append(body);
-      emit_text(out, fallback);
+      std::string name;
+      std::string args_json;
+      if (try_parse_tool_call_body(body, name, args_json)) {
+        pending_ws_.clear();
+        just_closed_block_ = true;
+        StreamEvent ev;
+        ev.type = StreamEventType::ToolCall;
+        ev.id = next_tool_id();
+        ev.name = std::move(name);
+        ev.arguments_json = std::move(args_json);
+        out.push_back(std::move(ev));
+      } else {
+        flush_pending_ws(out);
+        std::string fallback;
+        fallback.reserve(kToolOpen.size() + body.size());
+        fallback.append(kToolOpen);
+        fallback.append(body);
+        emit_text(out, fallback);
+      }
     }
   }
   return out;

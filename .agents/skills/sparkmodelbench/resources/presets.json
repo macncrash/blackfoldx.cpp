@@ -1,0 +1,222 @@
+{
+  "dsv41-tp4": {
+    "description": "DeepSeek-V4.1-Flash-1214 on 4x DGX Spark GB10 (TP=4 Dual-Rail 200G RoCEv2)",
+    "default_url": "http://dgx5:8210",
+    "default_model": "DeepSeek-V4.1-Flash-1214-BLACKFOLDX",
+    "entry_defaults": {
+      "package": "blackfold/blackfold-dsv41-tp4",
+      "model_family": "DeepSeek-V4.1-Flash",
+      "model_display": "DeepSeek-V4.1-Flash",
+      "engine_display": "Blackfold.cpp (DSV4.1-1214, TP=4)",
+      "engine_vendor": "Blackfold",
+      "engine_tag": "Blackfold",
+      "hardware_short": "4\u00d7 DGX Spark (TP4)",
+      "hardware_group": "4\u00d7 DGX Spark",
+      "tp_tier": "tp4-512gb",
+      "tp_tier_label": "TP=4 \u00b7 512 GB Class",
+      "min_memory_gb": 360,
+      "memory_range": "360\u2013480 GB \u00b7 TP=4",
+      "checkpoint_use": "modified",
+      "precision": {
+        "target": "native",
+        "kv": "exact"
+      },
+      "precision_short": "Native MXFP4+FP8 \u00b7 Exact KV",
+      "precision_detail": "Native DeepSeek-V4.1-Flash-1214 MXFP4 routed experts + FP8 dense weights + exact NSA KV cache",
+      "provenance": "community"
+    },
+    "appliance_template": {
+      "hardware": "4x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 512 GiB total)",
+      "topology": "TP=4 dual-rail 200G ConnectX-7 RoCEv2 (zero NCCL, pure libibverbs)",
+      "negotiated_link_speed": "200 Gbps per rail (400G dual-rail RoCEv2)",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_revision": "local-1214",
+      "quantisation": "Native MXFP4 routed experts + FP8 dense + BF16 head",
+      "kv_cache_dtype": "BF16/MXFP8 native NSA KV",
+      "serving_engine": "blackfold.cpp (blackfold-router + blackfold-worker --arch dsv41)",
+      "serving_image": "native C++20 / CUDA 13.0 sm_121a binary",
+      "drafter": "DSpark",
+      "context_limit": 262144,
+      "scheduler": "blackfold-router binary bus (bf_transport)",
+      "competing_traffic": "Dedicated idle cluster run",
+      "gpu_clock_capped": false,
+      "runtime_flags": {}
+    }
+  },
+  "dsv41-tp2": {
+    "description": "DeepSeek-V4.1-Flash-1017/1214 on 2x DGX Spark GB10 (TP=2 RoCEv2)",
+    "default_url": "http://dgx1:8210",
+    "default_model": "DeepSeek-V4.1-Flash-1017-BLACKFOLDX",
+    "entry_defaults": {
+      "package": "blackfold/blackfold-dsv41-tp2",
+      "model_family": "DeepSeek-V4.1-Flash",
+      "model_display": "DeepSeek-V4.1-Flash",
+      "engine_display": "Blackfold.cpp (DSV4.1, TP=2)",
+      "engine_vendor": "Blackfold",
+      "engine_tag": "Blackfold",
+      "hardware_short": "2\u00d7 DGX Spark (TP2)",
+      "hardware_group": "2\u00d7 DGX Spark",
+      "tp_tier": "tp2-256gb",
+      "tp_tier_label": "TP=2 \u00b7 256 GB Class",
+      "min_memory_gb": 180,
+      "memory_range": "180\u2013240 GB \u00b7 TP=2",
+      "checkpoint_use": "modified",
+      "precision": {
+        "target": "reduced",
+        "kv": "fp8"
+      },
+      "precision_short": "EXL3 / MXFP4 \u00b7 FP8 KV",
+      "precision_detail": "Quantized DeepSeek-V4.1-Flash TP=2 checkpoint with FP8 KV cache",
+      "provenance": "community"
+    },
+    "appliance_template": {
+      "hardware": "2x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 256 GiB total)",
+      "topology": "TP=2 dual-rail 200G ConnectX-7 RoCEv2 (pure libibverbs)",
+      "negotiated_link_speed": "200 Gbps per rail (400G dual-rail RoCEv2)",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "model_revision": "local",
+      "quantisation": "EXL3 / MXFP4",
+      "kv_cache_dtype": "fp8",
+      "serving_engine": "blackfold.cpp (blackfold-router + blackfold-worker --arch dsv41)",
+      "serving_image": "native C++20 / CUDA 13.0 sm_121a binary",
+      "drafter": "DSpark",
+      "context_limit": 262144,
+      "scheduler": "blackfold-router binary bus (bf_transport)",
+      "competing_traffic": "Dedicated idle pair run",
+      "gpu_clock_capped": false,
+      "runtime_flags": {}
+    }
+  },
+  "glm53-tp2": {
+    "description": "GLM-5.3-Flash-EXL3 on 2x DGX Spark GB10 (TP=2 RoCEv2)",
+    "default_url": "http://dgx3:8889",
+    "default_model": "GLM-5.3-BLACKFOLDX",
+    "entry_defaults": {
+      "package": "blackfold/blackfold-glm53-tp2",
+      "model_family": "GLM-5.3-Flash",
+      "model_display": "GLM-5.3-Flash",
+      "engine_display": "Blackfold.cpp (GLM-5.3-EXL3, TP=2)",
+      "engine_vendor": "Blackfold",
+      "engine_tag": "Blackfold",
+      "hardware_short": "2\u00d7 DGX Spark (TP2)",
+      "hardware_group": "2\u00d7 DGX Spark",
+      "tp_tier": "tp2-256gb",
+      "tp_tier_label": "TP=2 \u00b7 256 GB Class",
+      "min_memory_gb": 180,
+      "memory_range": "180\u2013240 GB \u00b7 TP=2 only",
+      "checkpoint_use": "modified",
+      "precision": {
+        "target": "reduced",
+        "kv": "fp8"
+      },
+      "precision_short": "EXL3 \u00b7 W8A16 dense \u00b7 FP8 MLA KV",
+      "precision_detail": "GLM-5.3-Flash-EXL3 with online W8A16 dense compression, FP8 MLA KV cache, and adaptive Q4 DFlash2 speculative decoding",
+      "provenance": "community"
+    },
+    "appliance_template": {
+      "hardware": "2x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 256 GiB total)",
+      "topology": "TP=2 dual-rail 200G ConnectX-7 RoCEv2",
+      "negotiated_link_speed": "200 Gbps per rail (400G dual-rail RoCEv2)",
+      "model": "GLM-5.3-Flash-EXL3",
+      "model_revision": "local-exl3",
+      "quantisation": "EXL3 + online W8A16 dense",
+      "kv_cache_dtype": "fp8 MLA KV",
+      "serving_engine": "blackfold.cpp (blackfold-router + blackfold-worker --arch glm5)",
+      "serving_image": "native C++20 / CUDA 13.0 sm_121a binary",
+      "drafter": "DFlash2 Q4 adaptive",
+      "context_limit": 262144,
+      "scheduler": "blackfold-router binary bus (bf_transport)",
+      "competing_traffic": "Dedicated idle pair run",
+      "gpu_clock_capped": false,
+      "runtime_flags": {}
+    }
+  },
+  "qwen4-tp1": {
+    "description": "Qwen4-35B-A3B on 1x DGX Spark GB10 (TP=1)",
+    "default_url": "http://dgx2:8210",
+    "default_model": "Qwen4-35B-A3B-BLACKFOLDX",
+    "entry_defaults": {
+      "package": "blackfold/blackfold-qwen4-tp1",
+      "model_family": "Qwen4-35B-A3B",
+      "model_display": "Qwen4-35B-A3B",
+      "engine_display": "Blackfold.cpp (Qwen4-35B-A3B, TP=1)",
+      "engine_vendor": "Blackfold",
+      "engine_tag": "Blackfold",
+      "hardware_short": "1\u00d7 DGX Spark (TP1)",
+      "hardware_group": "1\u00d7 DGX Spark",
+      "tp_tier": "tp1-128gb",
+      "tp_tier_label": "TP=1 \u00b7 128 GB Class",
+      "min_memory_gb": 96,
+      "memory_range": "96\u2013128 GB \u00b7 TP=1",
+      "checkpoint_use": "modified",
+      "precision": {
+        "target": "reduced",
+        "kv": "fp8"
+      },
+      "precision_short": "NVFP4 Experts \u00b7 W8A16 Dense \u00b7 FP8 KV",
+      "precision_detail": "Qwen4-35B-A3B NVFP4 experts, W8A16 dense projections, FP8 QSA KV cache, DFlash2 + Dual-SAM v2",
+      "provenance": "community"
+    },
+    "appliance_template": {
+      "hardware": "1x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X)",
+      "topology": "Single-node TP=1",
+      "negotiated_link_speed": "local",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "model_revision": "local-nvfp4",
+      "quantisation": "NVFP4 experts + W8A16 dense",
+      "kv_cache_dtype": "fp8 QSA KV",
+      "serving_engine": "blackfold.cpp (blackfold-router + blackfold-worker --arch qwen4)",
+      "serving_image": "native C++20 / CUDA 13.0 sm_121a binary",
+      "drafter": "DFlash2 + Dual-SAM v2",
+      "context_limit": 262144,
+      "scheduler": "SessionPool continuous batching",
+      "competing_traffic": "Dedicated idle node run",
+      "gpu_clock_capped": false,
+      "runtime_flags": {}
+    }
+  },
+  "inkling2-mini-tp1": {
+    "description": "Inkling-2-Mini on 1x DGX Spark GB10 (TP=1)",
+    "default_url": "http://192.168.8.16:8210",
+    "default_model": "Inkling-2-Mini-BLACKFOLDX",
+    "entry_defaults": {
+      "package": "blackfold/blackfold-inkling2-mini-tp1",
+      "model_family": "Inkling-2-Mini",
+      "model_display": "Inkling-2-Mini",
+      "engine_display": "Blackfold.cpp (Inkling-2-Mini, TP=1)",
+      "engine_vendor": "Blackfold",
+      "engine_tag": "Blackfold",
+      "hardware_short": "1\u00d7 DGX Spark (TP1)",
+      "hardware_group": "1\u00d7 DGX Spark",
+      "tp_tier": "tp1-128gb",
+      "tp_tier_label": "TP=1 \u00b7 128 GB Class",
+      "min_memory_gb": 64,
+      "memory_range": "64\u2013128 GB \u00b7 TP=1",
+      "checkpoint_use": "modified",
+      "precision": {
+        "target": "reduced",
+        "kv": "fp8"
+      },
+      "precision_short": "NF3 / Reduced \u00b7 FP8/Q4 KV",
+      "precision_detail": "Inkling-2-Mini looped core with DSpark and continuous batching",
+      "provenance": "community"
+    },
+    "appliance_template": {
+      "hardware": "1x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X)",
+      "topology": "Single-node TP=1",
+      "negotiated_link_speed": "local",
+      "model": "Inkling-2-Mini",
+      "model_revision": "local",
+      "quantisation": "NF3",
+      "kv_cache_dtype": "fp8",
+      "serving_engine": "blackfold.cpp (blackfold-router + blackfold-worker --arch inkling2)",
+      "serving_image": "native C++20 / CUDA 13.0 sm_121a binary",
+      "drafter": "DSpark",
+      "context_limit": 262144,
+      "scheduler": "blackfold-router batched",
+      "competing_traffic": "Dedicated idle node run",
+      "gpu_clock_capped": false,
+      "runtime_flags": {}
+    }
+  }
+}

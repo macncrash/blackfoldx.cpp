@@ -580,6 +580,31 @@ struct DeepSeekV41Engine::Impl {
   size_t ring_rows_per_slot() const { return static_cast<size_t>(cfg.window) + kRingExtra; }
   size_t slot_wbase(int s) const { return static_cast<size_t>(s) * ring_rows_per_slot(); }
   size_t slot_dpool_wbase(int s) const { return static_cast<size_t>(s) * dpool.ring; }
+
+  static size_t batch_spec_max_b() {
+    static const size_t v = [] {
+      size_t val = 2;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B")) {
+        char* end = nullptr;
+        long parsed = std::strtol(e, &end, 10);
+        if (end && end != e && parsed >= 0) {
+          val = static_cast<size_t>(std::min<long>(parsed, static_cast<long>(kRoundMaxRows)));
+        }
+      }
+      return val;
+    }();
+    return v;
+  }
+
+  void invalidate_slot_dpool(int s) {
+    if (s >= 0 && static_cast<size_t>(s) < slots.size()) {
+      slots[s].dpool_valid = false;
+      slots[s].dpool_absorbed = 0;
+    }
+    if (dpool_owner_slot == s) {
+      dpool_owner_slot = -1;
+    }
+  }
   uint64_t slot_dpool_ring_ptr(size_t j, int s) const {
     return dpool.rings[j] + slot_dpool_wbase(s) * dpool.hd * 2ull;
   }
@@ -1168,7 +1193,8 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool save_prefix_checkpoint(uint32_t slot, size_t pos, std::string& err) {
-    const bool save_dp = opts.use_dspark && w.dspark.present();
+    const bool save_dp =
+        opts.use_dspark && w.dspark.present() && (slots.empty() || slots[0].dpool_valid);
     auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_dp, 0);
     auto& p = ckpt.payload;
 
@@ -1265,6 +1291,7 @@ struct DeepSeekV41Engine::Impl {
       ++raw_idx;
     }
 
+    bool restored_dpool = false;
     if (opts.use_dspark && w.dspark.present() && dpool.stages > 0 && !p.dpool.empty()) {
       const size_t pbytes = dpool.ring * dpool.hd * 2;
       if (p.dpool.size() == dpool.stages * pbytes) {
@@ -1281,7 +1308,12 @@ struct DeepSeekV41Engine::Impl {
           slots[0].dpool_valid = true;
           slots[0].dpool_absorbed = p.dpool_absorbed;
         }
+        restored_dpool = true;
       }
+    }
+    if (!restored_dpool) {
+      dpool.absorbed = 0;
+      invalidate_slot_dpool(0);
     }
 
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -2759,6 +2791,10 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       prefix_cache.prepare_write_from(start_off, 0);
+      if (opts.use_dspark && w.dspark.present() && !slots.empty()) {
+        slots[0].dpool_valid = true;
+        slots[0].dpool_absorbed = std::max(slots[0].dpool_absorbed, start_off);
+      }
     } else {
       if (!clear_state_caches(false, err)) {
         prefix_cache.clear();
@@ -3713,6 +3749,11 @@ struct DeepSeekV41Engine::Impl {
     // Eager absorb of all R verify rows into each row's per-slot DSpark draft pool
     if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
       if (!drafter_absorb_batch(rd.taps, row_slots, row_pos, R, err)) return false;
+    } else if (!absorb_dpool) {
+      for (size_t i = 0; i < R; ++i) {
+        const int s = row_slots ? row_slots[i] : 0;
+        invalidate_slot_dpool(s);
+      }
     }
     return true;
   }
@@ -3774,8 +3815,15 @@ struct DeepSeekV41Engine::Impl {
         return false;
     }
     if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots.size()) {
-      slots[slot_id].dpool_valid = true;
-      slots[slot_id].dpool_absorbed = start + n;
+      const bool full_window = (first == 0) || (keep >= static_cast<size_t>(cfg.window));
+      const bool contiguous =
+          slots[slot_id].dpool_valid && (slots[slot_id].dpool_absorbed >= first);
+      if (full_window || contiguous) {
+        slots[slot_id].dpool_valid = true;
+        slots[slot_id].dpool_absorbed = start + n;
+      } else {
+        invalidate_slot_dpool(slot_id);
+      }
     }
     if (slot_id == 0) dpool.absorbed = start + n;
     return true;
@@ -3792,8 +3840,12 @@ struct DeepSeekV41Engine::Impl {
       pos[i] = p;
       rows[i] = static_cast<int64_t>(slot_dpool_wbase(s)) + mod_pos(p, dr_ring);
       if (s >= 0 && static_cast<size_t>(s) < slots.size()) {
-        slots[s].dpool_valid = true;
-        slots[s].dpool_absorbed = std::max(slots[s].dpool_absorbed, static_cast<size_t>(p + 1));
+        if (p == 0) {
+          slots[s].dpool_valid = true;
+          slots[s].dpool_absorbed = 1;
+        } else if (slots[s].dpool_valid) {
+          slots[s].dpool_absorbed = std::max(slots[s].dpool_absorbed, static_cast<size_t>(p + 1));
+        }
       }
       if (s == 0) dpool.absorbed = std::max(dpool.absorbed, static_cast<size_t>(p + 1));
     }
@@ -4487,9 +4539,9 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       prefix_cache.prepare_write_from(start_off, 0);
-      if (clear_dpool) {
+      if (clear_dpool && st.dpool_valid) {
         dpool_owner_slot = 0;
-        st.dpool_valid = true;
+        if (st.dpool_absorbed < start_off) st.dpool_absorbed = start_off;
       }
     } else if (slot_id == 0 && plan.mode == 1u && start_off > 0) {
       if (!clear_state_tail(start_off, err)) {
@@ -4500,6 +4552,7 @@ struct DeepSeekV41Engine::Impl {
       if (clear_dpool) {
         dpool_owner_slot = 0;
         st.dpool_valid = true;
+        st.dpool_absorbed = start_off;
       }
     } else {
       if (!clear_state_caches_slot(slot_id, false, clear_dpool, err)) {
@@ -4538,6 +4591,9 @@ struct DeepSeekV41Engine::Impl {
     if (start + n > seq_len || n == 0 || n > kChunkRows) {
       err = "invalid step_prefill_slot chunk range";
       return false;
+    }
+    if (!absorb_dpool) {
+      invalidate_slot_dpool(slot_id);
     }
     if (use_fast_tail && n <= kRingExtra && n <= kRoundMaxRows) {
       int64_t rids[kRoundMaxRows]{};
@@ -4660,8 +4716,25 @@ struct DeepSeekV41Engine::Impl {
         plan.end_slot = s;
       }
     }
+    static const bool prof_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
+    std::chrono::steady_clock::time_point t_begin0{};
+    if (prof_on) t_begin0 = std::chrono::steady_clock::now();
     if (!send_begin_prefill_slot_cmd(slot_id, plan, want_dpool, prompt_ids, err)) return false;
     if (!apply_begin_prefill_slot_local(slot_id, plan, want_dpool, prompt_ids, err)) return false;
+    if (prof_on) {
+      cudaStreamSynchronize(stream);
+      const double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin0)
+              .count();
+      std::fprintf(stderr,
+                   "DSV41_BEGIN_PREFILL_SLOT(slot=%d seq=%zu mode=%u resume_pos=%u split_pos=%u "
+                   "end_pos=%u): restore_clear=%.2fms\n",
+                   slot_id, prompt_ids.size(), plan.mode, plan.resume_pos, plan.split_pos,
+                   plan.end_pos, ms);
+    }
     start_offset = static_cast<int>(plan.resume_pos);
     return true;
   }
@@ -4694,12 +4767,22 @@ struct DeepSeekV41Engine::Impl {
       }
       return v;
     }();
+    static const size_t interleave_chunk = [] {
+      size_t v = 4096;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_INTERLEAVE_CHUNK")) {
+        char* end = nullptr;
+        long parsed = std::strtol(e, &end, 10);
+        if (end && end != e && parsed > 0) {
+          v = static_cast<size_t>(parsed);
+        }
+      }
+      return std::clamp<size_t>(v, std::min<size_t>(512, eff_chunk_rows), eff_chunk_rows);
+    }();
     size_t other_active = 0;
     for (size_t i = 0; i < slots.size(); ++i) {
       if (static_cast<int>(i) != slot_id && slots[i].active) ++other_active;
     }
-    const size_t max_chunk = (other_active > 0) ? std::min<size_t>(eff_chunk_rows, 2048)
-                                                : eff_chunk_rows;
+    const size_t max_chunk = (other_active > 0) ? interleave_chunk : eff_chunk_rows;
     size_t lim = seq_len;
     if (slot_id == 0 && st.prefill_plan.split_pos > start && st.prefill_plan.split_pos < seq_len) {
       lim = st.prefill_plan.split_pos;
@@ -4710,7 +4793,7 @@ struct DeepSeekV41Engine::Impl {
          start + n == st.prefill_plan.split_pos);
     const bool hit_end =
         (slot_id == 0 && st.prefill_plan.end_pos == seq_len && start + n == seq_len);
-    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present() && (other_active == 0);
     const bool rings_ready =
         (start > 0) &&
         (start == static_cast<size_t>(st.prefill_plan.resume_pos) || st.prefill_replay == 0 ||
@@ -4719,6 +4802,12 @@ struct DeepSeekV41Engine::Impl {
         rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) &&
         ((start % prefix_align()) == 0);
 
+    static const bool prof_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
+    std::chrono::steady_clock::time_point t_step0{};
+    if (prof_on) t_step0 = std::chrono::steady_clock::now();
     if (!send_step_prefill_slot_cmd(slot_id, start, n, st.prefill_replay, hit_split,
                                     st.prefill_plan.split_slot, hit_end, st.prefill_plan.end_slot,
                                     absorb_dpool, use_fast_tail, err)) {
@@ -4729,6 +4818,19 @@ struct DeepSeekV41Engine::Impl {
                                        st.prefill_plan.end_slot, absorb_dpool, use_fast_tail,
                                        err)) {
       return false;
+    }
+    if (prof_on) {
+      cudaStreamSynchronize(stream);
+      const double step_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0)
+              .count();
+      std::fprintf(stderr,
+                   "DSV41_STEP_PREFILL_SLOT(slot=%d resume_pos=%u start=%zu n=%zu seq=%zu "
+                   "other_active=%zu absorb_dpool=%d use_fast_tail=%d split=%d end=%d): "
+                   "step=%.2fms\n",
+                   slot_id, st.prefill_plan.resume_pos, start, n, seq_len, other_active,
+                   absorb_dpool ? 1 : 0, use_fast_tail ? 1 : 0, hit_split ? 1 : 0,
+                   hit_end ? 1 : 0, step_ms);
     }
 
     offset = static_cast<int>(start + n);
@@ -4811,7 +4913,7 @@ struct DeepSeekV41Engine::Impl {
       if (params[i].temperature > 1e-5f) all_greedy = false;
     }
 
-    const bool absorb_dpool = opts.use_dspark && w.dspark.present();
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present() && (B <= batch_spec_max_b());
     if (!send_batch_decode_cmd(rslots, rids, rpos, tails.data(), B, absorb_dpool, err))
       return false;
     if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, B, false, absorb_dpool,
@@ -5010,6 +5112,9 @@ struct DeepSeekV41Engine::Impl {
         out_tokens[0] = std::move(single_out);
       }
       return true;
+    }
+    if (B > batch_spec_max_b()) {
+      return true;  // clean fallback to fixed-shape CUDA-graphed decode_batch_slots
     }
 
     const bool mode_none = (opts.spec_mode == "none");

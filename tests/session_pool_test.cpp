@@ -2548,11 +2548,15 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
     }
     std::lock_guard<std::mutex> lk(mu_);
     ++multi_spec_calls_;
-    if (force_multi_spec_fallback.load(std::memory_order_acquire)) {
+    const size_t B = slot_ids.size();
+    const int max_b = max_spec_batch_size.load(std::memory_order_acquire);
+    if (force_multi_spec_fallback.load(std::memory_order_acquire) ||
+        (max_b > 0 && static_cast<int>(B) > max_b)) {
+      if (B >= 3) ++multi_spec_fallback_ge3_;
       out_tokens.clear();
       return true;
     }
-    const size_t B = slot_ids.size();
+    if (B == 2) ++multi_spec_applied_b2_;
     out_tokens.assign(B, {});
     for (size_t i = 0; i < B; ++i) {
       auto& s = slots_[static_cast<size_t>(slot_ids[i])];
@@ -2584,6 +2588,7 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
     }
     std::lock_guard<std::mutex> lk(mu_);
     ++decode_batch_calls_;
+    if (slot_ids.size() >= 3) ++decode_batch_ge3_calls_;
     out_tokens.resize(slot_ids.size());
     for (size_t i = 0; i < slot_ids.size(); ++i) {
       auto& s = slots_[static_cast<size_t>(slot_ids[i])];
@@ -2607,6 +2612,7 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
   }
 
   std::atomic<bool> force_multi_spec_fallback{false};
+  std::atomic<int> max_spec_batch_size{0};  // 0 = unlimited; >0 = fallback empty when B > max_b
   std::atomic<int> delay_us{0};
 
   uint64_t single_spec_calls() const {
@@ -2617,9 +2623,21 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
     std::lock_guard<std::mutex> lk(mu_);
     return multi_spec_calls_;
   }
+  uint64_t multi_spec_applied_b2() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return multi_spec_applied_b2_;
+  }
+  uint64_t multi_spec_fallback_ge3() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return multi_spec_fallback_ge3_;
+  }
   uint64_t decode_batch_calls() const {
     std::lock_guard<std::mutex> lk(mu_);
     return decode_batch_calls_;
+  }
+  uint64_t decode_batch_ge3_calls() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return decode_batch_ge3_calls_;
   }
   uint32_t last_single_spec_eos() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2643,7 +2661,10 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
   int allocated_ = 0;
   uint64_t single_spec_calls_ = 0;
   uint64_t multi_spec_calls_ = 0;
+  uint64_t multi_spec_applied_b2_ = 0;
+  uint64_t multi_spec_fallback_ge3_ = 0;
   uint64_t decode_batch_calls_ = 0;
+  uint64_t decode_batch_ge3_calls_ = 0;
   uint32_t last_single_spec_eos_ = 0;
   uint32_t last_single_spec_im_end_ = 0;
 };
@@ -2783,6 +2804,123 @@ void test_ignore_eos_cached_prefix_and_multi_slot_spec() {
   }
 }
 
+void test_batch_spec_max_b2_and_ge3_fallback() {
+  std::printf("[test] batch_spec_max_b2_and_ge3_fallback...\n");
+
+  // 1. At B == 2 with max_spec_batch_size == 2, SessionPool uses decode_batch_spec and never
+  //    falls back to decode_batch (exact outputs, 0 dropped tokens).
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/0);
+    backend.max_spec_batch_size.store(2, std::memory_order_release);
+    backend.delay_us.store(1500, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    opts.max_prefills_per_step = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest req0{};
+    req0.prompt_tokens = {101, 102, 103, 104};
+    req0.max_new_tokens = 16;
+    req0.sampling.seed = 1001;
+
+    bf::BatchedPrefillRequest req1{};
+    req1.prompt_tokens = {201, 202, 203, 204};
+    req1.max_new_tokens = 16;
+    req1.sampling.seed = 1002;
+
+    const auto exp0 = compute_serial_expected(req0);
+    const auto exp1 = compute_serial_expected(req1);
+    std::vector<uint32_t> s0, s1;
+    StartLatch latch(2);
+    bf::SessionResult r0{}, r1{};
+
+    std::thread t0([&]() {
+      bf::SessionCallbacks cb{};
+      cb.on_token = [&](uint32_t t) {
+        s0.push_back(t);
+        return true;
+      };
+      latch.arrive_and_wait();
+      r0 = pool.run(req0, cb);
+    });
+    std::thread t1([&]() {
+      bf::SessionCallbacks cb{};
+      cb.on_token = [&](uint32_t t) {
+        s1.push_back(t);
+        return true;
+      };
+      latch.arrive_and_wait();
+      r1 = pool.run(req1, cb);
+    });
+    t0.join();
+    t1.join();
+
+    CHECK(r0.ok && !r0.cancelled && r0.generated_tokens == exp0 && s0 == exp0);
+    CHECK(r1.ok && !r1.cancelled && r1.generated_tokens == exp1 && s1 == exp1);
+    CHECK(backend.multi_spec_applied_b2() >= 1);
+    CHECK(backend.decode_batch_calls() == 0);
+    CHECK(backend.allocated_count() == 0);
+  }
+
+  // 2. At B == 4 -> 3 -> 2 -> 1 with max_spec_batch_size == 2:
+  //    decode_batch_spec returns true with empty out_tokens while B >= 3, so SessionPool
+  //    cleanly falls back to decode_batch; once B drops to 2, SessionPool resumes using
+  //    decode_batch_spec. All 4 streams must match serial reference exactly with 0 dropped tokens.
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/0);
+    backend.max_spec_batch_size.store(2, std::memory_order_release);
+    backend.delay_us.store(1500, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    opts.max_prefills_per_step = 4;
+    bf::SessionPool pool(backend, opts);
+
+    constexpr int kN = 4;
+    const int kLens[kN] = {8, 12, 22, 26};
+    std::vector<bf::BatchedPrefillRequest> reqs(kN);
+    std::vector<std::vector<uint32_t>> expected(kN);
+    std::vector<std::vector<uint32_t>> streamed(kN);
+    std::vector<bf::SessionResult> results(kN);
+
+    for (int i = 0; i < kN; ++i) {
+      reqs[i].prompt_tokens = {static_cast<uint32_t>(300 + i), static_cast<uint32_t>(400 + i),
+                               static_cast<uint32_t>(500 + i)};
+      reqs[i].max_new_tokens = kLens[i];
+      reqs[i].sampling.seed = static_cast<uint64_t>(2000 + i);
+      expected[i] = compute_serial_expected(reqs[i]);
+    }
+
+    StartLatch latch(kN);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kN; ++i) {
+      threads.emplace_back([&, i]() {
+        bf::SessionCallbacks cb{};
+        cb.on_token = [&, i](uint32_t t) {
+          streamed[static_cast<size_t>(i)].push_back(t);
+          return true;
+        };
+        latch.arrive_and_wait();
+        results[static_cast<size_t>(i)] = pool.run(reqs[static_cast<size_t>(i)], cb);
+      });
+    }
+    for (auto& th : threads) th.join();
+
+    for (int i = 0; i < kN; ++i) {
+      const auto idx = static_cast<size_t>(i);
+      CHECK(results[idx].ok && !results[idx].cancelled);
+      CHECK(results[idx].generated_tokens == expected[idx]);
+      CHECK(streamed[idx] == expected[idx]);
+    }
+
+    CHECK(backend.multi_spec_fallback_ge3() >= 1);
+    CHECK(backend.decode_batch_ge3_calls() >= 1);
+    CHECK(backend.multi_spec_applied_b2() >= 1);
+    CHECK(backend.allocated_count() == 0);
+    auto st = pool.stats();
+    CHECK(st.active_slots == 0 && st.failed_requests == 0 && st.completed_requests == kN);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2809,6 +2947,7 @@ int main() {
   test_lowest_slot_id_preference_and_idle_burst();
   test_redteam_default_spec_fallback_failure_accounting_and_eos_release();
   test_ignore_eos_cached_prefix_and_multi_slot_spec();
+  test_batch_spec_max_b2_and_ge3_fallback();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

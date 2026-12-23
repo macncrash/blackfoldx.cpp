@@ -2811,8 +2811,9 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
     const char* e = std::getenv("BLACKFOLD_DSV41_MXFP8");
     return !e || e[0] != '0';
   }();
-  const bool use_mxfp8 = mxfp8_env_on && (l.fmt == 1) && (m >= 256) && ((l.k & 63) == 0) &&
-                         ((l.n & 31) == 0) && (ws_ != nullptr) && dsv41_device_is_sm120() &&
+  const bool use_mxfp8 = !g_force_exact_moe && mxfp8_env_on && (l.fmt == 1) && (m >= 256) &&
+                         ((l.k & 63) == 0) && ((l.n & 31) == 0) && (ws_ != nullptr) &&
+                         dsv41_device_is_sm120() &&
                          ws_->ensure_mxfp8(m * static_cast<size_t>(l.k),
                                            m * static_cast<size_t>(l.k >> 5), cu_s);
   const bool use_cublas =
@@ -3125,8 +3126,8 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
           return !e || e[0] != '0';
         }();
         const bool use_mxfp8_sh =
-            mxfp8_sh_on && (r >= 256) && ((hidden & 63) == 0) && ((width & 63) == 0) &&
-            (ws_ != nullptr) && dsv41_device_is_sm120() &&
+            !g_force_exact_moe && mxfp8_sh_on && (r >= 256) && ((hidden & 63) == 0) &&
+            ((width & 63) == 0) && (ws_ != nullptr) && dsv41_device_is_sm120() &&
             ws_->ensure_mxfp8(r * static_cast<size_t>(std::max(hidden, width)),
                               r * static_cast<size_t>(std::max(hidden, width) >> 5), cu_s);
         if (use_mxfp8_sh) {

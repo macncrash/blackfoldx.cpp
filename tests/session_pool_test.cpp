@@ -1,3 +1,4 @@
+#include "blackfold/dsv41_engine.hpp"
 #include "blackfold/session_pool.hpp"
 
 #include <atomic>
@@ -1373,7 +1374,7 @@ void test_max_ctx_reject_and_clamp() {
 void test_prefill_ticks_and_backend_exceptions() {
   std::printf("[test] prefill_ticks_and_backend_exceptions...\n");
   MockBatchedBackend backend(2);
-  backend.prefill_delay_us.store(90000, std::memory_order_release);  // 90ms prefill
+  backend.prefill_delay_us.store(250000, std::memory_order_release);  // 250ms prefill
   backend.poison_on_decode_fail.store(true, std::memory_order_release);
 
   bf::SessionPoolOptions opts{};
@@ -2921,6 +2922,88 @@ void test_batch_spec_max_b2_and_ge3_fallback() {
   }
 }
 
+void test_dpool_span_state_chunk_boundaries() {
+  std::printf("[test] dpool_span_state_chunk_boundaries...\n");
+  constexpr size_t kWindow = 128;
+
+  // 1. 8192-straddling prompt: chunk 1 absorbs [8130, 8192) (62 < 128 -> not yet valid),
+  //    chunk 2 absorbs [8192, 8258) (contiguous extension -> 128 tokens -> valid == true!).
+  {
+    bf::dsv41::DpoolSpanState st{};
+    size_t dpool_absorbed = 0;
+    st.record_slot_absorb(8130, 8192, kWindow);
+    dpool_absorbed = st.valid ? st.absorbed : 0;
+    CHECK(st.has_span);
+    CHECK(st.span_start == 8130);
+    CHECK(st.absorbed == 8192);
+    CHECK(!st.valid);
+    CHECK(dpool_absorbed == 0);
+
+    st.record_slot_absorb(8192, 8258, kWindow);
+    dpool_absorbed = st.valid ? st.absorbed : 0;
+    CHECK(st.has_span);
+    CHECK(st.span_start == 8130);
+    CHECK(st.absorbed == 8258);
+    CHECK(st.valid);
+    CHECK(dpool_absorbed == 8258);
+
+    // Speculative decode extends contiguously, and a rejected draft re-verifying at an earlier
+    // position inside [span_start, absorbed] keeps valid == true!
+    for (size_t p = 8258; p < 8263; ++p) {
+      st.record_batch_pos(p, kWindow);
+    }
+    CHECK(st.valid && st.span_start == 8130 && st.absorbed == 8263);
+    st.record_batch_pos(8260, kWindow);  // rejected draft at 8260 replaced
+    CHECK(st.valid && st.span_start == 8130 && st.absorbed == 8261);
+  }
+
+  // 2. Non-contiguous gap: [8130, 8192) then [8200, 8250) -> stays valid == false!
+  {
+    bf::dsv41::DpoolSpanState st{};
+    st.record_slot_absorb(8130, 8192, kWindow);
+    CHECK(!st.valid);
+    st.record_slot_absorb(8200, 8250, kWindow);
+    CHECK(st.has_span);
+    CHECK(st.span_start == 8200);
+    CHECK(st.absorbed == 8250);
+    CHECK(!st.valid);
+  }
+
+  // 3. Short prompt starting at 0: [0, 17) -> valid == true immediately!
+  {
+    bf::dsv41::DpoolSpanState st{};
+    st.record_slot_absorb(0, 17, kWindow);
+    CHECK(st.has_span);
+    CHECK(st.span_start == 0);
+    CHECK(st.absorbed == 17);
+    CHECK(st.valid);
+  }
+
+  // 4. Invalidation on absorb_dpool == false followed by partial non-window absorb -> stays
+  //    valid == false and synced dpool_absorbed == 0!
+  {
+    bf::dsv41::DpoolSpanState st{};
+    st.set_valid_prefix(4096, kWindow);
+    CHECK(st.valid && st.span_start == 0 && st.absorbed == 4096);
+
+    st.reset();
+    size_t dpool_absorbed = st.valid ? st.absorbed : 0;
+    CHECK(!st.has_span && !st.valid && st.absorbed == 0 && dpool_absorbed == 0);
+
+    st.record_slot_absorb(4096, 4150, kWindow);  // 54 < 128
+    dpool_absorbed = st.valid ? st.absorbed : 0;
+    CHECK(!st.valid && st.span_start == 4096 && st.absorbed == 4150 && dpool_absorbed == 0);
+
+    st.record_batch_pos(4150, kWindow);  // 55 < 128
+    dpool_absorbed = st.valid ? st.absorbed : 0;
+    CHECK(!st.valid && st.span_start == 4096 && st.absorbed == 4151 && dpool_absorbed == 0);
+
+    // Valid prefix resume with pos == 0 stays invalid.
+    st.set_valid_prefix(0, kWindow);
+    CHECK(!st.has_span && !st.valid && st.absorbed == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2948,6 +3031,7 @@ int main() {
   test_redteam_default_spec_fallback_failure_accounting_and_eos_release();
   test_ignore_eos_cached_prefix_and_multi_slot_spec();
   test_batch_spec_max_b2_and_ge3_fallback();
+  test_dpool_span_state_chunk_boundaries();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

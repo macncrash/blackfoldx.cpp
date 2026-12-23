@@ -567,8 +567,7 @@ struct DeepSeekV41Engine::Impl {
     FillPlan prefill_plan{};
     int sam_cooldown = 0;
     bool sam_indexed = false;
-    bool dpool_valid = false;
-    size_t dpool_absorbed = 0;
+    DpoolSpanState dpool{};
     std::mt19937_64 rng{42};
     uint64_t rng_seed = 42;
     bool rng_seeded = false;
@@ -598,8 +597,10 @@ struct DeepSeekV41Engine::Impl {
 
   void invalidate_slot_dpool(int s) {
     if (s >= 0 && static_cast<size_t>(s) < slots.size()) {
-      slots[s].dpool_valid = false;
-      slots[s].dpool_absorbed = 0;
+      slots[s].dpool.reset();
+    }
+    if (s == 0) {
+      dpool.absorbed = 0;
     }
     if (dpool_owner_slot == s) {
       dpool_owner_slot = -1;
@@ -1122,21 +1123,13 @@ struct DeepSeekV41Engine::Impl {
         dpool.absorbed = 0;
         dpool_owner_slot = -1;
         for (auto& s : slots) {
-          s.dpool_valid = false;
-          s.dpool_absorbed = 0;
+          s.dpool.reset();
         }
       } else {
         for (size_t j = 0; j < dpool.stages; ++j) {
           if (!memset8(slot_dpool_ring_ptr(j, slot_id), 0, pbytes, err)) return false;
         }
-        if (slot_id < static_cast<int>(slots.size())) {
-          slots[slot_id].dpool_valid = false;
-          slots[slot_id].dpool_absorbed = 0;
-        }
-        if (slot_id == 0) {
-          dpool.absorbed = 0;
-        }
-        if (dpool_owner_slot == slot_id) dpool_owner_slot = -1;
+        invalidate_slot_dpool(slot_id);
       }
     }
     return true;
@@ -1194,7 +1187,7 @@ struct DeepSeekV41Engine::Impl {
 
   bool save_prefix_checkpoint(uint32_t slot, size_t pos, std::string& err) {
     const bool save_dp =
-        opts.use_dspark && w.dspark.present() && (slots.empty() || slots[0].dpool_valid);
+        opts.use_dspark && w.dspark.present() && (slots.empty() || slots[0].dpool.valid);
     auto& ckpt = prefix_cache.upsert_checkpoint(slot, pos, save_dp, 0);
     auto& p = ckpt.payload;
 
@@ -1303,16 +1296,14 @@ struct DeepSeekV41Engine::Impl {
             return false;
           }
         }
-        dpool.absorbed = p.dpool_absorbed;
         if (!slots.empty()) {
-          slots[0].dpool_valid = true;
-          slots[0].dpool_absorbed = p.dpool_absorbed;
+          slots[0].dpool.set_valid_prefix(p.dpool_absorbed, static_cast<size_t>(cfg.window));
         }
-        restored_dpool = true;
+        dpool.absorbed = (!slots.empty() && slots[0].dpool.valid) ? slots[0].dpool.absorbed : 0;
+        restored_dpool = slots.empty() || slots[0].dpool.valid;
       }
     }
     if (!restored_dpool) {
-      dpool.absorbed = 0;
       invalidate_slot_dpool(0);
     }
 
@@ -2792,8 +2783,8 @@ struct DeepSeekV41Engine::Impl {
       }
       prefix_cache.prepare_write_from(start_off, 0);
       if (opts.use_dspark && w.dspark.present() && !slots.empty()) {
-        slots[0].dpool_valid = true;
-        slots[0].dpool_absorbed = std::max(slots[0].dpool_absorbed, start_off);
+        slots[0].dpool.set_valid_prefix(start_off, static_cast<size_t>(cfg.window));
+        dpool.absorbed = slots[0].dpool.valid ? slots[0].dpool.absorbed : 0;
       }
     } else {
       if (!clear_state_caches(false, err)) {
@@ -3815,17 +3806,11 @@ struct DeepSeekV41Engine::Impl {
         return false;
     }
     if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots.size()) {
-      const bool full_window = (first == 0) || (keep >= static_cast<size_t>(cfg.window));
-      const bool contiguous =
-          slots[slot_id].dpool_valid && (slots[slot_id].dpool_absorbed >= first);
-      if (full_window || contiguous) {
-        slots[slot_id].dpool_valid = true;
-        slots[slot_id].dpool_absorbed = start + n;
-      } else {
-        invalidate_slot_dpool(slot_id);
-      }
+      slots[slot_id].dpool.record_slot_absorb(first, start + n, static_cast<size_t>(cfg.window));
     }
-    if (slot_id == 0) dpool.absorbed = start + n;
+    if (slot_id == 0) {
+      dpool.absorbed = (!slots.empty() && slots[0].dpool.valid) ? slots[0].dpool.absorbed : 0;
+    }
     return true;
   }
 
@@ -3839,15 +3824,12 @@ struct DeepSeekV41Engine::Impl {
       const int64_t p = row_pos[i];
       pos[i] = p;
       rows[i] = static_cast<int64_t>(slot_dpool_wbase(s)) + mod_pos(p, dr_ring);
-      if (s >= 0 && static_cast<size_t>(s) < slots.size()) {
-        if (p == 0) {
-          slots[s].dpool_valid = true;
-          slots[s].dpool_absorbed = 1;
-        } else if (slots[s].dpool_valid) {
-          slots[s].dpool_absorbed = std::max(slots[s].dpool_absorbed, static_cast<size_t>(p + 1));
-        }
+      if (s >= 0 && static_cast<size_t>(s) < slots.size() && p >= 0) {
+        slots[s].dpool.record_batch_pos(static_cast<size_t>(p), static_cast<size_t>(cfg.window));
       }
-      if (s == 0) dpool.absorbed = std::max(dpool.absorbed, static_cast<size_t>(p + 1));
+      if (s == 0) {
+        dpool.absorbed = (!slots.empty() && slots[0].dpool.valid) ? slots[0].dpool.absorbed : 0;
+      }
     }
     if (!upload(dr.apos, pos, R * 8, err)) return false;
     if (!upload(dr.arows, rows, R * 8, err)) return false;
@@ -4539,9 +4521,12 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       prefix_cache.prepare_write_from(start_off, 0);
-      if (clear_dpool && st.dpool_valid) {
+      if (clear_dpool && st.dpool.valid) {
         dpool_owner_slot = 0;
-        if (st.dpool_absorbed < start_off) st.dpool_absorbed = start_off;
+        if (st.dpool.absorbed < start_off) {
+          st.dpool.set_valid_prefix(start_off, static_cast<size_t>(cfg.window));
+        }
+        dpool.absorbed = st.dpool.valid ? st.dpool.absorbed : 0;
       }
     } else if (slot_id == 0 && plan.mode == 1u && start_off > 0) {
       if (!clear_state_tail(start_off, err)) {
@@ -4551,8 +4536,8 @@ struct DeepSeekV41Engine::Impl {
       prefix_cache.prepare_write_from(start_off, 0);
       if (clear_dpool) {
         dpool_owner_slot = 0;
-        st.dpool_valid = true;
-        st.dpool_absorbed = start_off;
+        st.dpool.set_valid_prefix(start_off, static_cast<size_t>(cfg.window));
+        dpool.absorbed = st.dpool.valid ? st.dpool.absorbed : 0;
       }
     } else {
       if (!clear_state_caches_slot(slot_id, false, clear_dpool, err)) {
@@ -4969,7 +4954,7 @@ struct DeepSeekV41Engine::Impl {
     const bool mode_copy = (opts.spec_mode == "copy");
     const bool mode_dspark = (opts.spec_mode == "dspark");
     const bool use_dspark_spec = !mode_none && !mode_copy && opts.use_dspark &&
-                                 w.dspark.present() && slots[slot_id].dpool_valid;
+                                 w.dspark.present() && slots[slot_id].dpool.valid;
     const bool use_sam_spec = !mode_none && !mode_dspark && opts.dual_sam;
     if (!use_dspark_spec && !use_sam_spec) {
       return true;  // clean fallback
@@ -5150,7 +5135,7 @@ struct DeepSeekV41Engine::Impl {
       greedy[b] = (params[b].temperature <= 1e-5f);
       if (!greedy[b]) all_greedy = false;
       const bool can_slot_spec =
-          greedy[b] && remaining[b] >= 2 && (use_sam_spec || (use_dspark_spec && st.dpool_valid));
+          greedy[b] && remaining[b] >= 2 && (use_sam_spec || (use_dspark_spec && st.dpool.valid));
       spec_eligible[b] = can_slot_spec;
       if (can_slot_spec) ++n_spec;
     }
@@ -5213,7 +5198,7 @@ struct DeepSeekV41Engine::Impl {
       ds_idx.reserve(B);
       for (size_t b = 0; b < B; ++b) {
         if (!spec_eligible[b] || used_sam[b] || k_cap[b] == 0) continue;
-        if (!slots[slot_ids[b]].dpool_valid) continue;
+        if (!slots[slot_ids[b]].dpool.valid) continue;
         ds_idx.push_back(b);
       }
       for (size_t off = 0; off < ds_idx.size(); off += 4) {
@@ -5365,15 +5350,14 @@ struct DeepSeekV41Engine::Impl {
     if (slot_id == 0 && opts.prefix_cache && st.active && !st.seq.empty()) {
       const size_t align = prefix_align();
       const size_t committed_aligned = (st.seq.size() / align) * align;
-      const bool dp_ok = st.dpool_valid && opts.use_dspark && w.dspark.present();
+      const bool dp_ok = st.dpool.valid && opts.use_dspark && w.dspark.present();
       prefix_cache.set_live(st.seq.data(), committed_aligned, dp_ok, 0);
     }
     st.active = false;
     st.prefilling = false;
     st.seq.clear();
     st.prompt_len = 0;
-    st.dpool_valid = false;
-    st.dpool_absorbed = 0;
+    st.dpool.reset();
     if (dpool_owner_slot == slot_id && slot_id != 0) {
       dpool_owner_slot = -1;
     }

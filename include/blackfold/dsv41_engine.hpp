@@ -240,4 +240,45 @@ inline bool dsv41_rope_extrapolate_check(std::vector<float>& cos_tbl, std::vecto
   return true;
 }
 
+// Tracks the contiguous absorbed token span [span_start, absorbed) in a slot's DSpark draft
+// pool ring. A slot is valid for drafting once it covers either all tokens from position 0
+// (span_start == 0) or at least one full sliding attention window (absorbed - span_start >= window).
+struct DpoolSpanState {
+  bool has_span = false;
+  size_t span_start = 0;
+  size_t absorbed = 0;
+  bool valid = false;
+
+  void reset() noexcept {
+    has_span = false;
+    span_start = 0;
+    absorbed = 0;
+    valid = false;
+  }
+
+  void set_valid_prefix(size_t pos, size_t window) noexcept {
+    (void)window;
+    has_span = (pos > 0);
+    span_start = 0;
+    absorbed = pos;
+    valid = (pos > 0);
+  }
+
+  void record_slot_absorb(size_t first, size_t end, size_t window) noexcept {
+    if (end <= first) return;
+    if (has_span && first >= span_start && first <= absorbed) {
+      absorbed = end;
+    } else {
+      has_span = true;
+      span_start = first;
+      absorbed = end;
+    }
+    valid = (span_start == 0) || (absorbed - span_start >= window);
+  }
+
+  void record_batch_pos(size_t pos, size_t window) noexcept {
+    record_slot_absorb(pos, pos + 1, window);
+  }
+};
+
 }  // namespace bf::dsv41

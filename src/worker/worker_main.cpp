@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -1152,12 +1153,62 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     std::vector<float> lps;
     std::string lp_err;
     bool lp_ok = false;
-    auto run_prompt_lp = [&]() {
-      SlotGuard slot(g_active_slots);
-      lp_ok = gpu().dsv41_engine.eval_prompt_logprobs(p_ids, lps, lp_err);
+    uint32_t tick_seq = 0;
+    std::mutex conn_mu;
+    auto send_lp_tick = [&]() -> bool {
+      std::lock_guard<std::mutex> lk(conn_mu);
+      if (dropped || !conn.is_open() || g_stop.load(std::memory_order_acquire) ||
+          consume_cancel(conn)) {
+        dropped = true;
+        return false;
+      }
+      bf::FrameHeader tick{};
+      tick.opcode = bf::Opcode::Tick;
+      tick.req_id = req.header.req_id;
+      tick.session_hash = req.header.session_hash;
+      tick.seq = tick_seq++;
+      if (!conn.send_frame(tick, nullptr, 0)) {
+        dropped = true;
+        return false;
+      }
+      return true;
     };
     if (gpu().session_pool) {
-      if (!gpu().session_pool->run_exclusive(run_prompt_lp)) {
+      std::atomic<bool> started{false};
+      std::atomic<bool> stop_waiter{false};
+      std::mutex wait_mu;
+      std::condition_variable wait_cv;
+      std::thread tick_waiter([&]() {
+        std::unique_lock<std::mutex> lk(wait_mu);
+        while (!stop_waiter.load(std::memory_order_acquire) &&
+               !started.load(std::memory_order_acquire)) {
+          if (wait_cv.wait_for(lk, std::chrono::seconds(2), [&]() {
+                return stop_waiter.load(std::memory_order_acquire) ||
+                       started.load(std::memory_order_acquire);
+              })) {
+            break;
+          }
+          if (!send_lp_tick()) break;
+        }
+      });
+      auto run_prompt_lp = [&]() {
+        {
+          std::lock_guard<std::mutex> lk(wait_mu);
+          started.store(true, std::memory_order_release);
+        }
+        wait_cv.notify_all();
+        (void)send_lp_tick();
+        SlotGuard slot(g_active_slots);
+        lp_ok = gpu().dsv41_engine.eval_prompt_logprobs(p_ids, lps, lp_err, send_lp_tick);
+      };
+      const bool ran = gpu().session_pool->run_exclusive(run_prompt_lp);
+      {
+        std::lock_guard<std::mutex> lk(wait_mu);
+        stop_waiter.store(true, std::memory_order_release);
+      }
+      wait_cv.notify_all();
+      if (tick_waiter.joinable()) tick_waiter.join();
+      if (!ran) {
         lp_err = "dsv41 session pool stopped";
         lp_ok = false;
       }
@@ -1166,7 +1217,9 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
       if (!acquire_gpu_lock_with_ticks(lock, conn, req, dropped)) {
         return false;
       }
-      run_prompt_lp();
+      (void)send_lp_tick();
+      SlotGuard slot(g_active_slots);
+      lp_ok = gpu().dsv41_engine.eval_prompt_logprobs(p_ids, lps, lp_err, send_lp_tick);
     }
     if (dropped || !conn.is_open()) return false;
     if (!lp_ok) {

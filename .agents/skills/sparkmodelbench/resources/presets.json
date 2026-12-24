@@ -23,7 +23,19 @@
       },
       "precision_short": "Native MXFP4+FP8 \u00b7 Exact KV",
       "precision_detail": "Native DeepSeek-V4.1-Flash-1214 MXFP4 routed experts + FP8 dense weights + exact NSA KV cache",
-      "provenance": "community"
+      "provenance": "community",
+      "build_access": "public",
+      "base_engine": null,
+      "source_url": "https://github.com/macncrash/blackfoldx.cpp/tree/919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "build_revision": "sha256:919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "capabilities": {
+        "text": "reported",
+        "chat": "reported",
+        "tools": "reported",
+        "reasoning": "reported",
+        "vision": "unsupported",
+        "context": "reported"
+      }
     },
     "appliance_template": {
       "hardware": "4x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 512 GiB total)",
@@ -67,7 +79,19 @@
       },
       "precision_short": "EXL3 / MXFP4 \u00b7 FP8 KV",
       "precision_detail": "Quantized DeepSeek-V4.1-Flash TP=2 checkpoint with FP8 KV cache",
-      "provenance": "community"
+      "provenance": "community",
+      "build_access": "public",
+      "base_engine": null,
+      "source_url": "https://github.com/macncrash/blackfoldx.cpp/tree/919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "build_revision": "sha256:919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "capabilities": {
+        "text": "reported",
+        "chat": "reported",
+        "tools": "reported",
+        "reasoning": "reported",
+        "vision": "unsupported",
+        "context": "reported"
+      }
     },
     "appliance_template": {
       "hardware": "2x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 256 GiB total)",
@@ -111,7 +135,11 @@
       },
       "precision_short": "EXL3 \u00b7 W8A16 dense \u00b7 FP8 MLA KV",
       "precision_detail": "GLM-5.3-Flash-EXL3 with online W8A16 dense compression, FP8 MLA KV cache, and adaptive Q4 DFlash2 speculative decoding",
-      "provenance": "community"
+      "provenance": "community",
+      "build_access": "public",
+      "base_engine": null,
+      "source_url": "https://github.com/macncrash/blackfoldx.cpp/tree/919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "build_revision": "sha256:919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34"
     },
     "appliance_template": {
       "hardware": "2x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X each, 256 GiB total)",
@@ -155,7 +183,11 @@
       },
       "precision_short": "NVFP4 Experts \u00b7 W8A16 Dense \u00b7 FP8 KV",
       "precision_detail": "Qwen4-35B-A3B NVFP4 experts, W8A16 dense projections, FP8 QSA KV cache, DFlash2 + Dual-SAM v2",
-      "provenance": "community"
+      "provenance": "community",
+      "build_access": "public",
+      "base_engine": null,
+      "source_url": "https://github.com/macncrash/blackfoldx.cpp/tree/919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "build_revision": "sha256:919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34"
     },
     "appliance_template": {
       "hardware": "1x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X)",
@@ -199,7 +231,11 @@
       },
       "precision_short": "NF3 / Reduced \u00b7 FP8/Q4 KV",
       "precision_detail": "Inkling-2-Mini looped core with DSpark and continuous batching",
-      "provenance": "community"
+      "provenance": "community",
+      "build_access": "public",
+      "base_engine": null,
+      "source_url": "https://github.com/macncrash/blackfoldx.cpp/tree/919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34",
+      "build_revision": "sha256:919c0b49cecf07c4b75ab17a195d5b797ca66d8dbdae89524379c9c3cdeb4e34"
     },
     "appliance_template": {
       "hardware": "1x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X)",

@@ -534,7 +534,130 @@ bool run_rope_extrapolate_tests() {
 
 }  // namespace
 
-int main() {
+int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
+  using namespace bf::dsv41;
+  const int E = 384, H = 5120, W = 576, top_k = 6, slots = top_k + 1;
+  const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
+  const bool w4a8_on = !w4a8_env || w4a8_env[0] != '0';
+  std::printf("=== DSV41 Routed MoE Bench (%s) E=%d H=%d W=%d K=%d iters=%d ===\n",
+              w4a8_on ? "W4A8" : "W4A4", E, H, W, top_k, iters);
+
+  const size_t w13_bytes = static_cast<size_t>(E) * W * (H / 2);
+  const size_t s13_bytes = static_cast<size_t>(E) * W * (H / 32);
+  const size_t w2_bytes = static_cast<size_t>(E) * H * (W / 2);
+  const size_t s2_bytes = static_cast<size_t>(E) * H * (W / 32);
+
+  void *dW1 = nullptr, *dS1 = nullptr, *dW3 = nullptr, *dS3 = nullptr, *dW2 = nullptr,
+       *dS2 = nullptr;
+  if (cudaMalloc(&dW1, w13_bytes) != cudaSuccess || cudaMalloc(&dS1, s13_bytes) != cudaSuccess ||
+      cudaMalloc(&dW3, w13_bytes) != cudaSuccess || cudaMalloc(&dS3, s13_bytes) != cudaSuccess ||
+      cudaMalloc(&dW2, w2_bytes) != cudaSuccess || cudaMalloc(&dS2, s2_bytes) != cudaSuccess) {
+    std::fprintf(stderr, "bench weight cudaMalloc failed\n");
+    return 10;
+  }
+  cudaMemset(dW1, 0x22, w13_bytes);
+  cudaMemset(dS1, 126, s13_bytes);
+  cudaMemset(dW3, 0x22, w13_bytes);
+  cudaMemset(dS3, 126, s13_bytes);
+  cudaMemset(dW2, 0x22, w2_bytes);
+  cudaMemset(dS2, 126, s2_bytes);
+
+  Dsv41Experts ex{};
+  ex.is_native = true;
+  ex.count = static_cast<uint32_t>(E + 1);
+  ex.dims = static_cast<uint32_t>(H);
+  ex.width = static_cast<uint32_t>(W);
+  ex.mxfp4_w1 = reinterpret_cast<uint64_t>(dW1);
+  ex.mxfp4_s1 = reinterpret_cast<uint64_t>(dS1);
+  ex.mxfp4_w3 = reinterpret_cast<uint64_t>(dW3);
+  ex.mxfp4_s3 = reinterpret_cast<uint64_t>(dS3);
+  ex.mxfp4_w2 = reinterpret_cast<uint64_t>(dW2);
+  ex.mxfp4_s2 = reinterpret_cast<uint64_t>(dS2);
+
+  std::vector<int> rs;
+  if (only_r > 0) {
+    rs.push_back(only_r);
+  } else {
+    rs = {4096, 8192, 16384};
+  }
+  const int max_r = *std::max_element(rs.begin(), rs.end());
+  std::string err;
+  if (!nk.reserve(static_cast<size_t>(max_r), top_k, E, W, H, err)) {
+    std::fprintf(stderr, "bench reserve failed: %s\n", err.c_str());
+    return 10;
+  }
+
+  std::mt19937 rng(1234);
+  std::uniform_int_distribution<int> ue(0, E - 1);
+  for (int R : rs) {
+    std::vector<int32_t> hPick(static_cast<size_t>(R) * slots);
+    std::vector<float> hWts(static_cast<size_t>(R) * slots, 1.0f / top_k);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        hPick[static_cast<size_t>(r) * slots + s] = (r * 7 + s * 61 + ue(rng)) % E;
+      }
+      hPick[static_cast<size_t>(r) * slots + top_k] = E;
+      hWts[static_cast<size_t>(r) * slots + top_k] = 1.0f;
+    }
+    void *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut = nullptr, *dScr = nullptr;
+    cudaMalloc(&dX, static_cast<size_t>(R) * H * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, static_cast<size_t>(R) * H * 4);
+    cudaMalloc(&dScr, static_cast<size_t>(R) * slots * W * 2);
+    cudaMemset(dX, 0x3F, static_cast<size_t>(R) * H * 2);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    // Warmup
+    for (int w = 0; w < 2; ++w) {
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                      static_cast<size_t>(R), slots, 0.0f, err, 0)) {
+        std::fprintf(stderr, "bench warmup R=%d failed: %s\n", R, err.c_str());
+        return 10;
+      }
+    }
+    cudaDeviceSynchronize();
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    for (int it = 0; it < iters; ++it) {
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                      static_cast<size_t>(R), slots, 0.0f, err, 0)) {
+        std::fprintf(stderr, "bench R=%d failed: %s\n", R, err.c_str());
+        return 10;
+      }
+    }
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    float total_ms = 0.0f;
+    cudaEventElapsedTime(&total_ms, ev0, ev1);
+    const float ms = total_ms / static_cast<float>(iters);
+    std::printf("[BENCH %s] R=%5d: %.3f ms/layer\n", w4a8_on ? "W4A8" : "W4A4", R, ms);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(dX);
+    cudaFree(dPick);
+    cudaFree(dWts);
+    cudaFree(dOut);
+    cudaFree(dScr);
+  }
+  cudaFree(dW1);
+  cudaFree(dS1);
+  cudaFree(dW3);
+  cudaFree(dS3);
+  cudaFree(dW2);
+  cudaFree(dS2);
+  return 0;
+}
+
+int main(int argc, char** argv) {
   using namespace bf::dsv41;
   std::mt19937 rng(42);
   std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
@@ -546,6 +669,11 @@ int main() {
   if (!nk.init(err)) {
     std::fprintf(stderr, "init failed: %s\n", err.c_str());
     return 1;
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+    const int only_r = (argc >= 3) ? std::atoi(argv[2]) : 0;
+    const int iters = (argc >= 4) ? std::atoi(argv[3]) : 5;
+    return run_moe_bench(nk, only_r, iters);
   }
   if (!nk.reserve(64, 6, 16, 160, 512, err)) {
     std::fprintf(stderr, "reserve failed: %s\n", err.c_str());
@@ -581,7 +709,7 @@ int main() {
     lin.k = K;
     lin.fmt = 1;
 
-    for (int M : {1, 6, 32, 128}) {
+    for (int M : {1, 6, 16, 24, 32, 128}) {
       std::vector<__nv_bfloat16> hX(M * K);
       for (auto& v : hX) v = f2bf(uf(rng));
       std::vector<float> ref(M * N, 0.0f);
@@ -621,6 +749,64 @@ int main() {
     cudaFree(dWS);
   }
 
+  // 1b. Test FP8 32x32 UE8M0 GEMV kM=16 with K=2560 > 2048 (exercises k_fp8_32x32_gemv_mr<16>)
+  {
+    const int N = 128, K = 2560;
+    std::vector<uint8_t> hW(N * K), hS((N / 32) * (K / 32));
+    for (auto& b : hW) {
+      uint8_t v = static_cast<uint8_t>(u_e4(rng));
+      if ((v & 0x7Fu) == 0x7Fu) v = 0;
+      b = v;
+    }
+    for (auto& s : hS) s = static_cast<uint8_t>(u_sc(rng));
+    uint8_t *dW, *dS;
+    cudaMalloc(&dW, hW.size());
+    cudaMalloc(&dS, hS.size());
+    cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS, hS.data(), hS.size(), cudaMemcpyHostToDevice);
+    Dsv41Linear lin{};
+    lin.words = reinterpret_cast<uint64_t>(dW);
+    lin.scales = reinterpret_cast<uint64_t>(dS);
+    lin.n = N;
+    lin.k = K;
+    lin.fmt = 1;
+    for (int M : {16, 24, 32}) {
+      std::vector<__nv_bfloat16> hX(M * K);
+      for (auto& v : hX) v = f2bf(uf(rng));
+      std::vector<float> ref(M * N, 0.0f);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) {
+            const float wv = host_e4m3(hW[n * K + k]) * host_ue8m0(hS[(n / 32) * (K / 32) + (k / 32)]);
+            acc += static_cast<double>(bf2f(hX[m * K + k])) * wv;
+          }
+          ref[m * N + n] = static_cast<float>(acc);
+        }
+      __nv_bfloat16* dX;
+      float* dY;
+      cudaMalloc(&dX, hX.size() * 2);
+      cudaMalloc(&dY, M * N * 4);
+      cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+      if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K, reinterpret_cast<uint64_t>(dY),
+                     N, Exl3DType::F32, M, 0, nullptr, err)) {
+        std::fprintf(stderr, "fp8 mr<16> linear failed: %s\n", err.c_str());
+        return 1;
+      }
+      cudaDeviceSynchronize();
+      std::vector<float> got(M * N);
+      cudaMemcpy(got.data(), dY, M * N * 4, cudaMemcpyDeviceToHost);
+      float ma = 0.0f;
+      double db = sqnr_db(ref, got, ma);
+      std::printf("[FP8 32x32 K=2560 mr16] M=%3d: SQNR=%.2f dB max_abs=%.6f\n", M, db, ma);
+      if (db < 48.0) return 2;
+      cudaFree(dX);
+      cudaFree(dY);
+    }
+    cudaFree(dW);
+    cudaFree(dS);
+  }
+
   // 2. Test BF16 linear (M = 1, 6, 32, 128)
   {
     const int N = 256, K = 512;
@@ -637,7 +823,7 @@ int main() {
     lin.k = K;
     lin.fmt = 2;
 
-    for (int M : {1, 6, 32, 128}) {
+    for (int M : {1, 6, 16, 24, 32, 128}) {
       std::vector<__nv_bfloat16> hX(M * K);
       for (auto& v : hX) v = f2bf(uf(rng));
       std::vector<float> ref(M * N, 0.0f);
@@ -893,7 +1079,7 @@ int main() {
     if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H, reinterpret_cast<uint64_t>(dPick),
                     reinterpret_cast<uint64_t>(dWts), reinterpret_cast<uint64_t>(dOut),
                     reinterpret_cast<uint64_t>(dScr), R, slots, 0.0f, err, 0)) {
-      std::fprintf(stderr, "w4a4 fused moe failed: %s\n", err.c_str());
+      std::fprintf(stderr, "w4a8/w4a4 fused moe failed: %s\n", err.c_str());
       return 3;
     }
     cudaDeviceSynchronize();
@@ -901,10 +1087,192 @@ int main() {
     cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
     float ma = 0.0f;
     double db = sqnr_db(ref, got, ma);
-    std::printf("[W4A4 Fused MoE R=192] SQNR=%.2f dB max_abs=%.6f\n", db, ma);
-    if (db < 14.0) return 3;
+    const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
+    const bool w4a8_on = !w4a8_env || w4a8_env[0] != '0';
+    std::printf("[%s Fused MoE R=%d] SQNR=%.2f dB max_abs=%.6f\n",
+                w4a8_on ? "W4A8" : "W4A4", R, db, ma);
+    const double min_db = w4a8_on ? 26.0 : 14.0;
+    if (db < min_db) {
+      std::fprintf(stderr, "FAIL: %s MoE SQNR %.2f < %.1f dB\n",
+                   w4a8_on ? "W4A8" : "W4A4", db, min_db);
+      return 3;
+    }
+
+    // Verify exact TC fallback via set_force_exact_moe(true)
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H, reinterpret_cast<uint64_t>(dPick),
+                    reinterpret_cast<uint64_t>(dWts), reinterpret_cast<uint64_t>(dOut),
+                    reinterpret_cast<uint64_t>(dScr), R, slots, 0.0f, err, 0)) {
+      std::fprintf(stderr, "exact TC fallback moe failed: %s\n", err.c_str());
+      Dsv41NativeKernels::set_force_exact_moe(false);
+      return 3;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    cudaDeviceSynchronize();
+    cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
+    double db_exact = sqnr_db(ref, got, ma);
+    std::printf("[Exact TC Fallback R=%d] SQNR=%.2f dB max_abs=%.6f\n", R, db_exact, ma);
+    if (db_exact < 50.0) {
+      std::fprintf(stderr, "FAIL: exact TC fallback SQNR %.2f < 50.0 dB\n", db_exact);
+      return 3;
+    }
+
     cudaFree(dW1); cudaFree(dS1); cudaFree(dW3); cudaFree(dS3); cudaFree(dW2); cudaFree(dS2);
     cudaFree(dX); cudaFree(dScr); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut);
+  }
+
+  // 3f. W4A8 MoE with non-128-multiple H=192, shared FP8 expert, R=256 (tests zero-memset,
+  //     mxfp8_x_q8 reuse across routed+shared, BN=128 tail cols, and invalid pick=-1 safety)
+  {
+    const int E = 4, H = 192, W = 128, top_k = 6, R = 256;
+    const int slots = top_k + 1;
+    const float limit = 10.0f;
+    std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32));
+    std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32));
+    std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32));
+    std::vector<uint8_t> hSh1(W * H), hShS1((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh3(W * H), hShS3((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh2(H * W), hShS2((H / 32) * (W / 32));
+    std::uniform_int_distribution<int> u8(0, 255), us(124, 128), us_fp8(118, 122);
+    for (auto* v : {&hW1, &hW3, &hW2})
+      for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+    for (auto* v : {&hS1, &hS3, &hS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+    for (auto* v : {&hShS1, &hShS3, &hShS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us_fp8(rng));
+    for (auto* v : {&hSh1, &hSh3, &hSh2})
+      for (auto& b : *v) {
+        uint8_t x = static_cast<uint8_t>(u8(rng));
+        if ((x & 0x7Fu) == 0x7Fu) x = 0x38;
+        b = x;
+      }
+
+    std::vector<__nv_bfloat16> hX(R * H);
+    for (auto& v : hX) v = f2bf(uf(rng) * 0.5f);
+    std::vector<int32_t> hPick(R * slots);
+    std::vector<float> hWts(R * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        // Inject invalid pick=-1 on r==5, s==2 to verify reducer mask without memsetting w2_pair
+        hPick[r * slots + s] = (r == 5 && s == 2) ? -1 : ((r + s) % E);
+        hWts[r * slots + s] = 0.25f + 0.05f * static_cast<float>(s);
+      }
+      hPick[r * slots + top_k] = E;
+      hWts[r * slots + top_k] = 1.0f;
+    }
+
+    std::vector<float> ref(R * H, 0.0f);
+    for (int r = 0; r < R; ++r) {
+      std::vector<float> xr(H);
+      for (int k = 0; k < H; ++k) xr[k] = bf2f(hX[r * H + k]);
+      for (int s = 0; s < top_k; ++s) {
+        int e = hPick[r * slots + s];
+        if (e < 0 || e >= E) continue;
+        float wt = hWts[r * slots + s];
+        std::vector<float> act(W, 0.0f);
+        for (int j = 0; j < W; ++j) {
+          double g = 0.0, u = 0.0;
+          for (int k = 0; k < H; ++k) {
+            uint8_t b1 = hW1[(e * W + j) * (H / 2) + (k >> 1)];
+            uint8_t b3 = hW3[(e * W + j) * (H / 2) + (k >> 1)];
+            float w1 = host_e2m1((k & 1) ? (b1 >> 4) : (b1 & 15)) *
+                       host_ue8m0(hS1[(e * W + j) * (H / 32) + (k >> 5)]);
+            float w3 = host_e2m1((k & 1) ? (b3 >> 4) : (b3 & 15)) *
+                       host_ue8m0(hS3[(e * W + j) * (H / 32) + (k >> 5)]);
+            g += xr[k] * w1;
+            u += xr[k] * w3;
+          }
+          float gc = std::min(static_cast<float>(g), limit);
+          float uc = std::clamp(static_cast<float>(u), -limit, limit);
+          act[j] = (gc / (1.0f + std::exp(-gc))) * uc * wt;
+        }
+        for (int h = 0; h < H; ++h) {
+          double acc = 0.0;
+          for (int j = 0; j < W; ++j) {
+            uint8_t b2 = hW2[(e * H + h) * (W / 2) + (j >> 1)];
+            float w2 = host_e2m1((j & 1) ? (b2 >> 4) : (b2 & 15)) *
+                       host_ue8m0(hS2[(e * H + h) * (W / 32) + (j >> 5)]);
+            acc += act[j] * w2;
+          }
+          ref[r * H + h] += static_cast<float>(acc);
+        }
+      }
+      // Shared FP8 32x32 expert
+      std::vector<float> sact(W);
+      for (int j = 0; j < W; ++j) {
+        double g = 0.0, u = 0.0;
+        for (int k = 0; k < H; ++k) {
+          g += static_cast<double>(host_e4m3(hSh1[j * H + k]) *
+                                   host_ue8m0(hShS1[(j / 32) * (H / 32) + (k / 32)])) * xr[k];
+          u += static_cast<double>(host_e4m3(hSh3[j * H + k]) *
+                                   host_ue8m0(hShS3[(j / 32) * (H / 32) + (k / 32)])) * xr[k];
+        }
+        float gc = std::min(static_cast<float>(g), limit);
+        float uc = std::clamp(static_cast<float>(u), -limit, limit);
+        sact[j] = (gc / (1.0f + std::exp(-gc))) * uc;
+      }
+      for (int h = 0; h < H; ++h) {
+        double acc = 0.0;
+        for (int j = 0; j < W; ++j)
+          acc += static_cast<double>(host_e4m3(hSh2[h * W + j]) *
+                                     host_ue8m0(hShS2[(h / 32) * (W / 32) + (j / 32)])) * sact[j];
+        ref[r * H + h] += static_cast<float>(acc);
+      }
+    }
+
+    std::vector<void*> dev_a;
+    auto up8 = [&](const std::vector<uint8_t>& v) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, v.size());
+      cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+      dev_a.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+    Dsv41Experts ex{};
+    ex.is_native = true; ex.count = E + 1; ex.dims = H; ex.width = W;
+    ex.mxfp4_w1 = up8(hW1); ex.mxfp4_s1 = up8(hS1);
+    ex.mxfp4_w3 = up8(hW3); ex.mxfp4_s3 = up8(hS3);
+    ex.mxfp4_w2 = up8(hW2); ex.mxfp4_s2 = up8(hS2);
+    ex.sh_w1 = {up8(hSh1), up8(hShS1), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+    ex.sh_w3 = {up8(hSh3), up8(hShS3), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+    ex.sh_w2 = {up8(hSh2), up8(hShS2), 0, 0, uint32_t(W), uint32_t(H), 0, 0, 1};
+
+    void *dX, *dPick, *dWts, *dOut, *dScr, *dWS;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, R * H * 4);
+    cudaMalloc(&dScr, R * slots * W * 2);
+    cudaMalloc(&dWS, W * H * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+    // Poison dOut with non-zero garbage to verify zero-memset overwrite!
+    cudaMemset(dOut, 0x42, R * H * 4);
+
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H, reinterpret_cast<uint64_t>(dPick),
+                    reinterpret_cast<uint64_t>(dWts), reinterpret_cast<uint64_t>(dOut),
+                    reinterpret_cast<uint64_t>(dScr), R, slots, limit, err,
+                    reinterpret_cast<uint64_t>(dWS))) {
+      std::fprintf(stderr, "w4a8+shared H=192 R=256 failed: %s\n", err.c_str());
+      return 3;
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> got(R * H);
+    cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
+    float ma = 0.0f;
+    double db = sqnr_db(ref, got, ma);
+    const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
+    const bool w4a8_on = !w4a8_env || w4a8_env[0] != '0';
+    std::printf("[%s + Shared FP8 H=192 R=256] SQNR=%.2f dB max_abs=%.6f\n",
+                w4a8_on ? "W4A8" : "W4A4", db, ma);
+    const double min_db = w4a8_on ? 26.0 : 14.0;
+    if (db < min_db) {
+      std::fprintf(stderr, "FAIL: W4A8+Shared SQNR %.2f < %.1f dB\n", db, min_db);
+      return 3;
+    }
+    cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut); cudaFree(dScr); cudaFree(dWS);
+    for (void* p : dev_a) cudaFree(p);
   }
 
   // 4. Host dsv41_rope_extrapolate_check tests

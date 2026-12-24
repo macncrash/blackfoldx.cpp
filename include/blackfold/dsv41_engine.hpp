@@ -111,7 +111,8 @@ class DeepSeekV41Engine {
   // Returns `out_logprobs` of length `tokens.size()` with out_logprobs[0] = NaN
   // and out_logprobs[i] = log P(tokens[i] | tokens[0..i-1]) for i >= 1.
   bool eval_prompt_logprobs(const std::vector<int32_t>& tokens,
-                            std::vector<float>& out_logprobs, std::string& err);
+                            std::vector<float>& out_logprobs, std::string& err,
+                            const TickCallback& on_tick = nullptr);
 
   // Rank 0 only: runs lockstep prefill on `prompt_ids` and returns last-token collapsed hidden
   // states after each layer ([layers * hidden] FP32) and final collapse_norm output ([hidden] FP32).
@@ -278,6 +279,68 @@ struct DpoolSpanState {
 
   void record_batch_pos(size_t pos, size_t window) noexcept {
     record_slot_absorb(pos, pos + 1, window);
+  }
+};
+
+// Tracks slot-0 exact terminal-logit cache state across all TP ranks in lockstep.
+// `tokens` is only populated on rank 0; all scalar flags stay identical on every rank.
+struct ExactHeadState {
+  static constexpr uint32_t kModeLiveHit = 3u;
+  static constexpr uint32_t kModeCkptHit = 4u;
+
+  size_t len = 0;
+  bool live_clean = false;
+  bool ckpt_valid = false;
+  bool dpool_valid = false;
+  std::vector<int32_t> tokens;  // rank 0 only
+
+  void invalidate() noexcept {
+    len = 0;
+    live_clean = false;
+    ckpt_valid = false;
+    dpool_valid = false;
+    tokens.clear();
+  }
+
+  void record_prefill_complete(const int32_t* prompt_ids, size_t prompt_len, bool is_rank0,
+                               bool dp_valid) {
+    len = prompt_len;
+    live_clean = (prompt_len > 0);
+    ckpt_valid = false;
+    dpool_valid = dp_valid;
+    if (is_rank0 && prompt_ids && prompt_len > 0) {
+      tokens.assign(prompt_ids, prompt_ids + prompt_len);
+    } else if (is_rank0) {
+      tokens.clear();
+    }
+  }
+
+  // Returns kModeLiveHit (3), kModeCkptHit (4), or 0 (miss). Rank 0 only.
+  uint32_t match_mode(const int32_t* prompt_ids, size_t prompt_len) const noexcept {
+    if (prompt_len == 0 || prompt_len != len || tokens.size() != prompt_len) return 0u;
+    if (!live_clean && !ckpt_valid) return 0u;
+    if (!prompt_ids || !std::equal(tokens.begin(), tokens.end(), prompt_ids)) return 0u;
+    return live_clean ? kModeLiveHit : kModeCkptHit;
+  }
+
+  // Called before slot 0's live KV state is modified past `len` by a decode step.
+  // Returns true iff the caller should snapshot slot 0 into host checkpoint memory first.
+  bool on_slot0_decode_start(bool prefix_cache_enabled) noexcept {
+    if (!live_clean) return false;
+    live_clean = false;
+    return prefix_cache_enabled && !ckpt_valid && len > 0;
+  }
+
+  void mark_ckpt_saved() noexcept { ckpt_valid = (len > 0); }
+
+  void on_ckpt_restored() noexcept { live_clean = (len > 0 && ckpt_valid); }
+
+  void on_clear_tail(size_t from_pos) noexcept {
+    if (from_pos < len) invalidate();
+  }
+
+  void on_other_slot_prefill(size_t slot_cap) noexcept {
+    if (len > slot_cap) invalidate();
   }
 };
 

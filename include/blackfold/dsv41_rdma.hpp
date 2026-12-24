@@ -73,7 +73,7 @@ struct RdmaSettings {
   std::vector<std::string> devices;  // e.g. {"rocep1s0f1"} or {"rocep1s0f1", "roceP2p1s0f1"}
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
   uint32_t slots = 4;
-  size_t max_bytes = 11534336;  // 11 MiB (fits single-slot RS+AG shards up to 2048x10240 BF16)
+  size_t max_bytes = 25165824;  // 24 MiB (fits an entire 8192x5120 BF16 TP4 shard in 1 RS+AG pass)
   uint32_t stage_blocks = 16;
   uint32_t collect_blocks = 48;
   uint32_t collect_grain = 4;

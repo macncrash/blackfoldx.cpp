@@ -1,4 +1,5 @@
 #include "blackfold/dsv41_engine.hpp"
+#include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/session_pool.hpp"
 
 #include <atomic>
@@ -3004,6 +3005,260 @@ void test_dpool_span_state_chunk_boundaries() {
   }
 }
 
+// Mock chunked backend that simulates slot-0 exact terminal-logit hits
+// (begin_prefill_slot returns start_offset == prompt_tokens.size() and step_prefill_slot
+// returns first_token immediately with 0 prefill chunks executed).
+class ExactReplayChunkedMockBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit ExactReplayChunkedMockBackend(int slots) : slots_(static_cast<size_t>(slots)) {}
+
+  int max_slots() const noexcept override { return static_cast<int>(slots_.size()); }
+  bool supports_chunked_prefill() const noexcept override { return true; }
+
+  bool prefill_slot(int, const std::vector<uint32_t>&, const bf::SamplingParams&, uint32_t&,
+                    std::string& err) override {
+    err = "unexpected non-chunked prefill_slot";
+    return false;
+  }
+
+  bool begin_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                          int& start_offset, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots_.size()) {
+      err = "invalid slot_id";
+      return false;
+    }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.allocated = true;
+    s.prompt = prompt_tokens;
+    s.step = 0;
+    s.exact_hit = false;
+
+    std::vector<int32_t> p32(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+
+    if (slot_id == 0) {
+      const uint32_t mode = exact_.match_mode(p32.data(), p32.size());
+      if (mode == bf::dsv41::ExactHeadState::kModeLiveHit) {
+        s.exact_hit = true;
+        start_offset = static_cast<int>(prompt_tokens.size());
+        ++live_hits_;
+        return true;
+      }
+      if (mode == bf::dsv41::ExactHeadState::kModeCkptHit) {
+        exact_.on_ckpt_restored();
+        s.exact_hit = true;
+        start_offset = static_cast<int>(prompt_tokens.size());
+        ++ckpt_hits_;
+        return true;
+      }
+      exact_.invalidate();
+    }
+    start_offset = 0;
+    return true;
+  }
+
+  bool step_prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                         const bf::SamplingParams& sampling, int& offset, bool& done,
+                         uint32_t& first_token, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.seed = sampling.seed;
+    if (slot_id == 0 && s.exact_hit && offset == static_cast<int>(prompt_tokens.size())) {
+      first_token = expected_token_at(prompt_tokens, sampling.seed, 0);
+      s.last_emitted = first_token;
+      s.step = 1;
+      s.exact_hit = false;
+      done = true;
+      return true;
+    }
+    if (offset >= static_cast<int>(prompt_tokens.size())) {
+      err = "step_prefill_slot past end without exact_hit";
+      return false;
+    }
+    ++prefill_chunks_executed_;
+    const int next_off = std::min<int>(static_cast<int>(prompt_tokens.size()), offset + 4);
+    offset = next_off;
+    if (offset < static_cast<int>(prompt_tokens.size())) {
+      done = false;
+      first_token = 0;
+      return true;
+    }
+    if (slot_id == 0) {
+      std::vector<int32_t> p32(prompt_tokens.size());
+      for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        p32[i] = static_cast<int32_t>(prompt_tokens[i]);
+      }
+      exact_.record_prefill_complete(p32.data(), p32.size(), true, true);
+    }
+    first_token = expected_token_at(prompt_tokens, sampling.seed, 0);
+    s.last_emitted = first_token;
+    s.step = 1;
+    done = true;
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids,
+                    const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens,
+                    std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    out_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      const int sid = slot_ids[i];
+      if (sid == 0 && exact_.on_slot0_decode_start(true)) {
+        exact_.mark_ckpt_saved();
+        ++ckpt_captures_;
+      }
+      auto& s = slots_[static_cast<size_t>(sid)];
+      CHECK(s.last_emitted == input_tokens[i]);
+      const uint32_t tok = expected_token_at(s.prompt, samplings[i].seed, s.step);
+      s.last_emitted = tok;
+      s.step += 1;
+      out_tokens[i] = tok;
+    }
+    return true;
+  }
+
+  void release_slot(int slot_id) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    slots_[static_cast<size_t>(slot_id)].allocated = false;
+    slots_[static_cast<size_t>(slot_id)].exact_hit = false;
+  }
+
+  uint64_t prefill_chunks() const { return prefill_chunks_executed_; }
+  uint64_t live_hits() const { return live_hits_; }
+  uint64_t ckpt_hits() const { return ckpt_hits_; }
+  uint64_t ckpt_captures() const { return ckpt_captures_; }
+
+ private:
+  struct Slot {
+    bool allocated = false;
+    bool exact_hit = false;
+    std::vector<uint32_t> prompt;
+    uint64_t seed = 0;
+    int step = 0;
+    uint32_t last_emitted = 0;
+  };
+  mutable std::mutex mu_;
+  std::vector<Slot> slots_;
+  bf::dsv41::ExactHeadState exact_;
+  uint64_t prefill_chunks_executed_ = 0;
+  uint64_t live_hits_ = 0;
+  uint64_t ckpt_hits_ = 0;
+  uint64_t ckpt_captures_ = 0;
+};
+
+void test_dsv41_exact_head_cache_and_rdma_settings() {
+  std::printf("[test] dsv41_exact_head_cache_and_rdma_settings...\n");
+
+  // 1. Verify RdmaSettings default max_bytes is 24 MiB (fits 8192x5120 BF16 TP4 shard in 1 pass).
+  {
+    bf::dsv41::RdmaSettings rcfg{};
+    CHECK(rcfg.max_bytes == 25165824ull);
+  }
+
+  // 2. Unit-test ExactHeadState transitions directly (live hit, lazy ckpt capture, ckpt hit,
+  //    tail-clear boundary, other-slot prefill boundary, invalidation).
+  {
+    bf::dsv41::ExactHeadState st{};
+    const std::vector<int32_t> p1 = {10, 20, 30, 40, 50};
+    const std::vector<int32_t> p2 = {10, 20, 30, 40, 99};
+    CHECK(st.match_mode(p1.data(), p1.size()) == 0u);
+
+    st.record_prefill_complete(p1.data(), p1.size(), /*is_rank0=*/true, /*dp_valid=*/true);
+    CHECK(st.live_clean && !st.ckpt_valid && st.dpool_valid && st.len == 5);
+    CHECK(st.match_mode(p1.data(), p1.size()) == bf::dsv41::ExactHeadState::kModeLiveHit);
+    CHECK(st.match_mode(p2.data(), p2.size()) == 0u);
+
+    // Other slot prefill with len <= slot_cap preserves exact cache; len > slot_cap invalidates.
+    st.on_other_slot_prefill(/*slot_cap=*/16);
+    CHECK(st.match_mode(p1.data(), p1.size()) == bf::dsv41::ExactHeadState::kModeLiveHit);
+
+    // First decode step on slot 0 requests lazy checkpoint capture and clears live_clean.
+    CHECK(st.on_slot0_decode_start(/*prefix_cache_enabled=*/true));
+    CHECK(!st.live_clean && !st.ckpt_valid);
+    st.mark_ckpt_saved();
+    CHECK(st.ckpt_valid);
+    CHECK(!st.on_slot0_decode_start(true));  // subsequent decode steps do not re-capture
+    CHECK(st.match_mode(p1.data(), p1.size()) == bf::dsv41::ExactHeadState::kModeCkptHit);
+
+    // clear_state_tail(from_pos == len) preserves exact checkpoint; from_pos < len invalidates.
+    st.on_clear_tail(5);
+    CHECK(st.match_mode(p1.data(), p1.size()) == bf::dsv41::ExactHeadState::kModeCkptHit);
+    st.on_ckpt_restored();
+    CHECK(st.live_clean && st.ckpt_valid);
+    // Decode after restore does NOT trigger a redundant re-capture since ckpt_valid is true!
+    CHECK(!st.on_slot0_decode_start(true));
+    CHECK(!st.live_clean && st.ckpt_valid);
+
+    st.on_clear_tail(4);
+    CHECK(st.len == 0 && st.match_mode(p1.data(), p1.size()) == 0u);
+
+    st.record_prefill_complete(p1.data(), p1.size(), true, false);
+    st.on_other_slot_prefill(/*slot_cap=*/4);  // len=5 > slot_cap=4 -> invalidates!
+    CHECK(st.len == 0 && st.match_mode(p1.data(), p1.size()) == 0u);
+  }
+
+  // 3. End-to-end SessionPool exact warm replay for max_new_tokens=1 (live hit) AND
+  //    max_new_tokens=16 (ckpt hit + repeated ckpt hit with single lazy capture).
+  {
+    ExactReplayChunkedMockBackend backend(4);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 4;
+    bf::SessionPool pool(backend, opts);
+
+    bf::BatchedPrefillRequest req1{};
+    req1.prompt_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    req1.max_new_tokens = 1;
+    req1.sampling.seed = 4242;
+
+    // Cold request (max_new_tokens=1) -> runs 3 chunks (4+4+2)
+    auto r1 = pool.run(req1);
+    CHECK(r1.ok);
+    CHECK(r1.cached_prefix_tokens == 0);
+    CHECK(r1.generated_tokens == compute_serial_expected(req1));
+    CHECK(backend.prefill_chunks() == 3);
+    CHECK(backend.live_hits() == 0 && backend.ckpt_hits() == 0);
+
+    // Exact warm replay (max_new_tokens=1) -> ExactLiveHit, 0 prefill chunks, cached=10!
+    auto r2 = pool.run(req1);
+    CHECK(r2.ok);
+    CHECK(r2.cached_prefix_tokens == 10);
+    CHECK(r2.generated_tokens == r1.generated_tokens);
+    CHECK(backend.prefill_chunks() == 3);
+    CHECK(backend.live_hits() == 1 && backend.ckpt_hits() == 0 && backend.ckpt_captures() == 0);
+
+    // Exact warm replay with max_new_tokens=16 -> ExactLiveHit + 1 lazy ckpt capture on decode!
+    bf::BatchedPrefillRequest req16 = req1;
+    req16.max_new_tokens = 16;
+    auto r3 = pool.run(req16);
+    CHECK(r3.ok);
+    CHECK(r3.cached_prefix_tokens == 10);
+    CHECK(r3.generated_tokens == compute_serial_expected(req16));
+    CHECK(backend.prefill_chunks() == 3);
+    CHECK(backend.live_hits() == 2 && backend.ckpt_hits() == 0 && backend.ckpt_captures() == 1);
+
+    // Second exact warm replay with max_new_tokens=16 -> ExactCkptHit, 0 prefill chunks,
+    // NO redundant ckpt capture, bit-exact identical 16 tokens!
+    auto r4 = pool.run(req16);
+    CHECK(r4.ok);
+    CHECK(r4.cached_prefix_tokens == 10);
+    CHECK(r4.generated_tokens == r3.generated_tokens);
+    CHECK(backend.prefill_chunks() == 3);
+    CHECK(backend.live_hits() == 2 && backend.ckpt_hits() == 1 && backend.ckpt_captures() == 1);
+
+    // Third exact warm replay with max_new_tokens=1 -> ExactCkptHit, bit-exact first token!
+    auto r5 = pool.run(req1);
+    CHECK(r5.ok);
+    CHECK(r5.cached_prefix_tokens == 10);
+    CHECK(r5.generated_tokens == r1.generated_tokens);
+    CHECK(backend.prefill_chunks() == 3);
+    CHECK(backend.ckpt_hits() == 2 && backend.ckpt_captures() == 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3032,6 +3287,7 @@ int main() {
   test_ignore_eos_cached_prefix_and_multi_slot_spec();
   test_batch_spec_max_b2_and_ge3_fallback();
   test_dpool_span_state_chunk_boundaries();
+  test_dsv41_exact_head_cache_and_rdma_settings();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

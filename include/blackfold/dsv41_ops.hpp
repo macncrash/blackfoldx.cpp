@@ -77,4 +77,24 @@ int launch_sum_world_bf16(uint64_t gathered_f32, uint64_t out_bf16, size_t count
 int launch_pick_world(uint64_t gathered_f32, size_t n_rows, size_t world, uint64_t out_i64,
                       size_t o_stride, Stream stream);
 
+// Standalone Sinkhorn-Knopp + HC coefficient finish from [rows, proj_stride] FP32
+// (cols [0..23] = h @ W_hc^T, col [24] = row sum of squares).
+int launch_hc_sinkhorn(uint64_t proj_sq_f32, size_t proj_stride, uint64_t hc_base_f32,
+                       uint64_t hc_scale_f32, uint64_t pre_out_f32, uint64_t post_out_f32,
+                       uint64_t comb_out_f32, size_t rows, size_t d, int hc_iters, float eps,
+                       float hc_eps, Stream stream);
+
+// Single-pass fused HC prefill (replaces hc_post_sum_sq + cublasGemmEx + Triton _hc_finish):
+// Reads h_in (+ posted if has_posted) ONCE, writes h_out (if has_posted) and
+// x_out = RMSNorm(pre_in @ h_new, norm_w, eps), accumulates [rows, 25] (proj24 + sum_sq)
+// into ws_f32 (requires >= rows * 32 * sizeof(float) bytes), then runs launch_hc_sinkhorn.
+// Aliasing post_out == post_in, comb_out == comb_in, pre_out == pre_in is safe.
+int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_posted,
+                           uint64_t posted_f32, uint64_t w_hc_bf16, uint64_t hc_scale_f32,
+                           uint64_t hc_base_f32, uint64_t pre_in_f32, uint64_t post_in_f32,
+                           uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
+                           uint64_t pre_out_f32, uint64_t post_out_f32, uint64_t comb_out_f32,
+                           uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
+                           float hc_eps, Stream stream);
+
 }  // namespace bf::dsv41

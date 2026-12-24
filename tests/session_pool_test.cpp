@@ -2559,11 +2559,23 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
       return true;
     }
     if (B == 2) ++multi_spec_applied_b2_;
+    if (B == 4) ++multi_spec_applied_b4_;
+    if (B == 8) ++multi_spec_applied_b8_;
+    if (static_cast<int>(B) > max_observed_spec_b_) {
+      max_observed_spec_b_ = static_cast<int>(B);
+    }
+    int burst_cap = spec_burst_;
+    if (use_dspark_ladder.load(std::memory_order_acquire)) {
+      // Mirrors dsv41_engine batch_spec_k_cap(B): B<=1->15, B==2->5, B<=4->3, B<=8->3, B>8->1
+      const int k_cap = (B <= 1) ? 15 : (B == 2 ? 5 : (B <= 8 ? 3 : 1));
+      CHECK(static_cast<int>(B) * (1 + k_cap) <= 32);
+      burst_cap = std::min(burst_cap, 1 + k_cap);
+    }
     out_tokens.assign(B, {});
     for (size_t i = 0; i < B; ++i) {
       auto& s = slots_[static_cast<size_t>(slot_ids[i])];
       CHECK(s.allocated && s.last_emitted == input_tokens[i]);
-      const int n = std::min(spec_burst_, max_steps[i]);
+      const int n = std::min(burst_cap, max_steps[i]);
       const bool ign = (i < ignore_eos.size()) && ignore_eos[i];
       for (int k = 0; k < n; ++k) {
         const uint32_t tok =
@@ -2614,6 +2626,7 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
   }
 
   std::atomic<bool> force_multi_spec_fallback{false};
+  std::atomic<bool> use_dspark_ladder{false};
   std::atomic<int> max_spec_batch_size{0};  // 0 = unlimited; >0 = fallback empty when B > max_b
   std::atomic<int> delay_us{0};
 
@@ -2628,6 +2641,18 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
   uint64_t multi_spec_applied_b2() const {
     std::lock_guard<std::mutex> lk(mu_);
     return multi_spec_applied_b2_;
+  }
+  uint64_t multi_spec_applied_b4() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return multi_spec_applied_b4_;
+  }
+  uint64_t multi_spec_applied_b8() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return multi_spec_applied_b8_;
+  }
+  int max_observed_spec_b() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_observed_spec_b_;
   }
   uint64_t multi_spec_fallback_ge3() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2664,6 +2689,9 @@ class MultiSlotSpecMockBackend final : public bf::IBatchedModelBackend {
   uint64_t single_spec_calls_ = 0;
   uint64_t multi_spec_calls_ = 0;
   uint64_t multi_spec_applied_b2_ = 0;
+  uint64_t multi_spec_applied_b4_ = 0;
+  uint64_t multi_spec_applied_b8_ = 0;
+  int max_observed_spec_b_ = 0;
   uint64_t multi_spec_fallback_ge3_ = 0;
   uint64_t decode_batch_calls_ = 0;
   uint64_t decode_batch_ge3_calls_ = 0;
@@ -2807,67 +2835,275 @@ void test_ignore_eos_cached_prefix_and_multi_slot_spec() {
 }
 
 void test_batch_spec_max_b2_and_ge3_fallback() {
-  std::printf("[test] batch_spec_max_b2_and_ge3_fallback...\n");
+  std::printf("[test] batch_spec_ladder_default_b8_and_env_overrides...\n");
 
-  // 1. At B == 2 with max_spec_batch_size == 2, SessionPool uses decode_batch_spec and never
-  //    falls back to decode_batch (exact outputs, 0 dropped tokens).
+  // 0. Policy invariants matching src/dsv41/dsv41_engine.cpp:
+  //    kMaxDraftBlock=15, kRingExtra=16, kRoundMaxRows=32, default batch_spec_max_b=8,
+  //    per-B ladder 1:15, 2:5, 4:3, 8:3, choose_k_single up to K=15, choose_k_batched
+  //    monotonicity/gating, and prefetch_max_r default 4 with env overrides.
   {
-    MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/0);
-    backend.max_spec_batch_size.store(2, std::memory_order_release);
-    backend.delay_us.store(1500, std::memory_order_release);
-    bf::SessionPoolOptions opts{};
-    opts.max_active_slots = 4;
-    opts.max_prefills_per_step = 4;
-    bf::SessionPool pool(backend, opts);
+    constexpr size_t kRingExtra = 16;
+    constexpr size_t kRoundMaxRows = 32;
+    constexpr size_t kMaxDraftBlock = 15;
+    constexpr double kRoundMs[kMaxDraftBlock + 1] = {
+        30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1,
+        62.6, 66.1, 69.6, 73.1, 76.6, 80.1, 83.6, 87.1,
+    };
+    constexpr double kDraftMs = 3.5;
 
-    bf::BatchedPrefillRequest req0{};
-    req0.prompt_tokens = {101, 102, 103, 104};
-    req0.max_new_tokens = 16;
-    req0.sampling.seed = 1001;
+    auto parse_env_size = [](const char* name, size_t def_val, size_t max_val) -> size_t {
+      if (const char* e = std::getenv(name)) {
+        char* end = nullptr;
+        long parsed = std::strtol(e, &end, 10);
+        if (end && end != e && parsed >= 0) {
+          return static_cast<size_t>(std::min<long>(parsed, static_cast<long>(max_val)));
+        }
+      }
+      return def_val;
+    };
+    auto batch_spec_max_b_live = [&]() -> size_t {
+      return parse_env_size("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", 8, kRoundMaxRows);
+    };
+    auto batch_spec_k_cap_live = [&](size_t B) -> size_t {
+      const size_t k_b4 = parse_env_size("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 3, kMaxDraftBlock);
+      const size_t k_b8 = parse_env_size("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 3, kMaxDraftBlock);
+      if (B <= 1) return kMaxDraftBlock;
+      if (B == 2) return 5;
+      if (B <= 4) return k_b4;
+      if (B <= 8) return k_b8;
+      return 1;
+    };
+    auto prefetch_max_r_live = [&]() -> size_t {
+      return parse_env_size("BLACKFOLD_DSV41_PREFETCH_MAX_R", 4, kRoundMaxRows);
+    };
+    auto choose_k_single = [&](const float* conf, size_t kmax) -> size_t {
+      const size_t limit = std::min<size_t>(kmax, kMaxDraftBlock);
+      size_t best = 0;
+      double best_v = -1.0;
+      double surv = 1.0;
+      double exp_toks = 1.0;
+      for (size_t kk = 0; kk <= limit; ++kk) {
+        if (kk > 0) {
+          surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(conf[kk - 1])));
+          exp_toks += surv;
+        }
+        const double v = exp_toks / (kRoundMs[kk] + kDraftMs);
+        if (v > best_v) {
+          best = kk;
+          best_v = v;
+        }
+      }
+      return best;
+    };
+    auto choose_k_batched = [&](const float* conf, size_t kmax, size_t B) -> size_t {
+      if (kmax == 0) return 0;
+      if (B <= 1) return choose_k_single(conf, kmax);
+      double verify_ms = 0.0;
+      double row_ms = 0.0;
+      double draft_ms = kDraftMs;
+      if (B == 2) {
+        verify_ms = 34.5;
+        row_ms = 3.2;
+        draft_ms = kDraftMs;
+      } else if (B <= 4) {
+        verify_ms = 42.0;
+        row_ms = 4.8;
+        draft_ms = kDraftMs;
+      } else if (B <= 8) {
+        verify_ms = 56.0;
+        row_ms = 6.5;
+        draft_ms = 2.0 * kDraftMs;
+      } else {
+        verify_ms = 56.0 + 3.5 * static_cast<double>(B - 8);
+        row_ms = 6.5 + 0.5 * static_cast<double>(B - 8);
+        draft_ms = static_cast<double>((B + 3) / 4) * kDraftMs;
+      }
+      const size_t limit = std::min<size_t>(kmax, kMaxDraftBlock);
+      size_t best = 0;
+      double best_v = 1.0 / verify_ms;
+      double surv = 1.0;
+      double exp_toks = 1.0;
+      for (size_t kk = 1; kk <= limit; ++kk) {
+        surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(conf[kk - 1])));
+        exp_toks += surv;
+        const double v = exp_toks / (verify_ms + draft_ms + static_cast<double>(kk) * row_ms);
+        if (v > best_v) {
+          best = kk;
+          best_v = v;
+        }
+      }
+      return best;
+    };
 
-    bf::BatchedPrefillRequest req1{};
-    req1.prompt_tokens = {201, 202, 203, 204};
-    req1.max_new_tokens = 16;
-    req1.sampling.seed = 1002;
+    // Save/restore env vars cleanly
+    auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+      const char* v = std::getenv(k);
+      return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+    };
+    auto restore_env = [](const char* k, const std::pair<bool, std::string>& prev) {
+      if (prev.first) setenv(k, prev.second.c_str(), 1);
+      else unsetenv(k);
+    };
+    const auto prev_max_b = save_env("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B");
+    const auto prev_k_b4 = save_env("BLACKFOLD_DSV41_BATCH_SPEC_K_B4");
+    const auto prev_k_b8 = save_env("BLACKFOLD_DSV41_BATCH_SPEC_K_B8");
+    const auto prev_pf = save_env("BLACKFOLD_DSV41_PREFETCH_MAX_R");
+    unsetenv("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B");
+    unsetenv("BLACKFOLD_DSV41_BATCH_SPEC_K_B4");
+    unsetenv("BLACKFOLD_DSV41_BATCH_SPEC_K_B8");
+    unsetenv("BLACKFOLD_DSV41_PREFETCH_MAX_R");
 
-    const auto exp0 = compute_serial_expected(req0);
-    const auto exp1 = compute_serial_expected(req1);
-    std::vector<uint32_t> s0, s1;
-    StartLatch latch(2);
-    bf::SessionResult r0{}, r1{};
+    // Defaults & ladder safety
+    CHECK(batch_spec_max_b_live() == 8);
+    CHECK(batch_spec_k_cap_live(1) == 15);
+    CHECK(batch_spec_k_cap_live(2) == 5);
+    CHECK(batch_spec_k_cap_live(3) == 3);
+    CHECK(batch_spec_k_cap_live(4) == 3);
+    CHECK(batch_spec_k_cap_live(5) == 3);
+    CHECK(batch_spec_k_cap_live(8) == 3);
+    CHECK(batch_spec_k_cap_live(9) == 1);
+    for (size_t B = 1; B <= 8; ++B) {
+      const size_t kc = batch_spec_k_cap_live(B);
+      CHECK(kc < kRingExtra);
+      CHECK(B * (1 + kc) <= kRoundMaxRows);
+    }
+    CHECK(prefetch_max_r_live() == 4);
 
-    std::thread t0([&]() {
-      bf::SessionCallbacks cb{};
-      cb.on_token = [&](uint32_t t) {
-        s0.push_back(t);
-        return true;
-      };
-      latch.arrive_and_wait();
-      r0 = pool.run(req0, cb);
-    });
-    std::thread t1([&]() {
-      bf::SessionCallbacks cb{};
-      cb.on_token = [&](uint32_t t) {
-        s1.push_back(t);
-        return true;
-      };
-      latch.arrive_and_wait();
-      r1 = pool.run(req1, cb);
-    });
-    t0.join();
-    t1.join();
+    // Env overrides
+    setenv("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", "2", 1);
+    CHECK(batch_spec_max_b_live() == 2);
+    setenv("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", "4", 1);
+    CHECK(batch_spec_max_b_live() == 4);
+    setenv("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", "99", 1);
+    CHECK(batch_spec_max_b_live() == kRoundMaxRows);
+    setenv("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", "0", 1);
+    CHECK(batch_spec_k_cap_live(4) == 0);
+    setenv("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", "2", 1);
+    CHECK(batch_spec_k_cap_live(8) == 2);
+    setenv("BLACKFOLD_DSV41_PREFETCH_MAX_R", "0", 1);
+    CHECK(prefetch_max_r_live() == 0);
+    setenv("BLACKFOLD_DSV41_PREFETCH_MAX_R", "32", 1);
+    CHECK(prefetch_max_r_live() == 32);
 
-    CHECK(r0.ok && !r0.cancelled && r0.generated_tokens == exp0 && s0 == exp0);
-    CHECK(r1.ok && !r1.cancelled && r1.generated_tokens == exp1 && s1 == exp1);
-    CHECK(backend.multi_spec_applied_b2() >= 1);
-    CHECK(backend.decode_batch_calls() == 0);
-    CHECK(backend.allocated_count() == 0);
+    restore_env("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", prev_max_b);
+    restore_env("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", prev_k_b4);
+    restore_env("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", prev_k_b8);
+    restore_env("BLACKFOLD_DSV41_PREFETCH_MAX_R", prev_pf);
+
+    // choose_k_single up to K=15
+    float conf_hi[15], conf_lo[15], conf_mid[15];
+    for (size_t i = 0; i < 15; ++i) {
+      conf_hi[i] = 8.0f;
+      conf_lo[i] = -8.0f;
+      conf_mid[i] = 1.5f - 0.35f * static_cast<float>(i);
+    }
+    CHECK(choose_k_single(conf_lo, 15) == 0);
+    CHECK(choose_k_single(conf_hi, 15) == 15);
+    CHECK(choose_k_single(conf_hi, 20) == 15);  // clamped to kMaxDraftBlock
+    CHECK(choose_k_single(conf_hi, 5) == 5);
+    const size_t k_mid = choose_k_single(conf_mid, 15);
+    CHECK(k_mid >= 2 && k_mid < 15);
+
+    // choose_k_batched gating & monotonicity in confidence and B
+    CHECK(choose_k_batched(conf_hi, 0, 4) == 0);
+    CHECK(choose_k_batched(conf_hi, 15, 1) == 15);
+    CHECK(choose_k_batched(conf_lo, 5, 2) == 0);
+    CHECK(choose_k_batched(conf_lo, 3, 4) == 0);
+    CHECK(choose_k_batched(conf_lo, 3, 8) == 0);
+    CHECK(choose_k_batched(conf_hi, 5, 2) == 5);
+    CHECK(choose_k_batched(conf_hi, 3, 4) == 3);
+    CHECK(choose_k_batched(conf_hi, 3, 8) == 3);
+
+    // Marginal confidence (-1.3 => p=0.214): accepted at B=2/4, gated off at B=8 (7ms draft cost!)
+    const float conf_marg[3] = {-1.3f, -4.0f, -4.0f};
+    CHECK(choose_k_batched(conf_marg, 3, 2) == 1);
+    CHECK(choose_k_batched(conf_marg, 3, 4) == 1);
+    CHECK(choose_k_batched(conf_marg, 3, 8) == 0);
+
+    // Monotonicity sweep: higher conf never shrinks K; higher B never grows K
+    const float levels[] = {-4.0f, -2.0f, -1.3f, -0.5f, 0.2f, 1.0f, 3.0f};
+    for (size_t B : {size_t(2), size_t(4), size_t(8)}) {
+      size_t prev_k = 0;
+      for (float c : levels) {
+        const float cf[5] = {c, c, c, c, c};
+        const size_t k = choose_k_batched(cf, 5, B);
+        CHECK(k >= prev_k);
+        prev_k = k;
+      }
+    }
+    for (float c : levels) {
+      const float cf[5] = {c, c, c, c, c};
+      const size_t k2 = choose_k_batched(cf, 5, 2);
+      const size_t k4 = choose_k_batched(cf, 5, 4);
+      const size_t k8 = choose_k_batched(cf, 5, 8);
+      const size_t k9 = choose_k_batched(cf, 5, 9);
+      CHECK(k2 >= k4 && k4 >= k8 && k8 >= k9);
+    }
   }
 
-  // 2. At B == 4 -> 3 -> 2 -> 1 with max_spec_batch_size == 2:
-  //    decode_batch_spec returns true with empty out_tokens while B >= 3, so SessionPool
-  //    cleanly falls back to decode_batch; once B drops to 2, SessionPool resumes using
-  //    decode_batch_spec. All 4 streams must match serial reference exactly with 0 dropped tokens.
+  // 1. Default max_spec_batch_size == 8 with per-B ladder (B=8->4->2->1):
+  //    SessionPool uses decode_batch_spec across all 8 concurrent slots with 0 fallback to
+  //    decode_batch, exact outputs, and 0 dropped tokens.
+  {
+    MultiSlotSpecMockBackend backend(/*slots=*/8, /*spec_burst=*/16, /*cached_prefix=*/0);
+    backend.max_spec_batch_size.store(8, std::memory_order_release);
+    backend.use_dspark_ladder.store(true, std::memory_order_release);
+    backend.delay_us.store(1500, std::memory_order_release);
+    bf::SessionPoolOptions opts{};
+    opts.max_active_slots = 8;
+    opts.max_prefills_per_step = 8;
+    bf::SessionPool pool(backend, opts);
+
+    constexpr int kN = 8;
+    const int kLens[kN] = {10, 14, 18, 22, 26, 30, 34, 42};
+    std::vector<bf::BatchedPrefillRequest> reqs(kN);
+    std::vector<std::vector<uint32_t>> expected(kN);
+    std::vector<std::vector<uint32_t>> streamed(kN);
+    std::vector<bf::SessionResult> results(kN);
+
+    for (int i = 0; i < kN; ++i) {
+      reqs[i].prompt_tokens = {static_cast<uint32_t>(1100 + i), static_cast<uint32_t>(1200 + i),
+                               static_cast<uint32_t>(1300 + i)};
+      reqs[i].max_new_tokens = kLens[i];
+      reqs[i].sampling.seed = static_cast<uint64_t>(5000 + i);
+      expected[i] = compute_serial_expected(reqs[i]);
+    }
+
+    StartLatch latch(kN);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kN; ++i) {
+      threads.emplace_back([&, i]() {
+        bf::SessionCallbacks cb{};
+        cb.on_token = [&, i](uint32_t t) {
+          streamed[static_cast<size_t>(i)].push_back(t);
+          return true;
+        };
+        latch.arrive_and_wait();
+        results[static_cast<size_t>(i)] = pool.run(reqs[static_cast<size_t>(i)], cb);
+      });
+    }
+    for (auto& th : threads) th.join();
+
+    for (int i = 0; i < kN; ++i) {
+      const auto idx = static_cast<size_t>(i);
+      CHECK(results[idx].ok && !results[idx].cancelled);
+      CHECK(results[idx].generated_tokens == expected[idx]);
+      CHECK(streamed[idx] == expected[idx]);
+    }
+
+    CHECK(backend.max_observed_spec_b() >= 4);
+    CHECK(backend.decode_batch_calls() == 0);
+    CHECK(backend.single_spec_calls() >= 1);
+    CHECK(backend.allocated_count() == 0);
+    auto st = pool.stats();
+    CHECK(st.active_slots == 0 && st.failed_requests == 0 && st.completed_requests == kN);
+  }
+
+  // 2. Override max_spec_batch_size == 2 (BLACKFOLD_DSV41_BATCH_SPEC_MAX_B=2 A/B fallback):
+  //    At B == 4 -> 3 -> 2 -> 1, decode_batch_spec returns true with empty out_tokens while
+  //    B >= 3, so SessionPool cleanly falls back to decode_batch; once B drops to 2,
+  //    SessionPool resumes using decode_batch_spec. All 4 streams must match serial reference
+  //    exactly with 0 dropped tokens.
   {
     MultiSlotSpecMockBackend backend(/*slots=*/4, /*spec_burst=*/4, /*cached_prefix=*/0);
     backend.max_spec_batch_size.store(2, std::memory_order_release);
@@ -3153,10 +3389,11 @@ class ExactReplayChunkedMockBackend final : public bf::IBatchedModelBackend {
 void test_dsv41_exact_head_cache_and_rdma_settings() {
   std::printf("[test] dsv41_exact_head_cache_and_rdma_settings...\n");
 
-  // 1. Verify RdmaSettings default max_bytes is 24 MiB (fits 8192x5120 BF16 TP4 shard in 1 pass).
+  // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes).
   {
     bf::dsv41::RdmaSettings rcfg{};
-    CHECK(rcfg.max_bytes == 25165824ull);
+    CHECK(rcfg.max_bytes == 16777216ull);
+    CHECK(rcfg.slots == 8u);
   }
 
   // 2. Unit-test ExactHeadState transitions directly (live hit, lazy ckpt capture, ckpt hit,

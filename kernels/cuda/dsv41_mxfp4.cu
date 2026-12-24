@@ -41,6 +41,21 @@ constexpr int kW4A4BN = 64;
 constexpr int kW4A8BM = 128;
 constexpr int kW4A8W13BN = 64;
 constexpr int kW4A8W2BN = 128;
+constexpr size_t kDefaultW4A8BandM = 16384;
+
+inline bool dsv41_w4a8_direct_enabled() {
+  const char* e = std::getenv("BLACKFOLD_DSV41_W4A8_DIRECT");
+  return e != nullptr && e[0] == '1';
+}
+
+inline size_t dsv41_w4a8_band_m() {
+  const char* e = std::getenv("BLACKFOLD_DSV41_W4A8_BAND_M");
+  if (!e || e[0] == '\0') return kDefaultW4A8BandM;
+  char* end = nullptr;
+  const long long v = std::strtoll(e, &end, 10);
+  if (end == e || v <= 0) return 0;
+  return static_cast<size_t>(v);
+}
 
 inline bool dsv41_device_is_sm120() {
   static int cache[64] = {};
@@ -2495,6 +2510,222 @@ k_mxfp4_prefill_w4a8_w2_pair(const uint8_t* __restrict__ W2, const uint8_t* __re
   }
 }
 
+// L2-Banded Direct-Accumulate W4A8 W2 kernel:
+// Same 2-stage cp.async.cg + SM120a/SM121a kind::mxf8f6f4 m16n8k32 body as
+// k_mxfp4_prefill_w4a8_w2_pair, but accumulates FP32 directly into L2-warm out_f32[r, h]
+// via 4 passes of 32-row bank-conflict-free smem staging + 100% coalesced warp-wide atomicAdd
+// (eliminating the 1.07 GB w2_pair_bf16 DRAM write + k_moe_reduce_pairs_f32 read).
+__global__ void __launch_bounds__(256, 2)
+k_mxfp4_prefill_w4a8_w2_direct(const uint8_t* __restrict__ W2, const uint8_t* __restrict__ S2,
+                               const uint8_t* __restrict__ A_q8, const uint8_t* __restrict__ A_s8,
+                               const int32_t* __restrict__ sorted_pair,
+                               const MoeTile* __restrict__ tiles,
+                               const int32_t* __restrict__ num_tiles,
+                               float* __restrict__ out_f32,
+                               int top_k, int width, int hidden) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= *num_tiles) return;
+
+  __shared__ int32_t s_rs[kW4A8BM];
+  __shared__ int32_t s_r[kW4A8BM];
+  __shared__ alignas(128) union {
+    struct {
+      uint8_t A[2][kW4A8BM][64];        // 16384 B (XOR-swizzled 16B chunks for ldmatrix_x2)
+      uint32_t W2[2][kW4A8W2BN][12];    // 12288 B (32B E2M1 data + 16B pad -> 0 bank conflicts)
+      uint8_t As[2][kW4A8BM][2];        // 512 B
+      uint8_t S2[2][kW4A8W2BN][2];      // 512 B
+    } pipe;
+    float out_f32[32][132];             // 16896 B (4 passes x 32 rows; stride 132 -> 0 bank conflicts)
+  } smem;
+
+  const MoeTile tl = tiles[tile_idx];
+  const int e = tl.exp_id;
+  const int count = tl.count;
+  const int tid = static_cast<int>(threadIdx.x);
+
+  if (tid < kW4A8BM) {
+    if (tid < count) {
+      const int rs = sorted_pair[tl.start + tid];
+      s_rs[tid] = rs;
+      s_r[tid] = rs / top_k;
+    } else {
+      s_rs[tid] = -1;
+      s_r[tid] = -1;
+    }
+  }
+  __syncthreads();
+
+  const int n0 = static_cast<int>(blockIdx.x) * kW4A8W2BN;
+  const int nb64 = width >> 6;
+  const int64_t w_row_bytes = width >> 1;
+  const int64_t s_stride = width >> 5;
+
+  // Activation cp.async descriptors: 256 threads load 128 rows x 4 uint4 (2 rows/thread)
+  const int ld_am = tid >> 2;  // 0..63
+  const int ld_ac = tid & 3;   // 0..3
+  const int swz_a = ld_ac ^ ((ld_am >> 1) & 3);
+  const int rs0 = s_rs[ld_am];
+  const int rs1 = s_rs[ld_am + 64];
+  const uint8_t* a_ptr0 =
+      (rs0 >= 0) ? (A_q8 + static_cast<int64_t>(rs0) * width + ld_ac * 16) : nullptr;
+  const uint8_t* a_ptr1 =
+      (rs1 >= 0) ? (A_q8 + static_cast<int64_t>(rs1) * width + ld_ac * 16) : nullptr;
+
+  // Activation scale descriptor: 256 threads load 128 rows x 2 scales
+  const int as_m = tid >> 1;   // 0..127
+  const int as_k = tid & 1;    // 0..1
+  const int rs_as = s_rs[as_m];
+  const uint8_t* as_ptr =
+      (rs_as >= 0) ? (A_s8 + static_cast<int64_t>(rs_as) * s_stride + as_k) : nullptr;
+
+  // Weight cp.async + scale descriptors: 256 threads load 128 rows x 2 uint4 (1 chunk/thread)
+  const int ld_wr = tid >> 1;  // 0..127
+  const int ld_wc = tid & 1;   // 0..1
+  const int g_wrow = n0 + ld_wr;
+  const int64_t w_idx = static_cast<int64_t>(e) * hidden + g_wrow;
+  const uint8_t* w_ptr =
+      (g_wrow < hidden) ? (W2 + w_idx * w_row_bytes + ld_wc * 16) : nullptr;
+  const uint8_t* ws_ptr =
+      (g_wrow < hidden) ? (S2 + w_idx * s_stride + ld_wc) : nullptr;
+
+  auto issue_stage = [&](int b64, int st) {
+    const int k_off = b64 * 64;
+    if (a_ptr0 != nullptr) {
+      cp_async16_cg(&smem.pipe.A[st][ld_am][swz_a * 16], a_ptr0 + k_off);
+    } else {
+      *reinterpret_cast<uint4*>(&smem.pipe.A[st][ld_am][swz_a * 16]) = make_uint4(0, 0, 0, 0);
+    }
+    if (a_ptr1 != nullptr) {
+      cp_async16_cg(&smem.pipe.A[st][ld_am + 64][swz_a * 16], a_ptr1 + k_off);
+    } else {
+      *reinterpret_cast<uint4*>(&smem.pipe.A[st][ld_am + 64][swz_a * 16]) = make_uint4(0, 0, 0, 0);
+    }
+    if (w_ptr != nullptr) {
+      cp_async16_cg(&smem.pipe.W2[st][ld_wr][ld_wc * 4], w_ptr + b64 * 32);
+    } else {
+      *reinterpret_cast<uint4*>(&smem.pipe.W2[st][ld_wr][ld_wc * 4]) = make_uint4(0, 0, 0, 0);
+    }
+    cp_async_commit_grp();
+
+    smem.pipe.As[st][as_m][as_k] = (as_ptr != nullptr) ? __ldg(as_ptr + b64 * 2) : 127u;
+    smem.pipe.S2[st][ld_wr][ld_wc] = (ws_ptr != nullptr) ? __ldg(ws_ptr + b64 * 2) : 127u;
+  };
+
+  const int wid = tid >> 5;
+  const int wn = wid & 1;    // 0..1 -> 64 output cols each (4 x 16 = 64, total BN = 128)
+  const int wm = wid >> 1;   // 0..3 -> 32 tokens each (4 x 8 = 32, total BM = 128)
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  const int t4_w = t4 >> 1;
+  const bool t4_half = (t4 & 1) != 0;
+  const int b_rmod = lane & 7;
+  const int b_cmod = (lane >> 3) & 1;
+
+  const int m_wbase = wm * 32;
+  const int my_cnt = max(0, min(32, count - m_wbase));
+  const int n_mi = (my_cnt + 7) >> 3;
+
+  float acc[4][4][4] = {};
+
+  issue_stage(0, 0);
+  for (int b64 = 0; b64 < nb64; ++b64) {
+    const int cur = b64 & 1;
+    const int nxt = cur ^ 1;
+    if (b64 + 1 < nb64) {
+      issue_stage(b64 + 1, nxt);
+      cp_async_wait_grp<1>();
+    } else {
+      cp_async_wait_grp<0>();
+    }
+    __syncthreads();
+
+    if (n_mi > 0) {
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        uint32_t b0[4], b1[4], sb[4];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          if (mi < n_mi) {
+            const int mr_ld = m_wbase + mi * 8 + b_rmod;
+            const int swz = (ks * 2 + b_cmod) ^ ((mr_ld >> 1) & 3);
+            ldmatrix_x2_b16(b0[mi], b1[mi], &smem.pipe.A[cur][mr_ld][swz * 16]);
+            sb[mi] =
+                (t4 == 0) ? static_cast<uint32_t>(smem.pipe.As[cur][m_wbase + mi * 8 + gid][ks]) : 0u;
+          }
+        }
+        const int w_k0 = ks * 4 + t4_w;
+        const int w_k1 = w_k0 + 2;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          const int r0_loc = wn * 64 + ni * 16 + gid;
+          const int r1_loc = r0_loc + 8;
+          const uint32_t a0 = unpack_e2m1x4_to_b8(smem.pipe.W2[cur][r0_loc][w_k0], t4_half);
+          const uint32_t a1 = unpack_e2m1x4_to_b8(smem.pipe.W2[cur][r1_loc][w_k0], t4_half);
+          const uint32_t a2 = unpack_e2m1x4_to_b8(smem.pipe.W2[cur][r0_loc][w_k1], t4_half);
+          const uint32_t a3 = unpack_e2m1x4_to_b8(smem.pipe.W2[cur][r1_loc][w_k1], t4_half);
+          const uint32_t sa =
+              (t4 == 0) ? static_cast<uint32_t>(smem.pipe.S2[cur][r0_loc][ks])
+                        : ((t4 == 1) ? static_cast<uint32_t>(smem.pipe.S2[cur][r1_loc][ks]) : 0u);
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            if (mi < n_mi) {
+              sm120_mma_mxf4f8_1x_16832(acc[ni][mi], a0, a1, a2, a3, b0[mi], b1[mi], sa, sb[mi]);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Coalesced FP32 direct-accumulate epilogue (4 passes x 32 rows):
+  //   - Staging into smem.out_f32[32][132] has 0 bank conflicts on both write and read.
+  //   - 256 threads issue 2 rows x 128 consecutive cols (8 full 128B cache lines) per step
+  //     with 100% coalesced warp-wide atomicAdd and zero intra-warp serialization.
+  const int sr = tid >> 7;      // 0..1 (2 rows in parallel across 8 warps)
+  const int c_out = tid & 127;  // 0..127 (4 warps x 32 consecutive floats per row)
+  const int h_col = n0 + c_out;
+  const bool h_live = (h_col < hidden);
+
+  for (int wg = 0; wg < 4; ++wg) {
+    const int wg_base = wg * 32;
+    if (wg_base >= count) break;
+    if (wm == wg && n_mi > 0) {
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int nr0 = wn * 64 + ni * 16 + gid;
+        const int nr1 = nr0 + 8;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          if (mi < n_mi) {
+            const int mr0 = mi * 8 + 2 * t4;
+            const int mr1 = mr0 + 1;
+            smem.out_f32[mr0][nr0] = acc[ni][mi][0];
+            smem.out_f32[mr1][nr0] = acc[ni][mi][1];
+            smem.out_f32[mr0][nr1] = acc[ni][mi][2];
+            smem.out_f32[mr1][nr1] = acc[ni][mi][3];
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (h_live) {
+#pragma unroll 4
+      for (int i = 0; i < 16; ++i) {
+        const int r_in_wg = sr + i * 2;
+        const int r_loc = wg_base + r_in_wg;
+        if (r_loc < count) {
+          const int r_tok = s_r[r_loc];
+          atomicAdd(&out_f32[static_cast<int64_t>(r_tok) * hidden + h_col],
+                    smem.out_f32[r_in_wg][c_out]);
+        }
+      }
+    }
+    if (wg + 1 < 4) __syncthreads();
+  }
+}
+
 // Coalesced top_k pair reducer: sums w2_pair_bf16[(r*top_k + s), h] -> out_f32[r, h] directly.
 // Grid: ((hidden/8 + 127) / 128, R), Block: 128 (each thread reduces 8 consecutive elements).
 __global__ void __launch_bounds__(128)
@@ -3349,9 +3580,19 @@ bool Dsv41NativeKernels::reserve(size_t max_r, size_t top_k, size_t n_routed, si
       return false;
     }
     if (max_r >= 128) {
-      if (!ws_->ensure_w4a8(p_max * width, p_max * (width >> 5), p_max * hidden, nullptr)) {
-        err = "Dsv41NativeKernels::reserve W4A8 scratch allocation failed";
-        return false;
+      if (dsv41_w4a8_direct_enabled()) {
+        const size_t band_cfg = dsv41_w4a8_band_m();
+        const size_t band_r = (band_cfg == 0 || band_cfg >= max_r) ? max_r : band_cfg;
+        const size_t band_p = band_r * top_k;
+        if (!ws_->ensure_w4a8(band_p * width, band_p * (width >> 5), 0, nullptr)) {
+          err = "Dsv41NativeKernels::reserve W4A8 direct scratch allocation failed";
+          return false;
+        }
+      } else {
+        if (!ws_->ensure_w4a8(p_max * width, p_max * (width >> 5), p_max * hidden, nullptr)) {
+          err = "Dsv41NativeKernels::reserve W4A8 scratch allocation failed";
+          return false;
+        }
       }
     }
   }
@@ -3538,57 +3779,135 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   bool out_initialized = false;
 
   if (want_w4a8) {
-    const size_t max_u = std::min<size_t>(P, static_cast<size_t>(n_routed));
-    const size_t max_tiles =
-        (P + max_u * static_cast<size_t>(kW4A8BM - 1)) / static_cast<size_t>(kW4A8BM);
+    const bool w4a8_direct = dsv41_w4a8_direct_enabled();
     const size_t max_hw = static_cast<size_t>(std::max(hidden, width));
-    if (max_tiles > 0 && max_tiles <= 65535 &&
-        ws_->ensure_grouping(P, max_tiles, cu_s) &&
-        ws_->ensure_mxfp8(r * max_hw, r * (max_hw >> 5), cu_s) &&
-        ws_->ensure_w4a8(P * static_cast<size_t>(width), P * static_cast<size_t>(width >> 5),
-                         P * static_cast<size_t>(hidden), cu_s)) {
-      k_mxfp4_group_experts<<<1, 256, 0, cu_s>>>(
-          reinterpret_cast<const int32_t*>(pick_i32), static_cast<int>(r),
-          static_cast<int>(slots), top_k, n_routed, kW4A8BM,
-          ws_->sorted_pair, ws_->tiles, ws_->num_tiles);
+    if (w4a8_direct) {
+      const size_t band_cfg = dsv41_w4a8_band_m();
+      const size_t band_m = (band_cfg == 0 || band_cfg >= r) ? r : band_cfg;
+      const size_t band_P = band_m * static_cast<size_t>(top_k);
+      const size_t max_u = std::min<size_t>(band_P, static_cast<size_t>(n_routed));
+      const size_t max_tiles =
+          (band_P + max_u * static_cast<size_t>(kW4A8BM - 1)) / static_cast<size_t>(kW4A8BM);
+      if (max_tiles > 0 && max_tiles <= 65535 &&
+          ws_->ensure_grouping(band_P, max_tiles, cu_s) &&
+          ws_->ensure_mxfp8(r * max_hw, r * (max_hw >> 5), cu_s) &&
+          ws_->ensure_w4a8(band_P * static_cast<size_t>(width),
+                           band_P * static_cast<size_t>(width >> 5), 0, cu_s)) {
+        // Quantize all r rows ONCE into ws_->mxfp8_x_q8 so the shared FP8 expert reuses them.
+        dim3 qg_x(static_cast<uint32_t>(((hidden >> 5) + 15) / 16), static_cast<uint32_t>(r));
+        k_quant_bf16_to_fp8_1x32<<<qg_x, 128, 0, cu_s>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
+            reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(r),
+            hidden);
 
-      dim3 qg_x(static_cast<uint32_t>(((hidden >> 5) + 15) / 16), static_cast<uint32_t>(r));
-      k_quant_bf16_to_fp8_1x32<<<qg_x, 128, 0, cu_s>>>(
-          reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
-          reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(r),
-          hidden);
+        for (size_t r0 = 0; r0 < r; r0 += band_m) {
+          const size_t cr = std::min<size_t>(band_m, r - r0);
+          const size_t cP = cr * static_cast<size_t>(top_k);
+          const size_t cu = std::min<size_t>(cP, static_cast<size_t>(n_routed));
+          const size_t c_tiles =
+              (cP + cu * static_cast<size_t>(kW4A8BM - 1)) / static_cast<size_t>(kW4A8BM);
 
-      dim3 g1(static_cast<uint32_t>((width + kW4A8W13BN - 1) / kW4A8W13BN),
-              static_cast<uint32_t>(max_tiles));
-      k_mxfp4_prefill_w4a8_w13_swiglu<<<g1, 256, 0, cu_s>>>(
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
-          ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
-          reinterpret_cast<const float*>(wts_f32),
-          ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-          reinterpret_cast<uint32_t*>(ws_->w4a8_a_q8), ws_->w4a8_a_s8,
-          static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+          const uint64_t pick_off =
+              pick_i32 + static_cast<uint64_t>(r0) * static_cast<uint64_t>(slots) * 4ull;
+          const uint64_t wts_off =
+              wts_f32 + static_cast<uint64_t>(r0) * static_cast<uint64_t>(slots) * 4ull;
+          const uint64_t out_off =
+              out_f32 + static_cast<uint64_t>(r0) * static_cast<uint64_t>(hidden) * 4ull;
+          const uint8_t* x_q8_off = ws_->mxfp8_x_q8 + r0 * static_cast<size_t>(hidden);
+          const uint8_t* x_s8_off = ws_->mxfp8_x_s8 + r0 * static_cast<size_t>(hidden >> 5);
 
-      dim3 g2(static_cast<uint32_t>((hidden + kW4A8W2BN - 1) / kW4A8W2BN),
-              static_cast<uint32_t>(max_tiles));
-      k_mxfp4_prefill_w4a8_w2_pair<<<g2, 256, 0, cu_s>>>(
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
-          reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
-          ws_->w4a8_a_q8, ws_->w4a8_a_s8,
-          ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-          ws_->w2_pair_bf16, width, hidden);
+          cudaError_t me = cudaMemsetAsync(reinterpret_cast<void*>(out_off), 0,
+                                           cr * static_cast<size_t>(hidden) * sizeof(float), cu_s);
+          if (me != cudaSuccess) {
+            err = std::string("cudaMemsetAsync failed in Dsv41NativeKernels::experts (W4A8 band): ") +
+                  cudaGetErrorString(me);
+            return false;
+          }
 
-      dim3 g_red(static_cast<uint32_t>(((hidden >> 3) + 127) / 128), static_cast<uint32_t>(r));
-      k_moe_reduce_pairs_f32<<<g_red, 128, 0, cu_s>>>(
-          ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
-          reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
-          top_k, n_routed, hidden);
+          k_mxfp4_group_experts<<<1, 256, 0, cu_s>>>(
+              reinterpret_cast<const int32_t*>(pick_off), static_cast<int>(cr),
+              static_cast<int>(slots), top_k, n_routed, kW4A8BM,
+              ws_->sorted_pair, ws_->tiles, ws_->num_tiles);
 
-      ran_grouped = true;
-      ran_w4a8 = true;
-      out_initialized = true;
+          dim3 g1(static_cast<uint32_t>((width + kW4A8W13BN - 1) / kW4A8W13BN),
+                  static_cast<uint32_t>(c_tiles));
+          k_mxfp4_prefill_w4a8_w13_swiglu<<<g1, 256, 0, cu_s>>>(
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
+              x_q8_off, x_s8_off,
+              reinterpret_cast<const float*>(wts_off),
+              ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+              reinterpret_cast<uint32_t*>(ws_->w4a8_a_q8), ws_->w4a8_a_s8,
+              static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+
+          dim3 g2(static_cast<uint32_t>((hidden + kW4A8W2BN - 1) / kW4A8W2BN),
+                  static_cast<uint32_t>(c_tiles));
+          k_mxfp4_prefill_w4a8_w2_direct<<<g2, 256, 0, cu_s>>>(
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+              ws_->w4a8_a_q8, ws_->w4a8_a_s8,
+              ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+              reinterpret_cast<float*>(out_off), top_k, width, hidden);
+        }
+
+        ran_grouped = true;
+        ran_w4a8 = true;
+        out_initialized = true;
+      }
+    } else {
+      const size_t max_u = std::min<size_t>(P, static_cast<size_t>(n_routed));
+      const size_t max_tiles =
+          (P + max_u * static_cast<size_t>(kW4A8BM - 1)) / static_cast<size_t>(kW4A8BM);
+      if (max_tiles > 0 && max_tiles <= 65535 &&
+          ws_->ensure_grouping(P, max_tiles, cu_s) &&
+          ws_->ensure_mxfp8(r * max_hw, r * (max_hw >> 5), cu_s) &&
+          ws_->ensure_w4a8(P * static_cast<size_t>(width), P * static_cast<size_t>(width >> 5),
+                           P * static_cast<size_t>(hidden), cu_s)) {
+        k_mxfp4_group_experts<<<1, 256, 0, cu_s>>>(
+            reinterpret_cast<const int32_t*>(pick_i32), static_cast<int>(r),
+            static_cast<int>(slots), top_k, n_routed, kW4A8BM,
+            ws_->sorted_pair, ws_->tiles, ws_->num_tiles);
+
+        dim3 qg_x(static_cast<uint32_t>(((hidden >> 5) + 15) / 16), static_cast<uint32_t>(r));
+        k_quant_bf16_to_fp8_1x32<<<qg_x, 128, 0, cu_s>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
+            reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(r),
+            hidden);
+
+        dim3 g1(static_cast<uint32_t>((width + kW4A8W13BN - 1) / kW4A8W13BN),
+                static_cast<uint32_t>(max_tiles));
+        k_mxfp4_prefill_w4a8_w13_swiglu<<<g1, 256, 0, cu_s>>>(
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
+            ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
+            reinterpret_cast<const float*>(wts_f32),
+            ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+            reinterpret_cast<uint32_t*>(ws_->w4a8_a_q8), ws_->w4a8_a_s8,
+            static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+
+        dim3 g2(static_cast<uint32_t>((hidden + kW4A8W2BN - 1) / kW4A8W2BN),
+                static_cast<uint32_t>(max_tiles));
+        k_mxfp4_prefill_w4a8_w2_pair<<<g2, 256, 0, cu_s>>>(
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+            reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+            ws_->w4a8_a_q8, ws_->w4a8_a_s8,
+            ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+            ws_->w2_pair_bf16, width, hidden);
+
+        dim3 g_red(static_cast<uint32_t>(((hidden >> 3) + 127) / 128), static_cast<uint32_t>(r));
+        k_moe_reduce_pairs_f32<<<g_red, 128, 0, cu_s>>>(
+            ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
+            reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+            top_k, n_routed, hidden);
+
+        ran_grouped = true;
+        ran_w4a8 = true;
+        out_initialized = true;
+      }
     }
   }
 

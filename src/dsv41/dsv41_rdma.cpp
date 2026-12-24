@@ -436,6 +436,11 @@ struct CoherentHostBuf {
       err = std::string("mmap failed: ") + std::strerror(errno);
       return false;
     }
+#ifdef MADV_HUGEPAGE
+    if (n >= (2ull << 20)) {
+      ::madvise(p, n, MADV_HUGEPAGE);
+    }
+#endif
     std::memset(p, 0, n);
     ::mlock(p, n);
     cudaError_t ce = cudaHostRegister(p, n, cudaHostRegisterPortable | cudaHostRegisterMapped);
@@ -539,7 +544,13 @@ struct Dsv41RdmaRing::Impl {
   NicRail nics[kMaxRails];
   PeerExchangeInfo peers[kMaxRanks];
 
-  std::thread proxy_thread;
+  // Dedicated per-rail P-core proxy threads + lock-free cross-rail completion tracking.
+  std::thread proxy_threads[kMaxRails];
+  uint32_t proxy_thread_count = 0;
+  alignas(64) std::atomic<uint64_t> rail_recv_got[kMaxRanks][kMaxRails]{};
+  alignas(64) std::atomic<uint64_t> recv_pub_atomic[kMaxRanks]{};
+  alignas(64) std::atomic<uint64_t> rail_send_done[kMaxSlots][kMaxRails]{};
+  alignas(64) std::atomic<uint64_t> sent_pub_atomic[kMaxSlots]{};
   std::atomic<bool> running{false};
   std::atomic<bool> failed{false};
   std::mutex err_mu;
@@ -697,13 +708,36 @@ struct Dsv41RdmaRing::Impl {
     nic = NicRail{};
   }
 
-  void proxy_loop() {
+  void reset_proxy_state() {
+    for (int p = 0; p < kMaxRanks; ++p) {
+      recv_pub_atomic[p].store(0, std::memory_order_relaxed);
+      for (int d = 0; d < kMaxRails; ++d) {
+        rail_recv_got[p][d].store(0, std::memory_order_relaxed);
+      }
+    }
+    for (int sl = 0; sl < kMaxSlots; ++sl) {
+      sent_pub_atomic[sl].store(0, std::memory_order_relaxed);
+      for (int d = 0; d < kMaxRails; ++d) {
+        rail_send_done[sl][d].store(0, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  void start_proxy_threads() {
+    reset_proxy_state();
+    running.store(true, std::memory_order_release);
+    proxy_thread_count = nd;
+    for (uint32_t d = 0; d < nd; ++d) {
+      proxy_threads[d] = std::thread(&Impl::proxy_loop_rail, this, d);
+    }
+  }
+
+  void proxy_loop_rail(uint32_t d) {
     bf::pin_to_gb10_pcores(false);
-    const uint32_t need = (world - 1) * nd;
+    const uint32_t need_rail = world - 1u;
     uint64_t send_seq[kMaxSlots]{};
     uint32_t send_done[kMaxSlots]{};
-    uint64_t recv_got[kMaxRanks][kMaxRails]{};
-    uint64_t recv_pub[kMaxRanks]{};
+    uint64_t recv_got[kMaxRanks]{};
     uint64_t posted = 0;
     ibv_wc wc[64];
     // Adaptive spin-then-park: hot zero-latency polling for 10 ms after any RDMA/doorbell activity
@@ -723,72 +757,97 @@ struct Dsv41RdmaRing::Impl {
         const uint64_t raw_sz = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
         const bool is_scatter = (raw_sz & kRdmaScatterFlag) != 0;
         const uint64_t nbytes = raw_sz & ~kRdmaScatterFlag;
-        for (uint32_t d = 0; d < nd; ++d) {
-          auto [off, len] = split_part(nbytes, nd, d);
-          // Circulant peer schedule eliminates 3-to-1 incast congestion on 4-rank meshes!
-          for (uint32_t step = 1; step < world; ++step) {
-            const uint32_t p = (rank + step) % world;
-            const size_t src_sub = is_scatter ? p : rank;
-            uint8_t* local =
-                send_buf.host + (slot * world + src_sub) * cfg.max_bytes + off;
-            const uint64_t rem =
-                peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
-            if (!post_write_imm(nics[d].qps[p], local, static_cast<uint32_t>(len),
-                                nics[d].mr_send->lkey, rem, peers[p].rkey[d], q)) {
-              set_fail("ibv_post_send failed on " + nics[d].name);
-              return;
-            }
+        auto [off, len] = split_part(nbytes, nd, d);
+        // Circulant peer schedule eliminates 3-to-1 incast congestion on 4-rank meshes!
+        for (uint32_t step = 1; step < world; ++step) {
+          const uint32_t p = (rank + step) % world;
+          const size_t src_sub = is_scatter ? p : rank;
+          uint8_t* local =
+              send_buf.host + (slot * world + src_sub) * cfg.max_bytes + off;
+          const uint64_t rem =
+              peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
+          if (!post_write_imm(nics[d].qps[p], local, static_cast<uint32_t>(len),
+                              nics[d].mr_send->lkey, rem, peers[p].rkey[d], q)) {
+            set_fail("ibv_post_send failed on " + nics[d].name);
+            return;
           }
         }
         posted = q;
       }
 
-      for (uint32_t d = 0; d < nd; ++d) {
-        const int k = ibv_poll_cq(nics[d].cq, 64, wc);
-        if (k < 0) {
-          set_fail("ibv_poll_cq failed on " + nics[d].name);
+      const int k = ibv_poll_cq(nics[d].cq, 64, wc);
+      if (k < 0) {
+        set_fail("ibv_poll_cq failed on " + nics[d].name);
+        return;
+      }
+      if (k > 0) did_work = true;
+      for (int i = 0; i < k; ++i) {
+        if (wc[i].status != IBV_WC_SUCCESS) {
+          set_fail(std::string("RDMA WC error on ") + nics[d].name + ": " +
+                   ibv_wc_status_str(wc[i].status));
           return;
         }
-        if (k > 0) did_work = true;
-        for (int i = 0; i < k; ++i) {
-          if (wc[i].status != IBV_WC_SUCCESS) {
-            set_fail(std::string("RDMA WC error on ") + nics[d].name + ": " +
-                     ibv_wc_status_str(wc[i].status));
+        if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+          uint32_t p = world;
+          for (uint32_t cand = 0; cand < world; ++cand) {
+            if (nics[d].qps[cand] && nics[d].qps[cand]->qp_num == wc[i].qp_num) {
+              p = cand;
+              break;
+            }
+          }
+          if (p >= world) {
+            set_fail("received RDMA imm on unknown QP");
             return;
           }
-          if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-            uint32_t p = world;
-            for (uint32_t cand = 0; cand < world; ++cand) {
-              if (nics[d].qps[cand] && nics[d].qps[cand]->qp_num == wc[i].qp_num) {
-                p = cand;
-                break;
+          recv_got[p] = extend_imm(recv_got[p], wc[i].imm_data);
+          rail_recv_got[p][d].store(recv_got[p], std::memory_order_release);
+          uint64_t min_q = recv_got[p];
+          if (nd > 1) {
+            for (uint32_t j = 0; j < nd; ++j) {
+              if (j != d) {
+                min_q = std::min(min_q, rail_recv_got[p][j].load(std::memory_order_acquire));
               }
             }
-            if (p >= world) {
-              set_fail("received RDMA imm on unknown QP");
-              return;
-            }
-            recv_got[p][d] = extend_imm(recv_got[p][d], wc[i].imm_data);
-            uint64_t min_q = recv_got[p][0];
-            for (uint32_t j = 1; j < nd; ++j) min_q = std::min(min_q, recv_got[p][j]);
-            while (recv_pub[p] < min_q) {
-              const uint64_t qpub = ++recv_pub[p];
+          }
+          uint64_t cur = recv_pub_atomic[p].load(std::memory_order_acquire);
+          while (cur < min_q) {
+            if (recv_pub_atomic[p].compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
+              const uint64_t qpub = cur + 1;
               const size_t sl = static_cast<size_t>(qpub % cfg.slots);
               __atomic_store_n(flags() + sl * world + p, qpub, __ATOMIC_RELEASE);
+              cur = qpub;
             }
-            if (!post_recv(nics[d].qps[p])) {
-              set_fail("ibv_post_recv refill failed");
-              return;
+          }
+          if (!post_recv(nics[d].qps[p])) {
+            set_fail("ibv_post_recv refill failed");
+            return;
+          }
+        } else {
+          const uint64_t q = wc[i].wr_id;
+          const size_t sl = static_cast<size_t>(q % cfg.slots);
+          if (send_seq[sl] != q) {
+            send_seq[sl] = q;
+            send_done[sl] = 0;
+          }
+          if (++send_done[sl] == need_rail) {
+            rail_send_done[sl][d].store(q, std::memory_order_release);
+            uint64_t min_s = q;
+            if (nd > 1) {
+              for (uint32_t j = 0; j < nd; ++j) {
+                if (j != d) {
+                  min_s = std::min(min_s, rail_send_done[sl][j].load(std::memory_order_acquire));
+                }
+              }
             }
-          } else {
-            const uint64_t q = wc[i].wr_id;
-            const size_t sl = static_cast<size_t>(q % cfg.slots);
-            if (send_seq[sl] != q) {
-              send_seq[sl] = q;
-              send_done[sl] = 0;
-            }
-            if (++send_done[sl] == need) {
-              __atomic_store_n(sent() + sl, q, __ATOMIC_RELEASE);
+            if (min_s >= q) {
+              uint64_t prev = sent_pub_atomic[sl].load(std::memory_order_acquire);
+              while (prev < min_s &&
+                     !sent_pub_atomic[sl].compare_exchange_weak(prev, min_s,
+                                                                std::memory_order_acq_rel)) {
+              }
+              if (prev < min_s) {
+                __atomic_store_n(sent() + sl, min_s, __ATOMIC_RELEASE);
+              }
             }
           }
         }
@@ -920,8 +979,7 @@ struct Dsv41RdmaRing::Impl {
       if (!link.recv_all(&peer_ready, 4, err) || !link.send_all(&ready, 4, err)) return false;
     }
 
-    running.store(true, std::memory_order_release);
-    proxy_thread = std::thread(&Impl::proxy_loop, this);
+    start_proxy_threads();
     return true;
   }
 
@@ -1036,14 +1094,16 @@ struct Dsv41RdmaRing::Impl {
     }
 
     if (!link.barrier(err)) return false;
-    running.store(true, std::memory_order_release);
-    proxy_thread = std::thread(&Impl::proxy_loop, this);
+    start_proxy_threads();
     return true;
   }
 
   void shutdown() {
     if (running.exchange(false, std::memory_order_acq_rel)) {
-      if (proxy_thread.joinable()) proxy_thread.join();
+      for (uint32_t d = 0; d < proxy_thread_count; ++d) {
+        if (proxy_threads[d].joinable()) proxy_threads[d].join();
+      }
+      proxy_thread_count = 0;
     }
     for (uint32_t d = 0; d < nd; ++d) close_nic(nics[d]);
     nd = 0;
@@ -1162,70 +1222,159 @@ struct Dsv41RdmaRing::Impl {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_BF16");
       return !e || e[0] != '0';
     }();
+    static const bool fp8_env_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FP8");
+      return !e || e[0] != '0';
+    }();
     const bool use_bf16 = allow_bf16_wire && bf16_env_on && (count_f32 >= 32768) &&
                           ((count_f32 & 7u) == 0);
     const size_t wire_per_f4 = use_bf16 ? 8ull : 16ull;
     const size_t max_n4 = ((cfg.max_bytes / wire_per_f4) / 2ull) * 2ull;  // even n4 -> 16B aligned
     const size_t total_n4 = count_f32 / 4;
-    // 2-phase Reduce-Scatter + All-Gather for large world>=4 BF16 prefill payloads (2x less wire!).
-    // Automatically loops in world-aligned RS+AG blocks when payload exceeds 1 slot per shard.
+    const bool use_fp8_rs_ag = use_bf16 && fp8_env_on && world >= 4 && (count_f32 >= 65536) &&
+                               ((total_n4 % (static_cast<size_t>(world) * 8ull)) == 0);
+    // 2-phase Reduce-Scatter + All-Gather for large world>=4 prefill payloads:
+    // - FP8 E4M3 1x32 block-scaled wire when enabled (1.03125 B/elem, 1.94x less wire than BF16)
+    // - BF16 wire fallback otherwise (2.0 B/elem, 2x less wire than FP32)
+    // Pipelines micro-stripes across the 8-slot RDMA ring so GPU pack/reduce/unpack overlaps with
+    // full-duplex dual-rail RS + AG on ConnectX-7 (configurable via BLACKFOLD_DSV41_RDMA_STRIPE_MB).
     if (use_bf16 && world >= 4 && (total_n4 % world) == 0) {
-      const size_t max_shard_n4 = ((cfg.max_bytes / 8ull) / 2ull) * 2ull;  // even n4 -> 16B aligned
+      static const size_t env_stripe_bytes = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_MB");
+        if (!e || !e[0]) return size_t(8ull << 20);  // default 8 MiB/shard (4 MiB/rail)
+        const long mb = std::strtol(e, nullptr, 10);
+        if (mb <= 0) return size_t(0);  // 0 = disable micro-stripe pipelining (use max_bytes)
+        return static_cast<size_t>(mb) << 20;
+      }();
+      const size_t eff_slot_bytes =
+          (cfg.slots >= 6 && env_stripe_bytes > 0)
+              ? std::min(cfg.max_bytes, env_stripe_bytes)
+              : cfg.max_bytes;
+      const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
+      // FP8 wire bytes for shard_n4 = 8*B: ((33*B + 15) & ~15) <= eff_slot_bytes
+      // <=> 33*B <= (eff_slot_bytes & ~15).
+      const size_t max_shard_n4 =
+          use_fp8_rs_ag ? (((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull)
+                        : (((eff_slot_bytes / 8ull) / 2ull) * 2ull);  // even n4 -> 16B aligned
       const size_t max_block_n4 = max_shard_n4 * world;
-      if (max_shard_n4 >= 2) {
+      if (max_shard_n4 >= shard_align) {
         if (failed.load(std::memory_order_acquire)) {
           err = "RDMA ring failed: " + fail_msg;
           return false;
         }
         auto* d_seq = static_cast<uint64_t*>(d_scalars);
         auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+        struct Stripe {
+          size_t off_bytes;
+          int shard_n4;
+        };
+        std::vector<Stripe> stripes;
+        const size_t blk_align = static_cast<size_t>(world) * shard_align;
         size_t off4 = 0;
-        bool rs_ok = true;
         while (off4 < total_n4) {
           size_t rem4 = total_n4 - off4;
           size_t blk4 = std::min(rem4, max_block_n4);
-          // Ensure blk4 is a multiple of (world * 2) so shard_n4 is even (16B aligned on wire)
-          blk4 = (blk4 / (world * 2ull)) * (world * 2ull);
-          if (blk4 == 0) {
-            rs_ok = false;
-            break;
-          }
-          const size_t shard_n4 = blk4 / world;
-          const size_t off_bytes = off4 * 16ull;
-          int rc = launch_rdma_rs_stage_bf16(
-              reinterpret_cast<const void*>(src_dev + off_bytes), static_cast<int>(shard_n4),
-              send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq,
-              static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
-              cfg.max_bytes, meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-              static_cast<int>(cfg.stage_blocks), cfg.pdl, stream);
-          if (rc != 0) {
-            err = "launch_rdma_rs_stage_bf16 failed (rc=" + std::to_string(rc) + ")";
-            return false;
-          }
-          rc = launch_rdma_rs_collect_ag_stage_bf16(
-              reinterpret_cast<const void*>(src_dev + off_bytes),
-              reinterpret_cast<void*>(dst_dev + off_bytes), static_cast<int>(shard_n4),
-              recv_buf.dev, send_buf.dev, meta_dev(flags()), meta_dev(sizes()),
-              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
-              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
-              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, cfg.collect_blocks, cfg.pdl,
-              stream);
-          if (rc != 0) {
-            err = "launch_rdma_rs_collect_ag_stage_bf16 failed (rc=" + std::to_string(rc) + ")";
-            return false;
-          }
-          rc = launch_rdma_ag_collect_bf16(
-              reinterpret_cast<void*>(dst_dev + off_bytes), static_cast<int>(shard_n4),
-              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
-              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
-              meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain, cfg.pdl, stream);
-          if (rc != 0) {
-            err = "launch_rdma_ag_collect_bf16 failed (rc=" + std::to_string(rc) + ")";
-            return false;
-          }
+          blk4 = (blk4 / blk_align) * blk_align;
+          if (blk4 == 0) break;
+          stripes.push_back({off4 * 16ull, static_cast<int>(blk4 / world)});
           off4 += blk4;
         }
-        if (rs_ok && off4 == total_n4) return true;
+
+        auto do_rs_stage = [&](const Stripe& st) -> bool {
+          int rc = use_fp8_rs_ag
+                       ? launch_rdma_rs_stage_fp8(
+                             reinterpret_cast<const void*>(src_dev + st.off_bytes), st.shard_n4,
+                             send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()),
+                             meta_dev(sent()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream)
+                       : launch_rdma_rs_stage_bf16(
+                             reinterpret_cast<const void*>(src_dev + st.off_bytes), st.shard_n4,
+                             send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()),
+                             meta_dev(sent()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream);
+          if (rc != 0) {
+            err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_stage_fp8"
+                                            : "launch_rdma_rs_stage_bf16") +
+                  " failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          return true;
+        };
+        auto do_rs_collect_ag_stage = [&](const Stripe& st, int rs_lag) -> bool {
+          int rc = use_fp8_rs_ag
+                       ? launch_rdma_rs_collect_ag_stage_fp8(
+                             reinterpret_cast<const void*>(src_dev + st.off_bytes),
+                             reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
+                             recv_buf.dev, send_buf.dev, meta_dev(flags()), meta_dev(sizes()),
+                             meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                             cfg.collect_blocks, cfg.pdl, stream, rs_lag)
+                       : launch_rdma_rs_collect_ag_stage_bf16(
+                             reinterpret_cast<const void*>(src_dev + st.off_bytes),
+                             reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
+                             recv_buf.dev, send_buf.dev, meta_dev(flags()), meta_dev(sizes()),
+                             meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                             cfg.collect_blocks, cfg.pdl, stream, rs_lag);
+          if (rc != 0) {
+            err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_collect_ag_stage_fp8"
+                                            : "launch_rdma_rs_collect_ag_stage_bf16") +
+                  " failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          return true;
+        };
+        auto do_ag_collect = [&](const Stripe& st, int ag_lag) -> bool {
+          int rc = use_fp8_rs_ag
+                       ? launch_rdma_ag_collect_fp8(
+                             reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
+                             recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
+                             cfg.pdl, stream, ag_lag)
+                       : launch_rdma_ag_collect_bf16(
+                             reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
+                             recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
+                             static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                             meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
+                             cfg.pdl, stream, ag_lag);
+          if (rc != 0) {
+            err = std::string(use_fp8_rs_ag ? "launch_rdma_ag_collect_fp8"
+                                            : "launch_rdma_ag_collect_bf16") +
+                  " failed (rc=" + std::to_string(rc) + ")";
+            return false;
+          }
+          return true;
+        };
+
+        const size_t S = stripes.size();
+        if (S == 1 || cfg.slots < 6 || env_stripe_bytes == 0) {
+          for (size_t k = 0; k < S; ++k) {
+            if (!do_rs_stage(stripes[k])) return false;
+            if (!do_rs_collect_ag_stage(stripes[k], 0)) return false;
+            if (!do_ag_collect(stripes[k], 0)) return false;
+          }
+        } else if (S >= 2) {
+          // Pipelined wave schedule (overlaps GPU pack/reduce/unpack with dual-rail RS+AG):
+          if (!do_rs_stage(stripes[0])) return false;
+          if (!do_rs_stage(stripes[1])) return false;
+          if (!do_rs_collect_ag_stage(stripes[0], 1)) return false;
+          for (size_t k = 2; k < S; ++k) {
+            if (!do_rs_stage(stripes[k])) return false;
+            if (!do_ag_collect(stripes[k - 2], 1)) return false;
+            if (!do_rs_collect_ag_stage(stripes[k - 1], 2)) return false;
+          }
+          if (!do_ag_collect(stripes[S - 2], 0)) return false;
+          if (!do_rs_collect_ag_stage(stripes[S - 1], 1)) return false;
+          if (!do_ag_collect(stripes[S - 1], 0)) return false;
+        }
+        if (off4 == total_n4) return true;
         // Tail fallback for any remainder not divisible by (world * 2)
         if (off4 < total_n4) {
           for (; off4 < total_n4; off4 += max_n4) {

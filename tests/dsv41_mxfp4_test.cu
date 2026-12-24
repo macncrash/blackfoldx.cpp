@@ -532,6 +532,349 @@ bool run_rope_extrapolate_tests() {
   return true;
 }
 
+struct EnvGuard {
+  std::string name;
+  bool had_prev = false;
+  std::string prev;
+  explicit EnvGuard(const char* k) : name(k) {
+    if (const char* v = std::getenv(k)) {
+      had_prev = true;
+      prev = v;
+    }
+  }
+  void set(const char* v) const {
+    if (v) {
+      setenv(name.c_str(), v, 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+  ~EnvGuard() {
+    if (had_prev) {
+      setenv(name.c_str(), prev.c_str(), 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+};
+
+// Dedicated unit test + timing comparison for W4A8 L2-banded direct-W2 vs W4A8 pair+reduce:
+//   - R=256 (single band BAND_M=2048 & 2-band BAND_M=128) + R=256 timing A/B
+//   - R=300 (non-aligned row count, 3-band BAND_M=128)
+//   - R=2500 (multi-band BAND_M=1024 -> 1024+1024+452, plus single-band BAND_M=0)
+// Exercises non-128-multiple H=192, shared FP8 expert mxfp8_x_q8 reuse, invalid pick=-1,
+// and poisoned dOut to verify per-band zeroing.
+bool run_w4a8_direct_band_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
+  using namespace bf::dsv41;
+  const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
+  if (w4a8_env && w4a8_env[0] == '0') {
+    std::printf("[W4A8 Direct+Band] skipped (BLACKFOLD_DSV41_W4A8=0)\n");
+    return true;
+  }
+
+  EnvGuard g_direct("BLACKFOLD_DSV41_W4A8_DIRECT");
+  EnvGuard g_band("BLACKFOLD_DSV41_W4A8_BAND_M");
+
+  const int E = 8, H = 192, W = 128, top_k = 6, slots = top_k + 1;
+  const float limit = 10.0f;
+  std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> u8(0, 255), us(124, 128), us_fp8(118, 122);
+
+  std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32));
+  std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32));
+  std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32));
+  std::vector<uint8_t> hSh1(W * H), hShS1((W / 32) * (H / 32));
+  std::vector<uint8_t> hSh3(W * H), hShS3((W / 32) * (H / 32));
+  std::vector<uint8_t> hSh2(H * W), hShS2((H / 32) * (W / 32));
+  for (auto* v : {&hW1, &hW3, &hW2})
+    for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+  for (auto* v : {&hS1, &hS3, &hS2})
+    for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+  for (auto* v : {&hShS1, &hShS3, &hShS2})
+    for (auto& b : *v) b = static_cast<uint8_t>(us_fp8(rng));
+  for (auto* v : {&hSh1, &hSh3, &hSh2})
+    for (auto& b : *v) {
+      uint8_t x = static_cast<uint8_t>(u8(rng));
+      if ((x & 0x7Fu) == 0x7Fu) x = 0x38;
+      b = x;
+    }
+
+  std::vector<void*> dev_w;
+  auto up8 = [&](const std::vector<uint8_t>& v) -> uint64_t {
+    void* p = nullptr;
+    cudaMalloc(&p, v.size());
+    cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+    dev_w.push_back(p);
+    return reinterpret_cast<uint64_t>(p);
+  };
+  Dsv41Experts ex{};
+  ex.is_native = true;
+  ex.count = static_cast<uint32_t>(E + 1);
+  ex.dims = static_cast<uint32_t>(H);
+  ex.width = static_cast<uint32_t>(W);
+  ex.mxfp4_w1 = up8(hW1); ex.mxfp4_s1 = up8(hS1);
+  ex.mxfp4_w3 = up8(hW3); ex.mxfp4_s3 = up8(hS3);
+  ex.mxfp4_w2 = up8(hW2); ex.mxfp4_s2 = up8(hS2);
+  ex.sh_w1 = {up8(hSh1), up8(hShS1), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+  ex.sh_w3 = {up8(hSh3), up8(hShS3), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+  ex.sh_w2 = {up8(hSh2), up8(hShS2), 0, 0, uint32_t(W), uint32_t(H), 0, 0, 1};
+
+  void* dWS = nullptr;
+  cudaMalloc(&dWS, static_cast<size_t>(W) * static_cast<size_t>(H) * 2);
+  dev_w.push_back(dWS);
+
+  auto eval_cpu_row = [&](int r, const std::vector<__nv_bfloat16>& hX,
+                          const std::vector<int32_t>& hPick, const std::vector<float>& hWts,
+                          float* out_row) {
+    std::vector<float> xr(H);
+    for (int k = 0; k < H; ++k) xr[k] = bf2f(hX[static_cast<size_t>(r) * H + k]);
+    std::fill(out_row, out_row + H, 0.0f);
+    for (int s = 0; s < top_k; ++s) {
+      int e = hPick[static_cast<size_t>(r) * slots + s];
+      if (e < 0 || e >= E) continue;
+      float wt = hWts[static_cast<size_t>(r) * slots + s];
+      std::vector<float> act(W, 0.0f);
+      for (int j = 0; j < W; ++j) {
+        double g = 0.0, u = 0.0;
+        for (int k = 0; k < H; ++k) {
+          uint8_t b1 = hW1[(e * W + j) * (H / 2) + (k >> 1)];
+          uint8_t b3 = hW3[(e * W + j) * (H / 2) + (k >> 1)];
+          float w1 = host_e2m1((k & 1) ? (b1 >> 4) : (b1 & 15)) *
+                     host_ue8m0(hS1[(e * W + j) * (H / 32) + (k >> 5)]);
+          float w3 = host_e2m1((k & 1) ? (b3 >> 4) : (b3 & 15)) *
+                     host_ue8m0(hS3[(e * W + j) * (H / 32) + (k >> 5)]);
+          g += xr[k] * w1;
+          u += xr[k] * w3;
+        }
+        float gc = std::min(static_cast<float>(g), limit);
+        float uc = std::clamp(static_cast<float>(u), -limit, limit);
+        act[j] = (gc / (1.0f + std::exp(-gc))) * uc * wt;
+      }
+      for (int h = 0; h < H; ++h) {
+        double acc = 0.0;
+        for (int j = 0; j < W; ++j) {
+          uint8_t b2 = hW2[(e * H + h) * (W / 2) + (j >> 1)];
+          float w2 = host_e2m1((j & 1) ? (b2 >> 4) : (b2 & 15)) *
+                     host_ue8m0(hS2[(e * H + h) * (W / 32) + (j >> 5)]);
+          acc += act[j] * w2;
+        }
+        out_row[h] += static_cast<float>(acc);
+      }
+    }
+    std::vector<float> sact(W);
+    for (int j = 0; j < W; ++j) {
+      double g = 0.0, u = 0.0;
+      for (int k = 0; k < H; ++k) {
+        g += static_cast<double>(host_e4m3(hSh1[j * H + k]) *
+                                 host_ue8m0(hShS1[(j / 32) * (H / 32) + (k / 32)])) * xr[k];
+        u += static_cast<double>(host_e4m3(hSh3[j * H + k]) *
+                                 host_ue8m0(hShS3[(j / 32) * (H / 32) + (k / 32)])) * xr[k];
+      }
+      float gc = std::min(static_cast<float>(g), limit);
+      float uc = std::clamp(static_cast<float>(u), -limit, limit);
+      sact[j] = (gc / (1.0f + std::exp(-gc))) * uc;
+    }
+    for (int h = 0; h < H; ++h) {
+      double acc = 0.0;
+      for (int j = 0; j < W; ++j)
+        acc += static_cast<double>(host_e4m3(hSh2[h * W + j]) *
+                                   host_ue8m0(hShS2[(h / 32) * (W / 32) + (j / 32)])) * sact[j];
+      out_row[h] += static_cast<float>(acc);
+    }
+  };
+
+  struct DirectCase {
+    int R;
+    std::vector<int> band_ms;
+    bool run_timing;
+  };
+  const std::vector<DirectCase> cases = {
+      {256, {2048, 128}, true},
+      {300, {128, 256}, false},
+      {2500, {1024, 0}, false},
+  };
+
+  bool ok = true;
+  std::string err;
+  for (const auto& tc : cases) {
+    const int R = tc.R;
+    std::vector<__nv_bfloat16> hX(static_cast<size_t>(R) * H);
+    for (auto& v : hX) v = f2bf(uf(rng) * 0.5f);
+    std::vector<int32_t> hPick(static_cast<size_t>(R) * slots);
+    std::vector<float> hWts(static_cast<size_t>(R) * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        hPick[static_cast<size_t>(r) * slots + s] =
+            ((r % 97 == 5) && s == 2) ? -1 : ((r * 3 + s * 5) % E);
+        hWts[static_cast<size_t>(r) * slots + s] = 0.25f + 0.05f * static_cast<float>(s);
+      }
+      hPick[static_cast<size_t>(r) * slots + top_k] = E;
+      hWts[static_cast<size_t>(r) * slots + top_k] = 1.0f;
+    }
+
+    void *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut = nullptr, *dScr = nullptr;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, static_cast<size_t>(R) * H * 4);
+    cudaMalloc(&dScr, static_cast<size_t>(R) * slots * W * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    // Exact FP32 reference: full CPU for R <= 512, GPU exact TC + 64-row CPU spot-check for R=2500
+    std::vector<float> ref_full(static_cast<size_t>(R) * H, 0.0f);
+    std::vector<int> cpu_rows;
+    std::vector<float> ref_cpu_sub;
+    if (R <= 512) {
+      for (int r = 0; r < R; ++r) {
+        eval_cpu_row(r, hX, hPick, hWts, ref_full.data() + static_cast<size_t>(r) * H);
+      }
+    } else {
+      Dsv41NativeKernels::set_force_exact_moe(true);
+      cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                      static_cast<size_t>(R), slots, limit, err,
+                      reinterpret_cast<uint64_t>(dWS))) {
+        Dsv41NativeKernels::set_force_exact_moe(false);
+        std::fprintf(stderr, "W4A8 direct test exact ref R=%d failed: %s\n", R, err.c_str());
+        ok = false;
+      } else {
+        Dsv41NativeKernels::set_force_exact_moe(false);
+        cudaDeviceSynchronize();
+        cudaMemcpy(ref_full.data(), dOut, ref_full.size() * 4, cudaMemcpyDeviceToHost);
+      }
+      for (int i = 0; i < 64; ++i) {
+        const int r = (i * (R - 1)) / 63;
+        cpu_rows.push_back(r);
+      }
+      ref_cpu_sub.resize(cpu_rows.size() * H);
+      for (size_t i = 0; i < cpu_rows.size(); ++i) {
+        eval_cpu_row(cpu_rows[i], hX, hPick, hWts, ref_cpu_sub.data() + i * H);
+      }
+    }
+
+    // Baseline: W4A8 pair+reduce (DIRECT=0)
+    std::vector<float> got_pair(static_cast<size_t>(R) * H, 0.0f);
+    if (ok) {
+      g_direct.set("0");
+      g_band.set(nullptr);
+      cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                      static_cast<size_t>(R), slots, limit, err,
+                      reinterpret_cast<uint64_t>(dWS))) {
+        std::fprintf(stderr, "W4A8 pair+reduce R=%d failed: %s\n", R, err.c_str());
+        ok = false;
+      } else {
+        cudaDeviceSynchronize();
+        cudaMemcpy(got_pair.data(), dOut, got_pair.size() * 4, cudaMemcpyDeviceToHost);
+      }
+    }
+
+    // Direct + banding variants
+    for (int bm : tc.band_ms) {
+      if (!ok) break;
+      g_direct.set("1");
+      std::string bm_str = std::to_string(bm);
+      g_band.set(bm_str.c_str());
+      cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                      static_cast<size_t>(R), slots, limit, err,
+                      reinterpret_cast<uint64_t>(dWS))) {
+        std::fprintf(stderr, "W4A8 direct R=%d BAND_M=%d failed: %s\n", R, bm, err.c_str());
+        ok = false;
+        break;
+      }
+      cudaDeviceSynchronize();
+      std::vector<float> got_direct(static_cast<size_t>(R) * H);
+      cudaMemcpy(got_direct.data(), dOut, got_direct.size() * 4, cudaMemcpyDeviceToHost);
+
+      float ma_ref = 0.0f, ma_pair = 0.0f;
+      double db_ref = sqnr_db(ref_full, got_direct, ma_ref);
+      double db_pair = sqnr_db(got_pair, got_direct, ma_pair);
+      double db_cpu = db_ref;
+      if (!cpu_rows.empty()) {
+        std::vector<float> got_sub(cpu_rows.size() * H);
+        for (size_t i = 0; i < cpu_rows.size(); ++i) {
+          std::memcpy(got_sub.data() + i * H,
+                      got_direct.data() + static_cast<size_t>(cpu_rows[i]) * H, H * sizeof(float));
+        }
+        float ma_cpu = 0.0f;
+        db_cpu = sqnr_db(ref_cpu_sub, got_sub, ma_cpu);
+      }
+      std::printf(
+          "[W4A8 Direct R=%4d BAND_M=%4d] vs_exact=%.2f dB (cpu=%.2f dB) | vs_pair=%.2f dB "
+          "(max_abs=%.6f)\n",
+          R, bm, db_ref, db_cpu, db_pair, ma_pair);
+      if (db_ref < 26.0 || db_cpu < 26.0) {
+        std::fprintf(stderr, "FAIL: W4A8 direct R=%d BAND_M=%d vs_exact=%.2f (cpu=%.2f) < 26.0 dB\n",
+                     R, bm, db_ref, db_cpu);
+        ok = false;
+      }
+      if (db_pair < 45.0) {
+        std::fprintf(stderr, "FAIL: W4A8 direct R=%d BAND_M=%d vs_pair=%.2f < 45.0 dB\n",
+                     R, bm, db_pair);
+        ok = false;
+      }
+    }
+
+    // Timing comparison at R=256 (pair+reduce vs direct)
+    if (ok && tc.run_timing) {
+      auto time_mode = [&](const char* direct_v, const char* band_v) -> float {
+        g_direct.set(direct_v);
+        g_band.set(band_v);
+        for (int w = 0; w < 3; ++w) {
+          nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                     reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                     reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                     static_cast<size_t>(R), slots, limit, err,
+                     reinterpret_cast<uint64_t>(dWS));
+        }
+        cudaDeviceSynchronize();
+        cudaEvent_t ev0, ev1;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        cudaEventRecord(ev0);
+        constexpr int kIters = 10;
+        for (int it = 0; it < kIters; ++it) {
+          nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                     reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                     reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                     static_cast<size_t>(R), slots, limit, err,
+                     reinterpret_cast<uint64_t>(dWS));
+        }
+        cudaEventRecord(ev1);
+        cudaEventSynchronize(ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        return ms / static_cast<float>(kIters);
+      };
+      const float ms_pair = time_mode("0", nullptr);
+      const float ms_direct = time_mode("1", "2048");
+      std::printf("[W4A8 Timing R=%d] pair+reduce=%.3f ms | direct=%.3f ms (%.2fx)\n",
+                  R, ms_pair, ms_direct, ms_pair / std::max(ms_direct, 1e-6f));
+    }
+
+    cudaFree(dX);
+    cudaFree(dPick);
+    cudaFree(dWts);
+    cudaFree(dOut);
+    cudaFree(dScr);
+    if (!ok) break;
+  }
+
+  for (void* p : dev_w) cudaFree(p);
+  return ok;
+}
+
 }  // namespace
 
 int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
@@ -539,8 +882,13 @@ int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
   const int E = 384, H = 5120, W = 576, top_k = 6, slots = top_k + 1;
   const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
   const bool w4a8_on = !w4a8_env || w4a8_env[0] != '0';
+  const bool env_pinned =
+      (std::getenv("BLACKFOLD_DSV41_W4A8_DIRECT") != nullptr) ||
+      (std::getenv("BLACKFOLD_DSV41_W4A8_BAND_M") != nullptr);
+  const bool sweep_direct = w4a8_on && !env_pinned;
+
   std::printf("=== DSV41 Routed MoE Bench (%s) E=%d H=%d W=%d K=%d iters=%d ===\n",
-              w4a8_on ? "W4A8" : "W4A4", E, H, W, top_k, iters);
+              w4a8_on ? (sweep_direct ? "W4A8 sweep" : "W4A8") : "W4A4", E, H, W, top_k, iters);
 
   const size_t w13_bytes = static_cast<size_t>(E) * W * (H / 2);
   const size_t s13_bytes = static_cast<size_t>(E) * W * (H / 32);
@@ -578,13 +926,34 @@ int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
   if (only_r > 0) {
     rs.push_back(only_r);
   } else {
-    rs = {4096, 8192, 16384};
+    rs = {8192, 16384};
   }
   const int max_r = *std::max_element(rs.begin(), rs.end());
   std::string err;
   if (!nk.reserve(static_cast<size_t>(max_r), top_k, E, W, H, err)) {
     std::fprintf(stderr, "bench reserve failed: %s\n", err.c_str());
     return 10;
+  }
+
+  EnvGuard g_direct("BLACKFOLD_DSV41_W4A8_DIRECT");
+  EnvGuard g_band("BLACKFOLD_DSV41_W4A8_BAND_M");
+
+  struct BenchCfg {
+    const char* label;
+    const char* direct_val;
+    const char* band_val;
+  };
+  std::vector<BenchCfg> cfgs;
+  if (sweep_direct) {
+    cfgs = {
+        {"pair+reduce", "0", nullptr},
+        {"direct BAND=1024", "1", "1024"},
+        {"direct BAND=2048", "1", "2048"},
+        {"direct BAND=4096", "1", "4096"},
+        {"direct BAND=16384", "1", "16384"},
+    };
+  } else {
+    cfgs = {{w4a8_on ? "W4A8" : "W4A4", nullptr, nullptr}};
   }
 
   std::mt19937 rng(1234);
@@ -609,39 +978,54 @@ int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
     cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
 
-    // Warmup
-    for (int w = 0; w < 2; ++w) {
-      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
-                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
-                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
-                      static_cast<size_t>(R), slots, 0.0f, err, 0)) {
-        std::fprintf(stderr, "bench warmup R=%d failed: %s\n", R, err.c_str());
-        return 10;
+    float baseline_ms = 0.0f;
+    for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+      if (sweep_direct) {
+        g_direct.set(cfgs[ci].direct_val);
+        g_band.set(cfgs[ci].band_val);
       }
-    }
-    cudaDeviceSynchronize();
+      // Warmup
+      for (int w = 0; w < 2; ++w) {
+        if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                        reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                        reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                        static_cast<size_t>(R), slots, 0.0f, err, 0)) {
+          std::fprintf(stderr, "bench warmup R=%d [%s] failed: %s\n", R, cfgs[ci].label,
+                       err.c_str());
+          return 10;
+        }
+      }
+      cudaDeviceSynchronize();
 
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
-    cudaEventRecord(ev0);
-    for (int it = 0; it < iters; ++it) {
-      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
-                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
-                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
-                      static_cast<size_t>(R), slots, 0.0f, err, 0)) {
-        std::fprintf(stderr, "bench R=%d failed: %s\n", R, err.c_str());
-        return 10;
+      cudaEvent_t ev0, ev1;
+      cudaEventCreate(&ev0);
+      cudaEventCreate(&ev1);
+      cudaEventRecord(ev0);
+      for (int it = 0; it < iters; ++it) {
+        if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                        reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                        reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                        static_cast<size_t>(R), slots, 0.0f, err, 0)) {
+          std::fprintf(stderr, "bench R=%d [%s] failed: %s\n", R, cfgs[ci].label, err.c_str());
+          return 10;
+        }
       }
+      cudaEventRecord(ev1);
+      cudaEventSynchronize(ev1);
+      float total_ms = 0.0f;
+      cudaEventElapsedTime(&total_ms, ev0, ev1);
+      const float ms = total_ms / static_cast<float>(iters);
+      if (ci == 0) baseline_ms = ms;
+      if (sweep_direct && ci > 0) {
+        std::printf("[BENCH %-18s] R=%5d: %6.3f ms/layer (%.2fx vs pair+reduce)\n",
+                    cfgs[ci].label, R, ms, baseline_ms / std::max(ms, 1e-6f));
+      } else {
+        std::printf("[BENCH %-18s] R=%5d: %6.3f ms/layer\n", cfgs[ci].label, R, ms);
+      }
+      cudaEventDestroy(ev0);
+      cudaEventDestroy(ev1);
     }
-    cudaEventRecord(ev1);
-    cudaEventSynchronize(ev1);
-    float total_ms = 0.0f;
-    cudaEventElapsedTime(&total_ms, ev0, ev1);
-    const float ms = total_ms / static_cast<float>(iters);
-    std::printf("[BENCH %s] R=%5d: %.3f ms/layer\n", w4a8_on ? "W4A8" : "W4A4", R, ms);
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+
     cudaFree(dX);
     cudaFree(dPick);
     cudaFree(dWts);
@@ -1274,6 +1658,9 @@ int main(int argc, char** argv) {
     cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut); cudaFree(dScr); cudaFree(dWS);
     for (void* p : dev_a) cudaFree(p);
   }
+
+  // 3g. W4A8 L2-banded direct-W2 vs pair+reduce accuracy + multi-band + R=256 timing
+  if (!run_w4a8_direct_band_tests(nk, rng)) return 3;
 
   // 4. Host dsv41_rope_extrapolate_check tests
   if (!run_rope_extrapolate_tests()) return 5;

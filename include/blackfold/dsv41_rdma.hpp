@@ -72,9 +72,9 @@ class Dsv41MeshLink {
 struct RdmaSettings {
   std::vector<std::string> devices;  // e.g. {"rocep1s0f1"} or {"rocep1s0f1", "roceP2p1s0f1"}
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
-  uint32_t slots = 4;
-  size_t max_bytes = 25165824;  // 24 MiB (fits an entire 8192x5120 BF16 TP4 shard in 1 RS+AG pass)
-  uint32_t stage_blocks = 16;
+  uint32_t slots = 8;
+  size_t max_bytes = 16777216;  // 16 MiB/slot x 8 slots: 2MB hugepage friendly, supports 8/16 MiB pipelined RS+AG stripes
+  uint32_t stage_blocks = 32;
   uint32_t collect_blocks = 48;
   uint32_t collect_grain = 4;
   bool pdl = true;
@@ -119,13 +119,37 @@ int launch_rdma_rs_collect_ag_stage_bf16(const void* src, void* dst, int shard_n
                                          uint64_t* doorbell, const uint64_t* sent, uint64_t* seq,
                                          int rank, int world, int slots, uint64_t max_bytes,
                                          const uint64_t* abort_word, uint32_t* staged,
-                                         int fence_mode, uint32_t blocks, bool pdl, Stream stream);
+                                         int fence_mode, uint32_t blocks, bool pdl, Stream stream,
+                                         int rs_lag = 0);
 
 int launch_rdma_ag_collect_bf16(void* dst, int shard_n4, const void* recv_ring,
                                 const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                 int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                 uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                                Stream stream);
+                                Stream stream, int ag_lag = 0);
+
+// 2-phase Reduce-Scatter + All-Gather (FP8 E4M3 1x32 block-scaled wire, 1.94x less RDMA traffic
+// than BF16 on world >= 4; requires (shard_n4 % 8) == 0):
+int launch_rdma_rs_stage_fp8(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,
+                             uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
+                             int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                             uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
+                             Stream stream);
+
+int launch_rdma_rs_collect_ag_stage_fp8(const void* src, void* dst, int shard_n4,
+                                        const void* recv_ring, void* send_ring,
+                                        const uint64_t* flags, uint64_t* sizes,
+                                        uint64_t* doorbell, const uint64_t* sent, uint64_t* seq,
+                                        int rank, int world, int slots, uint64_t max_bytes,
+                                        const uint64_t* abort_word, uint32_t* staged,
+                                        int fence_mode, uint32_t blocks, bool pdl, Stream stream,
+                                        int rs_lag = 0);
+
+int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
+                               const uint64_t* flags, const uint64_t* seq, int rank, int world,
+                               int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                               uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
+                               Stream stream, int ag_lag = 0);
 
 // Pure libibverbs + CUDA coherent-memory single/dual-rail RoCEv2 AllGather/AllReduce ring.
 // CUDA-Graph capturable for single-slot payloads (<= max_bytes) and automatically pipelines

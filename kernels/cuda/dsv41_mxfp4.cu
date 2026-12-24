@@ -830,22 +830,25 @@ k_unpack_fp8_1x32_bf16_vec(const uint8_t* __restrict__ W, const uint8_t* __restr
 
 // Native Blackwell SM120a/SM121a MXFP8 (E4M3 x E4M3, 32x32 W UE8M0, 1x32 X UE8M0) GEMM:
 //   Y[M, N] = X_q8[M, K] @ W_fp8[N, K]^T (+ Y if kAccum).
-// 8 warps (256 threads), BM=128 x BN=128 x BK=64, 2-stage cp.async (32 KB smem -> 2 CTAs/SM) + ldmatrix!
+// 8 warps (256 threads), BM=128 x BN=128 x BK=64, 3-stage cp.async (48 KB dyn smem -> 2 CTAs/SM on SM121a) + ldmatrix!
+union Mxfp8GemmSmem {
+  struct {
+    uint8_t W[3][128][64];
+    uint8_t X[3][128][64];
+  } pipe;
+  uint16_t out_bf16[128 * 128];
+  float out_f32[32 * 128];
+};
+
 template <bool kOutF32, bool kAccum>
 __global__ void __launch_bounds__(256, 2)
 k_mxfp8_32x32_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sw,
                          const uint8_t* __restrict__ X, const uint8_t* __restrict__ Sx,
                          void* __restrict__ Y, int64_t ldy, int M, int N, int K) {
-  __shared__ alignas(128) union {
-    struct {
-      uint8_t W[2][128][64];
-      uint8_t X[2][128][64];
-    } pipe;
-    uint16_t out_bf16[128 * 128];
-    float out_f32[32 * 128];
-  } smem;
-  __shared__ uint8_t sSw[2][4][2];
-  __shared__ uint8_t sSx[2][128][2];
+  extern __shared__ __align__(128) uint8_t raw_smem[];
+  auto& smem = *reinterpret_cast<Mxfp8GemmSmem*>(raw_smem);
+  __shared__ uint8_t sSw[3][4][2];
+  __shared__ uint8_t sSx[3][128][2];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
@@ -918,12 +921,14 @@ k_mxfp8_32x32_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restric
 
   float acc[4][4][4] = {};
   issue_stage(0, 0);
+  if (nb64 > 1) issue_stage(1, 1);
 
   for (int b64 = 0; b64 < nb64; ++b64) {
-    const int cur = b64 & 1;
-    const int nxt = cur ^ 1;
-    if (b64 + 1 < nb64) issue_stage(b64 + 1, nxt);
-    if (b64 + 1 < nb64) {
+    const int cur = b64 % 3;
+    if (b64 + 2 < nb64) {
+      issue_stage(b64 + 2, (b64 + 2) % 3);
+      cp_async_wait_grp<2>();
+    } else if (b64 + 1 < nb64) {
       cp_async_wait_grp<1>();
     } else {
       cp_async_wait_grp<0>();
@@ -3627,10 +3632,26 @@ bool Dsv41NativeKernels::quantize_bf16_to_fp8_1x32(Stream stream, uint64_t w_bf1
   return true;
 }
 
+template <bool kOutF32, bool kAccum>
+inline void launch_mxfp8_32x32_gemm_sm120(dim3 grid, cudaStream_t stream,
+                                          const uint8_t* W, const uint8_t* Sw,
+                                          const uint8_t* X, const uint8_t* Sx,
+                                          void* Y, int64_t ldy, int M, int N, int K) {
+  static const bool smem_ok = [] {
+    cudaFuncSetAttribute(k_mxfp8_32x32_gemm_sm120<kOutF32, kAccum>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Mxfp8GemmSmem)));
+    return true;
+  }();
+  (void)smem_ok;
+  k_mxfp8_32x32_gemm_sm120<kOutF32, kAccum><<<grid, 256, sizeof(Mxfp8GemmSmem), stream>>>(
+      W, Sw, X, Sx, Y, ldy, M, N, K);
+}
+
 bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_bf16, size_t ldx,
                                 uint64_t y, size_t ldy, Exl3DType y_dtype, size_t m,
                                 uint64_t ws_w_bf16, const Exl3RopeOut* rope,
-                                std::string& err) const {
+                                std::string& err, bool reuse_x_q8) const {
   if (m == 0 || l.n == 0 || l.k == 0) return true;
   const bool y_f32 = (y_dtype == Exl3DType::F32);
   const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
@@ -3648,19 +3669,23 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
       !use_mxfp8 && (m > 32) && (cublas_ != nullptr) &&
       ((l.fmt == 2) || (l.fmt == 1 && ws_w_bf16 != 0) || (l.fmt == 3 && ws_w_bf16 != 0));
   if (use_mxfp8) {
-    dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
-    k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(ldx),
-        reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(m),
-        static_cast<int>(l.k));
+    if (!reuse_x_q8) {
+      dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
+      k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(ldx),
+          reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(m),
+          static_cast<int>(l.k));
+    }
     dim3 gg(static_cast<uint32_t>((l.n + 127) / 128), static_cast<uint32_t>((m + 127) / 128));
     if (y_f32) {
-      k_mxfp8_32x32_gemm_sm120<true, false><<<gg, 256, 0, cu_s>>>(
+      launch_mxfp8_32x32_gemm_sm120<true, false>(
+          gg, cu_s,
           reinterpret_cast<const uint8_t*>(l.words), reinterpret_cast<const uint8_t*>(l.scales),
           ws_->mxfp8_x_q8, ws_->mxfp8_x_s8, reinterpret_cast<void*>(y), static_cast<int64_t>(ldy),
           static_cast<int>(m), static_cast<int>(l.n), static_cast<int>(l.k));
     } else {
-      k_mxfp8_32x32_gemm_sm120<false, false><<<gg, 256, 0, cu_s>>>(
+      launch_mxfp8_32x32_gemm_sm120<false, false>(
+          gg, cu_s,
           reinterpret_cast<const uint8_t*>(l.words), reinterpret_cast<const uint8_t*>(l.scales),
           ws_->mxfp8_x_q8, ws_->mxfp8_x_s8, reinterpret_cast<void*>(y), static_cast<int64_t>(ldy),
           static_cast<int>(m), static_cast<int>(l.n), static_cast<int>(l.k));
@@ -4112,11 +4137,13 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 hidden);
           }
           dim3 g13(static_cast<uint32_t>((width + 127) / 128), static_cast<uint32_t>((r + 127) / 128));
-          k_mxfp8_32x32_gemm_sm120<true, false><<<g13, 256, 0, cu_s>>>(
+          launch_mxfp8_32x32_gemm_sm120<true, false>(
+              g13, cu_s,
               reinterpret_cast<const uint8_t*>(ex.sh_w1.words),
               reinterpret_cast<const uint8_t*>(ex.sh_w1.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
               sh_g, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
-          k_mxfp8_32x32_gemm_sm120<true, false><<<g13, 256, 0, cu_s>>>(
+          launch_mxfp8_32x32_gemm_sm120<true, false>(
+              g13, cu_s,
               reinterpret_cast<const uint8_t*>(ex.sh_w3.words),
               reinterpret_cast<const uint8_t*>(ex.sh_w3.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
               sh_u, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
@@ -4132,7 +4159,8 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(r),
               width);
           dim3 g2(static_cast<uint32_t>((hidden + 127) / 128), static_cast<uint32_t>((r + 127) / 128));
-          k_mxfp8_32x32_gemm_sm120<true, true><<<g2, 256, 0, cu_s>>>(
+          launch_mxfp8_32x32_gemm_sm120<true, true>(
+              g2, cu_s,
               reinterpret_cast<const uint8_t*>(ex.sh_w2.words),
               reinterpret_cast<const uint8_t*>(ex.sh_w2.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
               reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),

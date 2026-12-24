@@ -35,7 +35,7 @@ class Dsv41NativeKernels {
   // When m > 8 and ws_w_bf16 != 0, unpacks FP8 -> BF16 into ws_w_bf16 and uses cuBLAS Tensor Cores.
   bool linear(Stream stream, const Dsv41Linear& l, uint64_t x_bf16, size_t ldx, uint64_t y,
               size_t ldy, Exl3DType y_dtype, size_t m, uint64_t ws_w_bf16,
-              const Exl3RopeOut* rope, std::string& err) const;
+              const Exl3RopeOut* rope, std::string& err, bool reuse_x_q8 = false) const;
 
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
   // Output `out_f32` is [r, hidden] FP32 (matching Dsv41Exl3Kernels exact contract).

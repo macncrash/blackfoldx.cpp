@@ -80,10 +80,10 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1,
-    62.6, 66.1, 69.6, 73.1, 76.6, 80.1, 83.6, 87.1,
+    21.0, 24.8, 28.4, 32.0, 35.0, 37.8, 40.5, 43.2,
+    45.9, 48.6, 51.3, 54.0, 56.7, 59.4, 62.1, 64.8,
 };
-constexpr double kDraftMs = 3.5;
+constexpr double kDraftMs = 2.8;
 
 size_t choose_k_single(const float* conf, size_t kmax) {
   const size_t limit = std::min<size_t>(kmax, kMaxDraftBlock);
@@ -659,7 +659,7 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t prefetch_max_r() {
     static const size_t v =
-        parse_env_size_clamped("BLACKFOLD_DSV41_PREFETCH_MAX_R", 4, kRoundMaxRows);
+        parse_env_size_clamped("BLACKFOLD_DSV41_PREFETCH_MAX_R", 16, kRoundMaxRows);
     return v;
   }
 
@@ -950,10 +950,11 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool mm_rows(size_t m, const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
-               size_t os, std::string& err) const {
+               size_t os, std::string& err, bool reuse_x_q8 = false) const {
     if (w.is_native) {
       return native.linear(cu_stream(), l, x, ldx, out, os,
-                           out_fp32 ? Exl3DType::F32 : Exl3DType::BF16, m, ch.ws_w, nullptr, err);
+                           out_fp32 ? Exl3DType::F32 : Exl3DType::BF16, m, ch.ws_w, nullptr, err,
+                           reuse_x_q8);
     }
     if (m > 128) {
       if (!exl3.rot_in(cu_stream(), x, Exl3DType::BF16, ldx, l.suh, ch.ws_xh, m, l.k, err))
@@ -967,8 +968,8 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool mm_chunk(const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
-                size_t os, std::string& err) const {
-    return mm_rows(ch.n, l, x, ldx, out, out_fp32, os, err);
+                size_t os, std::string& err, bool reuse_x_q8 = false) const {
+    return mm_rows(ch.n, l, x, ldx, out, out_fp32, os, err, reuse_x_q8);
   }
 
   bool alloc_decode_scratch(const Dsv41Experts& ex, size_t slots, Exl3DecodeScratch& sc,
@@ -2438,7 +2439,8 @@ struct DeepSeekV41Engine::Impl {
 
     if (n > 128) {
       if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err)) return false;
-      if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err)) return false;
+      const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
+      if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err, reuse_x)) return false;
     } else {
       Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
       uint64_t xs[2] = {ch.x, ch.x};
@@ -5170,7 +5172,10 @@ struct DeepSeekV41Engine::Impl {
          start + n == st.prefill_plan.split_pos);
     const bool hit_end =
         (slot_id == 0 && st.prefill_plan.end_pos == seq_len && start + n == seq_len);
-    const bool absorb_dpool = opts.use_dspark && w.dspark.present() && (other_active == 0);
+    const bool in_dpool_tail = (start + n + static_cast<size_t>(cfg.window) > seq_len);
+    const bool absorb_dpool =
+        opts.use_dspark && w.dspark.present() &&
+        (other_active == 0 || (in_dpool_tail && static_cast<size_t>(slot_id) < batch_spec_max_b()));
     const bool rings_ready =
         (start > 0) &&
         (start == static_cast<size_t>(st.prefill_plan.resume_pos) || st.prefill_replay == 0 ||

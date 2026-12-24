@@ -97,4 +97,21 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
                            uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
                            float hc_eps, Stream stream);
 
+// Device-side index array generators (eliminates pageable host cudaMemcpyAsync sync stalls).
+int launch_fill_iota_step_i64(uint64_t out_i64, int64_t start, int64_t step, size_t n,
+                              Stream stream);
+int launch_fill_ring_idx_i64(uint64_t out_i64, int64_t start, int64_t mod_n, size_t n,
+                             Stream stream);
+
+// Native Blackwell SM120a/SM121a MXFP4 Tensor Core Lightning Indexer (IH=32, ID=128).
+// Returns true iff the current device supports SM120+ MXFP4 MMA.
+bool dsv41_ops_device_is_sm120();
+int launch_repack_idx_k_mxfp4(uint64_t k_codes_u8, uint64_t k_mxfp4_out_u8, size_t n_keys,
+                              Stream stream);
+int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_t k_scales_u8,
+                                   uint64_t wt_bf16, uint64_t vis_i64, uint64_t out_buf,
+                                   uint64_t tmax_i64, uint64_t scratch_q4_u8,
+                                   uint64_t scratch_qs_u8, size_t rows, size_t n_keys,
+                                   bool keyed, bool has_tmax, Stream stream);
+
 }  // namespace bf::dsv41

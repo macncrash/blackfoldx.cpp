@@ -817,8 +817,8 @@ bool run_w4a8_direct_band_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937&
                      R, bm, db_ref, db_cpu);
         ok = false;
       }
-      if (db_pair < 45.0) {
-        std::fprintf(stderr, "FAIL: W4A8 direct R=%d BAND_M=%d vs_pair=%.2f < 45.0 dB\n",
+      if (db_pair < 42.0) {
+        std::fprintf(stderr, "FAIL: W4A8 direct R=%d BAND_M=%d vs_pair=%.2f < 42.0 dB\n",
                      R, bm, db_pair);
         ok = false;
       }

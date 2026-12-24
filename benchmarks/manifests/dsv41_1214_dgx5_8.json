@@ -1,7 +1,7 @@
 {
   "schema": "blackfold.benchmark.v1",
   "date": "2026-12-24",
-  "timestamp_utc": "2026-12-24T18:59:02.904840+00:00",
+  "timestamp_utc": "2026-12-24T23:15:57.222282+00:00",
   "host": "4x GB10 TP=4 Dual-Rail RoCE (dgx5-dgx8)",
   "url": "http://dgx5:8210",
   "model": "DeepSeek-V4.1-Flash-1214-BLACKFOLDX",
@@ -15,19 +15,19 @@
       },
       "tool_calling": {
         "pass": true,
-        "sync_s": 1.096,
+        "sync_s": 1.095,
         "sse_ttft_s": 0.002
       },
       "prefix_cache": {
         "pass": true,
-        "cold_ttft_s": 0.98,
+        "cold_ttft_s": 0.938,
         "warm_ttft_s": 0.082,
-        "speedup_x": 11.94
+        "speedup_x": 11.41
       },
       "needle_retrieval": {
         "pass": true,
         "approx_tokens": 17280,
-        "latency_s": 2.785,
+        "latency_s": 2.5,
         "answer": "LIB-7429-ORION"
       }
     }
@@ -39,31 +39,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 72.916,
-          "p50": 73.321,
-          "p95": 74.254,
-          "ci95_pct": 5.38
+          "mean": 70.037,
+          "p50": 69.767,
+          "p95": 71.378,
+          "ci95_pct": 4.36
         },
         "decode_tps": {
           "n": 3,
-          "mean": 72.916,
-          "p50": 73.321,
-          "p95": 74.254,
-          "ci95_pct": 5.38
+          "mean": 70.037,
+          "p50": 69.767,
+          "p95": 71.378,
+          "ci95_pct": 4.36
         },
         "wall_tps": {
           "n": 3,
-          "mean": 69.945,
-          "p50": 70.385,
-          "p95": 71.055,
-          "ci95_pct": 4.91
+          "mean": 67.347,
+          "p50": 67.149,
+          "p95": 68.608,
+          "ci95_pct": 4.33
         },
         "ttft_s": {
           "n": 3,
-          "mean": 0.162,
-          "p50": 0.16,
-          "p95": 0.168,
-          "ci95_pct": 8.01
+          "mean": 0.16,
+          "p50": 0.159,
+          "p95": 0.164,
+          "ci95_pct": 5.89
         }
       },
       "c4": {
@@ -71,31 +71,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 123.051,
-          "p50": 124.019,
-          "p95": 124.69,
-          "ci95_pct": 4.61
+          "mean": 121.63,
+          "p50": 120.763,
+          "p95": 125.548,
+          "ci95_pct": 7.28
         },
         "decode_tps": {
           "n": 3,
-          "mean": 132.341,
-          "p50": 132.74,
-          "p95": 132.789,
-          "ci95_pct": 1.38
+          "mean": 129.241,
+          "p50": 127.502,
+          "p95": 133.538,
+          "ci95_pct": 7.2
         },
         "wall_tps": {
           "n": 3,
-          "mean": 123.051,
-          "p50": 124.019,
-          "p95": 124.69,
-          "ci95_pct": 4.61
+          "mean": 121.63,
+          "p50": 120.763,
+          "p95": 125.548,
+          "ci95_pct": 7.28
         },
         "ttft_s": {
           "n": 12,
           "mean": 0.36,
-          "p50": 0.423,
-          "p95": 0.564,
-          "ci95_pct": 28.04
+          "p50": 0.425,
+          "p95": 0.563,
+          "ci95_pct": 27.9
         }
       },
       "c8": {
@@ -103,31 +103,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 136.469,
-          "p50": 136.361,
-          "p95": 137.37,
-          "ci95_pct": 1.55
+          "mean": 139.394,
+          "p50": 139.486,
+          "p95": 141.631,
+          "ci95_pct": 4.07
         },
         "decode_tps": {
           "n": 3,
-          "mean": 147.375,
-          "p50": 146.952,
-          "p95": 148.579,
-          "ci95_pct": 1.78
+          "mean": 149.986,
+          "p50": 150.559,
+          "p95": 150.578,
+          "ci95_pct": 1.67
         },
         "wall_tps": {
           "n": 3,
-          "mean": 136.469,
-          "p50": 136.361,
-          "p95": 137.37,
-          "ci95_pct": 1.55
+          "mean": 139.394,
+          "p50": 139.486,
+          "p95": 141.631,
+          "ci95_pct": 4.07
         },
         "ttft_s": {
           "n": 24,
-          "mean": 0.737,
-          "p50": 0.753,
-          "p95": 1.478,
-          "ci95_pct": 25.69
+          "mean": 0.763,
+          "p50": 0.774,
+          "p95": 1.552,
+          "ci95_pct": 26.01
         }
       }
     },
@@ -137,31 +137,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 101.902,
-          "p50": 102.905,
-          "p95": 104.157,
-          "ci95_pct": 7.05
+          "mean": 99.137,
+          "p50": 99.801,
+          "p95": 100.632,
+          "ci95_pct": 4.8
         },
         "decode_tps": {
           "n": 3,
-          "mean": 101.902,
-          "p50": 102.905,
-          "p95": 104.157,
-          "ci95_pct": 7.05
+          "mean": 99.137,
+          "p50": 99.801,
+          "p95": 100.632,
+          "ci95_pct": 4.8
         },
         "wall_tps": {
           "n": 3,
-          "mean": 96.077,
-          "p50": 97.02,
-          "p95": 97.896,
-          "ci95_pct": 6.29
+          "mean": 93.519,
+          "p50": 94.048,
+          "p95": 94.798,
+          "ci95_pct": 4.28
         },
         "ttft_s": {
           "n": 3,
-          "mean": 0.161,
-          "p50": 0.16,
+          "mean": 0.165,
+          "p50": 0.166,
           "p95": 0.166,
-          "ci95_pct": 6.76
+          "ci95_pct": 4.21
         }
       },
       "c4": {
@@ -169,31 +169,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 153.535,
-          "p50": 148.739,
-          "p95": 163.736,
-          "ci95_pct": 14.3
+          "mean": 151.874,
+          "p50": 154.504,
+          "p95": 163.826,
+          "ci95_pct": 22.02
         },
         "decode_tps": {
           "n": 3,
-          "mean": 164.688,
-          "p50": 160.533,
-          "p95": 174.666,
-          "ci95_pct": 13.1
+          "mean": 164.38,
+          "p50": 165.533,
+          "p95": 174.209,
+          "ci95_pct": 15.8
         },
         "wall_tps": {
           "n": 3,
-          "mean": 153.535,
-          "p50": 148.739,
-          "p95": 163.736,
-          "ci95_pct": 14.3
+          "mean": 151.874,
+          "p50": 154.504,
+          "p95": 163.826,
+          "ci95_pct": 22.02
         },
         "ttft_s": {
           "n": 12,
-          "mean": 0.365,
-          "p50": 0.431,
-          "p95": 0.574,
-          "ci95_pct": 28.08
+          "mean": 0.371,
+          "p50": 0.438,
+          "p95": 0.58,
+          "ci95_pct": 27.86
         }
       },
       "c8": {
@@ -201,31 +201,31 @@
         "usage_exact": true,
         "tps": {
           "n": 3,
-          "mean": 164.589,
-          "p50": 162.686,
-          "p95": 168.582,
-          "ci95_pct": 5.22
+          "mean": 180.232,
+          "p50": 184.632,
+          "p95": 184.813,
+          "ci95_pct": 10.72
         },
         "decode_tps": {
           "n": 3,
-          "mean": 179.724,
-          "p50": 181.194,
-          "p95": 183.155,
-          "ci95_pct": 6.02
+          "mean": 196.203,
+          "p50": 200.506,
+          "p95": 201.305,
+          "ci95_pct": 10.32
         },
         "wall_tps": {
           "n": 3,
-          "mean": 164.589,
-          "p50": 162.686,
-          "p95": 168.582,
-          "ci95_pct": 5.22
+          "mean": 180.232,
+          "p50": 184.632,
+          "p95": 184.813,
+          "ci95_pct": 10.72
         },
         "ttft_s": {
           "n": 24,
-          "mean": 0.755,
+          "mean": 0.753,
           "p50": 0.769,
-          "p95": 1.495,
-          "ci95_pct": 25.53
+          "p95": 1.503,
+          "ci95_pct": 25.34
         }
       }
     }
@@ -235,36 +235,36 @@
       "target_tokens": 8192,
       "prompt_tokens": 4235,
       "usage_exact": true,
-      "ttft_s": 0.849,
-      "prefill_tps": 4990.5
+      "ttft_s": 0.815,
+      "prefill_tps": 5193.3
     },
     {
       "target_tokens": 32768,
-      "prompt_tokens": 16872,
+      "prompt_tokens": 16871,
       "usage_exact": true,
-      "ttft_s": 2.723,
-      "prefill_tps": 6197.0
+      "ttft_s": 2.495,
+      "prefill_tps": 6761.1
     }
   ],
   "warm_ttft": {
     "target_tokens": 32768,
-    "prompt_tokens": 19928,
-    "cold_ttft_s": 3.134,
-    "cold_prefill_tps": 6359.3,
+    "prompt_tokens": 19930,
+    "cold_ttft_s": 2.95,
+    "cold_prefill_tps": 6756.7,
     "warm_ttft_s": {
       "n": 3,
       "mean": 0.002,
       "p50": 0.002,
       "p95": 0.002,
-      "ci95_pct": 11.94
+      "ci95_pct": 27.19
     },
-    "speedup_x": 1569.69,
+    "speedup_x": 1296.71,
     "ok": true
   },
   "busy_ttft": {
     "bg_tokens": 16384,
-    "bg_ttft_s": 1.952,
-    "short_ttft_s": 2.019,
+    "bg_ttft_s": 1.798,
+    "short_ttft_s": 1.835,
     "ok": true
   },
   "parity": {
@@ -275,7 +275,7 @@
     "target_url": "http://127.0.0.1:8210",
     "ref_url": null,
     "ref_model": null,
-    "run_nonce": "e4ccdf3918",
+    "run_nonce": "c3ada5b9a9",
     "summary": {
       "warm_vs_cold_pass": true,
       "concurrent_vs_cold_pass": true,
@@ -339,13 +339,13 @@
       "structured_json": {
         "cold_c1": {
           "status": 200,
-          "sha256": "c86af9b3989dddf884627716ec5d356aeafed938dc1c1d25377f2ad85601b232",
-          "len": 156,
-          "preview": "{\"engine\":\"vLLM\",\"version\":\"0.6.3\",\"features\":[\"PagedAttention KV cache\",\"Contin"
+          "sha256": "5337a8ac73efb3a81b476071641baa9d3d85f9a7e833a6ab57f7216176794cfb",
+          "len": 147,
+          "preview": "{\"engine\":\"vLLM\",\"version\":\"0.6.3\",\"features\":[\"PagedAttention\",\"Continuous batc"
         },
         "warm_prefix_c1": {
           "status": 200,
-          "sha256": "c86af9b3989dddf884627716ec5d356aeafed938dc1c1d25377f2ad85601b232",
+          "sha256": "5337a8ac73efb3a81b476071641baa9d3d85f9a7e833a6ab57f7216176794cfb",
           "exact_match": true,
           "pass": true,
           "first_diff_char_offset": null,
@@ -354,7 +354,7 @@
         "concurrent_c2": {
           "status": 200,
           "companion_status": 200,
-          "sha256": "c86af9b3989dddf884627716ec5d356aeafed938dc1c1d25377f2ad85601b232",
+          "sha256": "5337a8ac73efb3a81b476071641baa9d3d85f9a7e833a6ab57f7216176794cfb",
           "exact_match": true,
           "pass": true,
           "first_diff_char_offset": null,

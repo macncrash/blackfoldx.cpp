@@ -574,6 +574,8 @@ bool run_w4a8_direct_band_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937&
     return true;
   }
 
+  EnvGuard g_pf_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
+  g_pf_w4a4.set("0");
   EnvGuard g_direct("BLACKFOLD_DSV41_W4A8_DIRECT");
   EnvGuard g_band("BLACKFOLD_DSV41_W4A8_BAND_M");
 
@@ -937,6 +939,8 @@ int run_moe_bench(bf::dsv41::Dsv41NativeKernels& nk, int only_r, int iters) {
     return 10;
   }
 
+  EnvGuard g_pf_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
+  g_pf_w4a4.set("0");
   EnvGuard g_direct("BLACKFOLD_DSV41_W4A8_DIRECT");
   EnvGuard g_band("BLACKFOLD_DSV41_W4A8_BAND_M");
 
@@ -1584,6 +1588,348 @@ bool run_oea_prune_pick_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& r
   return true;
 }
 
+bool run_prefill_dense_h32_mxfp4_linear_test(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
+  using namespace bf::dsv41;
+  EnvGuard g_pf_dense("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+  g_pf_dense.set("1");
+  std::normal_distribution<float> nd_w(0.0f, 0.05f);
+  std::normal_distribution<float> nd_x(0.0f, 1.0f);
+  std::string err;
+
+  struct Shape {
+    int N;
+    int K;
+  };
+  const Shape shapes[] = {{1280, 5120}, {5120, 2048}};
+  for (const auto& sh : shapes) {
+    const int N = sh.N;
+    const int K = sh.K;
+    std::vector<float> hWf(static_cast<size_t>(N) * K);
+    for (float& v : hWf) v = nd_w(rng);
+    // Inject a zero block and an outlier element to verify zero-scale & H_32 outlier smoothing.
+    for (int k = 0; k < 32; ++k) hWf[k] = 0.0f;
+    hWf[static_cast<size_t>(64) * K + 37] = 0.75f;
+
+    std::vector<uint8_t> hW, hS;
+    host_pack_fp8_32x32(hWf, N, K, hW, hS);
+
+    void *dW = nullptr, *dS = nullptr, *dPf4W = nullptr, *dPf4S = nullptr, *dWS = nullptr;
+    cudaMalloc(&dW, hW.size());
+    cudaMalloc(&dS, hS.size());
+    cudaMalloc(&dPf4W, static_cast<size_t>(N) * (K / 2));
+    cudaMalloc(&dPf4S, static_cast<size_t>(N) * (K / 32));
+    cudaMalloc(&dWS, static_cast<size_t>(N) * K * 2);
+    cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS, hS.data(), hS.size(), cudaMemcpyHostToDevice);
+
+    if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(
+            nullptr, reinterpret_cast<uint64_t>(dW), reinterpret_cast<uint64_t>(dS),
+            reinterpret_cast<uint64_t>(dPf4W), reinterpret_cast<uint64_t>(dPf4S),
+            static_cast<size_t>(N), static_cast<size_t>(K), err)) {
+      std::fprintf(stderr, "FAIL: quantize_fp8_32x32_to_mxfp4_h32_ue8m0 (%dx%d): %s\n", N, K,
+                   err.c_str());
+      return false;
+    }
+
+    Dsv41Linear lin{};
+    lin.words = reinterpret_cast<uint64_t>(dW);
+    lin.scales = reinterpret_cast<uint64_t>(dS);
+    lin.k = static_cast<uint32_t>(K);
+    lin.n = static_cast<uint32_t>(N);
+    lin.fmt = 1;
+    lin.pf4_words = reinterpret_cast<uint64_t>(dPf4W);
+    lin.pf4_scales = reinterpret_cast<uint64_t>(dPf4S);
+
+    Dsv41Linear lin_fp8_only = lin;
+    lin_fp8_only.pf4_words = 0;
+    lin_fp8_only.pf4_scales = 0;
+
+    for (int M : {128, 149, 512}) {
+      std::vector<__nv_bfloat16> hX(static_cast<size_t>(M) * K);
+      for (auto& v : hX) v = f2bf(nd_x(rng));
+      hX[17 * K + 3] = f2bf(8.0f);  // activation outlier
+
+      void *dX = nullptr, *dY = nullptr, *dY2 = nullptr, *dYref = nullptr;
+      cudaMalloc(&dX, hX.size() * 2);
+      cudaMalloc(&dY, static_cast<size_t>(M) * N * 4);
+      cudaMalloc(&dY2, static_cast<size_t>(M) * N * 4);
+      cudaMalloc(&dYref, static_cast<size_t>(M) * N * 4);
+      cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+
+      for (int y_f32 : {0, 1}) {
+        const Exl3DType y_dt = y_f32 ? Exl3DType::F32 : Exl3DType::BF16;
+
+        // Exact FP8->BF16 cuBLAS reference via g_force_exact_moe
+        Dsv41NativeKernels::set_force_exact_moe(true);
+        if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dYref), N, y_dt, static_cast<size_t>(M),
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err, false)) {
+          Dsv41NativeKernels::set_force_exact_moe(false);
+          std::fprintf(stderr, "FAIL: H32 linear exact ref failed: %s\n", err.c_str());
+          return false;
+        }
+        Dsv41NativeKernels::set_force_exact_moe(false);
+
+        // Fresh H_32 MXFP4 prefill dense GEMM (reuse_x_q8=false)
+        if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dY), N, y_dt, static_cast<size_t>(M),
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err, false)) {
+          std::fprintf(stderr, "FAIL: H32 linear (reuse=false) failed: %s\n", err.c_str());
+          return false;
+        }
+        // Reused H_32 activation buffer (reuse_x_q8=true) -> must be bit-identical
+        if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dY2), N, y_dt, static_cast<size_t>(M),
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err, true)) {
+          std::fprintf(stderr, "FAIL: H32 linear (reuse=true) failed: %s\n", err.c_str());
+          return false;
+        }
+        cudaDeviceSynchronize();
+
+        auto fetch = [&](void* ptr) {
+          std::vector<float> out(static_cast<size_t>(M) * N);
+          if (y_f32) {
+            cudaMemcpy(out.data(), ptr, out.size() * 4, cudaMemcpyDeviceToHost);
+          } else {
+            std::vector<__nv_bfloat16> tmp(out.size());
+            cudaMemcpy(tmp.data(), ptr, tmp.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = bf2f(tmp[i]);
+          }
+          return out;
+        };
+        std::vector<float> ref = fetch(dYref);
+        std::vector<float> got = fetch(dY);
+        std::vector<float> got_reuse = fetch(dY2);
+
+        float ma_reuse = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+          ma_reuse = std::max(ma_reuse, std::fabs(got[i] - got_reuse[i]));
+        }
+        const double cos_v = cosine_sim(ref, got);
+        float ma = 0.0f;
+        const double db = sqnr_db(ref, got, ma);
+
+        // Cross-format reuse safety: lin_fp8_only with reuse_x_q8=true immediately after Mxfp4H32
+        // MUST detect kind mismatch and re-quantize to MXFP8 instead of reading stale H_32 buffer!
+        if (!nk.linear(nullptr, lin_fp8_only, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dY2), N, y_dt, static_cast<size_t>(M),
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err, true)) {
+          std::fprintf(stderr, "FAIL: cross-format reuse safety failed: %s\n", err.c_str());
+          return false;
+        }
+        // Re-verify exact fallback SQNR >= 50 dB
+        Dsv41NativeKernels::set_force_exact_moe(true);
+        if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dY), N, y_dt, static_cast<size_t>(M),
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err, false)) {
+          Dsv41NativeKernels::set_force_exact_moe(false);
+          return false;
+        }
+        Dsv41NativeKernels::set_force_exact_moe(false);
+        cudaDeviceSynchronize();
+        std::vector<float> got_fp8_cross = fetch(dY2);
+        std::vector<float> got_exact = fetch(dY);
+        const double cos_cross = cosine_sim(ref, got_fp8_cross);
+        float ma_ex = 0.0f;
+        const double db_ex = sqnr_db(ref, got_exact, ma_ex);
+
+        std::printf(
+            "[Prefill-FP4 H32 Linear] N=%4d K=%4d M=%3d %s: cos=%.5f SQNR=%.2f dB "
+            "reuse_diff=%.1e cross_fp8_cos=%.5f exact_SQNR=%.1f dB\n",
+            N, K, M, y_f32 ? "F32 " : "BF16", cos_v, db, ma_reuse, cos_cross, db_ex);
+        if (!all_finite(got) || !all_finite(got_reuse) || !all_finite(got_fp8_cross) ||
+            cos_v < 0.990 || ma_reuse > 0.0f || cos_cross < 0.995 || db_ex < 50.0) {
+          std::fprintf(stderr,
+                       "FAIL: Prefill-FP4 H32 Linear N=%d K=%d M=%d %s (cos=%.5f reuse=%.1e "
+                       "cross=%.5f exact=%.1f)\n",
+                       N, K, M, y_f32 ? "F32" : "BF16", cos_v, ma_reuse, cos_cross, db_ex);
+          return false;
+        }
+      }
+      cudaFree(dX);
+      cudaFree(dY);
+      cudaFree(dY2);
+      cudaFree(dYref);
+    }
+    cudaFree(dW);
+    cudaFree(dS);
+    cudaFree(dPf4W);
+    cudaFree(dPf4S);
+    cudaFree(dWS);
+  }
+  return true;
+}
+
+bool run_prefill_w4a4_moe_and_h32_shared_test(bf::dsv41::Dsv41NativeKernels& nk,
+                                              std::mt19937& rng) {
+  using namespace bf::dsv41;
+  EnvGuard g_pf_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
+  EnvGuard g_pf_dense("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+  g_pf_w4a4.set("1");
+  g_pf_dense.set("1");
+
+  const int E = 4, H = 512, W = 256, top_k = 4, slots = top_k + 1;
+  const float limit = 10.0f;
+  std::uniform_int_distribution<int> u8(0, 255), us(123, 127);
+  std::normal_distribution<float> nd_w(0.0f, 0.05f);
+  std::normal_distribution<float> nd_x(0.0f, 0.5f);
+  std::string err;
+
+  std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32));
+  std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32));
+  std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32));
+  for (auto* v : {&hW1, &hW3, &hW2})
+    for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+  for (auto* v : {&hS1, &hS3, &hS2})
+    for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+
+  std::vector<float> hSh1f(W * H), hSh3f(W * H), hSh2f(H * W);
+  for (float& v : hSh1f) v = nd_w(rng);
+  for (float& v : hSh3f) v = nd_w(rng);
+  for (float& v : hSh2f) v = nd_w(rng);
+  std::vector<uint8_t> hSh1, hShS1, hSh3, hShS3, hSh2, hShS2;
+  host_pack_fp8_32x32(hSh1f, W, H, hSh1, hShS1);
+  host_pack_fp8_32x32(hSh3f, W, H, hSh3, hShS3);
+  host_pack_fp8_32x32(hSh2f, H, W, hSh2, hShS2);
+
+  std::vector<void*> dev_a;
+  auto up8 = [&](const std::vector<uint8_t>& v) -> uint64_t {
+    void* p = nullptr;
+    cudaMalloc(&p, v.size());
+    cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+    dev_a.push_back(p);
+    return reinterpret_cast<uint64_t>(p);
+  };
+  auto alloc_pf4 = [&](Dsv41Linear& lin) -> bool {
+    void *q4 = nullptr, *s8 = nullptr;
+    cudaMalloc(&q4, static_cast<size_t>(lin.n) * (lin.k / 2));
+    cudaMalloc(&s8, static_cast<size_t>(lin.n) * (lin.k / 32));
+    dev_a.push_back(q4);
+    dev_a.push_back(s8);
+    if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(
+            nullptr, lin.words, lin.scales, reinterpret_cast<uint64_t>(q4),
+            reinterpret_cast<uint64_t>(s8), lin.n, lin.k, err)) {
+      return false;
+    }
+    lin.pf4_words = reinterpret_cast<uint64_t>(q4);
+    lin.pf4_scales = reinterpret_cast<uint64_t>(s8);
+    return true;
+  };
+
+  Dsv41Experts ex{};
+  ex.is_native = true;
+  ex.count = static_cast<uint32_t>(E + 1);
+  ex.dims = static_cast<uint32_t>(H);
+  ex.width = static_cast<uint32_t>(W);
+  ex.mxfp4_w1 = up8(hW1); ex.mxfp4_s1 = up8(hS1);
+  ex.mxfp4_w3 = up8(hW3); ex.mxfp4_s3 = up8(hS3);
+  ex.mxfp4_w2 = up8(hW2); ex.mxfp4_s2 = up8(hS2);
+  ex.sh_w1 = {up8(hSh1), up8(hShS1), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+  ex.sh_w3 = {up8(hSh3), up8(hShS3), 0, 0, uint32_t(H), uint32_t(W), 0, 0, 1};
+  ex.sh_w2 = {up8(hSh2), up8(hShS2), 0, 0, uint32_t(W), uint32_t(H), 0, 0, 1};
+  if (!alloc_pf4(ex.sh_w1) || !alloc_pf4(ex.sh_w3) || !alloc_pf4(ex.sh_w2)) {
+    std::fprintf(stderr, "FAIL: shared H32 pf4 quantize: %s\n", err.c_str());
+    return false;
+  }
+
+  void* dWS = nullptr;
+  cudaMalloc(&dWS, static_cast<size_t>(W) * H * 2);
+  dev_a.push_back(dWS);
+
+  for (int R : {149, 256, 384}) {
+    std::vector<__nv_bfloat16> hX(static_cast<size_t>(R) * H);
+    for (auto& v : hX) v = f2bf(nd_x(rng));
+    std::vector<int32_t> hPick(static_cast<size_t>(R) * slots);
+    std::vector<float> hWts(static_cast<size_t>(R) * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        hPick[static_cast<size_t>(r) * slots + s] =
+            ((r == 7 || r == R - 1) && s == 1) ? -1 : ((r * 3 + s) % E);
+        hWts[static_cast<size_t>(r) * slots + s] = 0.25f + 0.05f * static_cast<float>(s);
+      }
+      hPick[static_cast<size_t>(r) * slots + top_k] = E;
+      hWts[static_cast<size_t>(r) * slots + top_k] = 1.0f;
+    }
+
+    void *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut = nullptr, *dScr = nullptr;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, static_cast<size_t>(R) * H * 4);
+    cudaMalloc(&dScr, static_cast<size_t>(R) * slots * W * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    // Exact BF16 TC reference
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    static_cast<size_t>(R), slots, limit, err, reinterpret_cast<uint64_t>(dWS))) {
+      Dsv41NativeKernels::set_force_exact_moe(false);
+      std::fprintf(stderr, "FAIL: Cycle3 MoE exact ref R=%d failed: %s\n", R, err.c_str());
+      return false;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    cudaDeviceSynchronize();
+    std::vector<float> ref(static_cast<size_t>(R) * H);
+    cudaMemcpy(ref.data(), dOut, ref.size() * 4, cudaMemcpyDeviceToHost);
+
+    // Cycle 3 path (R=149 -> kPrefillBM=32 TC routed + H32 shared; R>=256 -> 3-stage zero-atomic W4A4 routed + H32 shared)
+    cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    static_cast<size_t>(R), slots, limit, err, reinterpret_cast<uint64_t>(dWS))) {
+      std::fprintf(stderr, "FAIL: Cycle3 W4A4+H32 MoE R=%d failed: %s\n", R, err.c_str());
+      return false;
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> got(static_cast<size_t>(R) * H);
+    cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
+
+    // Exact fallback check
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    cudaMemset(dOut, 0x42, static_cast<size_t>(R) * H * 4);
+    if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    static_cast<size_t>(R), slots, limit, err, reinterpret_cast<uint64_t>(dWS))) {
+      Dsv41NativeKernels::set_force_exact_moe(false);
+      return false;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    cudaDeviceSynchronize();
+    std::vector<float> got_exact(static_cast<size_t>(R) * H);
+    cudaMemcpy(got_exact.data(), dOut, got_exact.size() * 4, cudaMemcpyDeviceToHost);
+
+    const double cos_v = cosine_sim(ref, got);
+    float ma = 0.0f, ma_ex = 0.0f;
+    const double db = sqnr_db(ref, got, ma);
+    const double db_ex = sqnr_db(ref, got_exact, ma_ex);
+    const double min_cos = (R < 256) ? 0.990 : 0.970;
+    std::printf(
+        "[Cycle3 %s + H32 Shared] R=%3d: cos=%.5f SQNR=%.2f dB exact_SQNR=%.1f dB\n",
+        (R < 256) ? "TC-BM32" : "W4A4-3S", R, cos_v, db, db_ex);
+
+    cudaFree(dX);
+    cudaFree(dPick);
+    cudaFree(dWts);
+    cudaFree(dOut);
+    cudaFree(dScr);
+    if (!all_finite(got) || cos_v < min_cos || db_ex < 50.0) {
+      std::fprintf(stderr, "FAIL: Cycle3 MoE R=%d cos=%.5f (<%.3f) exact_SQNR=%.1f\n", R, cos_v,
+                   min_cos, db_ex);
+      return false;
+    }
+  }
+
+  for (void* p : dev_a) cudaFree(p);
+  return true;
+}
+
 int main(int argc, char** argv) {
   using namespace bf::dsv41;
   std::mt19937 rng(42);
@@ -2189,13 +2535,17 @@ int main(int argc, char** argv) {
     cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
     float ma = 0.0f;
     double db = sqnr_db(ref, got, ma);
+    const char* pf_w4a4_env = std::getenv("BLACKFOLD_DSV41_PREFILL_W4A4");
+    const bool pf_w4a4_on = !pf_w4a4_env || pf_w4a4_env[0] != '0';
     const char* w4a8_env = std::getenv("BLACKFOLD_DSV41_W4A8");
     const bool w4a8_on = !w4a8_env || w4a8_env[0] != '0';
-    std::printf("[%s + Shared FP8 H=192 R=256] SQNR=%.2f dB max_abs=%.6f\n",
-                w4a8_on ? "W4A8" : "W4A4", db, ma);
-    const double min_db = w4a8_on ? 26.0 : 14.0;
-    if (db < min_db) {
-      std::fprintf(stderr, "FAIL: W4A8+Shared SQNR %.2f < %.1f dB\n", db, min_db);
+    const double cos_v = cosine_sim(ref, got);
+    std::printf("[%s + Shared FP8 H=192 R=256] SQNR=%.2f dB cos=%.5f max_abs=%.6f\n",
+                pf_w4a4_on ? "W4A4" : (w4a8_on ? "W4A8" : "TC"), db, cos_v, ma);
+    const double min_db = pf_w4a4_on ? 14.0 : (w4a8_on ? 26.0 : 40.0);
+    if (db < min_db || cos_v < 0.97) {
+      std::fprintf(stderr, "FAIL: %s+Shared SQNR %.2f < %.1f dB or cos %.5f < 0.97\n",
+                   pf_w4a4_on ? "W4A4" : "W4A8", db, min_db, cos_v);
       return 3;
     }
     cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut); cudaFree(dScr); cudaFree(dWS);
@@ -2317,6 +2667,10 @@ int main(int argc, char** argv) {
   if (!run_decode_dense_fp4_linear_test(nk, rng)) return 7;
   if (!run_decode_dense_fp4_shared_expert_test(nk, rng)) return 8;
   if (!run_oea_prune_pick_tests(nk, rng)) return 9;
+
+  // 8. Cycle 3 tests: 4.25-bpw H_32 MXFP4 prefill dense GEMM & 3-stage zero-atomic W4A4 MoE
+  if (!run_prefill_dense_h32_mxfp4_linear_test(nk, rng)) return 10;
+  if (!run_prefill_w4a4_moe_and_h32_shared_test(nk, rng)) return 11;
 
   std::printf("ALL DSV41 NATIVE MXFP4 + FP8 + BF16 + TC MOE + CUDA GRAPH + ROPE + TP=4 TESTS PASS!\n");
   return 0;

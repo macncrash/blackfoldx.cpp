@@ -643,7 +643,7 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t batch_spec_max_b() {
     static const size_t v =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", 8, kRoundMaxRows);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", 4, kRoundMaxRows);
     return v;
   }
 
@@ -651,7 +651,7 @@ struct DeepSeekV41Engine::Impl {
     static const size_t k_b4 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 3, kMaxDraftBlock);
     static const size_t k_b8 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 4, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 0, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
     if (B == 2) return 5;
     if (B <= 4) return k_b4;
@@ -1701,6 +1701,58 @@ struct DeepSeekV41Engine::Impl {
                      "matrices (%.1f MiB/rank)\n",
                      cfg.layers - 2, n_quant,
                      static_cast<double>(bytes_quant) / (1024.0 * 1024.0));
+      }
+    }
+    // Optional runtime 4.25-bpw H_32 Walsh-Hadamard MXFP4 shadow weights for L2..L38 prefill
+    // dense GEMM (wq_a, wkv, wq_b, idx_wq_b, wo_a[0..groups-1], wo_b, sh_w1, sh_w3, sh_w2).
+    // Original FP8 weights & Cycle 2 decode FP4 shadows remain untouched; L0, L1, L39, routers,
+    // Engram, and DSpark stay untouched.
+    static const bool prefill_dense_fp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+      return !e || e[0] != '0';
+    }();
+    if (prefill_dense_fp4_on && w.is_native && cfg.layers >= 4 && dsv41_ops_device_is_sm120()) {
+      size_t n_pf4 = 0;
+      size_t bytes_pf4 = 0;
+      auto quant_pf4 = [&](Dsv41Linear& lin) -> bool {
+        if (!lin.present() || lin.fmt != 1 || (lin.k & 63) != 0 || (lin.n & 31) != 0) return true;
+        const size_t q4_bytes = static_cast<size_t>(lin.n) * static_cast<size_t>(lin.k >> 1);
+        const size_t s8_bytes = static_cast<size_t>(lin.n) * static_cast<size_t>(lin.k >> 5);
+        const uint64_t q4 = take(q4_bytes);
+        const uint64_t s8 = take(s8_bytes);
+        if (!q4 || !s8) return false;
+        if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(
+                cu_stream(), lin.words, lin.scales, q4, s8, lin.n, lin.k, err)) {
+          return false;
+        }
+        lin.pf4_words = q4;
+        lin.pf4_scales = s8;
+        ++n_pf4;
+        bytes_pf4 += q4_bytes + s8_bytes;
+        return true;
+      };
+      for (int li = 2; li <= cfg.layers - 2; ++li) {
+        auto& lay = w.layers[li];
+        if (!quant_pf4(lay.wq_a)) return false;
+        if (!quant_pf4(lay.wkv)) return false;
+        if (!quant_pf4(lay.wq_b)) return false;
+        if (!quant_pf4(lay.idx_wq_b)) return false;
+        for (uint32_t g = 0; g < lay.groups && g < 4; ++g) {
+          if (!quant_pf4(lay.wo_a[g])) return false;
+        }
+        if (!quant_pf4(lay.wo_b)) return false;
+        if (lay.experts.is_native) {
+          if (!quant_pf4(lay.experts.sh_w1)) return false;
+          if (!quant_pf4(lay.experts.sh_w3)) return false;
+          if (!quant_pf4(lay.experts.sh_w2)) return false;
+        }
+      }
+      if (split.rank == 0 && n_pf4 > 0) {
+        std::fprintf(stderr,
+                     "[dsv41] runtime prefill-dense MXFP4 H32 (4.25 bpw, L2..L%d): quantized %zu "
+                     "matrices (%.1f MiB/rank)\n",
+                     cfg.layers - 2, n_pf4,
+                     static_cast<double>(bytes_pf4) / (1024.0 * 1024.0));
       }
     }
     ch.pre = take(cap * hc * 4);

@@ -51,7 +51,7 @@ inline bool dsv41_prefill_w4a4_enabled() {
 
 inline bool dsv41_prefill_dense_fp4_enabled() {
   const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
-  return !e || e[0] != '0';
+  return e != nullptr && e[0] == '1';
 }
 
 inline bool dsv41_w4a8_direct_enabled() {

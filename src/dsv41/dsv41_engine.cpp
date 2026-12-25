@@ -1703,13 +1703,12 @@ struct DeepSeekV41Engine::Impl {
                      static_cast<double>(bytes_quant) / (1024.0 * 1024.0));
       }
     }
-    // Optional runtime 4.25-bpw H_32 Walsh-Hadamard MXFP4 shadow weights for L2..L38 prefill
-    // dense GEMM (wq_a, wkv, wq_b, idx_wq_b, wo_a[0..groups-1], wo_b, sh_w1, sh_w3, sh_w2).
-    // Original FP8 weights & Cycle 2 decode FP4 shadows remain untouched; L0, L1, L39, routers,
-    // Engram, and DSpark stay untouched.
+    // Opt-in runtime 4.25-bpw H_32 Walsh-Hadamard MXFP4 shadow weights for L2..L38 prefill
+    // dense GEMM (default OFF because SM121a ldmatrix MXFP8 is ~5.5% faster on prefill dense;
+    // enable with BLACKFOLD_DSV41_PREFILL_DENSE_FP4=1).
     static const bool prefill_dense_fp4_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
-      return !e || e[0] != '0';
+      return e != nullptr && e[0] == '1';
     }();
     if (prefill_dense_fp4_on && w.is_native && cfg.layers >= 4 && dsv41_ops_device_is_sm120()) {
       size_t n_pf4 = 0;

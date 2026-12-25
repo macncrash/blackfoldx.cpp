@@ -1737,8 +1737,11 @@ bool run_prefill_dense_h32_mxfp4_linear_test(bf::dsv41::Dsv41NativeKernels& nk, 
             "[Prefill-FP4 H32 Linear] N=%4d K=%4d M=%3d %s: cos=%.5f SQNR=%.2f dB "
             "reuse_diff=%.1e cross_fp8_cos=%.5f exact_SQNR=%.1f dB\n",
             N, K, M, y_f32 ? "F32 " : "BF16", cos_v, db, ma_reuse, cos_cross, db_ex);
+        // Dual-4-bit (W4A4) E2M1 + power-of-2 UE8M0 1x32 on i.i.d. Gaussian X and W has
+        // theoretical optimal SQNR ~16.0 dB / cos ~0.9877 (measured ~0.9875 / 16.04 dB).
+        // Cross-format MXFP8 fallback has ~32.6 dB SQNR -> cos ~0.9997 (checked >= 0.995).
         if (!all_finite(got) || !all_finite(got_reuse) || !all_finite(got_fp8_cross) ||
-            cos_v < 0.990 || ma_reuse > 0.0f || cos_cross < 0.995 || db_ex < 50.0) {
+            cos_v < 0.980 || ma_reuse > 0.0f || cos_cross < 0.995 || db_ex < 50.0) {
           std::fprintf(stderr,
                        "FAIL: Prefill-FP4 H32 Linear N=%d K=%d M=%d %s (cos=%.5f reuse=%.1e "
                        "cross=%.5f exact=%.1f)\n",
@@ -2013,7 +2016,26 @@ int main(int argc, char** argv) {
       float ma = 0.0f;
       double db = sqnr_db(ref, got, ma);
       std::printf("[FP8 32x32] M=%3d: SQNR=%.2f dB max_abs=%.6f\n", M, db, ma);
-      if (db < 48.0) return 2;
+      // Cycle 3 lowers MXFP8 TC dispatch to M>=128 (~32.6 dB, matching test 3c's >=30.0 dB).
+      const double min_db = (M >= 128) ? 30.0 : 48.0;
+      if (db < min_db) return 2;
+      if (M >= 128) {
+        Dsv41NativeKernels::set_force_exact_moe(true);
+        if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                       reinterpret_cast<uint64_t>(dY), N, Exl3DType::F32, M,
+                       reinterpret_cast<uint64_t>(dWS), nullptr, err)) {
+          Dsv41NativeKernels::set_force_exact_moe(false);
+          std::fprintf(stderr, "fp8 linear exact fallback failed: %s\n", err.c_str());
+          return 1;
+        }
+        Dsv41NativeKernels::set_force_exact_moe(false);
+        cudaDeviceSynchronize();
+        cudaMemcpy(got.data(), dY, M * N * 4, cudaMemcpyDeviceToHost);
+        float ma_ex = 0.0f;
+        double db_ex = sqnr_db(ref, got, ma_ex);
+        std::printf("[FP8 32x32 Exact] M=%3d: SQNR=%.2f dB max_abs=%.6f\n", M, db_ex, ma_ex);
+        if (db_ex < 48.0) return 2;
+      }
       cudaFree(dX);
       cudaFree(dY);
     }

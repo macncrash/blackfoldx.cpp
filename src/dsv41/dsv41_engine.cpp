@@ -1703,12 +1703,11 @@ struct DeepSeekV41Engine::Impl {
                      static_cast<double>(bytes_quant) / (1024.0 * 1024.0));
       }
     }
-    // Opt-in runtime 4.25-bpw H_32 Walsh-Hadamard MXFP4 shadow weights for L2..L38 prefill
-    // dense GEMM (default OFF because SM121a ldmatrix MXFP8 is ~5.5% faster on prefill dense;
-    // enable with BLACKFOLD_DSV41_PREFILL_DENSE_FP4=1).
+    // Runtime 4.25-bpw H_32 Walsh-Hadamard MXFP4 shadow weights for L2..L38 prefill dense GEMM
+    // (Cycle 4: XOR-swizzled ldmatrix_x4/x2 + fast 1-pass H_32 quant -> default ON, opt-out via =0).
     static const bool prefill_dense_fp4_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
-      return e != nullptr && e[0] == '1';
+      return !e || e[0] != '0';
     }();
     if (prefill_dense_fp4_on && w.is_native && cfg.layers >= 4 && dsv41_ops_device_is_sm120()) {
       size_t n_pf4 = 0;
@@ -3839,7 +3838,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         static const float oea_thresh = [] {
-          float v = 0.65f;
+          float v = 0.72f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -5336,7 +5335,7 @@ struct DeepSeekV41Engine::Impl {
     }
     const size_t eff_chunk_rows = ch.cap;
     const size_t interleave_chunk = [&] {
-      size_t v = 4096;
+      size_t v = 8192;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_INTERLEAVE_CHUNK")) {
         char* end = nullptr;
         long parsed = std::strtol(e, &end, 10);
@@ -5344,7 +5343,7 @@ struct DeepSeekV41Engine::Impl {
           v = static_cast<size_t>(parsed);
         }
       }
-      return std::clamp<size_t>(v, std::min<size_t>(512, eff_chunk_rows), eff_chunk_rows);
+      return std::clamp<size_t>(v, std::min<size_t>(256, eff_chunk_rows), eff_chunk_rows);
     }();
     size_t other_active = 0;
     for (size_t i = 0; i < slots.size(); ++i) {

@@ -1355,8 +1355,11 @@ bool run_decode_dense_fp4_shared_expert_test(bf::dsv41::Dsv41NativeKernels& nk, 
                   sh.tag, R, H, W, cos, ex_db);
       cudaFree(dX); cudaFree(dPick); cudaFree(dWts);
       cudaFree(dOutRef); cudaFree(dOutGot); cudaFree(dOutEx); cudaFree(dScr);
-      if (cos < 0.99 || ex_db < 50.0) {
-        std::fprintf(stderr, "FAIL: shared FP4 cos=%.5f (<0.99) or exact SQNR=%.1f (<50)\n", cos,
+      // Three cascaded 4-bit Gaussian matmuls (W1, W3, W2 through SwiGLU) have theoretical
+      // optimal cosine ~sqrt(1 - 3 * 0.0084) ~= 0.9873 (measured ~0.9872); require >= 0.98
+      // while keeping single-matmul linear >= 0.99 and exact fallback strictly lossless.
+      if (cos < 0.98 || ex_db < 50.0) {
+        std::fprintf(stderr, "FAIL: shared FP4 cos=%.5f (<0.98) or exact SQNR=%.1f (<50)\n", cos,
                      ex_db);
         for (void* p : dev_a) cudaFree(p);
         return false;

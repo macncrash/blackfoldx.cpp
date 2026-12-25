@@ -2560,8 +2560,25 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
+  struct AttnProfAccum {
+    double in_ms = 0.0;
+    double idx_ms = 0.0;
+    double sa_ms = 0.0;
+    double out_ms = 0.0;
+  };
+
   bool prompt_attention(int li, size_t floor, bool kv_done, PromptShared& sh, int slot_id,
-                        std::string& err) {
+                        std::string& err, AttnProfAccum* attn_prof = nullptr) {
+    using Clock = std::chrono::steady_clock;
+    auto amark = [&](double& acc, auto&& fn) -> bool {
+      if (!attn_prof) return fn();
+      cudaStreamSynchronize(stream);
+      const auto t0 = Clock::now();
+      const bool ok = fn();
+      cudaStreamSynchronize(stream);
+      acc += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      return ok;
+    };
     const auto& lay = w.layers[li];
     const size_t n = ch.n, start = ch.start, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
     const size_t hl = split.heads(cfg);
@@ -2579,166 +2596,185 @@ struct DeepSeekV41Engine::Impl {
         (lay.ratio == 0 || comp_kk <= 32 || comp_kk >= size_t(cfg.index_topk));
     const bool one_split = (!ring_mode && n <= tri::kDecodeRowsDefault);
 
-    if (n > 128) {
-      if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err)) return false;
-      const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
-      if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err, reuse_x)) return false;
-    } else {
-      Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
-      uint64_t xs[2] = {ch.x, ch.x};
-      size_t ldxs[2] = {size_t(cfg.hidden), size_t(cfg.hidden)};
-      uint64_t outs[2] = {ch.qa, ch.y};
-      size_t ldos[2] = {lay.wq_a.n, hd};
-      Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
-      if (!grouped(n, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
-    }
-    if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, n,
-                      lay.wq_a.n, err))
-      return false;
-    if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err)) return false;
-    if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd, err,
-                         hl_stride))
-      return false;
-
     const size_t win_lo = (start >= size_t(cfg.window - 1)) ? (start - (cfg.window - 1)) : 0;
     const size_t lo = std::max(floor, win_lo);
     const size_t wsrc_rows = ring_mode ? ring_rows : (start - lo + n);
-    if (ring_mode) {
-      launch_fill_ring_idx_i64(ch.rslot, static_cast<int64_t>(start),
-                               static_cast<int64_t>(ring_rows), n, cu_stream());
-      if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows,
-                             ch.rslot, cfg.eps, true, rd_dim, ch.wsrc, n, hd, err))
-        return false;
-    } else if (start > lo) {
-      launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(lo),
-                               static_cast<int64_t>(ring_rows), start - lo, cu_stream());
-      launch_gather_rows(ring, hd * 2, ch.ring_idx, ch.wsrc, hd * 2, hd * 2, start - lo,
-                         cu_stream());
-    }
-    const int64_t lo64 = ring_mode ? 0 : static_cast<int64_t>(lo);
-    launch_fill_iota_step_i64(ch.wlo, lo64, 0, 1, cu_stream());
     const uint64_t kv = ch.wsrc + (start - lo) * hd * 2;
-    if (!ring_mode) {
-      if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows,
-                             ch.neg, cfg.eps, true, rd_dim, kv, n, hd, err))
-        return false;
-    }
+    if (!amark(attn_prof ? attn_prof->in_ms : dummy_prof_, [&]() -> bool {
+          if (n > 128) {
+            if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err)) return false;
+            const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
+            if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err, reuse_x)) return false;
+          } else {
+            Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
+            uint64_t xs[2] = {ch.x, ch.x};
+            size_t ldxs[2] = {size_t(cfg.hidden), size_t(cfg.hidden)};
+            uint64_t outs[2] = {ch.qa, ch.y};
+            size_t ldos[2] = {lay.wq_a.n, hd};
+            Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
+            if (!grouped(n, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+          }
+          if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, n,
+                            lay.wq_a.n, err))
+            return false;
+          if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
+            return false;
+          if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd,
+                               err, hl_stride))
+            return false;
+
+          if (ring_mode) {
+            launch_fill_ring_idx_i64(ch.rslot, static_cast<int64_t>(start),
+                                     static_cast<int64_t>(ring_rows), n, cu_stream());
+            if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring,
+                                   ring_rows, ch.rslot, cfg.eps, true, rd_dim, ch.wsrc, n, hd, err))
+              return false;
+          } else if (start > lo) {
+            launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(lo),
+                                     static_cast<int64_t>(ring_rows), start - lo, cu_stream());
+            launch_gather_rows(ring, hd * 2, ch.ring_idx, ch.wsrc, hd * 2, hd * 2, start - lo,
+                               cu_stream());
+          }
+          const int64_t lo64 = ring_mode ? 0 : static_cast<int64_t>(lo);
+          launch_fill_iota_step_i64(ch.wlo, lo64, 0, 1, cu_stream());
+          if (!ring_mode) {
+            if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring,
+                                   ring_rows, ch.neg, cfg.eps, true, rd_dim, kv, n, hd, err))
+              return false;
+          }
+          return true;
+        }))
+      return false;
 
     tri::AttnComp comp{};
     size_t n_idx = 0;
     bool padded = false;
     if (lay.ratio != 0) {
-      const size_t r = lay.ratio;
-      bool kv_ran = false;
-      if (lay.comp_wkv.present() && !kv_done) {
-        if (!prompt_kv_source_update(li, sh, slot_id, err)) return false;
-        kv_ran = true;
-      }
-      const int src = sh.kv_layer;
-      const size_t n_comp_end = (start + n) / r;
-      if (!sh.vis_valid || sh.vis_start != start || sh.vis_n != n || sh.vis_r != r) {
-        const int vs = sh.vis_slot & 1;
-        int64_t* dst_v = (pin_vis[vs] && n <= pin_chunk_cap) ? pin_vis[vs] : nullptr;
-        if (dst_v != nullptr) {
-          if (pin_vis_armed[vs] && pin_vis_ev[vs]) {
-            cudaEventSynchronize(pin_vis_ev[vs]);
-            pin_vis_armed[vs] = false;
-          }
-          for (size_t i = 0; i < n; ++i) dst_v[i] = static_cast<int64_t>((start + i + 1) / r);
-          if (!upload(ch.vis, dst_v, n * 8, err)) return false;
-          if (pin_vis_ev[vs]) {
-            cudaEventRecord(pin_vis_ev[vs], stream);
-            pin_vis_armed[vs] = true;
-          }
-          sh.vis_slot ^= 1;
-        } else {
-          std::vector<int64_t> vis_host(n);
-          for (size_t i = 0; i < n; ++i) vis_host[i] = static_cast<int64_t>((start + i + 1) / r);
-          if (!upload(ch.vis, vis_host.data(), n * 8, err)) return false;
-        }
-        sh.vis_valid = true;
-        sh.vis_start = start;
-        sh.vis_n = n;
-        sh.vis_r = r;
-      }
-      if (lay.idx_wq_b.present()) {
-        const bool reuse_qr = (!kv_ran && lay.wq_b.fmt == 1 && lay.idx_wq_b.fmt == 1);
-        if (!prompt_indexer(li, src, n_comp_end, rope, sh, slot_id, err, reuse_qr)) return false;
-      }
-      const size_t kk = static_cast<size_t>(sh.kk);
-      comp.kind = tri::AttnComp::Kind::Fp4;
-      comp.codes = slot_comp_codes_ptr(src, slot_id);
-      comp.scales = slot_comp_scales_ptr(src, slot_id);
-      n_idx = kk;
-      if (kk % 16 != 0 && (n > tri::kDecodeRowsDefault || one_split)) {
-        const size_t kp = ((kk + 15) / 16) * 16;
-        if (!memset8(ch.cidxp, 0xff, n * kp * 8, err)) return false;
-        launch_copy_rows(ch.cidx, kk * 8, ch.cidxp, kp * 8, kk * 8, n, cu_stream());
-        padded = true;
-      }
+      if (!amark(attn_prof ? attn_prof->idx_ms : dummy_prof_, [&]() -> bool {
+            const size_t r = lay.ratio;
+            bool kv_ran = false;
+            if (lay.comp_wkv.present() && !kv_done) {
+              if (!prompt_kv_source_update(li, sh, slot_id, err)) return false;
+              kv_ran = true;
+            }
+            const int src = sh.kv_layer;
+            const size_t n_comp_end = (start + n) / r;
+            if (!sh.vis_valid || sh.vis_start != start || sh.vis_n != n || sh.vis_r != r) {
+              const int vs = sh.vis_slot & 1;
+              int64_t* dst_v = (pin_vis[vs] && n <= pin_chunk_cap) ? pin_vis[vs] : nullptr;
+              if (dst_v != nullptr) {
+                if (pin_vis_armed[vs] && pin_vis_ev[vs]) {
+                  cudaEventSynchronize(pin_vis_ev[vs]);
+                  pin_vis_armed[vs] = false;
+                }
+                for (size_t i = 0; i < n; ++i) dst_v[i] = static_cast<int64_t>((start + i + 1) / r);
+                if (!upload(ch.vis, dst_v, n * 8, err)) return false;
+                if (pin_vis_ev[vs]) {
+                  cudaEventRecord(pin_vis_ev[vs], stream);
+                  pin_vis_armed[vs] = true;
+                }
+                sh.vis_slot ^= 1;
+              } else {
+                std::vector<int64_t> vis_host(n);
+                for (size_t i = 0; i < n; ++i)
+                  vis_host[i] = static_cast<int64_t>((start + i + 1) / r);
+                if (!upload(ch.vis, vis_host.data(), n * 8, err)) return false;
+              }
+              sh.vis_valid = true;
+              sh.vis_start = start;
+              sh.vis_n = n;
+              sh.vis_r = r;
+            }
+            if (lay.idx_wq_b.present()) {
+              const bool reuse_qr = (!kv_ran && lay.wq_b.fmt == 1 && lay.idx_wq_b.fmt == 1);
+              if (!prompt_indexer(li, src, n_comp_end, rope, sh, slot_id, err, reuse_qr))
+                return false;
+            }
+            const size_t kk = static_cast<size_t>(sh.kk);
+            comp.kind = tri::AttnComp::Kind::Fp4;
+            comp.codes = slot_comp_codes_ptr(src, slot_id);
+            comp.scales = slot_comp_scales_ptr(src, slot_id);
+            n_idx = kk;
+            if (kk % 16 != 0 && (n > tri::kDecodeRowsDefault || one_split)) {
+              const size_t kp = ((kk + 15) / 16) * 16;
+              if (!memset8(ch.cidxp, 0xff, n * kp * 8, err)) return false;
+              launch_copy_rows(ch.cidx, kk * 8, ch.cidxp, kp * 8, kk * 8, n, cu_stream());
+              padded = true;
+            }
+            return true;
+          }))
+        return false;
     }
 
-    tri::AttnParams ap{};
-    ap.q = ch.q;
-    ap.out = ch.o;
-    ap.rows = n;
-    ap.h = hl;
-    ap.h_stride = hl_stride;
-    ap.hd = hd;
-    ap.sink = lay.sink;
-    ap.wsrc = ring_mode ? ring : ch.wsrc;
-    ap.wsrc_rows = wsrc_rows;
-    ap.wlo = ch.wlo;
-    ap.ring = ring_mode;
-    ap.pm = ch.pm_;
-    ap.pl = ch.pl_;
-    ap.po = ch.po_;
-    ap.comp = comp;
-    ap.idx = n_idx > 0 ? (padded ? ch.cidxp : ch.cidx) : 0;
-    ap.n_idx = n_idx;
-    ap.pos = ch.pos;
-    ap.scale = attn_scale(hd);
-    ap.window = cfg.window;
-    ap.one_split = one_split;
-    if (!tri::sparse_attn(tctx(), ap, err)) return false;
-    if (!tri::rope_heads(tctx(), ch.o, rope.cos, rope.sin, ch.pos, rd_dim, true, n, hl, hd, err,
-                         hl_stride))
+    if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
+          tri::AttnParams ap{};
+          ap.q = ch.q;
+          ap.out = ch.o;
+          ap.rows = n;
+          ap.h = hl;
+          ap.h_stride = hl_stride;
+          ap.hd = hd;
+          ap.sink = lay.sink;
+          ap.wsrc = ring_mode ? ring : ch.wsrc;
+          ap.wsrc_rows = wsrc_rows;
+          ap.wlo = ch.wlo;
+          ap.ring = ring_mode;
+          ap.pm = ch.pm_;
+          ap.pl = ch.pl_;
+          ap.po = ch.po_;
+          ap.comp = comp;
+          ap.idx = n_idx > 0 ? (padded ? ch.cidxp : ch.cidx) : 0;
+          ap.n_idx = n_idx;
+          ap.pos = ch.pos;
+          ap.scale = attn_scale(hd);
+          ap.window = cfg.window;
+          ap.one_split = one_split;
+          if (!tri::sparse_attn(tctx(), ap, err)) return false;
+          if (!tri::rope_heads(tctx(), ch.o, rope.cos, rope.sin, ch.pos, rd_dim, true, n, hl, hd,
+                               err, hl_stride))
+            return false;
+
+          const size_t keep = ring_mode ? 0 : std::min(n, ring_rows);
+          if (keep > 0) {
+            launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(start + n - keep),
+                                     static_cast<int64_t>(ring_rows), keep, cu_stream());
+            launch_scatter_rows(kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2,
+                                hd * 2, keep, cu_stream());
+          }
+          return true;
+        }))
       return false;
 
-    const size_t keep = ring_mode ? 0 : std::min(n, ring_rows);
-    if (keep > 0) {
-      launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(start + n - keep),
-                               static_cast<int64_t>(ring_rows), keep, cu_stream());
-      launch_scatter_rows(kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep,
-                          cu_stream());
-    }
-
-    const size_t groups = lay.groups;
-    const size_t gk = hl * hd / groups;
-    const size_t uw = groups * lay.wo_a[0].n;
-    if (n > 128) {
-      size_t col = 0;
-      for (size_t g = 0; g < groups; ++g) {
-        if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2, false, uw,
-                      err))
-          return false;
-        col += lay.wo_a[g].n;
+    return amark(attn_prof ? attn_prof->out_ms : dummy_prof_, [&]() -> bool {
+      const size_t groups = lay.groups;
+      const size_t gk = hl * hd / groups;
+      const size_t uw = groups * lay.wo_a[0].n;
+      if (n > 128) {
+        size_t col = 0;
+        for (size_t g = 0; g < groups; ++g) {
+          if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2, false, uw,
+                        err))
+            return false;
+          col += lay.wo_a[g].n;
+        }
+      } else {
+        uint64_t xs[4], outs[4];
+        size_t lds[4] = {hl_stride * hd, hl_stride * hd, hl_stride * hd, hl_stride * hd};
+        size_t oss[4] = {uw, uw, uw, uw};
+        Exl3DType dts[4] = {Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16};
+        size_t col = 0;
+        for (size_t g = 0; g < groups; ++g) {
+          xs[g] = ch.o + g * gk * 2;
+          outs[g] = ch.u + col * 2;
+          col += lay.wo_a[g].n;
+        }
+        if (!grouped(n, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
       }
-    } else {
-      uint64_t xs[4], outs[4];
-      size_t lds[4] = {hl_stride * hd, hl_stride * hd, hl_stride * hd, hl_stride * hd};
-      size_t oss[4] = {uw, uw, uw, uw};
-      Exl3DType dts[4] = {Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16};
-      size_t col = 0;
-      for (size_t g = 0; g < groups; ++g) {
-        xs[g] = ch.o + g * gk * 2;
-        outs[g] = ch.u + col * 2;
-        col += lay.wo_a[g].n;
-      }
-      if (!grouped(n, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
-    }
-    return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, true, cfg.hidden, err);
+      return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, true, cfg.hidden, err);
+    });
   }
+
+  double dummy_prof_ = 0.0;
 
   struct PrefillEngramPlan {
     bool in_flight = false;
@@ -2866,6 +2902,8 @@ struct DeepSeekV41Engine::Impl {
     }();
     double pf_eng = 0, pf_amix = 0, pf_attn = 0, pf_ga = 0, pf_fmix = 0, pf_route = 0, pf_exp = 0,
            pf_gm = 0, pf_tail = 0;
+    AttnProfAccum attn_prof{};
+    AttnProfAccum* attn_prof_ptr = (prof_on && split.rank == 0) ? &attn_prof : nullptr;
     auto pmark = [&](double& acc, auto&& fn) -> bool {
       if (!prof_on || split.rank != 0) return fn();
       cudaStreamSynchronize(stream);
@@ -2914,9 +2952,12 @@ struct DeepSeekV41Engine::Impl {
             double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
             std::fprintf(stderr,
                          "DSV41_PREFILL_CHUNK(enc-only start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
-                         "engram=%.1f amix=%.1f attn=%.1f ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f\n",
+                         "engram=%.1f amix=%.1f attn=%.1f(in=%.1f idx=%.1f sa=%.1f out=%.1f) "
+                         "ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f\n",
                          start, n, ran_layers, tot, n * 1000.0 / std::max(tot, 0.001),
-                         pf_eng, pf_amix, pf_attn, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm);
+                         pf_eng, pf_amix, pf_attn, attn_prof.in_ms, attn_prof.idx_ms,
+                         attn_prof.sa_ms, attn_prof.out_ms, pf_ga, pf_fmix, pf_route, pf_exp,
+                         pf_gm);
           }
           return true;  // encoder-only chunk done
         }
@@ -2943,7 +2984,9 @@ struct DeepSeekV41Engine::Impl {
         }
       }
       if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err); })) return false;
-      if (!pmark(pf_attn, [&]() { return prompt_attention(li, floor, kv_done == li, sh, slot_id, err); }))
+      if (!pmark(pf_attn, [&]() {
+            return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr);
+          }))
         return false;
       if (!pmark(pf_ga,
                  [&]() { return reduce_sum_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err, true); }))
@@ -3069,9 +3112,11 @@ struct DeepSeekV41Engine::Impl {
       double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
       std::fprintf(stderr,
                    "DSV41_PREFILL_CHUNK(full start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
-                   "engram=%.1f amix=%.1f attn=%.1f ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f tail=%.1f\n",
+                   "engram=%.1f amix=%.1f attn=%.1f(in=%.1f idx=%.1f sa=%.1f out=%.1f) "
+                   "ga=%.1f fmix=%.1f route=%.1f experts=%.1f gm=%.1f tail=%.1f\n",
                    start, n, ran_layers, tot, n * 1000.0 / std::max(tot, 0.001),
-                   pf_eng, pf_amix, pf_attn, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm, pf_tail);
+                   pf_eng, pf_amix, pf_attn, attn_prof.in_ms, attn_prof.idx_ms, attn_prof.sa_ms,
+                   attn_prof.out_ms, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm, pf_tail);
     }
     reached_head = true;
     return true;

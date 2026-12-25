@@ -1600,7 +1600,7 @@ bool run_prefill_dense_h32_mxfp4_linear_test(bf::dsv41::Dsv41NativeKernels& nk, 
     int N;
     int K;
   };
-  const Shape shapes[] = {{1280, 5120}, {5120, 2048}};
+  const Shape shapes[] = {{1280, 5120}, {5120, 2048}, {5120, 576}};
   for (const auto& sh : shapes) {
     const int N = sh.N;
     const int K = sh.K;
@@ -1914,8 +1914,8 @@ bool run_prefill_w4a4_moe_and_h32_shared_test(bf::dsv41::Dsv41NativeKernels& nk,
     const double db_ex = sqnr_db(ref, got_exact, ma_ex);
     const double min_cos = (R < 256) ? 0.985 : 0.960;
     std::printf(
-        "[Cycle4 %s + H32 Shared] R=%3d: cos=%.5f SQNR=%.2f dB exact_SQNR=%.1f dB\n",
-        (R < 256) ? "TC-BM32" : "W4A4-BM256", R, cos_v, db, db_ex);
+        "[Cycle5 %s + H32 Shared] R=%3d (H=%d W=%d): cos=%.5f SQNR=%.2f dB exact_SQNR=%.1f dB\n",
+        (R < 256) ? "TC-BM32" : "W4A4-BK128", R, H, W, cos_v, db, db_ex);
 
     cudaFree(dX);
     cudaFree(dPick);
@@ -1923,13 +1923,151 @@ bool run_prefill_w4a4_moe_and_h32_shared_test(bf::dsv41::Dsv41NativeKernels& nk,
     cudaFree(dOut);
     cudaFree(dScr);
     if (!all_finite(got) || cos_v < min_cos || db_ex < 50.0) {
-      std::fprintf(stderr, "FAIL: Cycle4 MoE R=%d cos=%.5f (<%.3f) exact_SQNR=%.1f\n", R, cos_v,
+      std::fprintf(stderr, "FAIL: Cycle5 MoE R=%d cos=%.5f (<%.3f) exact_SQNR=%.1f\n", R, cos_v,
                    min_cos, db_ex);
       return false;
     }
   }
 
   for (void* p : dev_a) cudaFree(p);
+
+  // Exact TP=4 DSV4.1 K%128==64 tail-pad check: H=5120, W=576 (576 % 128 == 64!), top_k=6, R=293
+  {
+    const int E2 = 4, H2 = 5120, W2 = 576, top_k2 = 6, slots2 = top_k2 + 1, R2 = 293;
+    std::vector<uint8_t> w1(static_cast<size_t>(E2) * W2 * (H2 / 2)),
+        s1(static_cast<size_t>(E2) * W2 * (H2 / 32));
+    std::vector<uint8_t> w3(static_cast<size_t>(E2) * W2 * (H2 / 2)),
+        s3(static_cast<size_t>(E2) * W2 * (H2 / 32));
+    std::vector<uint8_t> w2(static_cast<size_t>(E2) * H2 * (W2 / 2)),
+        s2(static_cast<size_t>(E2) * H2 * (W2 / 32));
+    for (auto* v : {&w1, &w3, &w2})
+      for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+    for (auto* v : {&s1, &s3, &s2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+
+    std::vector<float> sh1f(static_cast<size_t>(W2) * H2), sh3f(static_cast<size_t>(W2) * H2),
+        sh2f(static_cast<size_t>(H2) * W2);
+    for (float& v : sh1f) v = nd_w(rng);
+    for (float& v : sh3f) v = nd_w(rng);
+    for (float& v : sh2f) v = nd_w(rng);
+    std::vector<uint8_t> sh1, shs1, sh3, shs3, sh2, shs2;
+    host_pack_fp8_32x32(sh1f, W2, H2, sh1, shs1);
+    host_pack_fp8_32x32(sh3f, W2, H2, sh3, shs3);
+    host_pack_fp8_32x32(sh2f, H2, W2, sh2, shs2);
+
+    std::vector<void*> dev2;
+    auto up8_2 = [&](const std::vector<uint8_t>& v) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, v.size());
+      cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+      dev2.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+    auto alloc_pf4_2 = [&](Dsv41Linear& lin) -> bool {
+      void *q4 = nullptr, *s8 = nullptr;
+      cudaMalloc(&q4, static_cast<size_t>(lin.n) * (lin.k / 2));
+      cudaMalloc(&s8, static_cast<size_t>(lin.n) * (lin.k / 32));
+      dev2.push_back(q4);
+      dev2.push_back(s8);
+      if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(
+              nullptr, lin.words, lin.scales, reinterpret_cast<uint64_t>(q4),
+              reinterpret_cast<uint64_t>(s8), lin.n, lin.k, err)) {
+        return false;
+      }
+      lin.pf4_words = reinterpret_cast<uint64_t>(q4);
+      lin.pf4_scales = reinterpret_cast<uint64_t>(s8);
+      return true;
+    };
+
+    Dsv41Experts ex2{};
+    ex2.is_native = true;
+    ex2.count = static_cast<uint32_t>(E2 + 1);
+    ex2.dims = static_cast<uint32_t>(H2);
+    ex2.width = static_cast<uint32_t>(W2);
+    ex2.mxfp4_w1 = up8_2(w1); ex2.mxfp4_s1 = up8_2(s1);
+    ex2.mxfp4_w3 = up8_2(w3); ex2.mxfp4_s3 = up8_2(s3);
+    ex2.mxfp4_w2 = up8_2(w2); ex2.mxfp4_s2 = up8_2(s2);
+    ex2.sh_w1 = {up8_2(sh1), up8_2(shs1), 0, 0, uint32_t(H2), uint32_t(W2), 0, 0, 1};
+    ex2.sh_w3 = {up8_2(sh3), up8_2(shs3), 0, 0, uint32_t(H2), uint32_t(W2), 0, 0, 1};
+    ex2.sh_w2 = {up8_2(sh2), up8_2(shs2), 0, 0, uint32_t(W2), uint32_t(H2), 0, 0, 1};
+    if (!alloc_pf4_2(ex2.sh_w1) || !alloc_pf4_2(ex2.sh_w3) || !alloc_pf4_2(ex2.sh_w2)) {
+      std::fprintf(stderr, "FAIL: H=5120 W=576 shared H32 pf4 quantize: %s\n", err.c_str());
+      return false;
+    }
+
+    std::vector<__nv_bfloat16> hX(static_cast<size_t>(R2) * H2);
+    for (auto& v : hX) v = f2bf(nd_x(rng) * 0.25f);
+    std::vector<int32_t> hPick(static_cast<size_t>(R2) * slots2);
+    std::vector<float> hWts(static_cast<size_t>(R2) * slots2);
+    for (int r = 0; r < R2; ++r) {
+      for (int s = 0; s < top_k2; ++s) {
+        hPick[static_cast<size_t>(r) * slots2 + s] = (r == 11 && s == 3) ? -1 : ((r + s) % E2);
+        hWts[static_cast<size_t>(r) * slots2 + s] = 1.0f / static_cast<float>(top_k2);
+      }
+      hPick[static_cast<size_t>(r) * slots2 + top_k2] = E2;
+      hWts[static_cast<size_t>(r) * slots2 + top_k2] = 1.0f;
+    }
+
+    void *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut = nullptr, *dScr = nullptr,
+         *dWS2 = nullptr;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut, static_cast<size_t>(R2) * H2 * 4);
+    cudaMalloc(&dScr, static_cast<size_t>(R2) * slots2 * W2 * 2);
+    cudaMalloc(&dWS2, static_cast<size_t>(W2) * H2 * 2);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    cudaMemset(dOut, 0x42, static_cast<size_t>(R2) * H2 * 4);
+    if (!nk.experts(nullptr, ex2, reinterpret_cast<uint64_t>(dX), H2,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    static_cast<size_t>(R2), slots2, limit, err,
+                    reinterpret_cast<uint64_t>(dWS2))) {
+      Dsv41NativeKernels::set_force_exact_moe(false);
+      std::fprintf(stderr, "FAIL: Cycle5 H=5120 W=576 exact ref failed: %s\n", err.c_str());
+      return false;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    cudaDeviceSynchronize();
+    std::vector<float> ref(static_cast<size_t>(R2) * H2);
+    cudaMemcpy(ref.data(), dOut, ref.size() * 4, cudaMemcpyDeviceToHost);
+
+    cudaMemset(dOut, 0x42, static_cast<size_t>(R2) * H2 * 4);
+    if (!nk.experts(nullptr, ex2, reinterpret_cast<uint64_t>(dX), H2,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr),
+                    static_cast<size_t>(R2), slots2, limit, err,
+                    reinterpret_cast<uint64_t>(dWS2))) {
+      std::fprintf(stderr, "FAIL: Cycle5 W4A4-BK128 H=5120 W=576 failed: %s\n", err.c_str());
+      return false;
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> got(static_cast<size_t>(R2) * H2);
+    cudaMemcpy(got.data(), dOut, got.size() * 4, cudaMemcpyDeviceToHost);
+
+    const double cos_v = cosine_sim(ref, got);
+    float ma = 0.0f;
+    const double db = sqnr_db(ref, got, ma);
+    std::printf(
+        "[Cycle5 W4A4-BK128 + H32 Shared K%%128==64] R=%3d H=%d W=%d: cos=%.5f SQNR=%.2f dB\n",
+        R2, H2, W2, cos_v, db);
+
+    cudaFree(dX);
+    cudaFree(dPick);
+    cudaFree(dWts);
+    cudaFree(dOut);
+    cudaFree(dScr);
+    cudaFree(dWS2);
+    for (void* p : dev2) cudaFree(p);
+    if (!all_finite(got) || cos_v < 0.960) {
+      std::fprintf(stderr, "FAIL: Cycle5 H=5120 W=576 cos=%.5f (<0.960)\n", cos_v);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1946,9 +2084,17 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
   cudaEventCreate(&ev0);
   cudaEventCreate(&ev1);
 
-  // (a) Dense Prefill GEMM: H_32 MXFP4 (ldmatrix) vs MXFP8 (ldmatrix) at M=16384, N=5120, K=2048
-  {
-    const int M = 16384, N = 5120, K = 2048;
+  // (a) Dense Prefill GEMM: H_32 MXFP4 (BK=128 ldmatrix) vs MXFP8 (ldmatrix)
+  //     Tests both K=2048 (wo_b, K%128==0) and K=576 (sh_w2, K%128==64) for reuse_x=0 & reuse_x=1!
+  struct DenseBenchShape {
+    int M, N, K;
+  };
+  const DenseBenchShape dense_shapes[] = {
+      {16384, 5120, 2048},
+      {16384, 5120, 576},
+  };
+  for (const auto& ds : dense_shapes) {
+    const int M = ds.M, N = ds.N, K = ds.K;
     void *dW = nullptr, *dS = nullptr, *dPf4W = nullptr, *dPf4S = nullptr;
     void *dX = nullptr, *dY = nullptr;
     if (cudaMalloc(&dW, static_cast<size_t>(N) * K) == cudaSuccess &&
@@ -2004,8 +2150,8 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
         const double tf_fp8 = flops / (static_cast<double>(ms_fp8) * 1e9);
         const double tf_fp4 = flops / (static_cast<double>(ms_fp4) * 1e9);
         std::printf(
-            "[Cycle4 Microbench Dense M=%d N=%d K=%d reuse_x=%d] MXFP8=%.3f ms (%.1f TFLOPS) | "
-            "H32-MXFP4=%.3f ms (%.1f TFLOPS) | speedup=%.2fx\n",
+            "[Cycle5 Microbench Dense M=%d N=%d K=%4d reuse_x=%d] MXFP8=%.3f ms (%.1f TFLOPS) | "
+            "H32-MXFP4-BK128=%.3f ms (%.1f TFLOPS) | speedup=%.2fx\n",
             M, N, K, reuse_x ? 1 : 0, ms_fp8, tf_fp8, ms_fp4, tf_fp4,
             (ms_fp4 > 0.0f) ? (ms_fp8 / ms_fp4) : 0.0f);
       }
@@ -2018,7 +2164,7 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
     if (dY) cudaFree(dY);
   }
 
-  // (b) Routed MoE: W4A4 BM=256 (ldmatrix) vs W4A8 BM=128 at realistic DeepSeek-V4.1 TP=4 shapes
+  // (b) Routed MoE: W4A4 BM=128 BK=128 vs W4A8 BM=128 at exact DeepSeek-V4.1 TP=4 dims (H=5120, W=576, top_k=6)
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   struct MoeBenchCase {
@@ -2027,11 +2173,11 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
     const char* label;
   };
   const MoeBenchCase cases[] = {
-      {32, 4096, "E32-R4096 (768 tok/exp)"},
-      {128, 4096, "E128-R4096 (192 tok/exp: 1 BM256 vs 2 BM128)"},
+      {32, 4096, "E32-R4096 H5120 W576 (768 tok/exp)"},
+      {128, 4096, "E128-R4096 H5120 W576 (192 tok/exp)"},
   };
   for (const auto& mc : cases) {
-    const int E = mc.E, R = mc.R, H = 5120, W = 1152, top_k = 6, slots = top_k + 1;
+    const int E = mc.E, R = mc.R, H = 5120, W = 576, top_k = 6, slots = top_k + 1;
     const size_t w_bytes = static_cast<size_t>(E) * W * (H / 2) * 3ull;
     if (w_bytes * 2 > free_b) continue;
 
@@ -2108,7 +2254,7 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
       const float ms_w4a8 = time_moe("0");
       const float ms_w4a4 = time_moe("1");
       std::printf(
-          "[Cycle4 Microbench MoE %s] W4A8-BM128=%.3f ms | W4A4-BM256=%.3f ms | speedup=%.2fx\n",
+          "[Cycle5 Microbench MoE %s] W4A8-BM128=%.3f ms | W4A4-BM128-BK128=%.3f ms | speedup=%.2fx\n",
           mc.label, ms_w4a8, ms_w4a4, (ms_w4a4 > 0.0f) ? (ms_w4a8 / ms_w4a4) : 0.0f);
     }
     if (dW1) cudaFree(dW1);

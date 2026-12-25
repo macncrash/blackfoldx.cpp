@@ -114,4 +114,11 @@ int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_
                                    uint64_t scratch_qs_u8, size_t rows, size_t n_keys,
                                    bool keyed, bool has_tmax, Stream stream);
 
+// Decode-only Output-Energy-Aware (OEA) tail-expert skipping (CUDA-graph capturable).
+// Keeps top experts in descending weight order per row until BOTH kept >= min_k AND
+// cum_w >= cum_thresh * W_tot, setting pruned routed slots (< top_k) to pick=-1, wts=0.0f.
+// Preserves shared expert slots (>= top_k) untouched; optionally renormalizes kept weights to W_tot.
+int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
+                          size_t top_k, int min_k, float cum_thresh, bool renorm, Stream stream);
+
 }  // namespace bf::dsv41

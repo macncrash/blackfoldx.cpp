@@ -1984,6 +1984,73 @@ k_mxfp4_index_score_sm120(const uint32_t* __restrict__ Q_q4, const uint8_t* __re
   }
 }
 
+__global__ void __launch_bounds__(128)
+k_oea_prune_pick(int32_t* __restrict__ pick, float* __restrict__ wts, int rows, int slots,
+                 int top_k, int min_k, float cum_thresh, int renorm) {
+  const int r =
+      static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (r >= rows) return;
+  if (top_k <= 0 || top_k > 16 || top_k > slots) return;
+  const int eff_min_k = (min_k < 1) ? 1 : ((min_k > top_k) ? top_k : min_k);
+
+  int32_t* prow = pick + static_cast<int64_t>(r) * slots;
+  float* wrow = wts + static_cast<int64_t>(r) * slots;
+
+  int32_t idx[16];
+  float val[16];
+  int n_valid = 0;
+  float w_tot = 0.0f;
+  for (int s = 0; s < top_k; ++s) {
+    const int32_t e = prow[s];
+    const float w = wrow[s];
+    if (e >= 0) {
+      idx[n_valid] = s;
+      val[n_valid] = w;
+      w_tot += w;
+      ++n_valid;
+    }
+  }
+  if (n_valid <= eff_min_k || !(w_tot > 0.0f)) return;
+
+  // Insertion sort descending by weight (stable tie-break on slot index).
+  for (int i = 1; i < n_valid; ++i) {
+    const int32_t ki = idx[i];
+    const float kv = val[i];
+    int j = i - 1;
+    while (j >= 0 && (val[j] < kv || (val[j] == kv && idx[j] > ki))) {
+      idx[j + 1] = idx[j];
+      val[j + 1] = val[j];
+      --j;
+    }
+    idx[j + 1] = ki;
+    val[j + 1] = kv;
+  }
+
+  const float target = cum_thresh * w_tot;
+  float cum_w = 0.0f;
+  int kept = 0;
+  for (int i = 0; i < n_valid; ++i) {
+    cum_w += val[i];
+    ++kept;
+    if (kept >= eff_min_k && cum_w >= target) break;
+  }
+
+  if (kept >= n_valid) return;
+
+  for (int i = kept; i < n_valid; ++i) {
+    const int s = idx[i];
+    prow[s] = -1;
+    wrow[s] = 0.0f;
+  }
+  if (renorm && cum_w > 0.0f && w_tot > 0.0f) {
+    const float scale = w_tot / cum_w;
+    for (int i = 0; i < kept; ++i) {
+      const int s = idx[i];
+      wrow[s] = val[i] * scale;
+    }
+  }
+}
+
 }  // namespace
 
 int launch_fill_iota_step_i64(uint64_t out_i64, int64_t start, int64_t step, size_t n,
@@ -2071,6 +2138,18 @@ int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_
         reinterpret_cast<const int64_t*>(vis_i64), reinterpret_cast<void*>(out_buf), nullptr,
         static_cast<int>(rows), static_cast<int>(n_keys), nt);
   }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
+                          size_t top_k, int min_k, float cum_thresh, bool renorm, Stream stream) {
+  if (rows == 0 || top_k == 0 || top_k > slots || top_k > 16) return 0;
+  constexpr uint32_t kThreads = 64;
+  const uint32_t grid = static_cast<uint32_t>((rows + kThreads - 1) / kThreads);
+  k_oea_prune_pick<<<grid, kThreads, 0, stream>>>(
+      reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
+      static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k), min_k, cum_thresh,
+      renorm ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

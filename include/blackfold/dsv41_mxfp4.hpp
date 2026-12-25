@@ -52,6 +52,13 @@ class Dsv41NativeKernels {
   static bool quantize_bf16_to_fp8_1x32(Stream stream, uint64_t w_bf16, uint64_t out_fp8,
                                         uint64_t out_s8, size_t n, size_t k, std::string& err);
 
+  // Quantize FP8 E4M3 + 32x32 UE8M0 [N, K] weight matrix to runtime 4.5-bpw FP16-scale MXFP4
+  // (packed E2M1 [N, K/2] + __half 1x32 scales [N, K/32]) with 2-step MSE refinement for fast
+  // decode-dense GEMV (original FP8 weights remain untouched for prefill and exact mode).
+  static bool quantize_fp8_32x32_to_mxfp4_f16s(Stream stream, uint64_t w_fp8, uint64_t s_ue8m0,
+                                               uint64_t out_q4, uint64_t out_f16s, size_t n,
+                                               size_t k, std::string& err);
+
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during
   // teacher-forced prompt NLL evaluation.
   static void set_force_exact_moe(bool v) noexcept;

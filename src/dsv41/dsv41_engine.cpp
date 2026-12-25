@@ -1655,6 +1655,54 @@ struct DeepSeekV41Engine::Impl {
       w.head.scales = h_s8;
       w.head.fmt = 3;
     }
+    // Optional runtime 4.5-bpw FP16-scale MXFP4 shadow weights for L2..L38 decode dense
+    // (wo_a[0..groups-1], wo_b, sh_w1, sh_w3, sh_w2). Original FP8 weights remain untouched
+    // for prefill (M > 64) and exact evaluation mode.
+    static const bool decode_dense_fp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_DECODE_DENSE_FP4");
+      return !e || e[0] != '0';
+    }();
+    if (decode_dense_fp4_on && w.is_native && cfg.layers >= 4) {
+      size_t n_quant = 0;
+      size_t bytes_quant = 0;
+      auto quant_lin = [&](Dsv41Linear& lin) -> bool {
+        if (!lin.present() || lin.fmt != 1 || (lin.k & 31) != 0) return true;
+        const size_t q4_bytes = static_cast<size_t>(lin.n) * static_cast<size_t>(lin.k >> 1);
+        const size_t s16_bytes =
+            static_cast<size_t>(lin.n) * static_cast<size_t>(lin.k >> 5) * sizeof(uint16_t);
+        const uint64_t q4 = take(q4_bytes);
+        const uint64_t s16 = take(s16_bytes);
+        if (!q4 || !s16) return false;
+        if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_f16s(
+                cu_stream(), lin.words, lin.scales, q4, s16, lin.n, lin.k, err)) {
+          return false;
+        }
+        lin.fp4_words = q4;
+        lin.fp4_scales = s16;
+        ++n_quant;
+        bytes_quant += q4_bytes + s16_bytes;
+        return true;
+      };
+      for (int li = 2; li <= cfg.layers - 2; ++li) {
+        auto& lay = w.layers[li];
+        for (uint32_t g = 0; g < lay.groups && g < 4; ++g) {
+          if (!quant_lin(lay.wo_a[g])) return false;
+        }
+        if (!quant_lin(lay.wo_b)) return false;
+        if (lay.experts.is_native) {
+          if (!quant_lin(lay.experts.sh_w1)) return false;
+          if (!quant_lin(lay.experts.sh_w3)) return false;
+          if (!quant_lin(lay.experts.sh_w2)) return false;
+        }
+      }
+      if (split.rank == 0 && n_quant > 0) {
+        std::fprintf(stderr,
+                     "[dsv41] runtime decode-dense MXFP4 (4.5 bpw, L2..L%d): quantized %zu "
+                     "matrices (%.1f MiB/rank)\n",
+                     cfg.layers - 2, n_quant,
+                     static_cast<double>(bytes_quant) / (1024.0 * 1024.0));
+      }
+    }
     ch.pre = take(cap * hc * 4);
     ch.pre_a = take(cap * hc * 4);
     ch.pre_f = take(cap * hc * 4);
@@ -3247,6 +3295,9 @@ struct DeepSeekV41Engine::Impl {
   static std::pair<uint64_t, uint64_t> linear_range(const Dsv41Linear& l) {
     if (!l.present()) return {0, 0};
     if (l.is_native()) {
+      if (l.fp4_words != 0) {
+        return {l.fp4_words, static_cast<uint64_t>(l.k) * l.n / 2ull};
+      }
       return {l.words, static_cast<uint64_t>(l.k) * l.n * (l.fmt == 2 ? 2ull : 1ull)};
     }
     return {l.words, static_cast<uint64_t>(l.k) * l.n * l.k2 / 16};
@@ -3641,9 +3692,15 @@ struct DeepSeekV41Engine::Impl {
       std::pair<uint64_t, uint64_t> r[5] = {
           {lay.hc_ffn[0], hc_bytes},
           {lay.gate_w, gate_bytes},
-          {lay.experts.shared_gate[0], lay.experts.shared_gate[1]},
-          {lay.experts.shared_up[0], lay.experts.shared_up[1]},
-          {lay.experts.shared_down[0], lay.experts.shared_down[1]},
+          lay.experts.is_native ? linear_range(lay.experts.sh_w1)
+                                : std::pair<uint64_t, uint64_t>{lay.experts.shared_gate[0],
+                                                                lay.experts.shared_gate[1]},
+          lay.experts.is_native ? linear_range(lay.experts.sh_w3)
+                                : std::pair<uint64_t, uint64_t>{lay.experts.shared_up[0],
+                                                                lay.experts.shared_up[1]},
+          lay.experts.is_native ? linear_range(lay.experts.sh_w2)
+                                : std::pair<uint64_t, uint64_t>{lay.experts.shared_down[0],
+                                                                lay.experts.shared_down[1]},
       };
       round_prefetch(r, 5, 8ull << 20, R);
     }
@@ -3730,28 +3787,63 @@ struct DeepSeekV41Engine::Impl {
       {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
+        static const float oea_thresh = [] {
+          float v = 0.65f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
+        static const int oea_min_k_raw = [] {
+          int v = 3;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
+            char* end = nullptr;
+            long parsed = std::strtol(e, &end, 10);
+            if (end && end != e) v = static_cast<int>(parsed);
+          }
+          return v;
+        }();
+        static const bool oea_renorm = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_OEA_RENORM");
+          return !e || e[0] != '0';
+        }();
+        const int oea_min_k = std::clamp(oea_min_k_raw, 1, std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
               if (R <= tri::kDecodeRowsDefault) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
-                return tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
-                                  lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err);
+                if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
+                  return false;
+              } else {
+                uint64_t gw_bf16 = gate_w_bf16[l];
+                if (!gw_bf16) {
+                  launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * d, cu_stream());
+                  gw_bf16 = ch.ws_w;
+                }
+                Dsv41Linear gate_lin{};
+                gate_lin.fmt = 2;
+                gate_lin.words = gw_bf16;
+                gate_lin.n = cfg.experts;
+                gate_lin.k = d;
+                if (!native.linear(cu_stream(), gate_lin, rd.x, d, rd.gl, cfg.experts,
+                                   Exl3DType::F32, R, /*ws_w_bf16=*/0, nullptr, err))
+                  return false;
+                if (!tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
+                  return false;
               }
-              uint64_t gw_bf16 = gate_w_bf16[l];
-              if (!gw_bf16) {
-                launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * d, cu_stream());
-                gw_bf16 = ch.ws_w;
+              if (lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
+                  oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k) {
+                if (launch_oea_prune_pick(rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
+                                          oea_min_k, oea_thresh, oea_renorm, cu_stream()) != 0) {
+                  err = "launch_oea_prune_pick failed";
+                  return false;
+                }
               }
-              Dsv41Linear gate_lin{};
-              gate_lin.fmt = 2;
-              gate_lin.words = gw_bf16;
-              gate_lin.n = cfg.experts;
-              gate_lin.k = d;
-              if (!native.linear(cu_stream(), gate_lin, rd.x, d, rd.gl, cfg.experts,
-                                 Exl3DType::F32, R, /*ws_w_bf16=*/0, nullptr, err))
-                return false;
-              return tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
-                                lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err);
+              return true;
             }))
           return false;
         if (!dmark(dp_exp, [&]() {

@@ -20,7 +20,9 @@ struct Dsv41Linear {
   uint32_t n = 0;
   uint32_t k2 = 0;
   uint32_t plan_n = 0;
-  uint8_t fmt = 0;      // 0 = EXL3, 1 = FP8_32x32_UE8M0, 2 = BF16
+  uint8_t fmt = 0;          // 0 = EXL3, 1 = FP8_32x32_UE8M0, 2 = BF16
+  uint64_t fp4_words = 0;   // optional decode-FP4 shadow: E2M1 packed [N, K/2] (0.5 B/elem)
+  uint64_t fp4_scales = 0;  // optional decode-FP4 shadow: __half 1x32 scales [N, K/32] (4.5 bpw)
   bool present() const { return words != 0; }
   bool is_native() const { return fmt != 0; }
 };

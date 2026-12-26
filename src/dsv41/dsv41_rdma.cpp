@@ -1250,7 +1250,7 @@ struct Dsv41RdmaRing::Impl {
     if (rs_ag_eligible) {
       static const size_t env_stripe_bytes = [] {
         const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_MB");
-        if (!e || !e[0]) return size_t(8ull << 20);  // default 8 MiB/shard (4 MiB/rail)
+        if (!e || !e[0]) return size_t(4ull << 20);  // default 4 MiB/shard (2 MiB/rail -> S=6 waves on 16K prefill)
         const long mb = std::strtol(e, nullptr, 10);
         if (mb <= 0) return size_t(0);  // 0 = disable micro-stripe pipelining (use max_bytes)
         return static_cast<size_t>(mb) << 20;

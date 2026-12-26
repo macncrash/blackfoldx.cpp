@@ -2532,6 +2532,7 @@ bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& n
     EnvGuard g_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
     EnvGuard g_pf4("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
     EnvGuard g_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
+    EnvGuard g_cg("BLACKFOLD_DSV41_W2_COL_GROUP");
     g_w4a4.set("1");
 
     struct DirectCase {
@@ -2547,45 +2548,54 @@ bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& n
     for (const auto& dc : dcases) {
       g_pf4.set(dc.pf4_val);
       cudaMemset(reinterpret_cast<void*>(dOutPair), 0x42, R * H * 2);
-      cudaMemset(reinterpret_cast<void*>(dOutDir), 0x42, R * H * 2);
 
       g_dir.set("0");
       if (!nk.experts(nullptr, *dc.ex, dX, H, dPick, dWts, dOutPair, dScr, R, slots, limit, err,
                       dWS, true)) {
-        std::fprintf(stderr, "FAIL: Cycle7 W2 pair (%s) failed: %s\n", dc.name, err.c_str());
-        for (void* p : dev_a) cudaFree(p);
-        return false;
-      }
-      g_dir.set("1");
-      if (!nk.experts(nullptr, *dc.ex, dX, H, dPick, dWts, dOutDir, dScr, R, slots, limit, err,
-                      dWS, true)) {
-        std::fprintf(stderr, "FAIL: Cycle7 W2 direct (%s) failed: %s\n", dc.name, err.c_str());
+        std::fprintf(stderr, "FAIL: Cycle8 W2 pair (%s) failed: %s\n", dc.name, err.c_str());
         for (void* p : dev_a) cudaFree(p);
         return false;
       }
       cudaDeviceSynchronize();
-
-      std::vector<__nv_bfloat16> b_pair(R * H), b_dir(R * H);
+      std::vector<__nv_bfloat16> b_pair(R * H);
       cudaMemcpy(b_pair.data(), reinterpret_cast<const void*>(dOutPair), R * H * 2,
                  cudaMemcpyDeviceToHost);
-      cudaMemcpy(b_dir.data(), reinterpret_cast<const void*>(dOutDir), R * H * 2,
-                 cudaMemcpyDeviceToHost);
-      std::vector<float> f_pair(R * H), f_dir(R * H);
-      bool all_fin = true;
-      for (size_t i = 0; i < f_pair.size(); ++i) {
-        f_pair[i] = bf2f(b_pair[i]);
-        f_dir[i] = bf2f(b_dir[i]);
-        if (!std::isfinite(f_dir[i])) all_fin = false;
-      }
-      float ma = 0.0f;
-      const double db = sqnr_db(f_pair, f_dir, ma);
-      const double cs = cosine_sim(f_pair, f_dir);
-      std::printf("[Cycle7 W2-Direct %s] SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n", dc.name,
-                  db, cs, ma, all_fin ? 1 : 0);
-      if (!all_fin || cs < 0.999 || db < 35.0) {
-        std::fprintf(stderr, "FAIL: Cycle7 W2-Direct (%s) SQNR=%.2f cos=%.6f\n", dc.name, db, cs);
-        for (void* p : dev_a) cudaFree(p);
-        return false;
+      std::vector<float> f_pair(R * H);
+      for (size_t i = 0; i < f_pair.size(); ++i) f_pair[i] = bf2f(b_pair[i]);
+
+      g_dir.set("1");
+      for (const char* cg_str : {"1", "2", "4"}) {
+        g_cg.set(cg_str);
+        cudaMemset(reinterpret_cast<void*>(dOutDir), 0x42, R * H * 2);
+        if (!nk.experts(nullptr, *dc.ex, dX, H, dPick, dWts, dOutDir, dScr, R, slots, limit, err,
+                        dWS, true)) {
+          std::fprintf(stderr, "FAIL: Cycle8 W2 direct (%s cg=%s) failed: %s\n", dc.name, cg_str,
+                       err.c_str());
+          for (void* p : dev_a) cudaFree(p);
+          return false;
+        }
+        cudaDeviceSynchronize();
+
+        std::vector<__nv_bfloat16> b_dir(R * H);
+        cudaMemcpy(b_dir.data(), reinterpret_cast<const void*>(dOutDir), R * H * 2,
+                   cudaMemcpyDeviceToHost);
+        std::vector<float> f_dir(R * H);
+        bool all_fin = true;
+        for (size_t i = 0; i < f_dir.size(); ++i) {
+          f_dir[i] = bf2f(b_dir[i]);
+          if (!std::isfinite(f_dir[i])) all_fin = false;
+        }
+        float ma = 0.0f;
+        const double db = sqnr_db(f_pair, f_dir, ma);
+        const double cs = cosine_sim(f_pair, f_dir);
+        std::printf("[Cycle8 W2-Direct %s cg=%s] SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n",
+                    dc.name, cg_str, db, cs, ma, all_fin ? 1 : 0);
+        if (!all_fin || cs < 0.9999 || db < 44.0) {
+          std::fprintf(stderr, "FAIL: Cycle8 W2-Direct (%s cg=%s) SQNR=%.2f cos=%.6f\n", dc.name,
+                       cg_str, db, cs);
+          for (void* p : dev_a) cudaFree(p);
+          return false;
+        }
       }
     }
     for (void* p : dev_a) cudaFree(p);
@@ -2638,6 +2648,7 @@ bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& n
         {"win_only_start", 0, 0, 19, 0},
         {"win_only_mid", 73, 200, 146, 0},
         {"win_plus_fp4_comp", 73, 200, 146, 48},
+        {"win_plus_fp4_multi_skip", 73, 200, 146, 112},
     };
 
     for (const auto& sc : scases) {
@@ -2649,8 +2660,10 @@ bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& n
       if (sc.n_idx > 0) {
         for (int r = 0; r < rows; ++r) {
           for (int ci = 0; ci < sc.n_idx; ++ci) {
-            // Row 3 has its entire second 32-key block masked (-1) to test s_any_valid==0 skip!
+            // Exercise all-(-1) block skip in middle (cb=1) AND tail (cb>=1 on row 3)!
             if (r == 3 && ci >= 32) {
+              hIdx[r * sc.n_idx + ci] = -1;
+            } else if (sc.n_idx >= 96 && (r % 2 == 0) && ci >= 32 && ci < 64) {
               hIdx[r * sc.n_idx + ci] = -1;
             } else if ((r + ci) % 9 == 0) {
               hIdx[r * sc.n_idx + ci] = -1;
@@ -2768,13 +2781,13 @@ bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& n
       float ma = 0.0f;
       const double db = sqnr_db(ref, got, ma);
       const double cs = cosine_sim(ref, got);
-      std::printf("[Cycle7 Native-SA %s] rc=%d SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n",
+      std::printf("[Cycle8 Native-SA %s] rc=%d SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n",
                   sc.name, rc, db, cs, ma, all_fin ? 1 : 0);
       cudaFree(dQ); cudaFree(dWsrc); cudaFree(dWlo); cudaFree(dCC); cudaFree(dCS);
       cudaFree(dIdx); cudaFree(dPos); cudaFree(dSink); cudaFree(dCos); cudaFree(dSin);
       cudaFree(dOut);
-      if (rc != 0 || !all_fin || cs < 0.9999 || db < 42.0) {
-        std::fprintf(stderr, "FAIL: Cycle7 Native-SA (%s) rc=%d SQNR=%.2f cos=%.6f\n", sc.name, rc,
+      if (rc != 0 || !all_fin || cs < 0.99999 || db < 52.0) {
+        std::fprintf(stderr, "FAIL: Cycle8 Native-SA (%s) rc=%d SQNR=%.2f cos=%.6f\n", sc.name, rc,
                      db, cs);
         return false;
       }
@@ -2885,13 +2898,15 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
     const char* label;
   };
   const MoeBenchCase cases[] = {
-      {32, 4096, "E32-R4096 H5120 W576 (768 tok/exp)"},
-      {128, 4096, "E128-R4096 H5120 W576 (192 tok/exp)"},
+      {128, 2048, "E128-R2048 H5120 W576 (96 tok/exp)"},
+      {128, 8192, "E128-R8192 H5120 W576 (384 tok/exp)"},
+      {128, 16384, "E128-R16384 H5120 W576 (768 tok/exp)"},
   };
   for (const auto& mc : cases) {
     const int E = mc.E, R = mc.R, H = 5120, W = 576, top_k = 6, slots = top_k + 1;
     const size_t w_bytes = static_cast<size_t>(E) * W * (H / 2) * 3ull;
-    if (w_bytes * 2 > free_b) continue;
+    const size_t act_bytes = static_cast<size_t>(R) * (H * 6ull + static_cast<size_t>(slots) * W * 2ull);
+    if ((w_bytes + act_bytes) * 2 > free_b) continue;
 
     void *dW1 = nullptr, *dS1 = nullptr, *dW3 = nullptr, *dS3 = nullptr, *dW2 = nullptr, *dS2 = nullptr;
     void *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut = nullptr, *dScr = nullptr;
@@ -2940,9 +2955,12 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
 
       EnvGuard g_pf_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
       EnvGuard g_w2_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
-      auto time_moe = [&](const char* w4a4_val, const char* dir_val, bool out_bf16) -> float {
+      EnvGuard g_w2_cg("BLACKFOLD_DSV41_W2_COL_GROUP");
+      auto time_moe = [&](const char* w4a4_val, const char* dir_val, const char* cg_val,
+                          bool out_bf16) -> float {
         g_pf_w4a4.set(w4a4_val);
         g_w2_dir.set(dir_val);
+        g_w2_cg.set(cg_val);
         for (int i = 0; i < 3; ++i) {
           nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
@@ -2965,14 +2983,15 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
         return ms / static_cast<float>(kIters);
       };
 
-      const float ms_w4a8 = time_moe("0", "0", false);
-      const float ms_w4a4_pair = time_moe("1", "0", true);
-      const float ms_w4a4_dir = time_moe("1", "1", true);
+      const float ms_pair = time_moe("1", "0", "1", true);
+      const float ms_cg1 = time_moe("1", "1", "1", true);
+      const float ms_cg4 = time_moe("1", "1", "4", true);
       std::printf(
-          "[Cycle7 Microbench MoE %s] W4A8=%.3f ms | W4A4-Pair-BF16=%.3f ms | "
-          "W4A4-Direct-BF16=%.3f ms (%.2fx vs Pair)\n",
-          mc.label, ms_w4a8, ms_w4a4_pair, ms_w4a4_dir,
-          (ms_w4a4_dir > 0.0f) ? (ms_w4a4_pair / ms_w4a4_dir) : 0.0f);
+          "[Cycle8 Microbench MoE %s] Pair=%.3f ms | Direct(cg=1)=%.3f ms | "
+          "Direct(cg=4)=%.3f ms (%.2fx vs Pair, %.2fx vs cg=1)\n",
+          mc.label, ms_pair, ms_cg1, ms_cg4,
+          (ms_cg4 > 0.0f) ? (ms_pair / ms_cg4) : 0.0f,
+          (ms_cg4 > 0.0f) ? (ms_cg1 / ms_cg4) : 0.0f);
     }
     if (dW1) cudaFree(dW1);
     if (dS1) cudaFree(dS1);
@@ -2985,6 +3004,88 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
     if (dWts) cudaFree(dWts);
     if (dOut) cudaFree(dOut);
     if (dScr) cudaFree(dScr);
+  }
+
+  // (c) Native SM121a Sparse Attention Prefill (R=2048, n_idx=512, WIN=128, hl=16, hd=512)
+  {
+    const int R = 2048, hl = 16, h_stride = 32, hd = 512, rd = 64, n_idx = 512, n_comp = 4096;
+    const int wsrc_rows = R + 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    void *dQ = nullptr, *dWsrc = nullptr, *dWlo = nullptr, *dCC = nullptr, *dCS = nullptr;
+    void *dIdx = nullptr, *dPos = nullptr, *dSink = nullptr, *dCos = nullptr, *dSin = nullptr;
+    void* dOut = nullptr;
+    if (cudaMalloc(&dQ, static_cast<size_t>(R) * h_stride * hd * 2) == cudaSuccess &&
+        cudaMalloc(&dWsrc, static_cast<size_t>(wsrc_rows) * hd * 2) == cudaSuccess &&
+        cudaMalloc(&dWlo, sizeof(int64_t)) == cudaSuccess &&
+        cudaMalloc(&dCC, static_cast<size_t>(n_comp) * 256) == cudaSuccess &&
+        cudaMalloc(&dCS, static_cast<size_t>(n_comp) * 32) == cudaSuccess &&
+        cudaMalloc(&dIdx, static_cast<size_t>(R) * n_idx * sizeof(int64_t)) == cudaSuccess &&
+        cudaMalloc(&dPos, static_cast<size_t>(R) * sizeof(int64_t)) == cudaSuccess &&
+        cudaMalloc(&dSink, static_cast<size_t>(hl) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&dCos, static_cast<size_t>(R + 256) * (rd / 2) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&dSin, static_cast<size_t>(R + 256) * (rd / 2) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&dOut, static_cast<size_t>(R) * h_stride * hd * 2) == cudaSuccess) {
+      cudaMemset(dQ, 0x3F, static_cast<size_t>(R) * h_stride * hd * 2);
+      cudaMemset(dWsrc, 0x3F, static_cast<size_t>(wsrc_rows) * hd * 2);
+      const int64_t wlo_val = 0;
+      cudaMemcpy(dWlo, &wlo_val, sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemset(dCC, 0x22, static_cast<size_t>(n_comp) * 256);
+      cudaMemset(dCS, 0x38, static_cast<size_t>(n_comp) * 32);
+      std::vector<int64_t> hIdx(static_cast<size_t>(R) * n_idx);
+      std::vector<int64_t> hPos(R);
+      for (int r = 0; r < R; ++r) {
+        hPos[r] = 128 + r;
+        for (int ci = 0; ci < n_idx; ++ci) {
+          hIdx[static_cast<size_t>(r) * n_idx + ci] = (r * 13 + ci * 7) % n_comp;
+        }
+      }
+      cudaMemcpy(dIdx, hIdx.data(), hIdx.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemcpy(dPos, hPos.data(), hPos.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemset(dSink, 0, static_cast<size_t>(hl) * sizeof(float));
+      cudaMemset(dCos, 0, static_cast<size_t>(R + 256) * (rd / 2) * sizeof(float));
+      cudaMemset(dSin, 0, static_cast<size_t>(R + 256) * (rd / 2) * sizeof(float));
+
+      for (int i = 0; i < 3; ++i) {
+        launch_dsv41_sparse_attn_prefill_sm120(
+            reinterpret_cast<uint64_t>(dQ), reinterpret_cast<uint64_t>(dWsrc),
+            reinterpret_cast<uint64_t>(dWlo), reinterpret_cast<uint64_t>(dCC),
+            reinterpret_cast<uint64_t>(dCS), reinterpret_cast<uint64_t>(dIdx),
+            reinterpret_cast<uint64_t>(dPos), reinterpret_cast<uint64_t>(dSink),
+            reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+            reinterpret_cast<uint64_t>(dOut), scale, R, h_stride, wsrc_rows, n_idx, nullptr);
+      }
+      cudaDeviceSynchronize();
+      constexpr int kIters = 10;
+      cudaEventRecord(ev0, nullptr);
+      for (int i = 0; i < kIters; ++i) {
+        launch_dsv41_sparse_attn_prefill_sm120(
+            reinterpret_cast<uint64_t>(dQ), reinterpret_cast<uint64_t>(dWsrc),
+            reinterpret_cast<uint64_t>(dWlo), reinterpret_cast<uint64_t>(dCC),
+            reinterpret_cast<uint64_t>(dCS), reinterpret_cast<uint64_t>(dIdx),
+            reinterpret_cast<uint64_t>(dPos), reinterpret_cast<uint64_t>(dSink),
+            reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+            reinterpret_cast<uint64_t>(dOut), scale, R, h_stride, wsrc_rows, n_idx, nullptr);
+      }
+      cudaEventRecord(ev1, nullptr);
+      cudaEventSynchronize(ev1);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, ev0, ev1);
+      ms /= static_cast<float>(kIters);
+      std::printf(
+          "[Cycle8 Microbench Native-SA R=%d n_idx=%d WIN=128] %.3f ms (%.1f tok/s single-layer)\n",
+          R, n_idx, ms, (ms > 0.0f) ? (static_cast<double>(R) * 1000.0 / ms) : 0.0);
+    }
+    if (dQ) cudaFree(dQ);
+    if (dWsrc) cudaFree(dWsrc);
+    if (dWlo) cudaFree(dWlo);
+    if (dCC) cudaFree(dCC);
+    if (dCS) cudaFree(dCS);
+    if (dIdx) cudaFree(dIdx);
+    if (dPos) cudaFree(dPos);
+    if (dSink) cudaFree(dSink);
+    if (dCos) cudaFree(dCos);
+    if (dSin) cudaFree(dSin);
+    if (dOut) cudaFree(dOut);
   }
 
   cudaEventDestroy(ev0);

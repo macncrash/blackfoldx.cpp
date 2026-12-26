@@ -2741,7 +2741,7 @@ static_assert(sizeof(SparseAttnWinMq4Smem) <= 49152,
 
 inline bool dsv41_sa_win_mq4_enabled() {
   const char* e = std::getenv("BLACKFOLD_DSV41_SA_WIN_MQ4");
-  return !e || e[0] != '0';
+  return e != nullptr && e[0] == '1';
 }
 
 __global__ void __launch_bounds__(512, 1)

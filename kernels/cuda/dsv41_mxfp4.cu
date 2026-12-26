@@ -118,7 +118,7 @@ inline int dsv41_tc_moe_min_r() {
   return 64;
 }
 
-inline int dsv41_w2_col_group(int hidden, int n_routed = 384) {
+inline int dsv41_w2_col_group(int hidden, int /*n_routed*/ = 384) {
   if (const char* e = std::getenv("BLACKFOLD_DSV41_W2_COL_GROUP")) {
     if (e[0]) {
       const long v = std::strtol(e, nullptr, 10);
@@ -126,10 +126,6 @@ inline int dsv41_w2_col_group(int hidden, int n_routed = 384) {
       if (v >= 2) return 2;
       return 1;
     }
-  }
-  if (n_routed >= 256) {
-    if ((hidden % 256) == 0) return 2;
-    return 1;
   }
   if ((hidden % 512) == 0) return 4;
   if ((hidden % 256) == 0) return 2;

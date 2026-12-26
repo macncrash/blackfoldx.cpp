@@ -2141,15 +2141,32 @@ bool run_cycle6_bf16_moe_and_hc_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt
     ex.mxfp4_w1 = up(w1); ex.mxfp4_s1 = up(s1);
     ex.mxfp4_w3 = up(w3); ex.mxfp4_s3 = up(s3);
     ex.mxfp4_w2 = up(w2); ex.mxfp4_s2 = up(s2);
-    ex.sh_w1 = {up(sh1), up(shs1), static_cast<uint32_t>(W), static_cast<uint32_t>(H), 1, 0, 0,
-                alloc_dev(static_cast<size_t>(W) * (H / 2)),
-                alloc_dev(static_cast<size_t>(W) * (H / 32))};
-    ex.sh_w3 = {up(sh3), up(shs3), static_cast<uint32_t>(W), static_cast<uint32_t>(H), 1, 0, 0,
-                alloc_dev(static_cast<size_t>(W) * (H / 2)),
-                alloc_dev(static_cast<size_t>(W) * (H / 32))};
-    ex.sh_w2 = {up(sh2), up(shs2), static_cast<uint32_t>(H), static_cast<uint32_t>(W), 1, 0, 0,
-                alloc_dev(static_cast<size_t>(H) * (W / 2)),
-                alloc_dev(static_cast<size_t>(H) * (W / 32))};
+    ex.sh_w1 = {};
+    ex.sh_w1.words = up(sh1);
+    ex.sh_w1.scales = up(shs1);
+    ex.sh_w1.k = static_cast<uint32_t>(H);
+    ex.sh_w1.n = static_cast<uint32_t>(W);
+    ex.sh_w1.fmt = 1;
+    ex.sh_w1.pf4_words = alloc_dev(static_cast<size_t>(W) * (H / 2));
+    ex.sh_w1.pf4_scales = alloc_dev(static_cast<size_t>(W) * (H / 32));
+
+    ex.sh_w3 = {};
+    ex.sh_w3.words = up(sh3);
+    ex.sh_w3.scales = up(shs3);
+    ex.sh_w3.k = static_cast<uint32_t>(H);
+    ex.sh_w3.n = static_cast<uint32_t>(W);
+    ex.sh_w3.fmt = 1;
+    ex.sh_w3.pf4_words = alloc_dev(static_cast<size_t>(W) * (H / 2));
+    ex.sh_w3.pf4_scales = alloc_dev(static_cast<size_t>(W) * (H / 32));
+
+    ex.sh_w2 = {};
+    ex.sh_w2.words = up(sh2);
+    ex.sh_w2.scales = up(shs2);
+    ex.sh_w2.k = static_cast<uint32_t>(W);
+    ex.sh_w2.n = static_cast<uint32_t>(H);
+    ex.sh_w2.fmt = 1;
+    ex.sh_w2.pf4_words = alloc_dev(static_cast<size_t>(H) * (W / 2));
+    ex.sh_w2.pf4_scales = alloc_dev(static_cast<size_t>(H) * (W / 32));
     if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(
             nullptr, ex.sh_w1.words, ex.sh_w1.scales, ex.sh_w1.pf4_words, ex.sh_w1.pf4_scales, W, H,
             err) ||

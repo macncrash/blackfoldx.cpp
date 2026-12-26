@@ -650,15 +650,15 @@ void run_suite_sa(int warmup, int iters, SweepResults& res) {
         const double inv = 1.0 / denom;
         std::vector<float> out_h(HD);
         for (int d = 0; d < HD; ++d) out_h[d] = static_cast<float>(acc[d] * inv);
-        // Fused inverse RoPE on trailing 64 dims
+        // Fused inverse RoPE on trailing rd=64 dims (448..511), interleaved (2*k, 2*k+1)
         const int roff = HD - RD;
         for (int k = 0; k < RD / 2; ++k) {
           const float c = hCos[qp * (RD / 2) + k];
-          const float s = hSin[qp * (RD / 2) + k];
-          const float a = out_h[roff + k];
-          const float b = out_h[roff + RD / 2 + k];
-          out_h[roff + k] = a * c + b * s;
-          out_h[roff + RD / 2 + k] = b * c - a * s;
+          const float s = -hSin[qp * (RD / 2) + k];
+          const float a = out_h[roff + 2 * k];
+          const float b = out_h[roff + 2 * k + 1];
+          out_h[roff + 2 * k] = a * c - b * s;
+          out_h[roff + 2 * k + 1] = b * c + a * s;
         }
         for (int d = 0; d < HD; ++d) ref[(r * HL + h) * HD + d] = out_h[d];
       }

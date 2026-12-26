@@ -311,6 +311,8 @@ struct SweepResults {
   double decode_vram_gib = 0.0;
   struct DecodeRow {
     int r = 0;
+    double routed_ms = 0.0;
+    double shared_ms = 0.0;
     double experts_ms = 0.0;
     double dense_ms = 0.0;
     double total_ms = 0.0;
@@ -318,6 +320,12 @@ struct SweepResults {
     double tok_s_per_layer = 0.0;
   };
   std::vector<DecodeRow> decode_rows;
+  struct DecodeSweepRow {
+    std::string label;
+    int r = 0;
+    double ms = 0.0;
+  };
+  std::vector<DecodeSweepRow> decode_sweep;
   double decode_sqnr = 0.0, decode_cos = 0.0;
   bool decode_ok = true;
 
@@ -948,7 +956,33 @@ void run_suite_decode(int warmup, int iters, SweepResults& res) {
   }
   const uint64_t dPick = pool.upload(hPick);
   const uint64_t dWts = pool.upload(hWts);
+
+  // Also build a realistic skewed/clustered routing table (hot experts with 4..16 tokens,
+  // representative of real C4/C8 code/prose + DSpark multi-token verify!)
+  std::vector<int32_t> hPickSkew(static_cast<size_t>(maxR) * slots);
+  for (int r = 0; r < maxR; ++r) {
+    int used[top_k];
+    for (int s = 0; s < top_k; ++s) {
+      // 4 hot slots draw from a 16-expert cluster, 2 cold slots draw from [0..E-1]
+      int e = (s < 4) ? ((r / 6) * 3 + s * 3 + (r % 3)) % 24 : ((r * 13 + s * 47) % E);
+      for (int j = 0; j < s; ++j) {
+        if (used[j] == e) {
+          e = (e + 1) % E;
+          j = -1;
+        }
+      }
+      used[s] = e;
+      hPickSkew[static_cast<size_t>(r) * slots + s] = e;
+    }
+    hPickSkew[static_cast<size_t>(r) * slots + top_k] = E;
+  }
+  const uint64_t dPickSkew = pool.upload(hPickSkew);
   CUDA_CHECK(cudaDeviceSynchronize());
+
+  Dsv41Experts ex_routed_only = ex;
+  ex_routed_only.sh_w1 = Dsv41Linear{};
+  ex_routed_only.sh_w3 = Dsv41Linear{};
+  ex_routed_only.sh_w2 = Dsv41Linear{};
 
   // SQNR check on R=16 decode experts vs exact
   {
@@ -982,13 +1016,31 @@ void run_suite_decode(int warmup, int iters, SweepResults& res) {
   res.decode_vram_gib = static_cast<double>(pool.total_bytes) / (1024.0 * 1024.0 * 1024.0);
   res.has_decode = true;
 
+  auto run_dense_5 = [&](int r) {
+    if (!nk.linear(nullptr, wq_a, dX, 5120, dY, 1280, Exl3DType::BF16, r, 0, nullptr, err) ||
+        !nk.linear(nullptr, wq_b, dX, 1280, dY, 8192, Exl3DType::BF16, r, 0, nullptr, err) ||
+        !nk.linear(nullptr, wo_a0, dX, 4096, dY, 1024, Exl3DType::BF16, r, 0, nullptr, err) ||
+        !nk.linear(nullptr, wo_a1, dX, 4096, dY, 1024, Exl3DType::BF16, r, 0, nullptr, err) ||
+        !nk.linear(nullptr, wo_b, dX, 2048, dY, 5120, Exl3DType::BF16, r, 0, nullptr, err)) {
+      std::fprintf(stderr, "FAIL: decode dense R=%d: %s\n", r, err.c_str());
+      std::exit(1);
+    }
+  };
+
   std::printf("\n=== SUITE: decode (C4/C8 Batched Decode R=4..48, E=%d, pool=%.2f GiB) ===\n", E,
               res.decode_vram_gib);
-  std::printf("  %4s %11s %10s %10s %10s %14s\n", "R", "experts_ms", "dense_ms", "total_ms",
-              "x40L_ms", "tok/s (1L)");
+  std::printf("  %4s %10s %10s %10s %10s %10s %10s %13s\n", "R", "routed_ms", "shared_ms",
+              "experts_ms", "dense_ms", "total_ms", "x40L_ms", "tok/s (1L)");
 
   const int r_list[] = {4, 8, 12, 16, 20, 24, 32, 48};
   for (int r : r_list) {
+    const double rt_ms = bench_ms(warmup, iters, [&]() {
+      if (!nk.experts(nullptr, ex_routed_only, dX, H, dPick, dWts, dOut, dScratch, r, slots,
+                      swiglu_limit, err, 0, false)) {
+        std::fprintf(stderr, "FAIL: decode routed R=%d: %s\n", r, err.c_str());
+        std::exit(1);
+      }
+    });
     const double exp_ms = bench_ms(warmup, iters, [&]() {
       if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOut, dScratch, r, slots, swiglu_limit, err,
                       0, false)) {
@@ -996,25 +1048,68 @@ void run_suite_decode(int warmup, int iters, SweepResults& res) {
         std::exit(1);
       }
     });
-    const double den_ms = bench_ms(warmup, iters, [&]() {
-      if (!nk.linear(nullptr, wq_a, dX, 5120, dY, 1280, Exl3DType::BF16, r, 0, nullptr, err) ||
-          !nk.linear(nullptr, wq_b, dX, 1280, dY, 8192, Exl3DType::BF16, r, 0, nullptr, err) ||
-          !nk.linear(nullptr, wo_a0, dX, 4096, dY, 1024, Exl3DType::BF16, r, 0, nullptr, err) ||
-          !nk.linear(nullptr, wo_a1, dX, 4096, dY, 1024, Exl3DType::BF16, r, 0, nullptr, err) ||
-          !nk.linear(nullptr, wo_b, dX, 2048, dY, 5120, Exl3DType::BF16, r, 0, nullptr, err)) {
-        std::fprintf(stderr, "FAIL: decode dense R=%d: %s\n", r, err.c_str());
-        std::exit(1);
-      }
-    });
+    const double sh_ms = std::max(0.0, exp_ms - rt_ms);
+    const double den_ms = bench_ms(warmup, iters, [&]() { run_dense_5(r); });
     const double tot_ms = exp_ms + den_ms;
     const double x40_ms = tot_ms * 40.0;
     const double tps_1l = static_cast<double>(r) * 1000.0 / tot_ms;
-    res.decode_rows.push_back({r, exp_ms, den_ms, tot_ms, x40_ms, tps_1l});
-    std::printf("  %4d %11.3f %10.3f %10.3f %10.2f %14.1f\n", r, exp_ms, den_ms, tot_ms, x40_ms,
-                tps_1l);
+    res.decode_rows.push_back({r, rt_ms, sh_ms, exp_ms, den_ms, tot_ms, x40_ms, tps_1l});
+    std::printf("  %4d %10.3f %10.3f %10.3f %10.3f %10.3f %10.2f %13.1f\n", r, rt_ms, sh_ms,
+                exp_ms, den_ms, tot_ms, x40_ms, tps_1l);
   }
   std::printf("  SQNR (experts R=16 vs exact): %.2f dB (cos=%.6f) [%s]\n", res.decode_sqnr,
               res.decode_cos, res.decode_ok ? "PASS" : "FAIL");
+
+  // Wave 1 Parameter Sweep: DEC_DENSE_TC={0,1} (with MIN_M=4) & TC_MOE_MIN_R={8,12,16,24,32,64}
+  {
+    EnvGuard g_dtc("BLACKFOLD_DSV41_DEC_DENSE_TC");
+    EnvGuard g_dmin("BLACKFOLD_DSV41_DEC_DENSE_TC_MIN_M");
+    EnvGuard g_tcm("BLACKFOLD_DSV41_TC_MOE_MIN_R");
+
+    std::printf("\n  --- Wave 1 Decode-Dense TC Sweep (DEC_DENSE_TC=0 vs 1, MIN_M=4) ---\n");
+    std::printf("  %4s %12s %12s %10s\n", "R", "dense_TC=0", "dense_TC=1", "speedup");
+    g_dmin.set("4");
+    for (int r : r_list) {
+      g_dtc.set("0");
+      const double d0 = bench_ms(warmup, iters, [&]() { run_dense_5(r); });
+      g_dtc.set("1");
+      const double d1 = bench_ms(warmup, iters, [&]() { run_dense_5(r); });
+      res.decode_sweep.push_back({"dense_tc0", r, d0});
+      res.decode_sweep.push_back({"dense_tc1", r, d1});
+      std::printf("  %4d %12.3f %12.3f %9.2fx\n", r, d0, d1, d0 / std::max(1e-9, d1));
+    }
+
+    std::printf("\n  --- Wave 1 Routed MoE TC Sweep (TC_MOE_MIN_R=64 scalar vs BM=16 TC, uniform & skewed) ---\n");
+    std::printf("  %4s %12s %12s %9s | %12s %12s %9s\n", "R", "unif_scal", "unif_TC16", "speedup",
+                "skew_scal", "skew_TC16", "speedup");
+    const int r_moe_sweep[] = {8, 12, 16, 24, 32, 48};
+    for (int r : r_moe_sweep) {
+      g_tcm.set("64");
+      const double u0 = bench_ms(warmup, iters, [&]() {
+        nk.experts(nullptr, ex_routed_only, dX, H, dPick, dWts, dOut, dScratch, r, slots,
+                   swiglu_limit, err, 0, false);
+      });
+      const double s0 = bench_ms(warmup, iters, [&]() {
+        nk.experts(nullptr, ex_routed_only, dX, H, dPickSkew, dWts, dOut, dScratch, r, slots,
+                   swiglu_limit, err, 0, false);
+      });
+      g_tcm.set("8");
+      const double u1 = bench_ms(warmup, iters, [&]() {
+        nk.experts(nullptr, ex_routed_only, dX, H, dPick, dWts, dOut, dScratch, r, slots,
+                   swiglu_limit, err, 0, false);
+      });
+      const double s1 = bench_ms(warmup, iters, [&]() {
+        nk.experts(nullptr, ex_routed_only, dX, H, dPickSkew, dWts, dOut, dScratch, r, slots,
+                   swiglu_limit, err, 0, false);
+      });
+      res.decode_sweep.push_back({"unif_scal", r, u0});
+      res.decode_sweep.push_back({"unif_tc16", r, u1});
+      res.decode_sweep.push_back({"skew_scal", r, s0});
+      res.decode_sweep.push_back({"skew_tc16", r, s1});
+      std::printf("  %4d %12.3f %12.3f %8.2fx | %12.3f %12.3f %8.2fx\n", r, u0, u1,
+                  u0 / std::max(1e-9, u1), s0, s1, s0 / std::max(1e-9, s1));
+    }
+  }
 }
 
 void run_suite_hc(int warmup, int iters, SweepResults& res) {
@@ -1178,10 +1273,17 @@ void write_json(const std::string& path, const SweepResults& r) {
     o << "    \"rows\": [\n";
     for (size_t i = 0; i < r.decode_rows.size(); ++i) {
       const auto& dr = r.decode_rows[i];
-      o << "      {\"r\": " << dr.r << ", \"experts_ms\": " << dr.experts_ms
+      o << "      {\"r\": " << dr.r << ", \"routed_ms\": " << dr.routed_ms
+        << ", \"shared_ms\": " << dr.shared_ms << ", \"experts_ms\": " << dr.experts_ms
         << ", \"dense_ms\": " << dr.dense_ms << ", \"total_ms\": " << dr.total_ms
         << ", \"x40_ms\": " << dr.x40_ms << ", \"tok_s_per_layer\": " << dr.tok_s_per_layer << "}"
         << (i + 1 < r.decode_rows.size() ? "," : "") << "\n";
+    }
+    o << "    ],\n    \"sweep\": [\n";
+    for (size_t i = 0; i < r.decode_sweep.size(); ++i) {
+      const auto& sw = r.decode_sweep[i];
+      o << "      {\"label\": \"" << json_escape(sw.label) << "\", \"r\": " << sw.r
+        << ", \"ms\": " << sw.ms << "}" << (i + 1 < r.decode_sweep.size() ? "," : "") << "\n";
     }
     o << "    ]\n  }";
   }

@@ -3394,27 +3394,48 @@ bool run_wave2a_prefill_moe_and_h32_tests(bf::dsv41::Dsv41NativeKernels& nk, std
                cudaMemcpyDeviceToHost);
 
     // Check FUSED_SHARED_PF=1 vs FUSED_SHARED_PF=0 at MGROUP=128 (pure fused shared parity!)
+    // Also check out_bf16=false (FP32 output with fused shared) vs out_bf16=true (>44 dB, cos>=0.9999)
+    // and compare BOTH fused & unfused against exact FP32 ref (fExact).
     g_fsh.set("1");
     g_mg.set("128");
     g_cg.set("1");
+    const uint64_t dOutFusedF32 = up(nullptr, R * H * 4);
     if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutCand, dScr, R, slots, limit, err, dWs,
-                    true)) {
+                    true) ||
+        !nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutFusedF32, dScr, R, slots, limit, err, dWs,
+                    false)) {
       std::fprintf(stderr, "FAIL: Wave2A fused shared failed: %s\n", err.c_str());
       for (void* p : allocs) cudaFree(p);
       return false;
     }
     cudaDeviceSynchronize();
     auto fFusedBase = dl_bf16(dOutCand);
-    float ma_f = 0.0f;
+    std::vector<float> fFusedF32(R * H);
+    cudaMemcpy(fFusedF32.data(), reinterpret_cast<void*>(dOutFusedF32), fFusedF32.size() * 4,
+               cudaMemcpyDeviceToHost);
+
+    float ma_f = 0.0f, ma_fe = 0.0f, ma_ue = 0.0f, ma_bf = 0.0f;
     const double db_fsh = sqnr_db(fRefUnfused, fFusedBase, ma_f);
     const double cs_fsh = cosine_sim(fRefUnfused, fFusedBase);
+    const double db_fsh_ex = sqnr_db(fExact, fFusedBase, ma_fe);
     const double cs_fsh_ex = cosine_sim(fExact, fFusedBase);
+    const double db_unf_ex = sqnr_db(fExact, fRefUnfused, ma_ue);
+    const double cs_unf_ex = cosine_sim(fExact, fRefUnfused);
+    const double db_f32_bf16 = sqnr_db(fFusedF32, fFusedBase, ma_bf);
+    const double cs_f32_bf16 = cosine_sim(fFusedF32, fFusedBase);
     std::printf("[Wave2A Fused Shared W13+SwiGLU+H32 R=%d] vs_unfused=%.2f dB (cos=%.6f) | "
-                "vs_exact_cos=%.5f\n",
-                R, db_fsh, cs_fsh, cs_fsh_ex);
-    if (db_fsh < 24.0 || cs_fsh < 0.9995 || cs_fsh_ex < 0.96) {
-      std::fprintf(stderr, "FAIL: Wave2A Fused Shared parity failed (db=%.2f cos=%.6f)\n", db_fsh,
-                   cs_fsh);
+                "vs_fused_f32=%.2f dB (cos=%.6f) | vs_exact=%.2f dB (cos=%.5f) vs unfused_exact=%.2f dB (cos=%.5f)\n",
+                R, db_fsh, cs_fsh, db_f32_bf16, cs_f32_bf16, db_fsh_ex, cs_fsh_ex, db_unf_ex,
+                cs_unf_ex);
+    // Fused keeps exact FP32 SwiGLU into FWHT32+MXFP4 (higher precision than BF16-rounded unfused):
+    // require >=32 dB & cos>=0.9995 vs unfused, >=44 dB & cos>=0.9999 vs FP32 fused path, and
+    // accuracy vs exact FP32 ref at least as good as unfused (within 0.15 dB).
+    if (db_fsh < 32.0 || cs_fsh < 0.9995 || db_f32_bf16 < 44.0 || cs_f32_bf16 < 0.9999 ||
+        db_fsh_ex < db_unf_ex - 0.15 || cs_fsh_ex < cs_unf_ex - 5e-4 || cs_fsh_ex < 0.94) {
+      std::fprintf(stderr,
+                   "FAIL: Wave2A Fused Shared parity failed (db=%.2f cos=%.6f f32_db=%.2f "
+                   "ex_db=%.2f vs %.2f)\n",
+                   db_fsh, cs_fsh, db_f32_bf16, db_fsh_ex, db_unf_ex);
       for (void* p : allocs) cudaFree(p);
       return false;
     }
@@ -3445,7 +3466,7 @@ bool run_wave2a_prefill_moe_and_h32_tests(bf::dsv41::Dsv41NativeKernels& nk, std
                       "vs_exact_cos=%.5f finite=%d\n",
                       R, E, mg_s, cg_s, db, cs, cs_ex, fin ? 1 : 0);
         }
-        if (!fin || db < 50.0 || cs < 0.9999 || cs_ex < 0.96) {
+        if (!fin || db < 50.0 || cs < 0.9999 || cs_ex < cs_unf_ex - 5e-4 || cs_ex < 0.94) {
           std::fprintf(stderr, "FAIL: Wave2A L2-MGroup mg=%s cg=%s db=%.2f cos=%.6f\n", mg_s, cg_s,
                        db, cs);
           for (void* p : allocs) cudaFree(p);

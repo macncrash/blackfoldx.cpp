@@ -8126,32 +8126,56 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             dsv41_device_is_sm120() &&
             ws_->ensure_mxfp8(r * max_hw, r * (max_hw >> 5), cu_s);
         if (use_mxfp4_sh_prefill) {
+          const bool use_fused_sh_fp32 =
+              dsv41_fused_shared_pf_enabled() &&
+              ws_->ensure_w4a4(r * (max_hw >> 3), r * (max_hw >> 5),
+                               r * static_cast<size_t>(width >> 3),
+                               r * static_cast<size_t>(width >> 5), cu_s);
           launch_quant_bf16_to_mxfp4_h32(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                          static_cast<int64_t>(x_stride), ws_->w4a4_q4,
                                          ws_->w4a4_s8, r, hidden, cu_s);
-          dim3 g13(static_cast<uint32_t>((width + 127) / 128),
-                   static_cast<uint32_t>((r + 127) / 128));
-          launch_mxfp4_gemm_sm120<true, false>(
-              g13, cu_s,
-              reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_words),
-              reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_scales),
-              reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
-              sh_g, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
-          launch_mxfp4_gemm_sm120<true, false>(
-              g13, cu_s,
-              reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_words),
-              reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_scales),
-              reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
-              sh_u, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
+          const uint8_t* sh_a_q4 = nullptr;
+          const uint8_t* sh_a_s8 = nullptr;
+          if (use_fused_sh_fp32) {
+            dim3 g13s(static_cast<uint32_t>((width + kW4A4BN - 1) / kW4A4BN),
+                      static_cast<uint32_t>((r + kW4A4BM - 1) / kW4A4BM));
+            launch_mxfp4_shared_w13_swiglu_h32(
+                g13s, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                ws_->w4a4_a_q4, ws_->w4a4_a_s8, static_cast<int>(r), width, hidden, swiglu_limit);
+            sh_a_q4 = reinterpret_cast<const uint8_t*>(ws_->w4a4_a_q4);
+            sh_a_s8 = ws_->w4a4_a_s8;
+          } else {
+            dim3 g13(static_cast<uint32_t>((width + 127) / 128),
+                     static_cast<uint32_t>((r + 127) / 128));
+            launch_mxfp4_gemm_sm120<true, false>(
+                g13, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                sh_g, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
+            launch_mxfp4_gemm_sm120<true, false>(
+                g13, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                sh_u, static_cast<int64_t>(width), static_cast<int>(r), width, hidden);
 
-          const uint32_t sblk = static_cast<uint32_t>(std::min<size_t>((rw + 255) / 256, 65535));
-          k_swiglu_f32_to_bf16<<<sblk, 256, 0, cu_s>>>(
-              sh_g, sh_u, reinterpret_cast<__nv_bfloat16*>(shared_act),
-              static_cast<int64_t>(rw), swiglu_limit);
+            const uint32_t sblk = static_cast<uint32_t>(std::min<size_t>((rw + 255) / 256, 65535));
+            k_swiglu_f32_to_bf16<<<sblk, 256, 0, cu_s>>>(
+                sh_g, sh_u, reinterpret_cast<__nv_bfloat16*>(shared_act),
+                static_cast<int64_t>(rw), swiglu_limit);
 
-          launch_quant_bf16_to_mxfp4_h32(reinterpret_cast<const __nv_bfloat16*>(shared_act),
-                                         static_cast<int64_t>(width), ws_->w4a4_q4, ws_->w4a4_s8,
-                                         r, width, cu_s);
+            launch_quant_bf16_to_mxfp4_h32(reinterpret_cast<const __nv_bfloat16*>(shared_act),
+                                           static_cast<int64_t>(width), ws_->w4a4_q4, ws_->w4a4_s8,
+                                           r, width, cu_s);
+            sh_a_q4 = reinterpret_cast<const uint8_t*>(ws_->w4a4_q4);
+            sh_a_s8 = ws_->w4a4_s8;
+          }
           dim3 g2(static_cast<uint32_t>((hidden + 127) / 128),
                   static_cast<uint32_t>((r + 127) / 128));
           if (out_bf16) {
@@ -8159,7 +8183,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 g2, cu_s,
                 reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_words),
                 reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_scales),
-                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                sh_a_q4, sh_a_s8,
                 reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
                 hidden, width);
           } else {
@@ -8167,7 +8191,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 g2, cu_s,
                 reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_words),
                 reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_scales),
-                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                sh_a_q4, sh_a_s8,
                 reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
                 hidden, width);
           }

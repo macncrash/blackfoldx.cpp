@@ -7399,17 +7399,30 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   const int top_k = static_cast<int>(slots > 1 ? (slots - 1) : slots);
   const int width = static_cast<int>(ex.width);
   const int hidden = static_cast<int>(ex.dims);
-  bool prequant_dual =
-      (ws_ != nullptr) && !g_force_exact_moe && ws_->dual_quant_valid &&
-      ws_->dual_quant_x == x_bf16 && ws_->dual_quant_ldx == x_stride &&
-      ws_->dual_quant_m == r && ws_->dual_quant_k == static_cast<size_t>(hidden) &&
+  bool prequant_dual = false;
+  size_t prequant_row_off = 0;
+  if (ws_ != nullptr && !g_force_exact_moe && ws_->dual_quant_valid &&
+      ws_->dual_quant_ldx == x_stride && ws_->dual_quant_k == static_cast<size_t>(hidden) &&
       ws_->dual_quant_stream == cu_s && (ws_->w4a4_q4 != nullptr) && (ws_->w4a4_s8 != nullptr) &&
-      (ws_->w4a4_h32_q4 != nullptr) && (ws_->w4a4_h32_s8 != nullptr);
+      (ws_->w4a4_h32_q4 != nullptr) && (ws_->w4a4_h32_s8 != nullptr) &&
+      x_bf16 >= ws_->dual_quant_x) {
+    const uint64_t row_bytes = static_cast<uint64_t>(x_stride) * 2ull;
+    const uint64_t delta = x_bf16 - ws_->dual_quant_x;
+    if (row_bytes > 0 && (delta % row_bytes) == 0) {
+      const size_t r0 = static_cast<size_t>(delta / row_bytes);
+      if (r0 + r <= ws_->dual_quant_m) {
+        prequant_dual = true;
+        prequant_row_off = r0;
+      }
+    }
+  }
   const uint32_t* pre_q4_ptr = prequant_dual ? ws_->w4a4_q4 : nullptr;
   const uint8_t* pre_s8_ptr = prequant_dual ? ws_->w4a4_s8 : nullptr;
   const uint32_t* pre_h32_q4_ptr = prequant_dual ? ws_->w4a4_h32_q4 : nullptr;
   const uint8_t* pre_h32_s8_ptr = prequant_dual ? ws_->w4a4_h32_s8 : nullptr;
-  if (ws_) ws_->reset_quant_cache();
+  const bool keep_dual_cache =
+      prequant_dual && (prequant_row_off + r < ws_->dual_quant_m);
+  if (ws_ && !keep_dual_cache) ws_->reset_quant_cache();
 
   const uint64_t routed_act = scratch_bf16;
   const uint64_t shared_act =
@@ -7470,6 +7483,8 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
       }
       bool raw_x_quantized = false;
       bool ran_fused_shared_flow = false;
+      const uint32_t* routed_x_q4_ptr = ws_->w4a4_q4;
+      const uint8_t* routed_x_s8_ptr = ws_->w4a4_s8;
       if (ex.sh_w1.present()) {
         const bool can_fused_shared =
             dsv41_prefill_dense_fp4_enabled() && dsv41_fused_shared_pf_enabled() &&
@@ -7490,10 +7505,22 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
           const bool dual_cache_hit =
               prequant_dual && (ws_->w4a4_q4 == pre_q4_ptr) && (ws_->w4a4_s8 == pre_s8_ptr) &&
               (ws_->w4a4_h32_q4 == pre_h32_q4_ptr) && (ws_->w4a4_h32_s8 == pre_h32_s8_ptr);
-          if (!dual_cache_hit) {
+          const uint32_t* sh_h32_q4_ptr = ws_->w4a4_h32_q4;
+          const uint8_t* sh_h32_s8_ptr = ws_->w4a4_h32_s8;
+          if (dual_cache_hit) {
+            routed_x_q4_ptr = pre_q4_ptr + prequant_row_off * static_cast<size_t>(hidden >> 3);
+            routed_x_s8_ptr = pre_s8_ptr + prequant_row_off * static_cast<size_t>(hidden >> 5);
+            sh_h32_q4_ptr = pre_h32_q4_ptr + prequant_row_off * static_cast<size_t>(hidden >> 3);
+            sh_h32_s8_ptr = pre_h32_s8_ptr + prequant_row_off * static_cast<size_t>(hidden >> 5);
+          } else {
+            if (ws_) ws_->reset_quant_cache();
             launch_quant_bf16_to_mxfp4_dual(
                 reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
                 ws_->w4a4_q4, ws_->w4a4_s8, ws_->w4a4_h32_q4, ws_->w4a4_h32_s8, r, hidden, cu_s);
+            routed_x_q4_ptr = ws_->w4a4_q4;
+            routed_x_s8_ptr = ws_->w4a4_s8;
+            sh_h32_q4_ptr = ws_->w4a4_h32_q4;
+            sh_h32_s8_ptr = ws_->w4a4_h32_s8;
           }
           if (do_subprof) cudaEventRecord(sp_ev[2], cu_s);
 
@@ -7505,7 +7532,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               reinterpret_cast<const uint8_t*>(ex.sh_w1.pf4_scales),
               reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_words),
               reinterpret_cast<const uint8_t*>(ex.sh_w3.pf4_scales),
-              reinterpret_cast<const uint8_t*>(ws_->w4a4_h32_q4), ws_->w4a4_h32_s8,
+              reinterpret_cast<const uint8_t*>(sh_h32_q4_ptr), sh_h32_s8_ptr,
               ws_->w4a4_a_q4, ws_->w4a4_a_s8, static_cast<int>(r), width, hidden, swiglu_limit);
           dim3 g2s(static_cast<uint32_t>((hidden + 127) / 128),
                    static_cast<uint32_t>((r + 127) / 128));
@@ -7655,11 +7682,14 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
           if (do_subprof) cudaEventRecord(sp_ev[2], cu_s);
 
           if (!raw_x_quantized) {
+            if (ws_) ws_->reset_quant_cache();
             dim3 qg_x(static_cast<uint32_t>(((hidden >> 5) + 15) / 16), static_cast<uint32_t>(r));
             k_quant_bf16_to_mxfp4<<<qg_x, 128, 0, cu_s>>>(
                 reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
                 reinterpret_cast<uint16_t*>(ws_->w4a4_q4), ws_->w4a4_s8, static_cast<int>(r),
                 hidden);
+            routed_x_q4_ptr = ws_->w4a4_q4;
+            routed_x_s8_ptr = ws_->w4a4_s8;
           }
           if (do_subprof) cudaEventRecord(sp_ev[3], cu_s);
         }
@@ -7672,7 +7702,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
             reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
             reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
-            reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+            reinterpret_cast<const uint8_t*>(routed_x_q4_ptr), routed_x_s8_ptr,
             reinterpret_cast<const float*>(wts_f32),
             ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
             reinterpret_cast<uint16_t*>(ws_->w4a4_a_q4), ws_->w4a4_a_s8,
@@ -7744,6 +7774,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   }
 
   // 3-stage zero-atomic SM121a W4A4 (MXFP4 x MXFP4) routed MoE (fallback when W2 direct disabled/FP32)
+  if (!ran_grouped && ws_) ws_->reset_quant_cache();
   if (!ran_grouped && want_w4a4) {
     const size_t max_u = std::min<size_t>(P, static_cast<size_t>(n_routed));
     const size_t max_tiles =

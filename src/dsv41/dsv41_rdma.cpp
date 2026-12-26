@@ -407,14 +407,16 @@ namespace {
 constexpr int kMaxRails = 4;
 constexpr int kMaxRanks = 8;
 constexpr int kMaxSlots = 16;
+constexpr int kMaxQpsPerPeer = static_cast<int>(rdma_detail::kMaxQpsPerPeer);
 constexpr int kRecvDepth = 256;
 constexpr int kSendDepth = 512;
-constexpr int kCqDepth = 4096;
+constexpr int kCqDepth = 8192;
 
 struct PeerExchangeInfo {
   uint32_t devices = 0;
-  uint32_t qpn[kMaxRails]{};
-  uint32_t psn[kMaxRails]{};
+  uint32_t qps_per_peer = 1;
+  uint32_t qpn[kMaxRails][kMaxQpsPerPeer]{};
+  uint32_t psn[kMaxRails][kMaxQpsPerPeer]{};
   uint32_t rkey[kMaxRails]{};
   uint8_t gid[kMaxRails][16]{};
   int32_t active_mtu[kMaxRails]{};
@@ -509,24 +511,9 @@ struct NicRail {
   ibv_gid gid{};
   int gid_index = 1;
   ibv_mtu active_mtu = IBV_MTU_4096;
-  ibv_qp* qps[kMaxRanks]{};
-  uint32_t psns[kMaxRanks]{};
+  ibv_qp* qps[kMaxRanks][kMaxQpsPerPeer]{};
+  uint32_t psns[kMaxRanks][kMaxQpsPerPeer]{};
 };
-
-inline uint32_t encode_imm(uint64_t q) { return htonl(static_cast<uint32_t>(q & 0xFFFFFFFFull)); }
-
-inline uint64_t extend_imm(uint64_t last, uint32_t imm_be) {
-  uint64_t q = (last & ~0xFFFFFFFFull) | static_cast<uint64_t>(ntohl(imm_be));
-  if (q <= last) q += (1ull << 32);
-  return q;
-}
-
-inline std::pair<uint64_t, uint64_t> split_part(uint64_t n, uint32_t nd, uint32_t d) {
-  const uint64_t unit = (n / 16ull / nd) * 16ull;
-  const uint64_t off = unit * d;
-  const uint64_t len = (d == nd - 1) ? (n - off) : unit;
-  return {off, len};
-}
 
 }  // namespace
 
@@ -535,6 +522,7 @@ struct Dsv41RdmaRing::Impl {
   uint32_t rank = 0;
   uint32_t world = 2;
   uint32_t nd = 0;
+  uint32_t nqp = 1;
 
   CoherentHostBuf send_buf;
   CoherentHostBuf recv_buf;
@@ -544,13 +532,12 @@ struct Dsv41RdmaRing::Impl {
   NicRail nics[kMaxRails];
   PeerExchangeInfo peers[kMaxRanks];
 
-  // Dedicated per-rail P-core proxy threads + lock-free cross-rail completion tracking.
+  // Dedicated per-rail P-core proxy threads + lock-free per-slot cross-rail completion tracking
+  // (seq_cst avoids ARM64 store-load reordering between rail threads).
   std::thread proxy_threads[kMaxRails];
   uint32_t proxy_thread_count = 0;
-  alignas(64) std::atomic<uint64_t> rail_recv_got[kMaxRanks][kMaxRails]{};
-  alignas(64) std::atomic<uint64_t> recv_pub_atomic[kMaxRanks]{};
+  alignas(64) std::atomic<uint64_t> rail_slot_recv[kMaxRanks][kMaxSlots][kMaxRails]{};
   alignas(64) std::atomic<uint64_t> rail_send_done[kMaxSlots][kMaxRails]{};
-  alignas(64) std::atomic<uint64_t> sent_pub_atomic[kMaxSlots]{};
   std::atomic<bool> running{false};
   std::atomic<bool> failed{false};
   std::mutex err_mu;
@@ -576,25 +563,27 @@ struct Dsv41RdmaRing::Impl {
     __atomic_store_n(abort_word(), 1ull, __ATOMIC_RELEASE);
   }
 
-  static bool post_recv(ibv_qp* qp) {
+  static bool post_recv(ibv_qp* qp, uint32_t peer, uint32_t qp_idx) {
     ibv_recv_wr wr{};
+    wr.wr_id = (static_cast<uint64_t>(peer) << 8) | static_cast<uint64_t>(qp_idx);
     ibv_recv_wr* bad = nullptr;
     return ibv_post_recv(qp, &wr, &bad) == 0;
   }
 
   static bool post_write_imm(ibv_qp* qp, void* local_addr, uint32_t len, uint32_t lkey,
-                             uint64_t remote_addr, uint32_t rkey, uint64_t q) {
+                             uint64_t remote_addr, uint32_t rkey, uint64_t wr_id,
+                             uint32_t imm_be) {
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uintptr_t>(local_addr);
     sge.length = len;
     sge.lkey = lkey;
     ibv_send_wr wr{};
-    wr.wr_id = q;
+    wr.wr_id = wr_id;
     wr.sg_list = &sge;
     wr.num_sge = (len > 0) ? 1 : 0;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.send_flags = IBV_SEND_SIGNALED;
-    wr.imm_data = encode_imm(q);
+    wr.imm_data = imm_be;
     wr.wr.rdma.remote_addr = remote_addr;
     wr.wr.rdma.rkey = rkey;
     ibv_send_wr* bad = nullptr;
@@ -657,47 +646,51 @@ struct Dsv41RdmaRing::Impl {
     }
     for (uint32_t p = 0; p < world; ++p) {
       if (p == rank) continue;
-      ibv_qp_init_attr qia{};
-      qia.send_cq = nic.cq;
-      qia.recv_cq = nic.cq;
-      qia.qp_type = IBV_QPT_RC;
-      qia.cap.max_send_wr = kSendDepth;
-      qia.cap.max_recv_wr = kRecvDepth;
-      qia.cap.max_send_sge = 1;
-      qia.cap.max_recv_sge = 1;
-      ibv_qp* qp = ibv_create_qp(nic.pd, &qia);
-      if (!qp) {
-        err = "ibv_create_qp failed on " + dev_name;
-        return false;
-      }
-      nic.qps[p] = qp;
-      ibv_qp_attr qa{};
-      qa.qp_state = IBV_QPS_INIT;
-      qa.pkey_index = 0;
-      qa.port_num = 1;
-      qa.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
-      if (ibv_modify_qp(qp, &qa,
-                        IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) !=
-          0) {
-        err = "ibv_modify_qp(INIT) failed on " + dev_name;
-        return false;
-      }
-      for (int r = 0; r < kRecvDepth; ++r) {
-        if (!post_recv(qp)) {
-          err = "initial ibv_post_recv failed on " + dev_name;
+      for (uint32_t qi = 0; qi < nqp; ++qi) {
+        ibv_qp_init_attr qia{};
+        qia.send_cq = nic.cq;
+        qia.recv_cq = nic.cq;
+        qia.qp_type = IBV_QPT_RC;
+        qia.cap.max_send_wr = kSendDepth;
+        qia.cap.max_recv_wr = kRecvDepth;
+        qia.cap.max_send_sge = 1;
+        qia.cap.max_recv_sge = 1;
+        ibv_qp* qp = ibv_create_qp(nic.pd, &qia);
+        if (!qp) {
+          err = "ibv_create_qp failed on " + dev_name;
           return false;
         }
+        nic.qps[p][qi] = qp;
+        ibv_qp_attr qa{};
+        qa.qp_state = IBV_QPS_INIT;
+        qa.pkey_index = 0;
+        qa.port_num = 1;
+        qa.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+        if (ibv_modify_qp(qp, &qa,
+                          IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) !=
+            0) {
+          err = "ibv_modify_qp(INIT) failed on " + dev_name;
+          return false;
+        }
+        for (int r = 0; r < kRecvDepth; ++r) {
+          if (!post_recv(qp, p, qi)) {
+            err = "initial ibv_post_recv failed on " + dev_name;
+            return false;
+          }
+        }
+        nic.psns[p][qi] = ((qp->qp_num * 2654435761u) ^ (qi * 0x9E3779B9u)) & 0xFFFFFFu;
       }
-      nic.psns[p] = (qp->qp_num * 2654435761u) & 0xFFFFFFu;
     }
     return true;
   }
 
   void close_nic(NicRail& nic) {
     for (uint32_t p = 0; p < world; ++p) {
-      if (nic.qps[p]) {
-        ibv_destroy_qp(nic.qps[p]);
-        nic.qps[p] = nullptr;
+      for (uint32_t qi = 0; qi < kMaxQpsPerPeer; ++qi) {
+        if (nic.qps[p][qi]) {
+          ibv_destroy_qp(nic.qps[p][qi]);
+          nic.qps[p][qi] = nullptr;
+        }
       }
     }
     if (nic.mr_recv) ibv_dereg_mr(nic.mr_recv);
@@ -710,13 +703,13 @@ struct Dsv41RdmaRing::Impl {
 
   void reset_proxy_state() {
     for (int p = 0; p < kMaxRanks; ++p) {
-      recv_pub_atomic[p].store(0, std::memory_order_relaxed);
-      for (int d = 0; d < kMaxRails; ++d) {
-        rail_recv_got[p][d].store(0, std::memory_order_relaxed);
+      for (int sl = 0; sl < kMaxSlots; ++sl) {
+        for (int d = 0; d < kMaxRails; ++d) {
+          rail_slot_recv[p][sl][d].store(0, std::memory_order_relaxed);
+        }
       }
     }
     for (int sl = 0; sl < kMaxSlots; ++sl) {
-      sent_pub_atomic[sl].store(0, std::memory_order_relaxed);
       for (int d = 0; d < kMaxRails; ++d) {
         rail_send_done[sl][d].store(0, std::memory_order_relaxed);
       }
@@ -734,11 +727,16 @@ struct Dsv41RdmaRing::Impl {
 
   void proxy_loop_rail(uint32_t d) {
     bf::pin_to_gb10_pcores(false);
-    const uint32_t need_rail = world - 1u;
+    const uint32_t min_credits = (world - 1u) * nqp * 2u;
+    const uint32_t eff_credits =
+        std::max<uint32_t>(min_credits, cfg.credit_window > 0 ? cfg.credit_window : 64u);
     uint64_t send_seq[kMaxSlots]{};
     uint32_t send_done[kMaxSlots]{};
-    uint64_t recv_got[kMaxRanks]{};
+    uint64_t recv_ref_q[kMaxRanks]{};
+    uint64_t slot_recv_q[kMaxRanks][kMaxSlots]{};
+    uint8_t slot_recv_mask[kMaxRanks][kMaxSlots]{};
     uint64_t posted = 0;
+    uint32_t in_flight_sends = 0;
     ibv_wc wc[64];
     // Adaptive spin-then-park: hot zero-latency polling for 10 ms after any RDMA/doorbell activity
     // (zero added latency during active decode/prefill and well below RNR timer), then parks at
@@ -751,27 +749,43 @@ struct Dsv41RdmaRing::Impl {
       bool did_work = false;
       const uint64_t ring = __atomic_load_n(doorbell(), __ATOMIC_ACQUIRE);
       while (posted < ring) {
-        did_work = true;
         const uint64_t q = posted + 1;
         const size_t slot = static_cast<size_t>(q % cfg.slots);
         const uint64_t raw_sz = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
         const bool is_scatter = (raw_sz & kRdmaScatterFlag) != 0;
         const uint64_t nbytes = raw_sz & ~kRdmaScatterFlag;
-        auto [off, len] = split_part(nbytes, nd, d);
-        // Circulant peer schedule eliminates 3-to-1 incast congestion on 4-rank meshes!
-        for (uint32_t step = 1; step < world; ++step) {
-          const uint32_t p = (rank + step) % world;
-          const size_t src_sub = is_scatter ? p : rank;
-          uint8_t* local =
-              send_buf.host + (slot * world + src_sub) * cfg.max_bytes + off;
-          const uint64_t rem =
-              peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
-          if (!post_write_imm(nics[d].qps[p], local, static_cast<uint32_t>(len),
-                              nics[d].mr_send->lkey, rem, peers[p].rkey[d], q)) {
-            set_fail("ibv_post_send failed on " + nics[d].name);
-            return;
+        auto [rail_off, rail_len] = rdma_detail::split_part_16(nbytes, nd, d);
+        const uint32_t k_qps =
+            rdma_detail::select_active_qps(rail_len, nqp, cfg.qp_stripe_min_bytes);
+        const uint32_t need_wrs = (world - 1u) * k_qps;
+        // Credit-windowed pacing: drain CQ before exceeding bounded in-flight WQEs per rail.
+        if (in_flight_sends > 0 && in_flight_sends + need_wrs > eff_credits) {
+          break;
+        }
+        did_work = true;
+        const uint64_t send_wr_id = (q << 4) | static_cast<uint64_t>(k_qps);
+        const uint32_t imm_be = htonl(rdma_detail::encode_imm_host(q, k_qps));
+        // Interleave QP outer loop x circulant peer inner loop to spread ECMP flows and prevent
+        // 3-to-1 switch incast bursts on 4-rank RoCEv2 meshes.
+        for (uint32_t qi = 0; qi < k_qps; ++qi) {
+          auto [sub_off, sub_len] = rdma_detail::split_part_16(rail_len, k_qps, qi);
+          const uint64_t off = rail_off + sub_off;
+          for (uint32_t step = 1; step < world; ++step) {
+            const uint32_t p = (rank + step) % world;
+            const size_t src_sub = is_scatter ? p : rank;
+            uint8_t* local =
+                send_buf.host + (slot * world + src_sub) * cfg.max_bytes + off;
+            const uint64_t rem =
+                peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
+            if (!post_write_imm(nics[d].qps[p][qi], local, static_cast<uint32_t>(sub_len),
+                                nics[d].mr_send->lkey, rem, peers[p].rkey[d], send_wr_id,
+                                imm_be)) {
+              set_fail("ibv_post_send failed on " + nics[d].name);
+              return;
+            }
           }
         }
+        in_flight_sends += need_wrs;
         posted = q;
       }
 
@@ -788,65 +802,78 @@ struct Dsv41RdmaRing::Impl {
           return;
         }
         if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-          uint32_t p = world;
-          for (uint32_t cand = 0; cand < world; ++cand) {
-            if (nics[d].qps[cand] && nics[d].qps[cand]->qp_num == wc[i].qp_num) {
-              p = cand;
-              break;
-            }
-          }
-          if (p >= world) {
-            set_fail("received RDMA imm on unknown QP");
+          const uint32_t p = static_cast<uint32_t>(wc[i].wr_id >> 8);
+          const uint32_t qi = static_cast<uint32_t>(wc[i].wr_id & 0xFFu);
+          if (p >= world || qi >= nqp || !nics[d].qps[p][qi]) {
+            set_fail("received RDMA imm with invalid recv wr_id");
             return;
           }
-          recv_got[p] = extend_imm(recv_got[p], wc[i].imm_data);
-          rail_recv_got[p][d].store(recv_got[p], std::memory_order_release);
-          uint64_t min_q = recv_got[p];
-          if (nd > 1) {
-            for (uint32_t j = 0; j < nd; ++j) {
-              if (j != d) {
-                min_q = std::min(min_q, rail_recv_got[p][j].load(std::memory_order_acquire));
+          auto [q, k_qps] = rdma_detail::decode_imm_host(recv_ref_q[p], ntohl(wc[i].imm_data));
+          if (k_qps == 0 || k_qps > nqp || qi >= k_qps) {
+            set_fail("received RDMA imm with invalid k_qps");
+            return;
+          }
+          if (q > recv_ref_q[p]) recv_ref_q[p] = q;
+          const size_t sl = static_cast<size_t>(q % cfg.slots);
+          if (slot_recv_q[p][sl] != q) {
+            slot_recv_q[p][sl] = q;
+            slot_recv_mask[p][sl] = 0;
+          }
+          slot_recv_mask[p][sl] |= static_cast<uint8_t>(1u << qi);
+          const uint8_t need_mask = static_cast<uint8_t>((1u << k_qps) - 1u);
+          if (slot_recv_mask[p][sl] == need_mask) {
+            rail_slot_recv[p][sl][d].store(q, std::memory_order_seq_cst);
+            uint64_t min_q = q;
+            if (nd > 1) {
+              for (uint32_t j = 0; j < nd; ++j) {
+                if (j != d) {
+                  min_q = std::min(min_q, rail_slot_recv[p][sl][j].load(std::memory_order_seq_cst));
+                }
+              }
+            }
+            if (min_q >= q) {
+              uint64_t* fl = flags() + sl * world + p;
+              uint64_t cur = __atomic_load_n(fl, __ATOMIC_ACQUIRE);
+              while (cur < min_q) {
+                if (__atomic_compare_exchange_n(fl, &cur, min_q, true, __ATOMIC_RELEASE,
+                                                __ATOMIC_ACQUIRE)) {
+                  break;
+                }
               }
             }
           }
-          uint64_t cur = recv_pub_atomic[p].load(std::memory_order_acquire);
-          while (cur < min_q) {
-            if (recv_pub_atomic[p].compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
-              const uint64_t qpub = cur + 1;
-              const size_t sl = static_cast<size_t>(qpub % cfg.slots);
-              __atomic_store_n(flags() + sl * world + p, qpub, __ATOMIC_RELEASE);
-              cur = qpub;
-            }
-          }
-          if (!post_recv(nics[d].qps[p])) {
+          if (!post_recv(nics[d].qps[p][qi], p, qi)) {
             set_fail("ibv_post_recv refill failed");
             return;
           }
         } else {
-          const uint64_t q = wc[i].wr_id;
+          if (in_flight_sends > 0) --in_flight_sends;
+          const uint64_t q = wc[i].wr_id >> 4;
+          const uint32_t k_qps = static_cast<uint32_t>(wc[i].wr_id & 0xFu);
+          const uint32_t need_rail = (world - 1u) * (k_qps > 0 ? k_qps : 1u);
           const size_t sl = static_cast<size_t>(q % cfg.slots);
           if (send_seq[sl] != q) {
             send_seq[sl] = q;
             send_done[sl] = 0;
           }
           if (++send_done[sl] == need_rail) {
-            rail_send_done[sl][d].store(q, std::memory_order_release);
+            rail_send_done[sl][d].store(q, std::memory_order_seq_cst);
             uint64_t min_s = q;
             if (nd > 1) {
               for (uint32_t j = 0; j < nd; ++j) {
                 if (j != d) {
-                  min_s = std::min(min_s, rail_send_done[sl][j].load(std::memory_order_acquire));
+                  min_s = std::min(min_s, rail_send_done[sl][j].load(std::memory_order_seq_cst));
                 }
               }
             }
             if (min_s >= q) {
-              uint64_t prev = sent_pub_atomic[sl].load(std::memory_order_acquire);
-              while (prev < min_s &&
-                     !sent_pub_atomic[sl].compare_exchange_weak(prev, min_s,
-                                                                std::memory_order_acq_rel)) {
-              }
-              if (prev < min_s) {
-                __atomic_store_n(sent() + sl, min_s, __ATOMIC_RELEASE);
+              uint64_t* sp = sent() + sl;
+              uint64_t prev = __atomic_load_n(sp, __ATOMIC_ACQUIRE);
+              while (prev < min_s) {
+                if (__atomic_compare_exchange_n(sp, &prev, min_s, true, __ATOMIC_RELEASE,
+                                                __ATOMIC_ACQUIRE)) {
+                  break;
+                }
               }
             }
           }
@@ -885,6 +912,8 @@ struct Dsv41RdmaRing::Impl {
     rank = r;
     world = w;
     nd = static_cast<uint32_t>(s.devices.size());
+    nqp = std::clamp<uint32_t>(s.qps_per_peer, 1u, static_cast<uint32_t>(kMaxQpsPerPeer));
+    cfg.qps_per_peer = nqp;
 
     if (!send_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     if (!recv_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
@@ -905,10 +934,13 @@ struct Dsv41RdmaRing::Impl {
     const uint32_t peer = 1u - rank;
     PeerExchangeInfo local_info{};
     local_info.devices = nd;
+    local_info.qps_per_peer = nqp;
     local_info.recv_addr = reinterpret_cast<uint64_t>(recv_buf.host);
     for (uint32_t d = 0; d < nd; ++d) {
-      local_info.qpn[d] = nics[d].qps[peer]->qp_num;
-      local_info.psn[d] = nics[d].psns[peer];
+      for (uint32_t qi = 0; qi < nqp; ++qi) {
+        local_info.qpn[d][qi] = nics[d].qps[peer][qi]->qp_num;
+        local_info.psn[d][qi] = nics[d].psns[peer][qi];
+      }
       local_info.rkey[d] = nics[d].mr_recv->rkey;
       std::memcpy(local_info.gid[d], nics[d].gid.raw, 16);
       local_info.active_mtu[d] = static_cast<int32_t>(nics[d].active_mtu);
@@ -930,44 +962,51 @@ struct Dsv41RdmaRing::Impl {
       err = "RDMA rail count mismatch between rank 0 and rank 1";
       return false;
     }
+    if (remote_info.qps_per_peer != nqp) {
+      err = "RDMA qps_per_peer mismatch between rank 0 and rank 1";
+      return false;
+    }
     peers[peer] = remote_info;
 
     for (uint32_t d = 0; d < nd; ++d) {
       ibv_mtu mtu = static_cast<ibv_mtu>(
           std::min<int32_t>(static_cast<int32_t>(nics[d].active_mtu), remote_info.active_mtu[d]));
-      std::fprintf(stderr, "blackfold-rdma: rank=%u rail=%u (%s) gid_index=%d path_mtu=%d\n", rank,
-                   d, nics[d].name.c_str(), nics[d].gid_index, static_cast<int>(mtu));
-      ibv_qp_attr rtr{};
-      rtr.qp_state = IBV_QPS_RTR;
-      rtr.path_mtu = mtu;
-      rtr.dest_qp_num = remote_info.qpn[d];
-      rtr.rq_psn = remote_info.psn[d];
-      rtr.max_dest_rd_atomic = 1;
-      rtr.min_rnr_timer = 12;
-      rtr.ah_attr.is_global = 1;
-      rtr.ah_attr.port_num = 1;
-      rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(nics[d].gid_index);
-      rtr.ah_attr.grh.hop_limit = 64;
-      std::memcpy(rtr.ah_attr.grh.dgid.raw, remote_info.gid[d], 16);
-      if (ibv_modify_qp(nics[d].qps[peer], &rtr,
-                        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-                            IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
-          0) {
-        err = "ibv_modify_qp(RTR) failed on " + nics[d].name;
-        return false;
-      }
-      ibv_qp_attr rts{};
-      rts.qp_state = IBV_QPS_RTS;
-      rts.timeout = 14;
-      rts.retry_cnt = 7;
-      rts.rnr_retry = 7;
-      rts.sq_psn = nics[d].psns[peer];
-      rts.max_rd_atomic = 1;
-      if (ibv_modify_qp(nics[d].qps[peer], &rts,
-                        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
-                            IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
-        err = "ibv_modify_qp(RTS) failed on " + nics[d].name;
-        return false;
+      std::fprintf(stderr,
+                   "blackfold-rdma: rank=%u rail=%u (%s) qps=%u gid_index=%d path_mtu=%d\n", rank,
+                   d, nics[d].name.c_str(), nqp, nics[d].gid_index, static_cast<int>(mtu));
+      for (uint32_t qi = 0; qi < nqp; ++qi) {
+        ibv_qp_attr rtr{};
+        rtr.qp_state = IBV_QPS_RTR;
+        rtr.path_mtu = mtu;
+        rtr.dest_qp_num = remote_info.qpn[d][qi];
+        rtr.rq_psn = remote_info.psn[d][qi];
+        rtr.max_dest_rd_atomic = 1;
+        rtr.min_rnr_timer = 12;
+        rtr.ah_attr.is_global = 1;
+        rtr.ah_attr.port_num = 1;
+        rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(nics[d].gid_index);
+        rtr.ah_attr.grh.hop_limit = 64;
+        std::memcpy(rtr.ah_attr.grh.dgid.raw, remote_info.gid[d], 16);
+        if (ibv_modify_qp(nics[d].qps[peer][qi], &rtr,
+                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                              IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
+            0) {
+          err = "ibv_modify_qp(RTR) failed on " + nics[d].name;
+          return false;
+        }
+        ibv_qp_attr rts{};
+        rts.qp_state = IBV_QPS_RTS;
+        rts.timeout = 14;
+        rts.retry_cnt = 7;
+        rts.rnr_retry = 7;
+        rts.sq_psn = nics[d].psns[peer][qi];
+        rts.max_rd_atomic = 1;
+        if (ibv_modify_qp(nics[d].qps[peer][qi], &rts,
+                          IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                              IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+          err = "ibv_modify_qp(RTS) failed on " + nics[d].name;
+          return false;
+        }
       }
     }
 
@@ -993,6 +1032,8 @@ struct Dsv41RdmaRing::Impl {
     rank = r;
     world = w;
     nd = static_cast<uint32_t>(s.devices.size());
+    nqp = std::clamp<uint32_t>(s.qps_per_peer, 1u, static_cast<uint32_t>(kMaxQpsPerPeer));
+    cfg.qps_per_peer = nqp;
 
     if (!send_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
     if (!recv_buf.alloc(cfg.slots * world * cfg.max_bytes, err)) return false;
@@ -1010,19 +1051,21 @@ struct Dsv41RdmaRing::Impl {
       if (!open_nic(cfg.devices[d], nics[d], err)) return false;
     }
 
-    // Exchange full [world][world] peer QP info so every pair (r, p) gets its exact QPN/PSN/GID/rkey.
+    // Exchange full [world][world] peer QP info so every pair (r, p, qi) gets its exact QPN/PSN.
     struct MeshRankInfo {
       uint32_t devices = 0;
+      uint32_t qps_per_peer = 1;
       uint64_t recv_addr = 0;
       uint32_t rkey[kMaxRails]{};
       uint8_t gid[kMaxRails][16]{};
       int32_t active_mtu[kMaxRails]{};
-      uint32_t qpn[kMaxRanks][kMaxRails]{};
-      uint32_t psn[kMaxRanks][kMaxRails]{};
+      uint32_t qpn[kMaxRanks][kMaxRails][kMaxQpsPerPeer]{};
+      uint32_t psn[kMaxRanks][kMaxRails][kMaxQpsPerPeer]{};
     };
 
     MeshRankInfo local{};
     local.devices = nd;
+    local.qps_per_peer = nqp;
     local.recv_addr = reinterpret_cast<uint64_t>(recv_buf.host);
     for (uint32_t d = 0; d < nd; ++d) {
       local.rkey[d] = nics[d].mr_recv->rkey;
@@ -1030,8 +1073,10 @@ struct Dsv41RdmaRing::Impl {
       local.active_mtu[d] = static_cast<int32_t>(nics[d].active_mtu);
       for (uint32_t p = 0; p < world; ++p) {
         if (p == rank) continue;
-        local.qpn[p][d] = nics[d].qps[p]->qp_num;
-        local.psn[p][d] = nics[d].psns[p];
+        for (uint32_t qi = 0; qi < nqp; ++qi) {
+          local.qpn[p][d][qi] = nics[d].qps[p][qi]->qp_num;
+          local.psn[p][d][qi] = nics[d].psns[p][qi];
+        }
       }
     }
 
@@ -1044,53 +1089,61 @@ struct Dsv41RdmaRing::Impl {
         err = "RDMA rail count mismatch with rank " + std::to_string(p);
         return false;
       }
+      if (all[p].qps_per_peer != nqp) {
+        err = "RDMA qps_per_peer mismatch with rank " + std::to_string(p);
+        return false;
+      }
       PeerExchangeInfo& pi = peers[p];
       pi.devices = all[p].devices;
+      pi.qps_per_peer = all[p].qps_per_peer;
       pi.recv_addr = all[p].recv_addr;
       for (uint32_t d = 0; d < nd; ++d) {
-        pi.qpn[d] = all[p].qpn[rank][d];
-        pi.psn[d] = all[p].psn[rank][d];
         pi.rkey[d] = all[p].rkey[d];
         std::memcpy(pi.gid[d], all[p].gid[d], 16);
         pi.active_mtu[d] = all[p].active_mtu[d];
 
         ibv_mtu mtu = static_cast<ibv_mtu>(
             std::min<int32_t>(static_cast<int32_t>(nics[d].active_mtu), pi.active_mtu[d]));
-        ibv_qp_attr rtr{};
-        rtr.qp_state = IBV_QPS_RTR;
-        rtr.path_mtu = mtu;
-        rtr.dest_qp_num = pi.qpn[d];
-        rtr.rq_psn = pi.psn[d];
-        rtr.max_dest_rd_atomic = 1;
-        rtr.min_rnr_timer = 12;
-        rtr.ah_attr.is_global = 1;
-        rtr.ah_attr.port_num = 1;
-        rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(nics[d].gid_index);
-        rtr.ah_attr.grh.hop_limit = 64;
-        std::memcpy(rtr.ah_attr.grh.dgid.raw, pi.gid[d], 16);
-        if (ibv_modify_qp(nics[d].qps[p], &rtr,
-                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-                              IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
-            0) {
-          err = "ibv_modify_qp(RTR) failed on " + nics[d].name + " peer=" + std::to_string(p);
-          return false;
-        }
-        ibv_qp_attr rts{};
-        rts.qp_state = IBV_QPS_RTS;
-        rts.timeout = 14;
-        rts.retry_cnt = 7;
-        rts.rnr_retry = 7;
-        rts.sq_psn = nics[d].psns[p];
-        rts.max_rd_atomic = 1;
-        if (ibv_modify_qp(nics[d].qps[p], &rts,
-                          IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
-                              IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
-          err = "ibv_modify_qp(RTS) failed on " + nics[d].name + " peer=" + std::to_string(p);
-          return false;
+        for (uint32_t qi = 0; qi < nqp; ++qi) {
+          pi.qpn[d][qi] = all[p].qpn[rank][d][qi];
+          pi.psn[d][qi] = all[p].psn[rank][d][qi];
+          ibv_qp_attr rtr{};
+          rtr.qp_state = IBV_QPS_RTR;
+          rtr.path_mtu = mtu;
+          rtr.dest_qp_num = pi.qpn[d][qi];
+          rtr.rq_psn = pi.psn[d][qi];
+          rtr.max_dest_rd_atomic = 1;
+          rtr.min_rnr_timer = 12;
+          rtr.ah_attr.is_global = 1;
+          rtr.ah_attr.port_num = 1;
+          rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(nics[d].gid_index);
+          rtr.ah_attr.grh.hop_limit = 64;
+          std::memcpy(rtr.ah_attr.grh.dgid.raw, pi.gid[d], 16);
+          if (ibv_modify_qp(nics[d].qps[p][qi], &rtr,
+                            IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                                IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
+              0) {
+            err = "ibv_modify_qp(RTR) failed on " + nics[d].name + " peer=" + std::to_string(p);
+            return false;
+          }
+          ibv_qp_attr rts{};
+          rts.qp_state = IBV_QPS_RTS;
+          rts.timeout = 14;
+          rts.retry_cnt = 7;
+          rts.rnr_retry = 7;
+          rts.sq_psn = nics[d].psns[p][qi];
+          rts.max_rd_atomic = 1;
+          if (ibv_modify_qp(nics[d].qps[p][qi], &rts,
+                            IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                                IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+            err = "ibv_modify_qp(RTS) failed on " + nics[d].name + " peer=" + std::to_string(p);
+            return false;
+          }
         }
       }
-      std::fprintf(stderr, "blackfold-rdma-mesh: rank=%u/%u connected peer=%u (%u rails)\n",
-                   rank, world, p, nd);
+      std::fprintf(stderr,
+                   "blackfold-rdma-mesh: rank=%u/%u connected peer=%u (%u rails x %u qps/peer)\n",
+                   rank, world, p, nd, nqp);
     }
 
     if (!link.barrier(err)) return false;
@@ -1154,11 +1207,17 @@ struct Dsv41RdmaRing::Impl {
   }
 
   bool reduce_sum_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, bool bf16_wire,
-                           Stream stream, std::string& err) {
+                           Stream stream, std::string& err, bool overlap_mode = false) {
     if (failed.load(std::memory_order_acquire)) {
       err = "RDMA ring failed: " + fail_msg;
       return false;
     }
+    const uint32_t st_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.stage_blocks, cfg.overlap_blocks))
+                     : cfg.stage_blocks;
+    const uint32_t co_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
+                     : cfg.collect_blocks;
     auto* d_seq = static_cast<uint64_t*>(d_scalars);
     auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
     int rc = launch_rdma_stage(
@@ -1166,7 +1225,7 @@ struct Dsv41RdmaRing::Impl {
         meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
         static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
         meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, nullptr, static_cast<int>(n4),
-        static_cast<int64_t>(n4), static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, bf16_wire);
+        static_cast<int64_t>(n4), static_cast<int>(st_blocks), cfg.pdl, stream, bf16_wire);
     if (rc != 0) {
       err = "launch_rdma_stage(sum) failed (rc=" + std::to_string(rc) + ")";
       return false;
@@ -1175,8 +1234,8 @@ struct Dsv41RdmaRing::Impl {
         reinterpret_cast<const void*>(src_dev), reinterpret_cast<void*>(dst_dev),
         static_cast<int>(n4), recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
         static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
-        meta_dev(abort_word()), cfg.unroll ? 1 : 0, cfg.collect_blocks, cfg.collect_grain,
-        cfg.pdl, stream, bf16_wire);
+        meta_dev(abort_word()), cfg.unroll ? 1 : 0, co_blocks, cfg.collect_grain, cfg.pdl, stream,
+        bf16_wire);
     if (rc != 0) {
       err = "launch_rdma_collect_sum failed (rc=" + std::to_string(rc) + ")";
       return false;
@@ -1212,13 +1271,20 @@ struct Dsv41RdmaRing::Impl {
   }
 
   bool all_reduce_sum_impl(uint64_t src_dev, uint64_t dst_dev, size_t count_elems, Stream stream,
-                           std::string& err, bool allow_bf16_wire, bool io_bf16) {
+                           std::string& err, bool allow_bf16_wire, bool io_bf16,
+                           bool overlap_mode) {
     if (count_elems == 0) return true;
     if ((count_elems & 3u) != 0) {
       err = io_bf16 ? "all_reduce_sum_bf16 requires count_elems multiple of 4"
                     : "all_reduce_sum_f32 requires count_f32 multiple of 4";
       return false;
     }
+    const uint32_t eff_stage_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.stage_blocks, cfg.overlap_blocks))
+                     : cfg.stage_blocks;
+    const uint32_t eff_collect_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
+                     : cfg.collect_blocks;
     static const bool bf16_env_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_BF16");
       return !e || e[0] != '0';
@@ -1241,7 +1307,8 @@ struct Dsv41RdmaRing::Impl {
     // - FP8 E4M3 1x32 block-scaled wire when enabled (1.03125 B/elem, 1.94x less wire than BF16)
     // - BF16 wire fallback otherwise (2.0 B/elem, 2x less wire than FP32)
     // Pipelines micro-stripes across the 8-slot RDMA ring so GPU pack/reduce/unpack overlaps with
-    // full-duplex dual-rail RS + AG on ConnectX-7 (configurable via BLACKFOLD_DSV41_RDMA_STRIPE_MB).
+    // full-duplex dual-rail multi-QP RS + AG on ConnectX-7 (configurable via
+    // BLACKFOLD_DSV41_RDMA_STRIPE_KB or BLACKFOLD_DSV41_RDMA_STRIPE_MB).
     const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
     const size_t blk_align = static_cast<size_t>(world) * shard_align;
     const bool rs_ag_eligible =
@@ -1249,8 +1316,13 @@ struct Dsv41RdmaRing::Impl {
         (io_bf16 ? ((total_n4 % blk_align) == 0) : ((total_n4 % world) == 0));
     if (rs_ag_eligible) {
       static const size_t env_stripe_bytes = [] {
+        if (const char* kb_s = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_KB"); kb_s && kb_s[0]) {
+          const long kb = std::strtol(kb_s, nullptr, 10);
+          if (kb <= 0) return size_t(0);
+          return static_cast<size_t>(kb) << 10;
+        }
         const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_MB");
-        if (!e || !e[0]) return size_t(4ull << 20);  // default 4 MiB/shard (2 MiB/rail -> S=6 waves on 16K prefill)
+        if (!e || !e[0]) return size_t(1ull << 20);  // default 1 MiB/shard (512 KiB/rail, 256 KiB/QP)
         const long mb = std::strtol(e, nullptr, 10);
         if (mb <= 0) return size_t(0);  // 0 = disable micro-stripe pipelining (use max_bytes)
         return static_cast<size_t>(mb) << 20;
@@ -1295,14 +1367,14 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, io_bf16)
+                             static_cast<int>(eff_stage_blocks), cfg.pdl, stream, io_bf16)
                        : launch_rdma_rs_stage_bf16(
                              reinterpret_cast<const void*>(src_dev + st.off_bytes), st.shard_n4,
                              send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()),
                              meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, io_bf16);
+                             static_cast<int>(eff_stage_blocks), cfg.pdl, stream, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_stage_fp8"
                                             : "launch_rdma_rs_stage_bf16") +
@@ -1320,7 +1392,7 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             cfg.collect_blocks, cfg.pdl, stream, rs_lag, io_bf16)
+                             eff_collect_blocks, cfg.pdl, stream, rs_lag, io_bf16)
                        : launch_rdma_rs_collect_ag_stage_bf16(
                              reinterpret_cast<const void*>(src_dev + st.off_bytes),
                              reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
@@ -1328,7 +1400,7 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             cfg.collect_blocks, cfg.pdl, stream, rs_lag, io_bf16);
+                             eff_collect_blocks, cfg.pdl, stream, rs_lag, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_collect_ag_stage_fp8"
                                             : "launch_rdma_rs_collect_ag_stage_bf16") +
@@ -1343,13 +1415,13 @@ struct Dsv41RdmaRing::Impl {
                              reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
                              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
-                             meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
+                             meta_dev(abort_word()), eff_collect_blocks, cfg.collect_grain,
                              cfg.pdl, stream, ag_lag, io_bf16)
                        : launch_rdma_ag_collect_bf16(
                              reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
                              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
-                             meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
+                             meta_dev(abort_word()), eff_collect_blocks, cfg.collect_grain,
                              cfg.pdl, stream, ag_lag, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_ag_collect_fp8"
@@ -1392,7 +1464,8 @@ struct Dsv41RdmaRing::Impl {
             const size_t cn4 = std::min(max_n4, total_n4 - off4);
             const size_t off_bytes = off4 * 16ull;
             if (!reduce_sum_one_slot(src_dev + off_bytes, dst_dev + off_bytes,
-                                     static_cast<uint32_t>(cn4), use_bf16, stream, err)) {
+                                     static_cast<uint32_t>(cn4), use_bf16, stream, err,
+                                     overlap_mode)) {
               return false;
             }
           }
@@ -1406,14 +1479,15 @@ struct Dsv41RdmaRing::Impl {
     }
     if (total_n4 <= max_n4) {
       return reduce_sum_one_slot(src_dev, dst_dev, static_cast<uint32_t>(total_n4), use_bf16,
-                                 stream, err);
+                                 stream, err, overlap_mode);
     }
     // Pipeline across ring slots directly into dst_dev + off (zero malloc, zero host sync).
     for (size_t off4 = 0; off4 < total_n4; off4 += max_n4) {
       const size_t cn4 = std::min(max_n4, total_n4 - off4);
       const size_t off_bytes = off4 * 16ull;
       if (!reduce_sum_one_slot(src_dev + off_bytes, dst_dev + off_bytes,
-                               static_cast<uint32_t>(cn4), use_bf16, stream, err)) {
+                               static_cast<uint32_t>(cn4), use_bf16, stream, err,
+                               overlap_mode)) {
         return false;
       }
     }
@@ -1421,15 +1495,15 @@ struct Dsv41RdmaRing::Impl {
   }
 
   bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
-                          std::string& err, bool allow_bf16_wire) {
+                          std::string& err, bool allow_bf16_wire, bool overlap_mode) {
     return all_reduce_sum_impl(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire,
-                               /*io_bf16=*/false);
+                               /*io_bf16=*/false, overlap_mode);
   }
 
   bool all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems, Stream stream,
-                           std::string& err) {
+                           std::string& err, bool overlap_mode) {
     return all_reduce_sum_impl(src_bf16, dst_bf16, count_elems, stream, err,
-                               /*allow_bf16_wire=*/true, /*io_bf16=*/true);
+                               /*allow_bf16_wire=*/true, /*io_bf16=*/true, overlap_mode);
   }
 };
 
@@ -1452,17 +1526,18 @@ struct Dsv41RdmaRing::Impl {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
-  bool all_reduce_sum_f32(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
+  bool all_reduce_sum_f32(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, bool) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
-  bool all_reduce_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err) {
+  bool all_reduce_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
   std::atomic<bool> failed{false};
   std::string fail_msg;
   uint32_t nd = 0;
+  uint32_t nqp = 1;
 };
 
 #endif
@@ -1489,14 +1564,17 @@ bool Dsv41RdmaRing::all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t co
   return impl_->all_gather_f32(src_dev, dst_dev, count_f32, stream, err);
 }
 bool Dsv41RdmaRing::all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32,
-                                       Stream stream, std::string& err, bool allow_bf16_wire) {
-  return impl_->all_reduce_sum_f32(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire);
+                                       Stream stream, std::string& err, bool allow_bf16_wire,
+                                       bool overlap_mode) {
+  return impl_->all_reduce_sum_f32(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire,
+                                   overlap_mode);
 }
 bool Dsv41RdmaRing::all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems,
-                                        Stream stream, std::string& err) {
-  return impl_->all_reduce_sum_bf16(src_bf16, dst_bf16, count_elems, stream, err);
+                                        Stream stream, std::string& err, bool overlap_mode) {
+  return impl_->all_reduce_sum_bf16(src_bf16, dst_bf16, count_elems, stream, err, overlap_mode);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
+uint32_t Dsv41RdmaRing::qps_per_peer() const { return impl_->nqp; }
 size_t Dsv41RdmaRing::max_slot_bytes() const { return impl_->cfg.max_bytes; }
 
 }  // namespace bf::dsv41

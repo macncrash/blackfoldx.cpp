@@ -3390,13 +3390,59 @@ class ExactReplayChunkedMockBackend final : public bf::IBatchedModelBackend {
 void test_dsv41_exact_head_cache_and_rdma_settings() {
   std::printf("[test] dsv41_exact_head_cache_and_rdma_settings...\n");
 
-  // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes, 48 SMs).
+  // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes, 48 SMs,
+  //    ps0cks multi-QP striping + overlap blocks) and multi-QP wire protocol helpers.
   {
     bf::dsv41::RdmaSettings rcfg{};
     CHECK(rcfg.max_bytes == 16777216ull);
     CHECK(rcfg.slots == 8u);
+    CHECK(rcfg.qps_per_peer == 2u);
+    CHECK(rcfg.qp_stripe_min_bytes == 65536ull);
+    CHECK(rcfg.credit_window == 0u);
+    CHECK(rcfg.overlap_blocks == 48u);
     CHECK(rcfg.stage_blocks == 48u);
     CHECK(rcfg.collect_blocks == 48u);
+
+    // Multi-QP selection: small decode stays 1-QP; large prefill stripes across QPs.
+    using namespace bf::dsv41::rdma_detail;
+    CHECK(select_active_qps(0, 4, 65536) == 1u);
+    CHECK(select_active_qps(20480, 2, 65536) == 1u);
+    CHECK(select_active_qps(65535, 4, 65536) == 1u);
+    CHECK(select_active_qps(65536, 2, 65536) == 2u);
+    CHECK(select_active_qps(2097152, 4, 65536) == 4u);
+    CHECK(select_active_qps(2097152, 1, 65536) == 1u);
+    CHECK(select_active_qps(32, 4, 0) == 2u);  // capped by 16B alignment
+
+    // 16B-aligned byte partitioning across rails & QPs covers [0, N) exactly with zero gaps.
+    for (uint64_t total : {0ull, 16ull, 48ull, 65536ull, 2097152ull, 2162688ull, 4194320ull}) {
+      for (uint32_t parts : {1u, 2u, 3u, 4u}) {
+        uint64_t covered = 0;
+        for (uint32_t i = 0; i < parts; ++i) {
+          auto [off, len] = split_part_16(total, parts, i);
+          CHECK(off == covered);
+          if (i + 1 < parts) CHECK((len % 16ull) == 0);
+          covered += len;
+        }
+        CHECK(covered == total);
+      }
+    }
+
+    // 28-bit imm_data encoding/decoding: in-order, out-of-order across QPs, and wraparound.
+    {
+      auto [q1, k1] = decode_imm_host(0, encode_imm_host(1, 2));
+      CHECK(q1 == 1 && k1 == 2);
+      // Out-of-order: q=5 arrives on QP0 before q=4 arrives on QP1.
+      auto [q5, k5] = decode_imm_host(3, encode_imm_host(5, 4));
+      CHECK(q5 == 5 && k5 == 4);
+      auto [q4, k4] = decode_imm_host(5, encode_imm_host(4, 4));
+      CHECK(q4 == 4 && k4 == 4);
+      // 28-bit boundary wraparound forward and backward.
+      const uint64_t boundary = 1ull << kImmSeqBits;
+      auto [qw_fwd, kw_fwd] = decode_imm_host(boundary - 2, encode_imm_host(boundary + 3, 2));
+      CHECK(qw_fwd == boundary + 3 && kw_fwd == 2);
+      auto [qw_bwd, kw_bwd] = decode_imm_host(boundary + 3, encode_imm_host(boundary - 1, 2));
+      CHECK(qw_bwd == boundary - 1 && kw_bwd == 2);
+    }
 
     // Uninitialized Engram zero-copy APIs reject cleanly without crashing.
     bf::dsv41::Dsv41Engram eng;

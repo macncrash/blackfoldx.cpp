@@ -74,6 +74,10 @@ struct RdmaSettings {
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
   uint32_t slots = 8;
   size_t max_bytes = 16777216;  // 16 MiB/slot x 8 slots: 2MB hugepage friendly, supports 8/16 MiB pipelined RS+AG stripes
+  uint32_t qps_per_peer = 2;    // ps0cks-style multi-QP striping per peer per rail (1..4)
+  size_t qp_stripe_min_bytes = 65536;  // >= 64 KiB/rail stripes across QPs; small decode stays 1-QP
+  uint32_t credit_window = 0;   // max in-flight send WQEs per rail before CQ drain (0 = auto 64)
+  uint32_t overlap_blocks = 48; // SM block cap on comm_stream (full 48 SMs w/ nanosleep yields)
   uint32_t stage_blocks = 48;
   uint32_t collect_blocks = 48;
   uint32_t collect_grain = 4;
@@ -84,6 +88,45 @@ struct RdmaSettings {
 };
 
 constexpr uint64_t kRdmaScatterFlag = 1ull << 63;
+
+namespace rdma_detail {
+
+constexpr uint32_t kMaxQpsPerPeer = 4;
+constexpr uint32_t kImmSeqBits = 28;
+constexpr uint64_t kImmSeqMask = (1ull << kImmSeqBits) - 1ull;
+
+inline uint32_t encode_imm_host(uint64_t q, uint32_t k_qps) noexcept {
+  return ((k_qps & 0xFu) << kImmSeqBits) | static_cast<uint32_t>(q & kImmSeqMask);
+}
+
+inline std::pair<uint64_t, uint32_t> decode_imm_host(uint64_t ref_q, uint32_t raw) noexcept {
+  const uint32_t k_qps = (raw >> kImmSeqBits) & 0xFu;
+  const uint32_t imm28 = raw & static_cast<uint32_t>(kImmSeqMask);
+  const uint64_t half = 1ull << (kImmSeqBits - 1);
+  int64_t diff = static_cast<int64_t>((imm28 - (ref_q & kImmSeqMask)) & kImmSeqMask);
+  if (diff >= static_cast<int64_t>(half)) diff -= static_cast<int64_t>(1ull << kImmSeqBits);
+  return {static_cast<uint64_t>(static_cast<int64_t>(ref_q) + diff), k_qps};
+}
+
+inline std::pair<uint64_t, uint64_t> split_part_16(uint64_t n, uint32_t parts,
+                                                   uint32_t idx) noexcept {
+  if (parts <= 1) return {0ull, n};
+  const uint64_t unit = (n / 16ull / parts) * 16ull;
+  const uint64_t off = unit * idx;
+  const uint64_t len = (idx == parts - 1) ? (n - off) : unit;
+  return {off, len};
+}
+
+inline uint32_t select_active_qps(uint64_t rail_len, uint32_t max_qps,
+                                  uint64_t min_stripe_bytes) noexcept {
+  if (max_qps <= 1 || rail_len < min_stripe_bytes || rail_len < 32ull) return 1u;
+  const uint32_t capped = max_qps > kMaxQpsPerPeer ? kMaxQpsPerPeer : max_qps;
+  const uint64_t by_align = rail_len / 16ull;
+  const uint32_t n = (by_align < capped) ? static_cast<uint32_t>(by_align) : capped;
+  return n >= 1u ? n : 1u;
+}
+
+}  // namespace rdma_detail
 
 // CUDA kernel launchers (implemented in kernels/cuda/dsv41_rdma.cu).
 int launch_rdma_stage(const void* src, int n4, void* send_ring, uint64_t* sizes, uint64_t* doorbell,
@@ -181,16 +224,20 @@ class Dsv41RdmaRing {
   // Eliminates [world, N] expansion and reduces DRAM traffic by 4x on TP=4.
   // When `allow_bf16_wire` is true and count_f32 >= 32768 (prefill), transmits BF16 on the wire
   // (2x network bandwidth) and accumulates in FP32 (toggleable via BLACKFOLD_DSV41_RDMA_BF16=0).
+  // When `overlap_mode` is true (running on comm_stream concurrently with compute), caps GPU
+  // launch blocks to cfg.overlap_blocks so compute SMs are never starved.
   bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
-                          std::string& err, bool allow_bf16_wire = false);
+                          std::string& err, bool allow_bf16_wire = false,
+                          bool overlap_mode = false);
 
   // All-reduce SUM of `count_elems` BF16 elements across all ranks into BF16 `dst_bf16`,
   // accumulating in FP32 over the 2-phase RS+AG ring (halving local DRAM traffic on prefill).
   // Requires world >= 4 and count_elems divisible by world * 8 (world * 32 for 1x32 FP8 wire).
   bool all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems, Stream stream,
-                           std::string& err);
+                           std::string& err, bool overlap_mode = false);
 
   uint32_t num_rails() const;
+  uint32_t qps_per_peer() const;
   size_t max_slot_bytes() const;
 
  private:

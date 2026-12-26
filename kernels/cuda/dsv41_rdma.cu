@@ -123,6 +123,16 @@ __device__ __forceinline__ uint64_t now_ns() {
   return t;
 }
 
+__device__ __forceinline__ void rdma_spin_pause(uint32_t iter) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if (iter > 4u) {
+    __nanosleep(64u);
+  }
+#else
+  (void)iter;
+#endif
+}
+
 __device__ __forceinline__ void pdl_enter(int pdl) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (pdl) {
@@ -151,7 +161,8 @@ __global__ void __launch_bounds__(kStageThreads)
     const int slot = static_cast<int>(q % slots);
     if (q > static_cast<uint64_t>(slots)) {
       for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
-        if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
       }
     }
     s_seq = q;
@@ -230,7 +241,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot) * world + threadIdx.x) < q;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();
@@ -288,7 +300,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot) * world + threadIdx.x) < q;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();
@@ -355,7 +368,8 @@ __global__ void __launch_bounds__(kStageThreads)
     const int slot = static_cast<int>(q % slots);
     if (q > static_cast<uint64_t>(slots)) {
       for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
-        if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
       }
     }
     s_seq = q;
@@ -432,7 +446,8 @@ __global__ void __launch_bounds__(kCollectThreads)
     const int slot2 = static_cast<int>(q2 % slots);
     if (q2 > static_cast<uint64_t>(slots)) {
       for (uint32_t i = 1; load_sys(sent + slot2) + slots < q2; ++i) {
-        if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
       }
     }
     s_q1 = q1;
@@ -449,7 +464,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot1) * world + threadIdx.x) < q1;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();
@@ -526,7 +542,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot2) * world + threadIdx.x) < q2;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();
@@ -567,7 +584,8 @@ __global__ void __launch_bounds__(kStageThreads)
     const int slot = static_cast<int>(q % slots);
     if (q > static_cast<uint64_t>(slots)) {
       for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
-        if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
       }
     }
     s_seq = q;
@@ -649,7 +667,8 @@ __global__ void __launch_bounds__(kCollectThreads)
     const int slot2 = static_cast<int>(q2 % slots);
     if (q2 > static_cast<uint64_t>(slots)) {
       for (uint32_t i = 1; load_sys(sent + slot2) + slots < q2; ++i) {
-        if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
       }
     }
     s_q1 = q1;
@@ -666,7 +685,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot1) * world + threadIdx.x) < q1;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();
@@ -746,7 +766,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   if (threadIdx.x < world && threadIdx.x != rank) {
     for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot2) * world + threadIdx.x) < q2;
          ++i) {
-      if ((i & 1023u) == 0 && load_sys(abort_word)) break;
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
     }
   }
   __syncthreads();

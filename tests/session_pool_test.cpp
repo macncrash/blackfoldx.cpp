@@ -1,4 +1,5 @@
 #include "blackfold/dsv41_engine.hpp"
+#include "blackfold/dsv41_engram.hpp"
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/session_pool.hpp"
 
@@ -3389,11 +3390,22 @@ class ExactReplayChunkedMockBackend final : public bf::IBatchedModelBackend {
 void test_dsv41_exact_head_cache_and_rdma_settings() {
   std::printf("[test] dsv41_exact_head_cache_and_rdma_settings...\n");
 
-  // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes).
+  // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes, 48 SMs).
   {
     bf::dsv41::RdmaSettings rcfg{};
     CHECK(rcfg.max_bytes == 16777216ull);
     CHECK(rcfg.slots == 8u);
+    CHECK(rcfg.stage_blocks == 48u);
+    CHECK(rcfg.collect_blocks == 48u);
+
+    // Uninitialized Engram zero-copy APIs reject cleanly without crashing.
+    bf::dsv41::Dsv41Engram eng;
+    int32_t seq[4] = {1, 2, 3, 4};
+    uint16_t dst[16]{};
+    size_t out_elems = 123;
+    std::string err;
+    CHECK(!eng.fetch_rows_into(1, seq, 4, 0, 4, dst, 16, out_elems, err));
+    CHECK(!err.empty());
   }
 
   // 2. Unit-test ExactHeadState transitions directly (live hit, lazy ckpt capture, ckpt hit,

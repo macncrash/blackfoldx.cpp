@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace bf::dsv41 {
 namespace {
@@ -842,15 +843,30 @@ int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream) {
 // Multi-rank WORLD-agnostic TP=2/4/8 CUDA kernels (for native TP=4 support)
 // ============================================================================
 
+template <bool SumBf16>
 __global__ void __launch_bounds__(256)
-k_hc_post_sum_vec4(const float4* __restrict__ G4, const uint2* __restrict__ X4,
-                   uint2* __restrict__ XOUT4, const float* __restrict__ POST,
-                   const float* __restrict__ COMB, int rows, int d4) {
+k_hc_post_sum_vec4(const std::conditional_t<SumBf16, uint2, float4>* __restrict__ G4,
+                   const uint2* __restrict__ X4, uint2* __restrict__ XOUT4,
+                   const float* __restrict__ POST, const float* __restrict__ COMB, int rows,
+                   int d4) {
   const int r = static_cast<int>(blockIdx.y);
   const int j4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows || j4 >= d4) return;
 
-  const float4 g = G4[static_cast<size_t>(r) * d4 + j4];
+  float gv[4];
+  if constexpr (SumBf16) {
+    const uint2 g = G4[static_cast<size_t>(r) * d4 + j4];
+    gv[0] = __uint_as_float(g.x << 16);
+    gv[1] = __uint_as_float(g.x & 0xFFFF0000u);
+    gv[2] = __uint_as_float(g.y << 16);
+    gv[3] = __uint_as_float(g.y & 0xFFFF0000u);
+  } else {
+    const float4 g = G4[static_cast<size_t>(r) * d4 + j4];
+    gv[0] = g.x;
+    gv[1] = g.y;
+    gv[2] = g.z;
+    gv[3] = g.w;
+  }
   const size_t base_x = static_cast<size_t>(r) * 4 * d4 + j4;
   const uint2 u0 = X4[base_x + 0 * d4];
   const uint2 u1 = X4[base_x + 1 * d4];
@@ -865,7 +881,6 @@ k_hc_post_sum_vec4(const float4* __restrict__ G4, const uint2* __restrict__ X4,
                        __uint_as_float(u2.y << 16), __uint_as_float(u2.y & 0xFFFF0000u)};
   const float x3[4] = {__uint_as_float(u3.x << 16), __uint_as_float(u3.x & 0xFFFF0000u),
                        __uint_as_float(u3.y << 16), __uint_as_float(u3.y & 0xFFFF0000u)};
-  const float gv[4] = {g.x, g.y, g.z, g.w};
 
   const float* p = POST + static_cast<size_t>(r) * 4;
   const float* c = COMB + static_cast<size_t>(r) * 16;
@@ -883,6 +898,31 @@ k_hc_post_sum_vec4(const float4* __restrict__ G4, const uint2* __restrict__ X4,
     XOUT4[base_x + o * d4] =
         make_uint2(static_cast<uint32_t>(a.x) | (static_cast<uint32_t>(a.y) << 16),
                    static_cast<uint32_t>(b.x) | (static_cast<uint32_t>(b.y) << 16));
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_hc_post_bf16_scalar(const __nv_bfloat16* __restrict__ G, const __nv_bfloat16* __restrict__ X,
+                      __nv_bfloat16* __restrict__ XOUT, const float* __restrict__ POST,
+                      const float* __restrict__ COMB, int rows, int d) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows || j >= d) return;
+
+  const float sum_g = __bfloat162float(G[static_cast<size_t>(r) * d + j]);
+  const size_t base_x = static_cast<size_t>(r) * 4 * d + j;
+  const float x0 = __bfloat162float(X[base_x + 0 * d]);
+  const float x1 = __bfloat162float(X[base_x + 1 * d]);
+  const float x2 = __bfloat162float(X[base_x + 2 * d]);
+  const float x3 = __bfloat162float(X[base_x + 3 * d]);
+
+  const float* p = POST + static_cast<size_t>(r) * 4;
+  const float* c = COMB + static_cast<size_t>(r) * 16;
+#pragma unroll
+  for (int o = 0; o < 4; ++o) {
+    const float y = p[o] * sum_g + c[0 * 4 + o] * x0 + c[1 * 4 + o] * x1 + c[2 * 4 + o] * x2 +
+                    c[3 * 4 + o] * x3;
+    XOUT[base_x + o * d] = __float2bfloat16_rn(y);
   }
 }
 
@@ -924,7 +964,7 @@ int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f
       (out_bf16 & 7u) == 0) {
     const int d4 = static_cast<int>(d / 4);
     dim3 grid(static_cast<uint32_t>((d4 + 255) / 256), static_cast<uint32_t>(rows));
-    k_hc_post_sum_vec4<<<grid, 256, 0, stream>>>(
+    k_hc_post_sum_vec4<false><<<grid, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(gathered_f32), reinterpret_cast<const uint2*>(h_bf16),
         reinterpret_cast<uint2*>(out_bf16), reinterpret_cast<const float*>(post_f32),
         reinterpret_cast<const float*>(comb_f32), static_cast<int>(rows), d4);
@@ -937,6 +977,28 @@ int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f
       reinterpret_cast<__nv_bfloat16*>(out_bf16), reinterpret_cast<const float*>(post_f32),
       reinterpret_cast<const float*>(comb_f32), static_cast<int>(world), static_cast<int>(rows),
       static_cast<int>(d));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_hc_post_bf16(uint64_t summed_bf16, uint64_t h_bf16, uint64_t post_f32,
+                        uint64_t comb_f32, uint64_t out_bf16, size_t rows, size_t d,
+                        Stream stream) {
+  if (rows == 0 || d == 0) return 0;
+  if ((d & 3u) == 0 && (summed_bf16 & 7u) == 0 && (h_bf16 & 7u) == 0 && (out_bf16 & 7u) == 0) {
+    const int d4 = static_cast<int>(d / 4);
+    dim3 grid(static_cast<uint32_t>((d4 + 255) / 256), static_cast<uint32_t>(rows));
+    k_hc_post_sum_vec4<true><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint2*>(summed_bf16), reinterpret_cast<const uint2*>(h_bf16),
+        reinterpret_cast<uint2*>(out_bf16), reinterpret_cast<const float*>(post_f32),
+        reinterpret_cast<const float*>(comb_f32), static_cast<int>(rows), d4);
+    return static_cast<int>(cudaGetLastError());
+  }
+  dim3 grid(static_cast<uint32_t>((d + 255) / 256), static_cast<uint32_t>(rows));
+  k_hc_post_bf16_scalar<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(summed_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(h_bf16),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), reinterpret_cast<const float*>(post_f32),
+      reinterpret_cast<const float*>(comb_f32), static_cast<int>(rows), static_cast<int>(d));
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -1199,10 +1261,10 @@ __device__ __forceinline__ uint4 hc_apply_rmsnorm_u4(uint4 y_u4, uint4 nw_u4, fl
 // __ldcs/__stcs streaming hints to keep W_hc_bf16 (983 KB) 100% L2-resident,
 // dynamic SMEM = s_y[8][d8] (80 KB for D=5120) + s_h[2][8][64] (16 KB) = 96 KB,
 // zero register spills (STACK:0 LOCAL:0).
-template <bool HasPosted>
+template <bool HasPosted, bool PostedBf16>
 __global__ void __launch_bounds__(512, 1)
 k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8,
-                     const float4* __restrict__ posted4, const uint4* __restrict__ w_hc8,
+                     const void* __restrict__ posted_ptr, const uint4* __restrict__ w_hc8,
                      const float* __restrict__ pre_in, const float* __restrict__ post_in,
                      const float* __restrict__ comb_in, const uint4* __restrict__ norm_w8,
                      uint4* __restrict__ x_out8, float* __restrict__ proj_sq,
@@ -1244,8 +1306,17 @@ k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8
     uint4 u0 = make_uint4(0, 0, 0, 0), u1 = u0, u2 = u0, u3 = u0;
     if constexpr (HasPosted) {
       if (my_valid && vc) {
-        g_lo = __ldcs(&posted4[my_row * (d8 * 2) + col8 * 2]);
-        g_hi = __ldcs(&posted4[my_row * (d8 * 2) + col8 * 2 + 1]);
+        if constexpr (PostedBf16) {
+          const uint4 g8 = __ldcs(&static_cast<const uint4*>(posted_ptr)[my_row * d8 + col8]);
+          g_lo = make_float4(hc_bf16_lo(g8.x), hc_bf16_hi(g8.x), hc_bf16_lo(g8.y),
+                             hc_bf16_hi(g8.y));
+          g_hi = make_float4(hc_bf16_lo(g8.z), hc_bf16_hi(g8.z), hc_bf16_lo(g8.w),
+                             hc_bf16_hi(g8.w));
+        } else {
+          const auto* posted4 = static_cast<const float4*>(posted_ptr);
+          g_lo = __ldcs(&posted4[my_row * (d8 * 2) + col8 * 2]);
+          g_hi = __ldcs(&posted4[my_row * (d8 * 2) + col8 * 2 + 1]);
+        }
         u0 = __ldcs(&h_in8[bx + 0 * d8]);
         u1 = __ldcs(&h_in8[bx + 1 * d8]);
         u2 = __ldcs(&h_in8[bx + 2 * d8]);
@@ -1413,10 +1484,10 @@ k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8
 }
 
 // Generic fallback Kernel 1 for arbitrary D (1 row per CTA, 256 threads).
-template <bool HasPosted>
+template <bool HasPosted, bool PostedBf16>
 __global__ void __launch_bounds__(256)
 k_hc_fused_pre_generic(const __nv_bfloat16* __restrict__ h_in, __nv_bfloat16* __restrict__ h_out,
-                       const float* __restrict__ posted, const __nv_bfloat16* __restrict__ w_hc,
+                       const void* __restrict__ posted_ptr, const __nv_bfloat16* __restrict__ w_hc,
                        const float* __restrict__ pre_in, const float* __restrict__ post_in,
                        const float* __restrict__ comb_in, const __nv_bfloat16* __restrict__ norm_w,
                        __nv_bfloat16* __restrict__ x_out, float* __restrict__ proj_sq,
@@ -1444,7 +1515,10 @@ k_hc_fused_pre_generic(const __nv_bfloat16* __restrict__ h_in, __nv_bfloat16* __
     const size_t base_x = r * wide + j;
     float hv[4];
     if constexpr (HasPosted) {
-      const float gv = posted[r * d + j];
+      const float gv =
+          PostedBf16
+              ? __bfloat162float(static_cast<const __nv_bfloat16*>(posted_ptr)[r * d + j])
+              : static_cast<const float*>(posted_ptr)[r * d + j];
       const float x0 = __bfloat162float(h_in[base_x + 0 * d]);
       const float x1 = __bfloat162float(h_in[base_x + 1 * d]);
       const float x2 = __bfloat162float(h_in[base_x + 2 * d]);
@@ -1584,8 +1658,8 @@ k_hc_sinkhorn(const float* __restrict__ proj_sq, size_t proj_stride,
   }
 }
 
-template <bool HasPosted>
-int launch_hc_fused_b8_impl(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t posted_f32,
+template <bool HasPosted, bool PostedBf16>
+int launch_hc_fused_b8_impl(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t posted_ptr,
                             uint64_t w_hc_bf16, uint64_t pre_in_f32, uint64_t post_in_f32,
                             uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
                             uint64_t ws_f32, size_t rows, size_t d, float eps, Stream stream) {
@@ -1594,15 +1668,15 @@ int launch_hc_fused_b8_impl(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t po
   static size_t configured_smem = 49152;
   if (dyn_smem > configured_smem) {
     cudaError_t attr_err = cudaFuncSetAttribute(
-        k_hc_fused_pre_tc_b8<HasPosted>,
+        k_hc_fused_pre_tc_b8<HasPosted, PostedBf16>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
     if (attr_err != cudaSuccess) return static_cast<int>(attr_err);
     configured_smem = dyn_smem;
   }
   const uint32_t grid = static_cast<uint32_t>((rows + 7) / 8);
-  k_hc_fused_pre_tc_b8<HasPosted><<<grid, 512, dyn_smem, stream>>>(
+  k_hc_fused_pre_tc_b8<HasPosted, PostedBf16><<<grid, 512, dyn_smem, stream>>>(
       reinterpret_cast<const uint4*>(h_in_bf16), reinterpret_cast<uint4*>(h_out_bf16),
-      reinterpret_cast<const float4*>(posted_f32), reinterpret_cast<const uint4*>(w_hc_bf16),
+      reinterpret_cast<const void*>(posted_ptr), reinterpret_cast<const uint4*>(w_hc_bf16),
       reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
       reinterpret_cast<const float*>(comb_in_f32), reinterpret_cast<const uint4*>(norm_w_bf16),
       reinterpret_cast<uint4*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d, eps);
@@ -1626,17 +1700,17 @@ int launch_hc_sinkhorn(uint64_t proj_sq_f32, size_t proj_stride, uint64_t hc_bas
 }
 
 int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_posted,
-                           uint64_t posted_f32, uint64_t w_hc_bf16, uint64_t hc_scale_f32,
+                           uint64_t posted_ptr, uint64_t w_hc_bf16, uint64_t hc_scale_f32,
                            uint64_t hc_base_f32, uint64_t pre_in_f32, uint64_t post_in_f32,
                            uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
                            uint64_t pre_out_f32, uint64_t post_out_f32, uint64_t comb_out_f32,
                            uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
-                           float hc_eps, Stream stream) {
+                           float hc_eps, Stream stream, bool posted_bf16) {
   if (rows == 0) return 0;
   const bool aligned16 =
       ((d & 7u) == 0) && ((h_in_bf16 & 15u) == 0) && ((w_hc_bf16 & 15u) == 0) &&
       ((norm_w_bf16 & 15u) == 0) && ((x_out_bf16 & 15u) == 0) &&
-      (!has_posted || (((h_out_bf16 & 15u) == 0) && ((posted_f32 & 15u) == 0)));
+      (!has_posted || (((h_out_bf16 & 15u) == 0) && ((posted_ptr & 15u) == 0)));
 
   static const size_t max_optin_smem = []() -> size_t {
     int dev = 0, val = 0;
@@ -1651,30 +1725,49 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
 
   int rc = 0;
   if (aligned16 && d > 0 && d <= 5120 && req_dyn_smem + 2048 <= max_optin_smem) {
-    rc = has_posted
-             ? launch_hc_fused_b8_impl<true>(
-                   h_in_bf16, h_out_bf16, posted_f32, w_hc_bf16, pre_in_f32, post_in_f32,
-                   comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream)
-             : launch_hc_fused_b8_impl<false>(
-                   h_in_bf16, h_out_bf16, posted_f32, w_hc_bf16, pre_in_f32, post_in_f32,
-                   comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream);
+    if (has_posted) {
+      rc = posted_bf16
+               ? launch_hc_fused_b8_impl<true, true>(
+                     h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32,
+                     comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream)
+               : launch_hc_fused_b8_impl<true, false>(
+                     h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32,
+                     comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream);
+    } else {
+      rc = launch_hc_fused_b8_impl<false, false>(
+          h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
+          norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream);
+    }
   } else {
     if (has_posted) {
-      k_hc_fused_pre_generic<true><<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
-          reinterpret_cast<const __nv_bfloat16*>(h_in_bf16),
-          reinterpret_cast<__nv_bfloat16*>(h_out_bf16),
-          reinterpret_cast<const float*>(posted_f32),
-          reinterpret_cast<const __nv_bfloat16*>(w_hc_bf16),
-          reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
-          reinterpret_cast<const float*>(comb_in_f32),
-          reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
-          reinterpret_cast<__nv_bfloat16*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d,
-          eps);
+      if (posted_bf16) {
+        k_hc_fused_pre_generic<true, true><<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(h_in_bf16),
+            reinterpret_cast<__nv_bfloat16*>(h_out_bf16),
+            reinterpret_cast<const void*>(posted_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(w_hc_bf16),
+            reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
+            reinterpret_cast<const float*>(comb_in_f32),
+            reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+            reinterpret_cast<__nv_bfloat16*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d,
+            eps);
+      } else {
+        k_hc_fused_pre_generic<true, false><<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(h_in_bf16),
+            reinterpret_cast<__nv_bfloat16*>(h_out_bf16),
+            reinterpret_cast<const void*>(posted_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(w_hc_bf16),
+            reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
+            reinterpret_cast<const float*>(comb_in_f32),
+            reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+            reinterpret_cast<__nv_bfloat16*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d,
+            eps);
+      }
     } else {
-      k_hc_fused_pre_generic<false><<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      k_hc_fused_pre_generic<false, false><<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
           reinterpret_cast<const __nv_bfloat16*>(h_in_bf16),
           reinterpret_cast<__nv_bfloat16*>(h_out_bf16),
-          reinterpret_cast<const float*>(posted_f32),
+          reinterpret_cast<const void*>(posted_ptr),
           reinterpret_cast<const __nv_bfloat16*>(w_hc_bf16),
           reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
           reinterpret_cast<const float*>(comb_in_f32),

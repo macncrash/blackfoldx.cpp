@@ -1211,11 +1211,12 @@ struct Dsv41RdmaRing::Impl {
     return true;
   }
 
-  bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
-                          std::string& err, bool allow_bf16_wire) {
-    if (count_f32 == 0) return true;
-    if ((count_f32 & 3u) != 0) {
-      err = "all_reduce_sum_f32 requires count_f32 multiple of 4";
+  bool all_reduce_sum_impl(uint64_t src_dev, uint64_t dst_dev, size_t count_elems, Stream stream,
+                           std::string& err, bool allow_bf16_wire, bool io_bf16) {
+    if (count_elems == 0) return true;
+    if ((count_elems & 3u) != 0) {
+      err = io_bf16 ? "all_reduce_sum_bf16 requires count_elems multiple of 4"
+                    : "all_reduce_sum_f32 requires count_f32 multiple of 4";
       return false;
     }
     static const bool bf16_env_on = [] {
@@ -1226,19 +1227,27 @@ struct Dsv41RdmaRing::Impl {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FP8");
       return !e || e[0] != '0';
     }();
-    const bool use_bf16 = allow_bf16_wire && bf16_env_on && (count_f32 >= 32768) &&
-                          ((count_f32 & 7u) == 0);
+    const bool use_bf16 =
+        io_bf16 ? ((count_elems & 7u) == 0)
+                : (allow_bf16_wire && bf16_env_on && (count_elems >= 32768) &&
+                   ((count_elems & 7u) == 0));
     const size_t wire_per_f4 = use_bf16 ? 8ull : 16ull;
+    const size_t elem_bytes_per_4 = io_bf16 ? 8ull : 16ull;
     const size_t max_n4 = ((cfg.max_bytes / wire_per_f4) / 2ull) * 2ull;  // even n4 -> 16B aligned
-    const size_t total_n4 = count_f32 / 4;
-    const bool use_fp8_rs_ag = use_bf16 && fp8_env_on && world >= 4 && (count_f32 >= 65536) &&
+    const size_t total_n4 = count_elems / 4;
+    const bool use_fp8_rs_ag = use_bf16 && fp8_env_on && world >= 4 && (count_elems >= 65536) &&
                                ((total_n4 % (static_cast<size_t>(world) * 8ull)) == 0);
     // 2-phase Reduce-Scatter + All-Gather for large world>=4 prefill payloads:
     // - FP8 E4M3 1x32 block-scaled wire when enabled (1.03125 B/elem, 1.94x less wire than BF16)
     // - BF16 wire fallback otherwise (2.0 B/elem, 2x less wire than FP32)
     // Pipelines micro-stripes across the 8-slot RDMA ring so GPU pack/reduce/unpack overlaps with
     // full-duplex dual-rail RS + AG on ConnectX-7 (configurable via BLACKFOLD_DSV41_RDMA_STRIPE_MB).
-    if (use_bf16 && world >= 4 && (total_n4 % world) == 0) {
+    const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
+    const size_t blk_align = static_cast<size_t>(world) * shard_align;
+    const bool rs_ag_eligible =
+        use_bf16 && world >= 4 &&
+        (io_bf16 ? ((total_n4 % blk_align) == 0) : ((total_n4 % world) == 0));
+    if (rs_ag_eligible) {
       static const size_t env_stripe_bytes = [] {
         const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_MB");
         if (!e || !e[0]) return size_t(8ull << 20);  // default 8 MiB/shard (4 MiB/rail)
@@ -1250,7 +1259,6 @@ struct Dsv41RdmaRing::Impl {
           (cfg.slots >= 6 && env_stripe_bytes > 0)
               ? std::min(cfg.max_bytes, env_stripe_bytes)
               : cfg.max_bytes;
-      const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
       // FP8 wire bytes for shard_n4 = 8*B: ((33*B + 15) & ~15) <= eff_slot_bytes
       // <=> 33*B <= (eff_slot_bytes & ~15).
       const size_t max_shard_n4 =
@@ -1269,14 +1277,13 @@ struct Dsv41RdmaRing::Impl {
           int shard_n4;
         };
         std::vector<Stripe> stripes;
-        const size_t blk_align = static_cast<size_t>(world) * shard_align;
         size_t off4 = 0;
         while (off4 < total_n4) {
           size_t rem4 = total_n4 - off4;
           size_t blk4 = std::min(rem4, max_block_n4);
           blk4 = (blk4 / blk_align) * blk_align;
           if (blk4 == 0) break;
-          stripes.push_back({off4 * 16ull, static_cast<int>(blk4 / world)});
+          stripes.push_back({off4 * elem_bytes_per_4, static_cast<int>(blk4 / world)});
           off4 += blk4;
         }
 
@@ -1288,14 +1295,14 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream)
+                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, io_bf16)
                        : launch_rdma_rs_stage_bf16(
                              reinterpret_cast<const void*>(src_dev + st.off_bytes), st.shard_n4,
                              send_buf.dev, meta_dev(sizes()), meta_dev(doorbell()),
                              meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream);
+                             static_cast<int>(cfg.stage_blocks), cfg.pdl, stream, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_stage_fp8"
                                             : "launch_rdma_rs_stage_bf16") +
@@ -1313,7 +1320,7 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             cfg.collect_blocks, cfg.pdl, stream, rs_lag)
+                             cfg.collect_blocks, cfg.pdl, stream, rs_lag, io_bf16)
                        : launch_rdma_rs_collect_ag_stage_bf16(
                              reinterpret_cast<const void*>(src_dev + st.off_bytes),
                              reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
@@ -1321,7 +1328,7 @@ struct Dsv41RdmaRing::Impl {
                              meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                             cfg.collect_blocks, cfg.pdl, stream, rs_lag);
+                             cfg.collect_blocks, cfg.pdl, stream, rs_lag, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_rs_collect_ag_stage_fp8"
                                             : "launch_rdma_rs_collect_ag_stage_bf16") +
@@ -1337,13 +1344,13 @@ struct Dsv41RdmaRing::Impl {
                              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
-                             cfg.pdl, stream, ag_lag)
+                             cfg.pdl, stream, ag_lag, io_bf16)
                        : launch_rdma_ag_collect_bf16(
                              reinterpret_cast<void*>(dst_dev + st.off_bytes), st.shard_n4,
                              recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
                              static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
                              meta_dev(abort_word()), cfg.collect_blocks, cfg.collect_grain,
-                             cfg.pdl, stream, ag_lag);
+                             cfg.pdl, stream, ag_lag, io_bf16);
           if (rc != 0) {
             err = std::string(use_fp8_rs_ag ? "launch_rdma_ag_collect_fp8"
                                             : "launch_rdma_ag_collect_bf16") +
@@ -1375,6 +1382,10 @@ struct Dsv41RdmaRing::Impl {
           if (!do_ag_collect(stripes[S - 1], 0)) return false;
         }
         if (off4 == total_n4) return true;
+        if (io_bf16) {
+          err = "all_reduce_sum_bf16 had unaligned tail after RS+AG";
+          return false;
+        }
         // Tail fallback for any remainder not divisible by (world * 2)
         if (off4 < total_n4) {
           for (; off4 < total_n4; off4 += max_n4) {
@@ -1388,6 +1399,10 @@ struct Dsv41RdmaRing::Impl {
           return true;
         }
       }
+    }
+    if (io_bf16) {
+      err = "all_reduce_sum_bf16 requires world >= 4 and RS+AG-aligned count_elems";
+      return false;
     }
     if (total_n4 <= max_n4) {
       return reduce_sum_one_slot(src_dev, dst_dev, static_cast<uint32_t>(total_n4), use_bf16,
@@ -1403,6 +1418,18 @@ struct Dsv41RdmaRing::Impl {
       }
     }
     return true;
+  }
+
+  bool all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32, Stream stream,
+                          std::string& err, bool allow_bf16_wire) {
+    return all_reduce_sum_impl(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire,
+                               /*io_bf16=*/false);
+  }
+
+  bool all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems, Stream stream,
+                           std::string& err) {
+    return all_reduce_sum_impl(src_bf16, dst_bf16, count_elems, stream, err,
+                               /*allow_bf16_wire=*/true, /*io_bf16=*/true);
   }
 };
 
@@ -1426,6 +1453,10 @@ struct Dsv41RdmaRing::Impl {
     return false;
   }
   bool all_reduce_sum_f32(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
+    err = "Dsv41RdmaRing unavailable";
+    return false;
+  }
+  bool all_reduce_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1460,6 +1491,10 @@ bool Dsv41RdmaRing::all_gather_f32(uint64_t src_dev, uint64_t dst_dev, size_t co
 bool Dsv41RdmaRing::all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_t count_f32,
                                        Stream stream, std::string& err, bool allow_bf16_wire) {
   return impl_->all_reduce_sum_f32(src_dev, dst_dev, count_f32, stream, err, allow_bf16_wire);
+}
+bool Dsv41RdmaRing::all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems,
+                                        Stream stream, std::string& err) {
+  return impl_->all_reduce_sum_bf16(src_bf16, dst_bf16, count_elems, stream, err);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
 size_t Dsv41RdmaRing::max_slot_bytes() const { return impl_->cfg.max_bytes; }

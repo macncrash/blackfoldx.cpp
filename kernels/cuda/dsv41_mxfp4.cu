@@ -30,6 +30,7 @@ thread_local bool g_force_exact_moe = false;
 }  // namespace
 
 void Dsv41NativeKernels::set_force_exact_moe(bool v) noexcept { g_force_exact_moe = v; }
+bool Dsv41NativeKernels::force_exact_moe() noexcept { return g_force_exact_moe; }
 namespace {
 
 constexpr int kMaxGroupedExperts = 1024;
@@ -1520,7 +1521,7 @@ k_mxfp4_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sw
   }
   __syncthreads();
 
-  if constexpr (!kOutF32) {
+  if constexpr (!kOutF32 && !kAccum) {
     uint16_t* sOut = smem.out_bf16;
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -1564,6 +1565,72 @@ k_mxfp4_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sw
           }
         }
       }
+    }
+  } else if constexpr (!kOutF32 && kAccum) {
+    auto* Yb = reinterpret_cast<__nv_bfloat16*>(Y);
+    float* sOutF = smem.out_f32;
+    const int sr = tid >> 4;   // 0..15 (16 rows at a time, 2 passes per 32-row wg)
+    const int sc8 = tid & 15;  // 0..15 (16 x 8 BF16s = 128 cols)
+    const bool fast_vec = ((ldy & 7) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0) &&
+                          (n0 + 128 <= N);
+    auto pack2 = [](float a, float b) -> uint32_t {
+      const __nv_bfloat162_raw raw = __nv_bfloat162_raw(__floats2bfloat162_rn(a, b));
+      return static_cast<uint32_t>(raw.x) | (static_cast<uint32_t>(raw.y) << 16);
+    };
+    for (int wg = 0; wg < 4; ++wg) {
+      if (wm == wg) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          const int nr0 = wn * 64 + ni * 16 + gid;
+          const int nr1 = nr0 + 8;
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            const int mr0 = mi * 8 + 2 * t4;
+            const int mr1 = mr0 + 1;
+            sOutF[mr0 * 128 + nr0] = acc[ni][mi][0];
+            sOutF[mr1 * 128 + nr0] = acc[ni][mi][1];
+            sOutF[mr0 * 128 + nr1] = acc[ni][mi][2];
+            sOutF[mr1 * 128 + nr1] = acc[ni][mi][3];
+          }
+        }
+      }
+      __syncthreads();
+      const int m_base = m0 + wg * 32;
+      if (fast_vec) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = sr + i * 16;
+          if (m_base + r < M) {
+            const float* src_f = sOutF + r * 128 + sc8 * 8;
+            uint4* dst =
+                reinterpret_cast<uint4*>(Yb + static_cast<int64_t>(m_base + r) * ldy) +
+                (n0 >> 3) + sc8;
+            const uint4 prev = *dst;
+            *dst = make_uint4(
+                pack2(bf16_lo_to_f32(prev.x) + src_f[0], bf16_hi_to_f32(prev.x) + src_f[1]),
+                pack2(bf16_lo_to_f32(prev.y) + src_f[2], bf16_hi_to_f32(prev.y) + src_f[3]),
+                pack2(bf16_lo_to_f32(prev.z) + src_f[4], bf16_hi_to_f32(prev.z) + src_f[5]),
+                pack2(bf16_lo_to_f32(prev.w) + src_f[6], bf16_hi_to_f32(prev.w) + src_f[7]));
+          }
+        }
+      } else {
+        const int c0 = sc8 * 8;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = sr + i * 16;
+          if (m_base + r < M) {
+            __nv_bfloat16* dst = Yb + static_cast<int64_t>(m_base + r) * ldy;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              if (n0 + c0 + k < N) {
+                dst[n0 + c0 + k] = __float2bfloat16_rn(__bfloat162float(dst[n0 + c0 + k]) +
+                                                       sOutF[r * 128 + c0 + k]);
+              }
+            }
+          }
+        }
+      }
+      if (wg + 1 < 4) __syncthreads();
     }
   } else {
     auto* Yf = reinterpret_cast<float*>(Y);
@@ -1813,7 +1880,7 @@ k_mxfp8_32x32_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restric
   }
   __syncthreads();
 
-  if constexpr (!kOutF32) {
+  if constexpr (!kOutF32 && !kAccum) {
     uint16_t* sOut = smem.out_bf16;
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -1857,6 +1924,72 @@ k_mxfp8_32x32_gemm_sm120(const uint8_t* __restrict__ W, const uint8_t* __restric
           }
         }
       }
+    }
+  } else if constexpr (!kOutF32 && kAccum) {
+    auto* Yb = reinterpret_cast<__nv_bfloat16*>(Y);
+    float* sOutF = smem.out_f32;
+    const int sr = tid >> 4;   // 0..15 (16 rows at a time, 2 passes per 32-row wg)
+    const int sc8 = tid & 15;  // 0..15 (16 x 8 BF16s = 128 cols)
+    const bool fast_vec = ((ldy & 7) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0) &&
+                          (n0 + 128 <= N);
+    auto pack2 = [](float a, float b) -> uint32_t {
+      const __nv_bfloat162_raw raw = __nv_bfloat162_raw(__floats2bfloat162_rn(a, b));
+      return static_cast<uint32_t>(raw.x) | (static_cast<uint32_t>(raw.y) << 16);
+    };
+    for (int wg = 0; wg < 4; ++wg) {
+      if (wm == wg) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          const int nr0 = wn * 64 + ni * 16 + gid;
+          const int nr1 = nr0 + 8;
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            const int mr0 = mi * 8 + 2 * t4;
+            const int mr1 = mr0 + 1;
+            sOutF[mr0 * 128 + nr0] = acc[ni][mi][0];
+            sOutF[mr1 * 128 + nr0] = acc[ni][mi][1];
+            sOutF[mr0 * 128 + nr1] = acc[ni][mi][2];
+            sOutF[mr1 * 128 + nr1] = acc[ni][mi][3];
+          }
+        }
+      }
+      __syncthreads();
+      const int m_base = m0 + wg * 32;
+      if (fast_vec) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = sr + i * 16;
+          if (m_base + r < M) {
+            const float* src_f = sOutF + r * 128 + sc8 * 8;
+            uint4* dst =
+                reinterpret_cast<uint4*>(Yb + static_cast<int64_t>(m_base + r) * ldy) +
+                (n0 >> 3) + sc8;
+            const uint4 prev = *dst;
+            *dst = make_uint4(
+                pack2(bf16_lo_to_f32(prev.x) + src_f[0], bf16_hi_to_f32(prev.x) + src_f[1]),
+                pack2(bf16_lo_to_f32(prev.y) + src_f[2], bf16_hi_to_f32(prev.y) + src_f[3]),
+                pack2(bf16_lo_to_f32(prev.z) + src_f[4], bf16_hi_to_f32(prev.z) + src_f[5]),
+                pack2(bf16_lo_to_f32(prev.w) + src_f[6], bf16_hi_to_f32(prev.w) + src_f[7]));
+          }
+        }
+      } else {
+        const int c0 = sc8 * 8;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = sr + i * 16;
+          if (m_base + r < M) {
+            __nv_bfloat16* dst = Yb + static_cast<int64_t>(m_base + r) * ldy;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              if (n0 + c0 + k < N) {
+                dst[n0 + c0 + k] = __float2bfloat16_rn(__bfloat162float(dst[n0 + c0 + k]) +
+                                                       sOutF[r * 128 + c0 + k]);
+              }
+            }
+          }
+        }
+      }
+      if (wg + 1 < 4) __syncthreads();
     }
   } else {
     auto* Yf = reinterpret_cast<float*>(Y);
@@ -4028,13 +4161,14 @@ k_mxfp4_prefill_w4a8_w2_direct(const uint8_t* __restrict__ W2, const uint8_t* __
   }
 }
 
-// Coalesced top_k pair reducer: sums w2_pair_bf16[(r*top_k + s), h] -> out_f32[r, h] directly.
+// Coalesced top_k pair reducer: sums w2_pair_bf16[(r*top_k + s), h] -> out[r, h] (FP32 or BF16).
 // Grid: ((hidden/8 + 127) / 128, R), Block: 128 (each thread reduces 8 consecutive elements).
+template <bool kOutF32>
 __global__ void __launch_bounds__(128)
-k_moe_reduce_pairs_f32(const __nv_bfloat16* __restrict__ w2_pair_bf16,
-                       const int32_t* __restrict__ pick,
-                       float* __restrict__ out_f32,
-                       int R, int slots, int top_k, int n_routed, int hidden) {
+k_moe_reduce_pairs(const __nv_bfloat16* __restrict__ w2_pair_bf16,
+                   const int32_t* __restrict__ pick,
+                   void* __restrict__ out,
+                   int R, int slots, int top_k, int n_routed, int hidden) {
   const int r = static_cast<int>(blockIdx.y);
   const int h8 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
   const int n8 = hidden >> 3;
@@ -4071,19 +4205,30 @@ k_moe_reduce_pairs_f32(const __nv_bfloat16* __restrict__ w2_pair_bf16,
       a7 += bf16_hi_to_f32(v.w);
     }
   }
-  float4* dst = reinterpret_cast<float4*>(out_f32 + static_cast<int64_t>(r) * hidden);
-  dst[2 * h8 + 0] = make_float4(a0, a1, a2, a3);
-  dst[2 * h8 + 1] = make_float4(a4, a5, a6, a7);
+  if constexpr (kOutF32) {
+    float4* dst = reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<int64_t>(r) * hidden);
+    dst[2 * h8 + 0] = make_float4(a0, a1, a2, a3);
+    dst[2 * h8 + 1] = make_float4(a4, a5, a6, a7);
+  } else {
+    auto pack2 = [](float x, float y) -> uint32_t {
+      const __nv_bfloat162_raw raw = __nv_bfloat162_raw(__floats2bfloat162_rn(x, y));
+      return static_cast<uint32_t>(raw.x) | (static_cast<uint32_t>(raw.y) << 16);
+    };
+    uint4* dst = reinterpret_cast<uint4*>(
+        static_cast<__nv_bfloat16*>(out) + static_cast<int64_t>(r) * hidden);
+    dst[h8] = make_uint4(pack2(a0, a1), pack2(a2, a3), pack2(a4, a5), pack2(a6, a7));
+  }
 }
 
-// Coalesced top_k FP8 (E4M3 + exact FP32 1x32 scale) pair reducer: sums -> out_f32[r, h].
+// Coalesced top_k FP8 (symmetric-INT8 + exact FP32 1x32 scale) pair reducer: sums -> out[r, h].
 // Grid: ((hidden/16 + 127) / 128, R), Block: 128 (each thread reduces 16 consecutive elements).
+template <bool kOutF32>
 __global__ void __launch_bounds__(128)
-k_moe_reduce_pairs_fp8_f32(const uint8_t* __restrict__ w2_pair_q8,
-                           const float* __restrict__ w2_pair_s32,
-                           const int32_t* __restrict__ pick,
-                           float* __restrict__ out_f32,
-                           int R, int slots, int top_k, int n_routed, int hidden) {
+k_moe_reduce_pairs_fp8(const uint8_t* __restrict__ w2_pair_q8,
+                       const float* __restrict__ w2_pair_s32,
+                       const int32_t* __restrict__ pick,
+                       void* __restrict__ out,
+                       int R, int slots, int top_k, int n_routed, int hidden) {
   const int r = static_cast<int>(blockIdx.y);
   const int h16 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
   const int n16 = hidden >> 4;
@@ -4124,11 +4269,24 @@ k_moe_reduce_pairs_fp8_f32(const uint8_t* __restrict__ w2_pair_q8,
       acc4(v.w, a + 12);
     }
   }
-  float4* dst = reinterpret_cast<float4*>(out_f32 + static_cast<int64_t>(r) * hidden);
-  dst[4 * h16 + 0] = make_float4(a[0], a[1], a[2], a[3]);
-  dst[4 * h16 + 1] = make_float4(a[4], a[5], a[6], a[7]);
-  dst[4 * h16 + 2] = make_float4(a[8], a[9], a[10], a[11]);
-  dst[4 * h16 + 3] = make_float4(a[12], a[13], a[14], a[15]);
+  if constexpr (kOutF32) {
+    float4* dst = reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<int64_t>(r) * hidden);
+    dst[4 * h16 + 0] = make_float4(a[0], a[1], a[2], a[3]);
+    dst[4 * h16 + 1] = make_float4(a[4], a[5], a[6], a[7]);
+    dst[4 * h16 + 2] = make_float4(a[8], a[9], a[10], a[11]);
+    dst[4 * h16 + 3] = make_float4(a[12], a[13], a[14], a[15]);
+  } else {
+    auto pack2 = [](float x, float y) -> uint32_t {
+      const __nv_bfloat162_raw raw = __nv_bfloat162_raw(__floats2bfloat162_rn(x, y));
+      return static_cast<uint32_t>(raw.x) | (static_cast<uint32_t>(raw.y) << 16);
+    };
+    uint4* dst = reinterpret_cast<uint4*>(
+        static_cast<__nv_bfloat16*>(out) + static_cast<int64_t>(r) * hidden);
+    dst[2 * h16 + 0] =
+        make_uint4(pack2(a[0], a[1]), pack2(a[2], a[3]), pack2(a[4], a[5]), pack2(a[6], a[7]));
+    dst[2 * h16 + 1] =
+        make_uint4(pack2(a[8], a[9]), pack2(a[10], a[11]), pack2(a[12], a[13]), pack2(a[14], a[15]));
+  }
 }
 
 // 4C. Prefill Tiled BF16 Tensor-Core Grouped MXFP4 MoE (R >= 16):
@@ -5575,16 +5733,44 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
   return true;
 }
 
+bool Dsv41NativeKernels::supports_bf16_experts_out(const Dsv41Experts& ex, size_t r) noexcept {
+  if (!ex.is_native || g_force_exact_moe || r < 256 || !dsv41_device_is_sm120()) return false;
+  const int n_routed = static_cast<int>(ex.count - 1u);
+  if (n_routed <= 0 || n_routed > kMaxGroupedExperts) return false;
+  if ((ex.dims & 63u) != 0 || (ex.width & 63u) != 0) return false;
+  static const bool w4a8_env_on = [] {
+    const char* e = std::getenv("BLACKFOLD_DSV41_W4A8");
+    return !e || e[0] != '0';
+  }();
+  if (!dsv41_prefill_w4a4_enabled() && !w4a8_env_on) return false;
+  if (ex.sh_w1.present()) {
+    const bool has_pf4_sh =
+        dsv41_prefill_dense_fp4_enabled() && ex.sh_w1.pf4_words != 0 && ex.sh_w1.pf4_scales != 0 &&
+        ex.sh_w3.pf4_words != 0 && ex.sh_w3.pf4_scales != 0 && ex.sh_w2.pf4_words != 0 &&
+        ex.sh_w2.pf4_scales != 0;
+    static const bool mxfp8_sh_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_MXFP8");
+      return !e || e[0] != '0';
+    }();
+    if (!has_pf4_sh && !mxfp8_sh_on) return false;
+  }
+  return true;
+}
+
 bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t x_bf16,
                                  size_t x_stride, uint64_t pick_i32, uint64_t wts_f32,
                                  uint64_t out_f32, uint64_t scratch_bf16, size_t r, size_t slots,
                                  float swiglu_limit, std::string& err,
-                                 uint64_t ws_w_bf16) const {
+                                 uint64_t ws_w_bf16, bool out_bf16) const {
   if (!ex.is_native) {
     err = "Dsv41NativeKernels::experts called on non-native Dsv41Experts";
     return false;
   }
   if (r == 0) return true;
+  if (out_bf16 && !supports_bf16_experts_out(ex, r)) {
+    err = "Dsv41NativeKernels::experts(out_bf16=true) called on unsupported shape/mode";
+    return false;
+  }
   if (ws_) ws_->reset_quant_cache();
   const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
   const int n_routed = static_cast<int>(ex.count - 1u);
@@ -5672,10 +5858,17 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             pair_q8, pair_s32, width, hidden);
 
         dim3 g_red(static_cast<uint32_t>(((hidden >> 4) + 127) / 128), static_cast<uint32_t>(r));
-        k_moe_reduce_pairs_fp8_f32<<<g_red, 128, 0, cu_s>>>(
-            pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
-            reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
-            top_k, n_routed, hidden);
+        if (out_bf16) {
+          k_moe_reduce_pairs_fp8<false><<<g_red, 128, 0, cu_s>>>(
+              pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
+              reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+              top_k, n_routed, hidden);
+        } else {
+          k_moe_reduce_pairs_fp8<true><<<g_red, 128, 0, cu_s>>>(
+              pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
+              reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+              top_k, n_routed, hidden);
+        }
       } else {
         launch_mxfp4_prefill_w4a4_w2_pair<false>(
             g2, cu_s,
@@ -5686,10 +5879,17 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             ws_->w2_pair_bf16, nullptr, width, hidden);
 
         dim3 g_red(static_cast<uint32_t>(((hidden >> 3) + 127) / 128), static_cast<uint32_t>(r));
-        k_moe_reduce_pairs_f32<<<g_red, 128, 0, cu_s>>>(
-            ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
-            reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
-            top_k, n_routed, hidden);
+        if (out_bf16) {
+          k_moe_reduce_pairs<false><<<g_red, 128, 0, cu_s>>>(
+              ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
+              reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+              top_k, n_routed, hidden);
+        } else {
+          k_moe_reduce_pairs<true><<<g_red, 128, 0, cu_s>>>(
+              ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
+              reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+              top_k, n_routed, hidden);
+        }
       }
 
       ran_grouped = true;
@@ -5698,7 +5898,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   }
 
   if (!ran_grouped && want_w4a8) {
-    const bool w4a8_direct = dsv41_w4a8_direct_enabled();
+    const bool w4a8_direct = !out_bf16 && dsv41_w4a8_direct_enabled();
     const size_t max_hw = static_cast<size_t>(std::max(hidden, width));
     if (w4a8_direct) {
       const size_t band_cfg = dsv41_w4a8_band_m();
@@ -5821,10 +6021,17 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               pair_q8, pair_s32, width, hidden);
 
           dim3 g_red(static_cast<uint32_t>(((hidden >> 4) + 127) / 128), static_cast<uint32_t>(r));
-          k_moe_reduce_pairs_fp8_f32<<<g_red, 128, 0, cu_s>>>(
-              pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
-              reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
-              top_k, n_routed, hidden);
+          if (out_bf16) {
+            k_moe_reduce_pairs_fp8<false><<<g_red, 128, 0, cu_s>>>(
+                pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
+                reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+                top_k, n_routed, hidden);
+          } else {
+            k_moe_reduce_pairs_fp8<true><<<g_red, 128, 0, cu_s>>>(
+                pair_q8, pair_s32, reinterpret_cast<const int32_t*>(pick_i32),
+                reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+                top_k, n_routed, hidden);
+          }
         } else {
           k_mxfp4_prefill_w4a8_w2_pair<false><<<g2, 256, 0, cu_s>>>(
               reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -5834,10 +6041,17 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               ws_->w2_pair_bf16, nullptr, width, hidden);
 
           dim3 g_red(static_cast<uint32_t>(((hidden >> 3) + 127) / 128), static_cast<uint32_t>(r));
-          k_moe_reduce_pairs_f32<<<g_red, 128, 0, cu_s>>>(
-              ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
-              reinterpret_cast<float*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
-              top_k, n_routed, hidden);
+          if (out_bf16) {
+            k_moe_reduce_pairs<false><<<g_red, 128, 0, cu_s>>>(
+                ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
+                reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+                top_k, n_routed, hidden);
+          } else {
+            k_moe_reduce_pairs<true><<<g_red, 128, 0, cu_s>>>(
+                ws_->w2_pair_bf16, reinterpret_cast<const int32_t*>(pick_i32),
+                reinterpret_cast<void*>(out_f32), static_cast<int>(r), static_cast<int>(slots),
+                top_k, n_routed, hidden);
+          }
         }
 
         ran_grouped = true;
@@ -5845,6 +6059,11 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
         out_initialized = true;
       }
     }
+  }
+
+  if (out_bf16 && !out_initialized) {
+    err = "Dsv41NativeKernels::experts(out_bf16=true) could not run W4A4/W4A8 pair-reduce path";
+    return false;
   }
 
   if (!out_initialized) {
@@ -6055,13 +6274,23 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                                          r, width, cu_s);
           dim3 g2(static_cast<uint32_t>((hidden + 127) / 128),
                   static_cast<uint32_t>((r + 127) / 128));
-          launch_mxfp4_gemm_sm120<true, true>(
-              g2, cu_s,
-              reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_words),
-              reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_scales),
-              reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
-              reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
-              hidden, width);
+          if (out_bf16) {
+            launch_mxfp4_gemm_sm120<false, true>(
+                g2, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
+                hidden, width);
+          } else {
+            launch_mxfp4_gemm_sm120<true, true>(
+                g2, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.pf4_scales),
+                reinterpret_cast<const uint8_t*>(ws_->w4a4_q4), ws_->w4a4_s8,
+                reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
+                hidden, width);
+          }
           ran_cublas_shared = true;
         } else if (use_mxfp8_sh) {
           if (!ran_w4a8) {
@@ -6094,13 +6323,25 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(r),
               width);
           dim3 g2(static_cast<uint32_t>((hidden + 127) / 128), static_cast<uint32_t>((r + 127) / 128));
-          launch_mxfp8_32x32_gemm_sm120<true, true>(
-              g2, cu_s,
-              reinterpret_cast<const uint8_t*>(ex.sh_w2.words),
-              reinterpret_cast<const uint8_t*>(ex.sh_w2.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
-              reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
-              hidden, width);
+          if (out_bf16) {
+            launch_mxfp8_32x32_gemm_sm120<false, true>(
+                g2, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
+                reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
+                hidden, width);
+          } else {
+            launch_mxfp8_32x32_gemm_sm120<true, true>(
+                g2, cu_s,
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.words),
+                reinterpret_cast<const uint8_t*>(ex.sh_w2.scales), ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
+                reinterpret_cast<void*>(out_f32), static_cast<int64_t>(hidden), static_cast<int>(r),
+                hidden, width);
+          }
           ran_cublas_shared = true;
+        } else if (out_bf16) {
+          err = "Dsv41NativeKernels::experts(out_bf16=true) requires MXFP4 or MXFP8 shared expert";
+          return false;
         } else if (eff_ws_w != 0) {
           cublasSetStream(cublas_, cu_s);
           const float one = 1.0f, zero = 0.0f;
@@ -6154,6 +6395,10 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     }
 
     if (!ran_cublas_shared) {
+      if (out_bf16) {
+        err = "Dsv41NativeKernels::experts(out_bf16=true) could not run MXFP4/MXFP8 shared expert";
+        return false;
+      }
       launch_fp8_shared_mr(ex, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                            static_cast<int64_t>(x_stride),
                            reinterpret_cast<__nv_bfloat16*>(shared_act),

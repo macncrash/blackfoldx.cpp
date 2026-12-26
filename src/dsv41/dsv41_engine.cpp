@@ -378,6 +378,7 @@ struct ChunkBufs {
   size_t n = 0;
   size_t start = 0;
   bool pending = false;
+  bool pending_bf16 = false;
 
   uint64_t ids = 0, pos = 0, pos0 = 0;
   uint64_t h = 0, h_alt = 0, x = 0, part = 0, part_tc = 0;
@@ -550,6 +551,8 @@ struct DeepSeekV41Engine::Impl {
   size_t pin_chunk_cap = 0;
   uint16_t* pin_engram[2]{nullptr, nullptr};
   size_t pin_engram_elems = 0;
+  size_t eng_job_out_elems[2]{0, 0};
+  bool eng_job_in_pin[2]{false, false};
   cudaEvent_t eng_upload_ev[2]{nullptr, nullptr};
   bool eng_upload_armed[2]{false, false};
   int64_t* pin_dr_hv = nullptr;
@@ -577,6 +580,19 @@ struct DeepSeekV41Engine::Impl {
   std::vector<int32_t> eng_job_tails;
   std::vector<int64_t> eng_job_positions;
   std::string eng_job_err;
+
+  struct PrefillEngramPlan {
+    bool in_flight = false;
+    int in_flight_seq_slot = -1;
+    int in_flight_layer = -1;
+    int in_flight_buf_slot = -1;
+    size_t in_flight_start = 0;
+    size_t in_flight_n = 0;
+    int next_seq_slot = -1;
+    size_t next_start = 0;
+    size_t next_n = 0;
+  };
+  PrefillEngramPlan pf_eng_persist{};
 
   size_t dirty_pos = 0;  // tracks highest written cache position for slot 0 (legacy / full-ctx)
   uint32_t max_slots = 1;
@@ -737,16 +753,27 @@ struct DeepSeekV41Engine::Impl {
         lk.unlock();
 
         std::string lerr;
-        bool ok = batched ? engram.fetch_batch_rows(layer, eng_job_tails.data(),
-                                                    eng_job_positions.data(), R, engram_buf[slot],
-                                                    lerr)
-                          : engram.fetch_rows(layer, seq, seq_len, start, R, engram_buf[slot],
-                                              lerr);
-        if (ok && pin_engram[slot] && engram_buf[slot].size() <= pin_engram_elems) {
-          std::memcpy(pin_engram[slot], engram_buf[slot].data(), engram_buf[slot].size() * 2);
+        size_t out_elems = 0;
+        const size_t need_elems = R * split.engram_rows(cfg);
+        const bool direct_pin = (pin_engram[slot] != nullptr) && (need_elems <= pin_engram_elems);
+        bool ok = false;
+        if (direct_pin) {
+          ok = batched ? engram.fetch_batch_rows_into(layer, eng_job_tails.data(),
+                                                      eng_job_positions.data(), R, pin_engram[slot],
+                                                      pin_engram_elems, out_elems, lerr)
+                       : engram.fetch_rows_into(layer, seq, seq_len, start, R, pin_engram[slot],
+                                                pin_engram_elems, out_elems, lerr);
+        } else {
+          ok = batched ? engram.fetch_batch_rows(layer, eng_job_tails.data(),
+                                                 eng_job_positions.data(), R, engram_buf[slot],
+                                                 lerr)
+                       : engram.fetch_rows(layer, seq, seq_len, start, R, engram_buf[slot], lerr);
+          out_elems = engram_buf[slot].size();
         }
 
         lk.lock();
+        eng_job_out_elems[slot] = out_elems;
+        eng_job_in_pin[slot] = direct_pin;
         eng_job_ok = ok;
         eng_job_err = std::move(lerr);
         eng_job_done = true;
@@ -808,6 +835,52 @@ struct DeepSeekV41Engine::Impl {
       return false;
     }
     return true;
+  }
+
+  void drain_persistent_engram() {
+    if (pf_eng_persist.in_flight) {
+      std::string ign;
+      wait_engram_job(ign);
+      pf_eng_persist.in_flight = false;
+    }
+    pf_eng_persist = {};
+  }
+
+  static size_t interleave_chunk_rows(size_t eff_chunk_rows) {
+    size_t v = 8192;
+    if (const char* e = std::getenv("BLACKFOLD_DSV41_INTERLEAVE_CHUNK")) {
+      char* end = nullptr;
+      long parsed = std::strtol(e, &end, 10);
+      if (end && end != e && parsed > 0) {
+        v = static_cast<size_t>(parsed);
+      }
+    }
+    return std::clamp<size_t>(v, std::min<size_t>(256, eff_chunk_rows), eff_chunk_rows);
+  }
+
+  static bool prefill_bf16_ar_enabled() {
+    static const bool on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_BF16_AR");
+      return !e || e[0] != '0';
+    }();
+    return on;
+  }
+
+  static bool fused_hc_enabled() {
+    static const bool on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_FUSED_HC");
+      return !e || e[0] != '0';
+    }();
+    return on;
+  }
+
+  bool can_use_prefill_bf16_ar(size_t count_elems) const {
+    if (!prefill_bf16_ar_enabled() || !fused_hc_enabled() || !use_rdma_sum() || split.world < 4) {
+      return false;
+    }
+    if (Dsv41NativeKernels::force_exact_moe()) return false;
+    return count_elems >= 65536 &&
+           (count_elems % (static_cast<size_t>(split.world) * 32ull)) == 0;
   }
 
   tri::Ctx tctx(size_t decode_rows = tri::kDecodeRowsDefault) const {
@@ -1072,6 +1145,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   void unload() {
+    drain_persistent_engram();
     stop_engram_worker();
     if (stream) cudaStreamSynchronize(stream);
     clear_prefix_caches();
@@ -1143,6 +1217,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool clear_state_caches_slot(int slot_id, bool full_clear, bool clear_dpool, std::string& err) {
+    drain_persistent_engram();
     if (slot_id <= 0) {
       exact_head.invalidate();
     }
@@ -2299,16 +2374,33 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
+  bool flush_pending_hc_post(std::string& err) {
+    if (!ch.pending) return true;
+    if (ch.pending_bf16) {
+      if (launch_hc_post_bf16(ch.gm, ch.h, ch.post, ch.comb, ch.h, ch.n, cfg.hidden,
+                              cu_stream()) != 0) {
+        err = "launch_hc_post_bf16 failed";
+        return false;
+      }
+    } else {
+      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), ch.n,
+                        cfg.hidden, err)) {
+        return false;
+      }
+    }
+    ch.pending = false;
+    ch.pending_bf16 = false;
+    return true;
+  }
+
   bool prompt_hc_pre_tc(uint64_t& h_inout, uint64_t& h_alt_inout, bool has_posted, uint64_t posted,
                         const uint64_t hc_params[3], uint64_t hc_fn_bf16, uint64_t pre_in,
-                        uint64_t norm_w, uint64_t pre_out, std::string& err) {
+                        uint64_t norm_w, uint64_t pre_out, std::string& err,
+                        bool posted_bf16 = false) {
     const size_t n = ch.n;
     const size_t d = cfg.hidden;
     const size_t wide = 4 * d;
-    static const bool fused_hc_on = [] {
-      const char* e = std::getenv("BLACKFOLD_DSV41_FUSED_HC");
-      return !e || e[0] != '0';
-    }();
+    const bool fused_hc_on = fused_hc_enabled();
     uint64_t fn_bf16 = hc_fn_bf16;
     if (!fn_bf16) {
       launch_f32_to_bf16(hc_params[0], ch.ws_w, 24 * wide, cu_stream());
@@ -2318,12 +2410,16 @@ struct DeepSeekV41Engine::Impl {
       if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
                                  hc_params[2], pre_in, ch.post, ch.comb, norm_w, ch.x, pre_out,
                                  ch.post, ch.comb, ch.part_tc, n, d, cfg.hc_iters, cfg.eps,
-                                 cfg.hc_eps, cu_stream()) != 0) {
+                                 cfg.hc_eps, cu_stream(), posted_bf16) != 0) {
         err = "launch_hc_fused_pre_tc failed";
         return false;
       }
       if (has_posted) std::swap(h_inout, h_alt_inout);
       return true;
+    }
+    if (has_posted && posted_bf16) {
+      err = "prompt_hc_pre_tc(posted_bf16=true) requires BLACKFOLD_DSV41_FUSED_HC=1";
+      return false;
     }
     if (launch_zero_part_sq(ch.part_tc, n, cu_stream()) != 0) {
       err = "launch_zero_part_sq failed";
@@ -2363,11 +2459,19 @@ struct DeepSeekV41Engine::Impl {
     const auto& lay = w.layers[li];
     if (use_rdma_sum() && ch.n >= 64) {
       const bool had_pending = ch.pending;
+      const bool had_bf16 = ch.pending_bf16;
       ch.pending = false;
+      ch.pending_bf16 = false;
       return prompt_hc_pre_tc(ch.h, ch.h_alt, had_pending, ch.gm, lay.hc_attn, hc_attn_bf16[li],
-                              ch.pre, lay.attn_norm, ch.pre_a, err);
+                              ch.pre, lay.attn_norm, ch.pre_a, err, had_bf16);
     }
     if (ch.pending) {
+      if (ch.pending_bf16) {
+        if (!flush_pending_hc_post(err)) return false;
+        return tri::hc_pre(tctx(), ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre,
+                           lay.attn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_a,
+                           ch.post, ch.comb, ch.part, ch.n, cfg.hidden, err);
+      }
       uint64_t src = 0;
       tri::Posted ps{ch.gm, posted_world(), ch.h_alt, true};
       if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre,
@@ -2376,6 +2480,7 @@ struct DeepSeekV41Engine::Impl {
         return false;
       std::swap(ch.h, ch.h_alt);
       ch.pending = false;
+      ch.pending_bf16 = false;
     } else {
       if (!tri::hc_pre(tctx(), ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre,
                        lay.attn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_a, ch.post,
@@ -2568,7 +2673,8 @@ struct DeepSeekV41Engine::Impl {
   };
 
   bool prompt_attention(int li, size_t floor, bool kv_done, PromptShared& sh, int slot_id,
-                        std::string& err, AttnProfAccum* attn_prof = nullptr) {
+                        std::string& err, AttnProfAccum* attn_prof = nullptr,
+                        bool out_bf16_pa = false) {
     using Clock = std::chrono::steady_clock;
     auto amark = [&](double& acc, auto&& fn) -> bool {
       if (!attn_prof) return fn();
@@ -2770,51 +2876,54 @@ struct DeepSeekV41Engine::Impl {
         }
         if (!grouped(n, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
       }
-      return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, true, cfg.hidden, err);
+      return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, !out_bf16_pa, cfg.hidden, err);
     });
   }
 
   double dummy_prof_ = 0.0;
 
-  struct PrefillEngramPlan {
-    bool in_flight = false;
-    int in_flight_layer = -1;
-    int in_flight_slot = -1;
-    size_t next_start = 0;
-    size_t next_n = 0;
-  };
-
   bool prompt_engram_apply(int li, const int32_t* seq, size_t seq_len, PrefillEngramPlan* pf_eng,
-                           std::string& err) {
+                           int seq_slot, std::string& err) {
     const auto& lay = w.layers[li];
     if (!lay.engram_wkv.present()) return true;
     const size_t n = ch.n;
-    if (ch.pending) {
-      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), n, cfg.hidden,
-                        err))
-        return false;
-      ch.pending = false;
-    }
+    if (!flush_pending_hc_post(err)) return false;
     const int eslot = std::max(0, std::min(1, cfg.engram_slot(li)));
-    if (pf_eng && pf_eng->in_flight && pf_eng->in_flight_layer == li &&
-        pf_eng->in_flight_slot == eslot) {
+    const bool hit_inflight =
+        pf_eng && pf_eng->in_flight && pf_eng->in_flight_seq_slot == seq_slot &&
+        pf_eng->in_flight_layer == li && pf_eng->in_flight_buf_slot == eslot &&
+        pf_eng->in_flight_start == ch.start && pf_eng->in_flight_n == n;
+    if (hit_inflight) {
       if (!wait_engram_job(err)) return false;
       pf_eng->in_flight = false;
     } else {
+      if (pf_eng && pf_eng->in_flight) {
+        std::string ign;
+        wait_engram_job(ign);
+        pf_eng->in_flight = false;
+      }
       if (eng_upload_armed[eslot]) {
         cudaEventSynchronize(eng_upload_ev[eslot]);
         eng_upload_armed[eslot] = false;
       }
-      if (!engram.fetch_rows(li, seq, seq_len, ch.start, n, engram_buf[eslot], err)) return false;
-      if (pin_engram[eslot] && engram_buf[eslot].size() <= pin_engram_elems) {
-        std::memcpy(pin_engram[eslot], engram_buf[eslot].data(), engram_buf[eslot].size() * 2);
+      const size_t need_elems = n * split.engram_rows(cfg);
+      if (pin_engram[eslot] && need_elems <= pin_engram_elems) {
+        size_t out_elems = 0;
+        if (!engram.fetch_rows_into(li, seq, seq_len, ch.start, n, pin_engram[eslot],
+                                    pin_engram_elems, out_elems, err))
+          return false;
+        eng_job_out_elems[eslot] = out_elems;
+        eng_job_in_pin[eslot] = true;
+      } else {
+        if (!engram.fetch_rows(li, seq, seq_len, ch.start, n, engram_buf[eslot], err)) return false;
+        eng_job_out_elems[eslot] = engram_buf[eslot].size();
+        eng_job_in_pin[eslot] = false;
       }
     }
-    const void* src_host =
-        (pin_engram[eslot] && engram_buf[eslot].size() <= pin_engram_elems)
-            ? static_cast<const void*>(pin_engram[eslot])
-            : static_cast<const void*>(engram_buf[eslot].data());
-    if (!upload(ch.eb, src_host, engram_buf[eslot].size() * 2, err)) return false;
+    const void* src_host = eng_job_in_pin[eslot]
+                               ? static_cast<const void*>(pin_engram[eslot])
+                               : static_cast<const void*>(engram_buf[eslot].data());
+    if (!upload(ch.eb, src_host, eng_job_out_elems[eslot] * 2, err)) return false;
     if (eng_upload_ev[eslot]) {
       cudaEventRecord(eng_upload_ev[eslot], stream);
       eng_upload_armed[eslot] = true;
@@ -2824,15 +2933,17 @@ struct DeepSeekV41Engine::Impl {
     if (pf_eng && !pf_eng->in_flight && !cfg.engram_layers.empty()) {
       int next_layer = -1;
       int next_slot = -1;
+      int next_seq_slot = seq_slot;
       size_t nstart = 0, nn = 0;
       if (eslot + 1 < static_cast<int>(cfg.engram_layers.size())) {
         next_layer = cfg.engram_layers[eslot + 1];
         next_slot = eslot + 1;
         nstart = ch.start;
         nn = n;
-      } else if (pf_eng->next_n > 0) {
+      } else if (pf_eng->next_n > 0 && pf_eng->next_seq_slot == seq_slot) {
         next_layer = cfg.engram_layers[0];
         next_slot = 0;
+        next_seq_slot = pf_eng->next_seq_slot;
         nstart = pf_eng->next_start;
         nn = pf_eng->next_n;
       }
@@ -2843,21 +2954,29 @@ struct DeepSeekV41Engine::Impl {
         }
         kick_engram_job(next_layer, next_slot, seq, seq_len, nstart, nn);
         pf_eng->in_flight = true;
+        pf_eng->in_flight_seq_slot = next_seq_slot;
         pf_eng->in_flight_layer = next_layer;
-        pf_eng->in_flight_slot = next_slot;
+        pf_eng->in_flight_buf_slot = next_slot;
+        pf_eng->in_flight_start = nstart;
+        pf_eng->in_flight_n = nn;
       }
     }
 
-    if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, true, lay.engram_wkv.n, err))
-      return false;
     const size_t en = lay.engram_wkv.n;
-    if (!reduce_sum_f32(ch.ek, ch.ekg, n * en, err, true)) return false;
-    if (use_rdma_sum()) {
-      launch_f32_to_bf16(ch.ekg, ch.kv, n * en, cu_stream());
-    } else if (split.world == 2) {
-      launch_add2_bf16(ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en, cu_stream());
+    const bool eng_bf16 = can_use_prefill_bf16_ar(n * en);
+    if (eng_bf16) {
+      if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err)) return false;
+      if (!rdma.all_reduce_sum_bf16(ch.ek, ch.kv, n * en, cu_stream(), err)) return false;
     } else {
-      launch_sum_world_bf16(ch.ekg, ch.kv, n * en, split.world, cu_stream());
+      if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, true, en, err)) return false;
+      if (!reduce_sum_f32(ch.ek, ch.ekg, n * en, err, true)) return false;
+      if (use_rdma_sum()) {
+        launch_f32_to_bf16(ch.ekg, ch.kv, n * en, cu_stream());
+      } else if (split.world == 2) {
+        launch_add2_bf16(ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en, cu_stream());
+      } else {
+        launch_sum_world_bf16(ch.ekg, ch.kv, n * en, split.world, cu_stream());
+      }
     }
     if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, n, cfg.hidden,
                           err))
@@ -2918,6 +3037,7 @@ struct DeepSeekV41Engine::Impl {
     ch.n = n;
     ch.start = start;
     ch.pending = false;
+    ch.pending_bf16 = false;
     const bool use_pin_ip = (pin_ids && pin_pos && n <= pin_chunk_cap);
     if (use_pin_ip && pin_chunk_armed && pin_chunk_ev) {
       cudaEventSynchronize(pin_chunk_ev);
@@ -2966,36 +3086,38 @@ struct DeepSeekV41Engine::Impl {
       }
       ++ran_layers;
       if (w.layers[li].engram_wkv.present()) {
-        if (!pmark(pf_eng, [&]() { return prompt_engram_apply(li, seq, seq_len, pf_engram, err); }))
+        if (!pmark(pf_eng, [&]() {
+              return prompt_engram_apply(li, seq, seq_len, pf_engram, slot_id, err);
+            }))
           return false;
       }
       if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
         for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
           if (cfg.dspark_taps[j] == li) {
-            if (ch.pending) {
-              if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), ch.n,
-                                cfg.hidden, err))
-                return false;
-              ch.pending = false;
-            }
+            if (!flush_pending_hc_post(err)) return false;
             launch_exact_hc_mean4(ch.h, ch.taps + j * ch.cap * cfg.hidden * 2, cfg.hidden, ch.n,
                                   cfg.hidden, cu_stream());
           }
         }
       }
       if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err); })) return false;
+      const bool attn_bf16 = (ch.n >= 64) && can_use_prefill_bf16_ar(ch.n * cfg.hidden);
       if (!pmark(pf_attn, [&]() {
-            return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr);
+            return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr,
+                                    attn_bf16);
           }))
         return false;
-      if (!pmark(pf_ga,
-                 [&]() { return reduce_sum_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err, true); }))
+      if (!pmark(pf_ga, [&]() {
+            return attn_bf16
+                       ? rdma.all_reduce_sum_bf16(ch.pa, ch.ga, ch.n * cfg.hidden, cu_stream(), err)
+                       : reduce_sum_f32(ch.pa, ch.ga, ch.n * cfg.hidden, err, true);
+          }))
         return false;
       if (!pmark(pf_fmix, [&]() {
             const auto& lay = w.layers[li];
             if (use_rdma_sum() && ch.n >= 64) {
               return prompt_hc_pre_tc(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
-                                      ch.pre_a, lay.ffn_norm, ch.pre_f, err);
+                                      ch.pre_a, lay.ffn_norm, ch.pre_f, err, attn_bf16);
             }
             uint64_t src = 0;
             tri::Posted ps{ch.ga, posted_world(), ch.h_alt, true};
@@ -3008,6 +3130,7 @@ struct DeepSeekV41Engine::Impl {
             return true;
           }))
         return false;
+      bool moe_bf16 = false;
       {
         const auto& lay = w.layers[li];
         const size_t sl = cfg.top_k + 1;
@@ -3033,11 +3156,13 @@ struct DeepSeekV41Engine::Impl {
                                 shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err);
             }))
           return false;
+        moe_bf16 = (ch.n >= 256) && can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
+                   Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
         if (!pmark(pf_exp, [&]() {
               if (lay.experts.is_native) {
                 return native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick, ch.wts,
                                       ch.pm, native_moe_scratch, ch.n, sl, cfg.swiglu_limit, err,
-                                      ch.ws_w);
+                                      ch.ws_w, moe_bf16);
               }
               if (ch.n < kExactRows) {
                 return exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden,
@@ -3048,15 +3173,17 @@ struct DeepSeekV41Engine::Impl {
             }))
           return false;
       }
-      if (!pmark(pf_gm,
-                 [&]() { return reduce_sum_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err, true); }))
+      if (!pmark(pf_gm, [&]() {
+            return moe_bf16
+                       ? rdma.all_reduce_sum_bf16(ch.pm, ch.gm, ch.n * cfg.hidden, cu_stream(), err)
+                       : reduce_sum_f32(ch.pm, ch.gm, ch.n * cfg.hidden, err, true);
+          }))
         return false;
       std::swap(ch.pre, ch.pre_f);
       if (capture_hiddens) {
-        if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), ch.n,
-                          cfg.hidden, err))
-          return false;
-        ch.pending = false;
+        ch.pending = true;
+        ch.pending_bf16 = moe_bf16;
+        if (!flush_pending_hc_post(err)) return false;
         const uint64_t lh = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
         const uint64_t lp = ch.pre + (ch.n - 1) * cfg.hc * 4;
         if (!tri::collapse(tctx(), lh, lp, hid_tmp_bf16, 1, cfg.hidden, err)) return false;
@@ -3064,16 +3191,12 @@ struct DeepSeekV41Engine::Impl {
                            cfg.hidden, cu_stream());
       } else {
         ch.pending = true;
+        ch.pending_bf16 = moe_bf16;
       }
     }
 
     // Final head on last row
-    if (ch.pending) {
-      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), ch.n,
-                        cfg.hidden, err))
-        return false;
-      ch.pending = false;
-    }
+    if (!flush_pending_hc_post(err)) return false;
     if (skip_final_head) {
       reached_head = true;
       return true;
@@ -3124,6 +3247,7 @@ struct DeepSeekV41Engine::Impl {
 
   bool fill_prompt(const int32_t* seq, size_t seq_len, const FillPlan& plan, std::string& err,
                    const TickCallback& on_tick = nullptr, bool* cancelled_out = nullptr) {
+    drain_persistent_engram();
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "prompt length out of bounds";
       return false;
@@ -3262,8 +3386,11 @@ struct DeepSeekV41Engine::Impl {
         }
         kick_engram_job(cfg.engram_layers[0], 0, seq, seq_len, start_off, n0);
         pf_eng.in_flight = true;
+        pf_eng.in_flight_seq_slot = 0;
         pf_eng.in_flight_layer = cfg.engram_layers[0];
-        pf_eng.in_flight_slot = 0;
+        pf_eng.in_flight_buf_slot = 0;
+        pf_eng.in_flight_start = start_off;
+        pf_eng.in_flight_n = n0;
       }
     }
 
@@ -3309,6 +3436,7 @@ struct DeepSeekV41Engine::Impl {
           }
         }
       } else {
+        pf_eng.next_seq_slot = 0;
         pf_eng.next_start = start + n;
         pf_eng.next_n = next_chunk_len(start + n);
         bool reached = false;
@@ -4078,6 +4206,7 @@ struct DeepSeekV41Engine::Impl {
                          const int* row_slots, const int64_t* row_ids, const int64_t* row_pos,
                          size_t R, bool full_ctx_slot0, bool absorb_dpool, std::string& err,
                          size_t seq_base_off = 0) {
+    drain_persistent_engram();
     if (R == 0 || R > kRoundMaxRows) {
       err = "bad round row count";
       return false;
@@ -4119,6 +4248,10 @@ struct DeepSeekV41Engine::Impl {
     const size_t start_pos = use_batch_eng ? 0 : (static_cast<size_t>(row_pos[0]) - seq_base_off);
     bool job_in_flight = false;
     if (!cfg.engram_layers.empty() && cfg.engram_layers[0] > 0) {
+      if (eng_upload_armed[0]) {
+        cudaEventSynchronize(eng_upload_ev[0]);
+        eng_upload_armed[0] = false;
+      }
       if (use_batch_eng) {
         kick_engram_batch_job(cfg.engram_layers[0], 0, batch_tails, row_pos, R);
       } else {
@@ -4198,14 +4331,41 @@ struct DeepSeekV41Engine::Impl {
             if (!wait_engram_job(err)) return false;
             job_in_flight = false;
           } else {
-            const bool ok =
-                use_batch_eng
-                    ? engram.fetch_batch_rows(li, batch_tails, row_pos, R, engram_buf[eslot], err)
-                    : engram.fetch_rows(li, seq, seq_len, start_pos, R, engram_buf[eslot], err);
-            if (!ok) return false;
-            std::memcpy(pin_engram[eslot], engram_buf[eslot].data(), engram_buf[eslot].size() * 2);
+            if (eng_upload_armed[eslot]) {
+              cudaEventSynchronize(eng_upload_ev[eslot]);
+              eng_upload_armed[eslot] = false;
+            }
+            const size_t need_elems = R * split.engram_rows(cfg);
+            if (pin_engram[eslot] && need_elems <= pin_engram_elems) {
+              size_t out_elems = 0;
+              const bool ok =
+                  use_batch_eng
+                      ? engram.fetch_batch_rows_into(li, batch_tails, row_pos, R,
+                                                     pin_engram[eslot], pin_engram_elems, out_elems,
+                                                     err)
+                      : engram.fetch_rows_into(li, seq, seq_len, start_pos, R, pin_engram[eslot],
+                                               pin_engram_elems, out_elems, err);
+              if (!ok) return false;
+              eng_job_out_elems[eslot] = out_elems;
+              eng_job_in_pin[eslot] = true;
+            } else {
+              const bool ok =
+                  use_batch_eng
+                      ? engram.fetch_batch_rows(li, batch_tails, row_pos, R, engram_buf[eslot], err)
+                      : engram.fetch_rows(li, seq, seq_len, start_pos, R, engram_buf[eslot], err);
+              if (!ok) return false;
+              eng_job_out_elems[eslot] = engram_buf[eslot].size();
+              eng_job_in_pin[eslot] = false;
+            }
           }
-          if (!upload(rd.e_in, pin_engram[eslot], engram_buf[eslot].size() * 2, err)) return false;
+          const void* src_host = eng_job_in_pin[eslot]
+                                     ? static_cast<const void*>(pin_engram[eslot])
+                                     : static_cast<const void*>(engram_buf[eslot].data());
+          if (!upload(rd.e_in, src_host, eng_job_out_elems[eslot] * 2, err)) return false;
+          if (eng_upload_ev[eslot]) {
+            cudaEventRecord(eng_upload_ev[eslot], stream);
+            eng_upload_armed[eslot] = true;
+          }
         }
       }
 
@@ -4216,6 +4376,10 @@ struct DeepSeekV41Engine::Impl {
       if (end < cfg.layers && w.layers[end].engram_wkv.present()) {
         const int next_slot = cfg.engram_slot(end);
         if (next_slot >= 0 && next_slot < 2) {
+          if (eng_upload_armed[next_slot]) {
+            cudaEventSynchronize(eng_upload_ev[next_slot]);
+            eng_upload_armed[next_slot] = false;
+          }
           if (use_batch_eng) {
             kick_engram_batch_job(end, next_slot, batch_tails, row_pos, R);
           } else {
@@ -4932,7 +5096,8 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool send_begin_prefill_slot_cmd(int slot_id, const FillPlan& plan, bool clear_dpool,
-                                   const std::vector<int32_t>& seq, std::string& err) {
+                                   uint32_t first_n, const std::vector<int32_t>& seq,
+                                   std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdBeginPrefillSlot);
     buf.put<int32_t>(slot_id);
@@ -4944,6 +5109,7 @@ struct DeepSeekV41Engine::Impl {
     buf.put<uint32_t>(plan.end_pos);
     buf.put<uint32_t>(plan.end_slot);
     buf.put<uint32_t>(clear_dpool ? 1u : 0u);
+    buf.put<uint32_t>(first_n);
     buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
     buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
@@ -4952,7 +5118,7 @@ struct DeepSeekV41Engine::Impl {
   bool send_step_prefill_slot_cmd(int slot_id, size_t start, size_t n, size_t replay,
                                   bool save_split, uint32_t split_slot, bool save_end,
                                   uint32_t end_slot, bool absorb_dpool, bool use_fast_tail,
-                                  std::string& err) {
+                                  size_t next_start, size_t next_n, std::string& err) {
     ByteBuf buf;
     buf.put<uint32_t>(kCmdStepPrefillSlot);
     buf.put<int32_t>(slot_id);
@@ -4964,6 +5130,8 @@ struct DeepSeekV41Engine::Impl {
     buf.put<uint32_t>(flags);
     buf.put<uint32_t>(split_slot);
     buf.put<uint32_t>(end_slot);
+    buf.put<uint32_t>(static_cast<uint32_t>(next_start));
+    buf.put<uint32_t>(static_cast<uint32_t>(next_n));
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
@@ -5000,7 +5168,9 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool apply_begin_prefill_slot_local(int slot_id, const FillPlan& plan, bool clear_dpool,
-                                      const std::vector<int32_t>& prompt_ids, std::string& err) {
+                                      uint32_t first_n, const std::vector<int32_t>& prompt_ids,
+                                      std::string& err) {
+    drain_persistent_engram();
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots.size()) {
       err = "invalid dsv41 slot_id";
       return false;
@@ -5131,13 +5301,33 @@ struct DeepSeekV41Engine::Impl {
     st.sam_cooldown = 0;
     st.sam_indexed = false;
     st.rng_seeded = false;
+
+    // Pre-kick Chunk 0 Layer 1 Engram fetch into persistent plan so NVMe I/O overlaps with
+    // clear_state_caches_slot GPU memset & rank-0 -> follower RPC round-trip!
+    if (!st.exact_head_hit && start_off < seq_len && !cfg.engram_layers.empty() && first_n > 0 &&
+        start_off + static_cast<size_t>(first_n) <= seq_len) {
+      if (eng_upload_armed[0]) {
+        cudaEventSynchronize(eng_upload_ev[0]);
+        eng_upload_armed[0] = false;
+      }
+      kick_engram_job(cfg.engram_layers[0], 0, st.seq.data(), seq_len, start_off, first_n);
+      pf_eng_persist.in_flight = true;
+      pf_eng_persist.in_flight_seq_slot = slot_id;
+      pf_eng_persist.in_flight_layer = cfg.engram_layers[0];
+      pf_eng_persist.in_flight_buf_slot = 0;
+      pf_eng_persist.in_flight_start = start_off;
+      pf_eng_persist.in_flight_n = first_n;
+      pf_eng_persist.next_seq_slot = -1;
+      pf_eng_persist.next_start = 0;
+      pf_eng_persist.next_n = 0;
+    }
     return true;
   }
 
   bool apply_step_prefill_slot_local(int slot_id, size_t start, size_t n, size_t replay,
                                      bool save_split, uint32_t split_slot, bool save_end,
                                      uint32_t end_slot, bool absorb_dpool, bool use_fast_tail,
-                                     std::string& err) {
+                                     size_t next_start, size_t next_n, std::string& err) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots.size()) {
       err = "invalid dsv41 slot_id in step_prefill";
       return false;
@@ -5152,6 +5342,7 @@ struct DeepSeekV41Engine::Impl {
       invalidate_slot_dpool(slot_id);
     }
     if (use_fast_tail && n <= kRingExtra && n <= kRoundMaxRows) {
+      drain_persistent_engram();
       int64_t rids[kRoundMaxRows]{};
       int64_t rpos[kRoundMaxRows]{};
       for (size_t j = 0; j < n; ++j) {
@@ -5176,43 +5367,53 @@ struct DeepSeekV41Engine::Impl {
         }
       }
     } else {
-      PrefillEngramPlan pf_eng{};
-      struct EngGuard {
-        Impl* self;
-        PrefillEngramPlan& plan;
-        ~EngGuard() {
-          if (plan.in_flight) {
-            std::string ign;
-            self->wait_engram_job(ign);
-            plan.in_flight = false;
-          }
-        }
-      } eng_guard{this, pf_eng};
+      const bool valid_next = (next_n > 0 && next_start + next_n <= seq_len);
+      pf_eng_persist.next_seq_slot = valid_next ? slot_id : -1;
+      pf_eng_persist.next_start = valid_next ? next_start : 0;
+      pf_eng_persist.next_n = valid_next ? next_n : 0;
       if (!cfg.engram_layers.empty()) {
-        if (eng_upload_armed[0]) {
-          cudaEventSynchronize(eng_upload_ev[0]);
-          eng_upload_armed[0] = false;
+        const bool reuse_inflight =
+            pf_eng_persist.in_flight && pf_eng_persist.in_flight_seq_slot == slot_id &&
+            pf_eng_persist.in_flight_layer == cfg.engram_layers[0] &&
+            pf_eng_persist.in_flight_buf_slot == 0 && pf_eng_persist.in_flight_start == start &&
+            pf_eng_persist.in_flight_n == n;
+        if (!reuse_inflight) {
+          if (pf_eng_persist.in_flight) {
+            std::string ign;
+            wait_engram_job(ign);
+            pf_eng_persist.in_flight = false;
+          }
+          if (eng_upload_armed[0]) {
+            cudaEventSynchronize(eng_upload_ev[0]);
+            eng_upload_armed[0] = false;
+          }
+          kick_engram_job(cfg.engram_layers[0], 0, st.seq.data(), seq_len, start, n);
+          pf_eng_persist.in_flight = true;
+          pf_eng_persist.in_flight_seq_slot = slot_id;
+          pf_eng_persist.in_flight_layer = cfg.engram_layers[0];
+          pf_eng_persist.in_flight_buf_slot = 0;
+          pf_eng_persist.in_flight_start = start;
+          pf_eng_persist.in_flight_n = n;
         }
-        kick_engram_job(cfg.engram_layers[0], 0, st.seq.data(), seq_len, start, n);
-        pf_eng.in_flight = true;
-        pf_eng.in_flight_layer = cfg.engram_layers[0];
-        pf_eng.in_flight_slot = 0;
       }
       bool reached = false;
-      if (!prompt_fill_chunk(st.seq.data(), seq_len, start, n, replay, reached, err, false, &pf_eng,
-                             slot_id, absorb_dpool)) {
+      if (!prompt_fill_chunk(st.seq.data(), seq_len, start, n, replay, reached, err, false,
+                             &pf_eng_persist, slot_id, absorb_dpool)) {
+        drain_persistent_engram();
         if (slot_id == 0) clear_prefix_caches();
         return false;
       }
     }
     if (slot_id == 0 && save_split) {
       if (!save_prefix_checkpoint(split_slot, start + n, err)) {
+        drain_persistent_engram();
         clear_prefix_caches();
         return false;
       }
     }
     if (slot_id == 0 && save_end && start + n == seq_len) {
       if (!save_prefix_checkpoint(end_slot, seq_len, err)) {
+        drain_persistent_engram();
         clear_prefix_caches();
         return false;
       }
@@ -5224,6 +5425,7 @@ struct DeepSeekV41Engine::Impl {
                             static_cast<size_t>(cfg.vocab) * sizeof(float),
                             cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
           err = "cudaMemcpyAsync(ch.head_g -> exact_head_g in step_prefill) failed";
+          drain_persistent_engram();
           clear_prefix_caches();
           return false;
         }
@@ -5292,14 +5494,38 @@ struct DeepSeekV41Engine::Impl {
         }
       }
     }
+    uint32_t first_n = 0;
+    const bool exact_hit =
+        (slot_id == 0 && (plan.mode == ExactHeadState::kModeLiveHit ||
+                          plan.mode == ExactHeadState::kModeCkptHit));
+    if (!exact_hit && plan.resume_pos < prompt_ids.size()) {
+      size_t other_active = 0;
+      for (size_t i = 0; i < slots.size(); ++i) {
+        if (static_cast<int>(i) != slot_id && slots[i].active) ++other_active;
+      }
+      const size_t max_chunk =
+          (other_active > 0) ? interleave_chunk_rows(ch.cap) : ch.cap;
+      size_t lim = prompt_ids.size();
+      if (slot_id == 0 && plan.split_pos > plan.resume_pos && plan.split_pos < prompt_ids.size()) {
+        lim = plan.split_pos;
+      }
+      const size_t fn = std::min(max_chunk, lim - static_cast<size_t>(plan.resume_pos));
+      const bool first_fast_tail =
+          (plan.resume_pos > 0) && (fn <= kRingExtra) && (fn <= kRoundMaxRows) &&
+          ((static_cast<size_t>(plan.resume_pos) % prefix_align()) == 0);
+      if (!first_fast_tail) first_n = static_cast<uint32_t>(fn);
+    }
+
     static const bool prof_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
       return e && e[0] == '1';
     }();
     std::chrono::steady_clock::time_point t_begin0{};
     if (prof_on) t_begin0 = std::chrono::steady_clock::now();
-    if (!send_begin_prefill_slot_cmd(slot_id, plan, want_dpool, prompt_ids, err)) return false;
-    if (!apply_begin_prefill_slot_local(slot_id, plan, want_dpool, prompt_ids, err)) return false;
+    if (!send_begin_prefill_slot_cmd(slot_id, plan, want_dpool, first_n, prompt_ids, err))
+      return false;
+    if (!apply_begin_prefill_slot_local(slot_id, plan, want_dpool, first_n, prompt_ids, err))
+      return false;
     if (prof_on) {
       cudaStreamSynchronize(stream);
       const double ms =
@@ -5379,17 +5605,7 @@ struct DeepSeekV41Engine::Impl {
       return false;
     }
     const size_t eff_chunk_rows = ch.cap;
-    const size_t interleave_chunk = [&] {
-      size_t v = 8192;
-      if (const char* e = std::getenv("BLACKFOLD_DSV41_INTERLEAVE_CHUNK")) {
-        char* end = nullptr;
-        long parsed = std::strtol(e, &end, 10);
-        if (end && end != e && parsed > 0) {
-          v = static_cast<size_t>(parsed);
-        }
-      }
-      return std::clamp<size_t>(v, std::min<size_t>(256, eff_chunk_rows), eff_chunk_rows);
-    }();
+    const size_t interleave_chunk = interleave_chunk_rows(eff_chunk_rows);
     size_t other_active = 0;
     for (size_t i = 0; i < slots.size(); ++i) {
       if (static_cast<int>(i) != slot_id && slots[i].active) ++other_active;
@@ -5417,17 +5633,38 @@ struct DeepSeekV41Engine::Impl {
         rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) &&
         ((start % prefix_align()) == 0);
 
+    size_t next_start = 0, next_n = 0;
+    if (start + n < seq_len) {
+      const size_t ns = start + n;
+      size_t nlim = seq_len;
+      if (slot_id == 0 && st.prefill_plan.split_pos > ns && st.prefill_plan.split_pos < seq_len) {
+        nlim = st.prefill_plan.split_pos;
+      }
+      const size_t nn = std::min(max_chunk, nlim - ns);
+      const bool next_rings_ready =
+          (ns > 0) &&
+          (ns == static_cast<size_t>(st.prefill_plan.resume_pos) || st.prefill_replay == 0 ||
+           ns >= st.prefill_replay + static_cast<size_t>(cfg.window));
+      const bool next_fast_tail =
+          next_rings_ready && (nn <= kRingExtra) && (nn <= kRoundMaxRows) &&
+          ((ns % prefix_align()) == 0);
+      if (!next_fast_tail && nn > 0) {
+        next_start = ns;
+        next_n = nn;
+      }
+    }
+
     std::chrono::steady_clock::time_point t_step0{};
     if (prof_on) t_step0 = std::chrono::steady_clock::now();
     if (!send_step_prefill_slot_cmd(slot_id, start, n, st.prefill_replay, hit_split,
                                     st.prefill_plan.split_slot, hit_end, st.prefill_plan.end_slot,
-                                    absorb_dpool, use_fast_tail, err)) {
+                                    absorb_dpool, use_fast_tail, next_start, next_n, err)) {
       return false;
     }
     if (!apply_step_prefill_slot_local(slot_id, start, n, st.prefill_replay, hit_split,
                                        st.prefill_plan.split_slot, hit_end,
                                        st.prefill_plan.end_slot, absorb_dpool, use_fast_tail,
-                                       err)) {
+                                       next_start, next_n, err)) {
       return false;
     }
     if (prof_on) {
@@ -5494,6 +5731,7 @@ struct DeepSeekV41Engine::Impl {
       err = "invalid decode_batch_slots arguments";
       return false;
     }
+    drain_persistent_engram();
     int rslots[kRoundMaxRows]{};
     int64_t rids[kRoundMaxRows]{};
     int64_t rpos[kRoundMaxRows]{};
@@ -5587,6 +5825,7 @@ struct DeepSeekV41Engine::Impl {
     }
 
     auto& st = slots[slot_id];
+    drain_persistent_engram();
     const size_t base_pos = st.seq.size();
     if (base_pos + 2 > slot_cap) return true;
     const size_t remaining = std::min<size_t>(static_cast<size_t>(max_steps), slot_cap - base_pos);
@@ -5769,6 +6008,7 @@ struct DeepSeekV41Engine::Impl {
     if (n_spec == 0 || kRoundMaxRows <= B) {
       return true;  // clean fallback to decode_batch_slots
     }
+    drain_persistent_engram();
 
     const size_t extra_budget = kRoundMaxRows - B;
     const size_t base_share = extra_budget / n_spec;
@@ -5979,6 +6219,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   void release_slot(int slot_id) {
+    drain_persistent_engram();
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= slots.size()) return;
     auto& st = slots[slot_id];
     if (slot_id == 0 && opts.prefix_cache && st.active && !st.seq.empty()) {
@@ -6001,6 +6242,7 @@ struct DeepSeekV41Engine::Impl {
   bool run_eval_prompt_logprobs_local(const int32_t* seq, size_t seq_len,
                                       std::vector<float>* out_logprobs, std::string& err,
                                       const TickCallback& on_tick = nullptr) {
+    drain_persistent_engram();
     if (seq_len < 2 || seq_len + 8 > opts.pool_cap) {
       err = "eval_prompt_logprobs length out of bounds";
       return false;
@@ -6053,8 +6295,11 @@ struct DeepSeekV41Engine::Impl {
       }
       kick_engram_job(cfg.engram_layers[0], 0, seq, seq_len, 0, n0);
       pf_eng.in_flight = true;
+      pf_eng.in_flight_seq_slot = 0;
       pf_eng.in_flight_layer = cfg.engram_layers[0];
-      pf_eng.in_flight_slot = 0;
+      pf_eng.in_flight_buf_slot = 0;
+      pf_eng.in_flight_start = 0;
+      pf_eng.in_flight_n = n0;
     }
 
     const Dsv41Linear& eval_head = head_bf16.present() ? head_bf16 : w.head;
@@ -6064,6 +6309,7 @@ struct DeepSeekV41Engine::Impl {
 
     for (size_t start = 0; start < seq_len;) {
       const size_t n = std::min(eval_chunk, seq_len - start);
+      pf_eng.next_seq_slot = 0;
       pf_eng.next_start = start + n;
       pf_eng.next_n = (start + n < seq_len) ? std::min(eval_chunk, seq_len - (start + n)) : 0;
       bool reached = false;
@@ -6164,6 +6410,7 @@ struct DeepSeekV41Engine::Impl {
   bool run_dump_hiddens_local(const int32_t* seq, size_t seq_len,
                               std::vector<float>* out_layers, std::vector<float>* out_final,
                               std::string& err) {
+    drain_persistent_engram();
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "dump_prompt_hiddens length out of bounds";
       return false;
@@ -6676,24 +6923,27 @@ struct DeepSeekV41Engine::Impl {
       } else if (cmd == kCmdBeginPrefillSlot) {
         int32_t slot_id = 0;
         FillPlan plan{};
-        uint32_t clear_dpool_u = 0, n = 0;
+        uint32_t clear_dpool_u = 0, first_n = 0, n = 0;
         if (!r.get(slot_id) || !r.get(plan.mode) || !r.get(plan.resume_pos) ||
             !r.get(plan.ckpt_slot) || !r.get(plan.split_pos) || !r.get(plan.split_slot) ||
-            !r.get(plan.end_pos) || !r.get(plan.end_slot) || !r.get(clear_dpool_u) || !r.get(n))
+            !r.get(plan.end_pos) || !r.get(plan.end_slot) || !r.get(clear_dpool_u) ||
+            !r.get(first_n) || !r.get(n))
           return false;
         std::vector<int32_t> seq(n);
         if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
-        if (!apply_begin_prefill_slot_local(slot_id, plan, clear_dpool_u != 0u, seq, err))
+        if (!apply_begin_prefill_slot_local(slot_id, plan, clear_dpool_u != 0u, first_n, seq, err))
           return false;
       } else if (cmd == kCmdStepPrefillSlot) {
         int32_t slot_id = 0;
         uint32_t start = 0, n = 0, replay = 0, flags = 0, split_slot = 0, end_slot = 0;
+        uint32_t next_start = 0, next_n = 0;
         if (!r.get(slot_id) || !r.get(start) || !r.get(n) || !r.get(replay) || !r.get(flags) ||
-            !r.get(split_slot) || !r.get(end_slot))
+            !r.get(split_slot) || !r.get(end_slot) || !r.get(next_start) || !r.get(next_n))
           return false;
         if (!apply_step_prefill_slot_local(slot_id, start, n, replay, (flags & 1u) != 0u,
                                            split_slot, (flags & 2u) != 0u, end_slot,
-                                           (flags & 4u) != 0u, (flags & 8u) != 0u, err))
+                                           (flags & 4u) != 0u, (flags & 8u) != 0u, next_start,
+                                           next_n, err))
           return false;
       } else if (cmd == kCmdBatchDecode) {
         uint32_t B = 0, absorb_u = 0;

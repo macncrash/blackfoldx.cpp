@@ -38,7 +38,7 @@ constexpr int kMaxNgram = 4;
 constexpr int kMaxCols = 24;
 constexpr size_t kAlign4K = 4096;
 constexpr size_t kMaxCoalesceBytes = 16384;
-constexpr uint32_t kUringDepth = 256;
+constexpr uint32_t kUringDepth = 512;
 
 uint64_t mul_mod(uint64_t a, uint64_t b, uint64_t m) {
   return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % m);
@@ -767,7 +767,7 @@ struct Dsv41Engram::Impl {
       if (rhi <= td.rows && rhi > rlo) total_scale_bytes += (rhi - rlo) * td.row_s;
     }
 
-    uint64_t budget_left = (avail > (6ull << 30)) ? (avail - (6ull << 30)) : 0;
+    uint64_t budget_left = (avail > (8ull << 30)) ? (avail - (8ull << 30)) : 0;
     if (want_scales && total_scale_bytes > 0 &&
         (avail == 0 || total_scale_bytes <= budget_left)) {
       bool all_ok = true;
@@ -809,8 +809,8 @@ struct Dsv41Engram::Impl {
       }
     }
 
-    // Direct-mapped weight row cache (default 512 MiB per layer = 2M hot n-gram rows/layer)
-    size_t per_layer_mb = 512;
+    // Direct-mapped weight row cache (default 2048 MiB per layer, auto-capped by avail - 8 GiB)
+    size_t per_layer_mb = 2048;
     if (const char* env_mb = std::getenv("BLACKFOLD_ENGRAM_CACHE_MB")) {
       long v = std::strtol(env_mb, nullptr, 10);
       if (v >= 0 && v <= 8192) per_layer_mb = static_cast<size_t>(v);
@@ -1014,9 +1014,17 @@ struct Dsv41Engram::Impl {
   }
 #endif
 
-  bool fetch_req_ids(int layer_idx, size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
+  bool fetch_req_ids_into(int layer_idx, size_t n, uint16_t* dst_bf16, size_t dst_cap,
+                          size_t& out_elems, std::string& err) {
     auto& tab = tables.at(layer_idx);
     const size_t total_reads = n * static_cast<size_t>(col_count);
+    const size_t need_elems = total_reads * tab.row_w;
+    if (need_elems > dst_cap || (need_elems > 0 && dst_bf16 == nullptr)) {
+      err = "Engram output buffer capacity too small";
+      return false;
+    }
+    out_elems = need_elems;
+    if (need_elems == 0) return true;
 
     raw_w.resize(total_reads * tab.row_w);
     const bool need_scale = tab.scale_ram.empty();
@@ -1141,8 +1149,7 @@ struct Dsv41Engram::Impl {
 #endif
     }
 
-    // 3. Decode FP8 -> BF16 (parallel across worker pool for large prefill chunks)
-    out_bf16.resize(total_reads * tab.row_w);
+    // 3. Decode FP8 -> BF16 directly into caller buffer (parallel across worker pool for large prefill chunks)
     if (total_reads >= 256 && !workers.empty()) {
       Job djob{};
       djob.kind = Job::kDecode;
@@ -1150,7 +1157,7 @@ struct Dsv41Engram::Impl {
       djob.count = total_reads;
       djob.out_w = raw_w.data();
       djob.out_s = raw_s.data();
-      djob.out_bf16 = out_bf16.data();
+      djob.out_bf16 = dst_bf16;
       djob.req_ids = req_ids.data();
       run_pool_job(djob);
     } else {
@@ -1159,15 +1166,14 @@ struct Dsv41Engram::Impl {
         const uint8_t* sptr =
             has_sram ? lookup_scale_ram(tab, static_cast<uint64_t>(req_ids[i])) : nullptr;
         if (!sptr) sptr = raw_s.data() + i * tab.row_s;
-        decode_fp8_row(raw_w.data() + i * tab.row_w, sptr, out_bf16.data() + i * tab.row_w,
-                       tab.row_w);
+        decode_fp8_row(raw_w.data() + i * tab.row_w, sptr, dst_bf16 + i * tab.row_w, tab.row_w);
       }
     }
     return true;
   }
 
-  bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
-                  std::vector<uint16_t>& out_bf16, std::string& err) {
+  bool prepare_seq_req_ids(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start,
+                           size_t n, std::string& err) {
     if (!ready) {
       err = "Dsv41Engram not initialized";
       return false;
@@ -1208,11 +1214,11 @@ struct Dsv41Engram::Impl {
         }
       }
     }
-    return fetch_req_ids(layer_idx, n, out_bf16, err);
+    return true;
   }
 
-  bool fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions, size_t n,
-                        std::vector<uint16_t>& out_bf16, std::string& err) {
+  bool prepare_batch_req_ids(int layer_idx, const int32_t* tails, const int64_t* positions,
+                             size_t n, std::string& err) {
     if (!ready) {
       err = "Dsv41Engram not initialized";
       return false;
@@ -1252,7 +1258,41 @@ struct Dsv41Engram::Impl {
         }
       }
     }
-    return fetch_req_ids(layer_idx, n, out_bf16, err);
+    return true;
+  }
+
+  bool fetch_rows_into(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start,
+                       size_t n, uint16_t* dst_bf16, size_t dst_cap, size_t& out_elems,
+                       std::string& err) {
+    if (!prepare_seq_req_ids(layer_idx, seq_ids, seq_len, start, n, err)) return false;
+    return fetch_req_ids_into(layer_idx, n, dst_bf16, dst_cap, out_elems, err);
+  }
+
+  bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
+                  std::vector<uint16_t>& out_bf16, std::string& err) {
+    if (!prepare_seq_req_ids(layer_idx, seq_ids, seq_len, start, n, err)) return false;
+    const auto& tab = tables.at(layer_idx);
+    const size_t need = n * static_cast<size_t>(col_count) * tab.row_w;
+    out_bf16.resize(need);
+    size_t out_elems = 0;
+    return fetch_req_ids_into(layer_idx, n, out_bf16.data(), out_bf16.size(), out_elems, err);
+  }
+
+  bool fetch_batch_rows_into(int layer_idx, const int32_t* tails, const int64_t* positions,
+                             size_t n, uint16_t* dst_bf16, size_t dst_cap, size_t& out_elems,
+                             std::string& err) {
+    if (!prepare_batch_req_ids(layer_idx, tails, positions, n, err)) return false;
+    return fetch_req_ids_into(layer_idx, n, dst_bf16, dst_cap, out_elems, err);
+  }
+
+  bool fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions, size_t n,
+                        std::vector<uint16_t>& out_bf16, std::string& err) {
+    if (!prepare_batch_req_ids(layer_idx, tails, positions, n, err)) return false;
+    const auto& tab = tables.at(layer_idx);
+    const size_t need = n * static_cast<size_t>(col_count) * tab.row_w;
+    out_bf16.resize(need);
+    size_t out_elems = 0;
+    return fetch_req_ids_into(layer_idx, n, out_bf16.data(), out_bf16.size(), out_elems, err);
   }
 };
 
@@ -1268,9 +1308,21 @@ bool Dsv41Engram::fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_l
                              size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
   return impl_->fetch_rows(layer_idx, seq_ids, seq_len, start, n, out_bf16, err);
 }
+bool Dsv41Engram::fetch_rows_into(int layer_idx, const int32_t* seq_ids, size_t seq_len,
+                                  size_t start, size_t n, uint16_t* dst_bf16, size_t dst_cap,
+                                  size_t& out_elems, std::string& err) {
+  return impl_->fetch_rows_into(layer_idx, seq_ids, seq_len, start, n, dst_bf16, dst_cap,
+                                out_elems, err);
+}
 bool Dsv41Engram::fetch_batch_rows(int layer_idx, const int32_t* tails, const int64_t* positions,
                                    size_t n, std::vector<uint16_t>& out_bf16, std::string& err) {
   return impl_->fetch_batch_rows(layer_idx, tails, positions, n, out_bf16, err);
+}
+bool Dsv41Engram::fetch_batch_rows_into(int layer_idx, const int32_t* tails,
+                                        const int64_t* positions, size_t n, uint16_t* dst_bf16,
+                                        size_t dst_cap, size_t& out_elems, std::string& err) {
+  return impl_->fetch_batch_rows_into(layer_idx, tails, positions, n, dst_bf16, dst_cap, out_elems,
+                                      err);
 }
 
 }  // namespace bf::dsv41

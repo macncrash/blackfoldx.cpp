@@ -38,14 +38,19 @@ class Dsv41NativeKernels {
               const Exl3RopeOut* rope, std::string& err, bool reuse_x_q8 = false) const;
 
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
-  // Output `out_f32` is [r, hidden] FP32 (matching Dsv41Exl3Kernels exact contract).
+  // Output `out_f32` is [r, hidden] FP32 (or BF16 when `out_bf16 == true`, matching
+  // `supports_bf16_experts_out(ex, r)`).
   // `scratch_bf16` needs at least (r * (top_k + 1) * width) * 2 bytes.
   // Optional `ws_w_bf16` (>= max(sh_w1, sh_w3, sh_w2) * 2 bytes) enables cuBLAS BF16 Tensor Cores
   // for the FP8 shared expert when r > 8.
   bool experts(Stream stream, const Dsv41Experts& ex, uint64_t x_bf16, size_t x_stride,
                uint64_t pick_i32, uint64_t wts_f32, uint64_t out_f32, uint64_t scratch_bf16,
                size_t r, size_t slots, float swiglu_limit, std::string& err,
-               uint64_t ws_w_bf16 = 0) const;
+               uint64_t ws_w_bf16 = 0, bool out_bf16 = false) const;
+
+  // Returns true iff `experts(..., out_bf16=true)` is supported for `(ex, r)` on the current GPU
+  // and environment settings (SM120+, !force_exact_moe(), r >= 256, W4A4/W4A8 + MXFP4/MXFP8 sh).
+  static bool supports_bf16_experts_out(const Dsv41Experts& ex, size_t r) noexcept;
 
   // Quantize BF16 [N, K] weight matrix to lossless-grade FP8 E4M3 + per-row 1x32 UE8M0 scales
   // (Dsv41Linear::fmt = 3). Used to halve lm_head bandwidth on decode + drafter passes.
@@ -69,6 +74,7 @@ class Dsv41NativeKernels {
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during
   // teacher-forced prompt NLL evaluation.
   static void set_force_exact_moe(bool v) noexcept;
+  static bool force_exact_moe() noexcept;
 
  private:
   struct MoeWorkspace;

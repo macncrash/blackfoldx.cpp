@@ -2412,6 +2412,377 @@ bool run_cycle6_bf16_moe_and_hc_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt
   return true;
 }
 
+bool run_cycle7_w2_direct_and_sparse_attn_tests(bf::dsv41::Dsv41NativeKernels& nk,
+                                                std::mt19937& rng) {
+  using namespace bf::dsv41;
+  int dev = 0, major = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    return true;
+  }
+  std::uniform_real_distribution<float> uf(-0.8f, 0.8f);
+  std::uniform_int_distribution<int> u8(0, 255), us(124, 128), us_fp8(118, 122);
+  std::string err;
+
+  // 7a. Pillar 1: L2-resident direct-accumulate W4A4 prefill MoE W2 (out_bf16=true)
+  //     Tests W%128==64 (W=192), H=512, R=256, pick=-1 masking, shared H32-FP4, shared MXFP8,
+  //     and no-shared paths against BLACKFOLD_DSV41_W2_DIRECT_BF16=0 pair+reduce path.
+  if (major >= 12) {
+    const int E = 4, H = 512, W = 192, top_k = 6, R = 256, slots = top_k + 1;
+    const float limit = 10.0f;
+    std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32));
+    std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32));
+    std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32));
+    std::vector<uint8_t> hSh1(W * H), hShS1((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh3(W * H), hShS3((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh2(H * W), hShS2((H / 32) * (W / 32));
+    for (auto* v : {&hW1, &hW3, &hW2})
+      for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+    for (auto* v : {&hS1, &hS3, &hS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+    for (auto* v : {&hShS1, &hShS3, &hShS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us_fp8(rng));
+    for (auto* v : {&hSh1, &hSh3, &hSh2})
+      for (auto& b : *v) {
+        uint8_t x = static_cast<uint8_t>(u8(rng));
+        if ((x & 0x7Fu) == 0x7Fu) x = 0x38;
+        b = x;
+      }
+
+    std::vector<__nv_bfloat16> hX(R * H);
+    for (auto& v : hX) v = f2bf(uf(rng));
+    std::vector<int32_t> hPick(R * slots);
+    std::vector<float> hWts(R * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        hPick[r * slots + s] = (r == 7 && s == 3) ? -1 : ((r * 3 + s) % E);
+        hWts[r * slots + s] = 0.15f + 0.04f * static_cast<float>(s);
+      }
+      hPick[r * slots + top_k] = E;
+      hWts[r * slots + top_k] = 1.0f;
+    }
+
+    std::vector<void*> dev_a;
+    auto up8 = [&](const std::vector<uint8_t>& v) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, v.size());
+      cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice);
+      dev_a.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+    auto alloc_dev = [&](size_t bytes) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, bytes);
+      dev_a.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+
+    const uint64_t dSh1W = up8(hSh1), dSh1S = up8(hShS1);
+    const uint64_t dSh3W = up8(hSh3), dSh3S = up8(hShS3);
+    const uint64_t dSh2W = up8(hSh2), dSh2S = up8(hShS2);
+    const uint64_t dPf1W = alloc_dev(W * (H / 2)), dPf1S = alloc_dev(W * (H / 32));
+    const uint64_t dPf3W = alloc_dev(W * (H / 2)), dPf3S = alloc_dev(W * (H / 32));
+    const uint64_t dPf2W = alloc_dev(H * (W / 2)), dPf2S = alloc_dev(H * (W / 32));
+    if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(nullptr, dSh1W, dSh1S, dPf1W,
+                                                                   dPf1S, W, H, err) ||
+        !Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(nullptr, dSh3W, dSh3S, dPf3W,
+                                                                   dPf3S, W, H, err) ||
+        !Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(nullptr, dSh2W, dSh2S, dPf2W,
+                                                                   dPf2S, H, W, err)) {
+      std::fprintf(stderr, "FAIL: Cycle7 shared H32 quant failed: %s\n", err.c_str());
+      for (void* p : dev_a) cudaFree(p);
+      return false;
+    }
+
+    Dsv41Experts ex_full{};
+    ex_full.is_native = true;
+    ex_full.count = E + 1;
+    ex_full.dims = H;
+    ex_full.width = W;
+    ex_full.mxfp4_w1 = up8(hW1); ex_full.mxfp4_s1 = up8(hS1);
+    ex_full.mxfp4_w3 = up8(hW3); ex_full.mxfp4_s3 = up8(hS3);
+    ex_full.mxfp4_w2 = up8(hW2); ex_full.mxfp4_s2 = up8(hS2);
+    ex_full.sh_w1.words = dSh1W; ex_full.sh_w1.scales = dSh1S;
+    ex_full.sh_w1.k = H; ex_full.sh_w1.n = W; ex_full.sh_w1.fmt = 1;
+    ex_full.sh_w1.pf4_words = dPf1W; ex_full.sh_w1.pf4_scales = dPf1S;
+    ex_full.sh_w3.words = dSh3W; ex_full.sh_w3.scales = dSh3S;
+    ex_full.sh_w3.k = H; ex_full.sh_w3.n = W; ex_full.sh_w3.fmt = 1;
+    ex_full.sh_w3.pf4_words = dPf3W; ex_full.sh_w3.pf4_scales = dPf3S;
+    ex_full.sh_w2.words = dSh2W; ex_full.sh_w2.scales = dSh2S;
+    ex_full.sh_w2.k = W; ex_full.sh_w2.n = H; ex_full.sh_w2.fmt = 1;
+    ex_full.sh_w2.pf4_words = dPf2W; ex_full.sh_w2.pf4_scales = dPf2S;
+
+    Dsv41Experts ex_nosh = ex_full;
+    ex_nosh.sh_w1 = Dsv41Linear{};
+    ex_nosh.sh_w3 = Dsv41Linear{};
+    ex_nosh.sh_w2 = Dsv41Linear{};
+
+    const uint64_t dX = alloc_dev(hX.size() * 2);
+    const uint64_t dPick = alloc_dev(hPick.size() * 4);
+    const uint64_t dWts = alloc_dev(hWts.size() * 4);
+    const uint64_t dOutPair = alloc_dev(R * H * 2);
+    const uint64_t dOutDir = alloc_dev(R * H * 2);
+    const uint64_t dScr = alloc_dev(R * slots * W * 2);
+    const uint64_t dWS = alloc_dev(W * H * 2);
+    cudaMemcpy(reinterpret_cast<void*>(dX), hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(reinterpret_cast<void*>(dPick), hPick.data(), hPick.size() * 4,
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(reinterpret_cast<void*>(dWts), hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    EnvGuard g_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
+    EnvGuard g_pf4("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+    EnvGuard g_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
+    g_w4a4.set("1");
+
+    struct DirectCase {
+      const char* name;
+      const Dsv41Experts* ex;
+      const char* pf4_val;
+    };
+    const DirectCase dcases[] = {
+        {"sh_h32_fp4", &ex_full, "1"},
+        {"sh_mxfp8", &ex_full, "0"},
+        {"no_shared", &ex_nosh, "0"},
+    };
+    for (const auto& dc : dcases) {
+      g_pf4.set(dc.pf4_val);
+      cudaMemset(reinterpret_cast<void*>(dOutPair), 0x42, R * H * 2);
+      cudaMemset(reinterpret_cast<void*>(dOutDir), 0x42, R * H * 2);
+
+      g_dir.set("0");
+      if (!nk.experts(nullptr, *dc.ex, dX, H, dPick, dWts, dOutPair, dScr, R, slots, limit, err,
+                      dWS, true)) {
+        std::fprintf(stderr, "FAIL: Cycle7 W2 pair (%s) failed: %s\n", dc.name, err.c_str());
+        for (void* p : dev_a) cudaFree(p);
+        return false;
+      }
+      g_dir.set("1");
+      if (!nk.experts(nullptr, *dc.ex, dX, H, dPick, dWts, dOutDir, dScr, R, slots, limit, err,
+                      dWS, true)) {
+        std::fprintf(stderr, "FAIL: Cycle7 W2 direct (%s) failed: %s\n", dc.name, err.c_str());
+        for (void* p : dev_a) cudaFree(p);
+        return false;
+      }
+      cudaDeviceSynchronize();
+
+      std::vector<__nv_bfloat16> b_pair(R * H), b_dir(R * H);
+      cudaMemcpy(b_pair.data(), reinterpret_cast<const void*>(dOutPair), R * H * 2,
+                 cudaMemcpyDeviceToHost);
+      cudaMemcpy(b_dir.data(), reinterpret_cast<const void*>(dOutDir), R * H * 2,
+                 cudaMemcpyDeviceToHost);
+      std::vector<float> f_pair(R * H), f_dir(R * H);
+      bool all_fin = true;
+      for (size_t i = 0; i < f_pair.size(); ++i) {
+        f_pair[i] = bf2f(b_pair[i]);
+        f_dir[i] = bf2f(b_dir[i]);
+        if (!std::isfinite(f_dir[i])) all_fin = false;
+      }
+      float ma = 0.0f;
+      const double db = sqnr_db(f_pair, f_dir, ma);
+      const double cs = cosine_sim(f_pair, f_dir);
+      std::printf("[Cycle7 W2-Direct %s] SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n", dc.name,
+                  db, cs, ma, all_fin ? 1 : 0);
+      if (!all_fin || cs < 0.999 || db < 35.0) {
+        std::fprintf(stderr, "FAIL: Cycle7 W2-Direct (%s) SQNR=%.2f cos=%.6f\n", dc.name, db, cs);
+        for (void* p : dev_a) cudaFree(p);
+        return false;
+      }
+    }
+    for (void* p : dev_a) cudaFree(p);
+  }
+
+  // 7b. Pillar 2: Native 8-Warp Split-D Tensor-Core Sparse Attention Prefill + Fused Inverse RoPE
+  if (major >= 8) {
+    const int rows = 19, hl = 16, h_stride = 32, hd = 512, rd = 64, win = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const int max_pos = 300;
+    const int n_comp = 96;
+
+    std::vector<__nv_bfloat16> hQ(rows * h_stride * hd, f2bf(0.0f));
+    for (int r = 0; r < rows; ++r)
+      for (int h = 0; h < hl; ++h)
+        for (int d = 0; d < hd; ++d)
+          hQ[(r * h_stride + h) * hd + d] = f2bf(uf(rng));
+
+    std::vector<float> hSink(hl);
+    for (int h = 0; h < hl; ++h) hSink[h] = -1.5f + 0.25f * static_cast<float>(h);
+
+    std::vector<float> hCos(max_pos * (rd / 2)), hSin(max_pos * (rd / 2));
+    for (int p = 0; p < max_pos; ++p) {
+      for (int k = 0; k < rd / 2; ++k) {
+        const double inv_freq = std::pow(10000.0, -2.0 * static_cast<double>(k) / rd);
+        const double ang = static_cast<double>(p) * inv_freq;
+        hCos[p * (rd / 2) + k] = static_cast<float>(std::cos(ang));
+        hSin[p * (rd / 2) + k] = static_cast<float>(std::sin(ang));
+      }
+    }
+
+    // Build synthetic split-half E2M1 comp_codes [n_comp, 256] + E4M3FN comp_scales [n_comp, 32]
+    std::vector<uint8_t> hCompCodes(n_comp * 256), hCompScales(n_comp * 32);
+    for (auto& b : hCompCodes) b = static_cast<uint8_t>(u8(rng));
+    std::uniform_int_distribution<int> u_sc_e4(0x04, 0x44);  // subnormal + normal E4M3FN scales
+    for (auto& s : hCompScales) {
+      uint8_t v = static_cast<uint8_t>(u_sc_e4(rng));
+      if ((v & 0x7Fu) == 0x7Fu) v = 0x38;
+      s = v;
+    }
+
+    struct SaCase {
+      const char* name;
+      int64_t wlo;
+      int64_t pos0;
+      int wsrc_rows;
+      int n_idx;
+    };
+    const SaCase scases[] = {
+        {"win_only_start", 0, 0, 19, 0},
+        {"win_only_mid", 73, 200, 146, 0},
+        {"win_plus_fp4_comp", 73, 200, 146, 48},
+    };
+
+    for (const auto& sc : scases) {
+      std::vector<int64_t> hPos(rows);
+      for (int r = 0; r < rows; ++r) hPos[r] = sc.pos0 + r;
+      std::vector<__nv_bfloat16> hWsrc(sc.wsrc_rows * hd);
+      for (auto& v : hWsrc) v = f2bf(uf(rng));
+      std::vector<int64_t> hIdx(std::max(1, rows * sc.n_idx), -1);
+      if (sc.n_idx > 0) {
+        for (int r = 0; r < rows; ++r) {
+          for (int ci = 0; ci < sc.n_idx; ++ci) {
+            // Row 3 has its entire second 32-key block masked (-1) to test s_any_valid==0 skip!
+            if (r == 3 && ci >= 32) {
+              hIdx[r * sc.n_idx + ci] = -1;
+            } else if ((r + ci) % 9 == 0) {
+              hIdx[r * sc.n_idx + ci] = -1;
+            } else {
+              hIdx[r * sc.n_idx + ci] = (r * 7 + ci * 3) % n_comp;
+            }
+          }
+        }
+      }
+
+      // Exact CPU FP64/FP32 reference
+      std::vector<float> ref(rows * hl * hd, 0.0f);
+      for (int r = 0; r < rows; ++r) {
+        const int64_t q_pos = hPos[r];
+        const int64_t k_start = std::max(sc.wlo, q_pos - (win - 1));
+        std::vector<std::vector<float>> keys;
+        for (int64_t kp = k_start; kp <= q_pos; ++kp) {
+          const int64_t sr = kp - sc.wlo;
+          if (sr < 0 || sr >= sc.wsrc_rows) continue;
+          std::vector<float> kv(hd);
+          for (int d = 0; d < hd; ++d) kv[d] = bf2f(hWsrc[sr * hd + d]);
+          keys.push_back(std::move(kv));
+        }
+        for (int ci = 0; ci < sc.n_idx; ++ci) {
+          const int64_t cidx = hIdx[r * sc.n_idx + ci];
+          if (cidx < 0) continue;
+          std::vector<float> kv(hd);
+          for (int d = 0; d < 256; ++d) {
+            const uint8_t b = hCompCodes[cidx * 256 + d];
+            const float slo = host_e4m3(hCompScales[cidx * 32 + (d >> 4)]);
+            const float shi = host_e4m3(hCompScales[cidx * 32 + 16 + (d >> 4)]);
+            kv[d] = host_e2m1(b & 15u) * slo;
+            kv[256 + d] = host_e2m1((b >> 4) & 15u) * shi;
+          }
+          keys.push_back(std::move(kv));
+        }
+        for (int h = 0; h < hl; ++h) {
+          std::vector<double> scores(keys.size());
+          double m_max = static_cast<double>(hSink[h]);
+          for (size_t ki = 0; ki < keys.size(); ++ki) {
+            double dot = 0.0;
+            for (int d = 0; d < hd; ++d)
+              dot += static_cast<double>(bf2f(hQ[(r * h_stride + h) * hd + d])) * keys[ki][d];
+            scores[ki] = dot * static_cast<double>(scale);
+            if (scores[ki] > m_max) m_max = scores[ki];
+          }
+          double denom = std::exp(static_cast<double>(hSink[h]) - m_max);
+          std::vector<double> acc(hd, 0.0);
+          for (size_t ki = 0; ki < keys.size(); ++ki) {
+            const double w = std::exp(scores[ki] - m_max);
+            denom += w;
+            for (int d = 0; d < hd; ++d) acc[d] += w * keys[ki][d];
+          }
+          const double inv_d = (denom > 0.0) ? (1.0 / denom) : 0.0;
+          for (int d = 0; d < hd; ++d) ref[(r * hl + h) * hd + d] = static_cast<float>(acc[d] * inv_d);
+          // Fused inverse RoPE on trailing rd=64 dims (448..511), interleaved (2*k, 2*k+1)
+          for (int k = 0; k < rd / 2; ++k) {
+            const float c = hCos[q_pos * (rd / 2) + k];
+            const float s = -hSin[q_pos * (rd / 2) + k];
+            const float a = ref[(r * hl + h) * hd + (hd - rd) + 2 * k];
+            const float b = ref[(r * hl + h) * hd + (hd - rd) + 2 * k + 1];
+            ref[(r * hl + h) * hd + (hd - rd) + 2 * k] = a * c - b * s;
+            ref[(r * hl + h) * hd + (hd - rd) + 2 * k + 1] = b * c + a * s;
+          }
+        }
+      }
+
+      void *dQ = nullptr, *dWsrc = nullptr, *dWlo = nullptr, *dCC = nullptr, *dCS = nullptr;
+      void *dIdx = nullptr, *dPos = nullptr, *dSink = nullptr, *dCos = nullptr, *dSin = nullptr;
+      void* dOut = nullptr;
+      cudaMalloc(&dQ, hQ.size() * 2);
+      cudaMalloc(&dWsrc, hWsrc.size() * 2);
+      cudaMalloc(&dWlo, sizeof(int64_t));
+      cudaMalloc(&dCC, hCompCodes.size());
+      cudaMalloc(&dCS, hCompScales.size());
+      cudaMalloc(&dIdx, hIdx.size() * sizeof(int64_t));
+      cudaMalloc(&dPos, hPos.size() * sizeof(int64_t));
+      cudaMalloc(&dSink, hSink.size() * sizeof(float));
+      cudaMalloc(&dCos, hCos.size() * sizeof(float));
+      cudaMalloc(&dSin, hSin.size() * sizeof(float));
+      cudaMalloc(&dOut, hQ.size() * 2);
+      cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(dWsrc, hWsrc.data(), hWsrc.size() * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(dWlo, &sc.wlo, sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemcpy(dCC, hCompCodes.data(), hCompCodes.size(), cudaMemcpyHostToDevice);
+      cudaMemcpy(dCS, hCompScales.data(), hCompScales.size(), cudaMemcpyHostToDevice);
+      cudaMemcpy(dIdx, hIdx.data(), hIdx.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemcpy(dPos, hPos.data(), hPos.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+      cudaMemcpy(dSink, hSink.data(), hSink.size() * sizeof(float), cudaMemcpyHostToDevice);
+      cudaMemcpy(dCos, hCos.data(), hCos.size() * sizeof(float), cudaMemcpyHostToDevice);
+      cudaMemcpy(dSin, hSin.data(), hSin.size() * sizeof(float), cudaMemcpyHostToDevice);
+      cudaMemset(dOut, 0x55, hQ.size() * 2);
+
+      const int rc = launch_dsv41_sparse_attn_prefill_sm120(
+          reinterpret_cast<uint64_t>(dQ), reinterpret_cast<uint64_t>(dWsrc),
+          reinterpret_cast<uint64_t>(dWlo), (sc.n_idx > 0) ? reinterpret_cast<uint64_t>(dCC) : 0,
+          (sc.n_idx > 0) ? reinterpret_cast<uint64_t>(dCS) : 0,
+          (sc.n_idx > 0) ? reinterpret_cast<uint64_t>(dIdx) : 0,
+          reinterpret_cast<uint64_t>(dPos), reinterpret_cast<uint64_t>(dSink),
+          reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+          reinterpret_cast<uint64_t>(dOut), scale, rows, h_stride, sc.wsrc_rows, sc.n_idx, nullptr);
+      cudaDeviceSynchronize();
+
+      std::vector<__nv_bfloat16> got_raw(hQ.size());
+      cudaMemcpy(got_raw.data(), dOut, hQ.size() * 2, cudaMemcpyDeviceToHost);
+      std::vector<float> got(rows * hl * hd);
+      bool all_fin = true;
+      for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < hl; ++h)
+          for (int d = 0; d < hd; ++d) {
+            const float v = bf2f(got_raw[(r * h_stride + h) * hd + d]);
+            got[(r * hl + h) * hd + d] = v;
+            if (!std::isfinite(v)) all_fin = false;
+          }
+      float ma = 0.0f;
+      const double db = sqnr_db(ref, got, ma);
+      const double cs = cosine_sim(ref, got);
+      std::printf("[Cycle7 Native-SA %s] rc=%d SQNR=%.2f dB cos=%.6f max_abs=%.5f finite=%d\n",
+                  sc.name, rc, db, cs, ma, all_fin ? 1 : 0);
+      cudaFree(dQ); cudaFree(dWsrc); cudaFree(dWlo); cudaFree(dCC); cudaFree(dCS);
+      cudaFree(dIdx); cudaFree(dPos); cudaFree(dSink); cudaFree(dCos); cudaFree(dSin);
+      cudaFree(dOut);
+      if (rc != 0 || !all_fin || cs < 0.9999 || db < 42.0) {
+        std::fprintf(stderr, "FAIL: Cycle7 Native-SA (%s) rc=%d SQNR=%.2f cos=%.6f\n", sc.name, rc,
+                     db, cs);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
   using namespace bf::dsv41;
   int dev = 0, major = 0;
@@ -2568,13 +2939,15 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
       ex.mxfp4_s2 = reinterpret_cast<uint64_t>(dS2);
 
       EnvGuard g_pf_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
-      auto time_moe = [&](const char* w4a4_val) -> float {
+      EnvGuard g_w2_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
+      auto time_moe = [&](const char* w4a4_val, const char* dir_val, bool out_bf16) -> float {
         g_pf_w4a4.set(w4a4_val);
+        g_w2_dir.set(dir_val);
         for (int i = 0; i < 3; ++i) {
           nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr), R, slots,
-                     10.0f, err, 0);
+                     10.0f, err, 0, out_bf16);
         }
         cudaDeviceSynchronize();
         constexpr int kIters = 10;
@@ -2583,7 +2956,7 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
           nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
                      reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
                      reinterpret_cast<uint64_t>(dOut), reinterpret_cast<uint64_t>(dScr), R, slots,
-                     10.0f, err, 0);
+                     10.0f, err, 0, out_bf16);
         }
         cudaEventRecord(ev1, nullptr);
         cudaEventSynchronize(ev1);
@@ -2592,11 +2965,14 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
         return ms / static_cast<float>(kIters);
       };
 
-      const float ms_w4a8 = time_moe("0");
-      const float ms_w4a4 = time_moe("1");
+      const float ms_w4a8 = time_moe("0", "0", false);
+      const float ms_w4a4_pair = time_moe("1", "0", true);
+      const float ms_w4a4_dir = time_moe("1", "1", true);
       std::printf(
-          "[Cycle5 Microbench MoE %s] W4A8-BM128=%.3f ms | W4A4-BM128-BK128=%.3f ms | speedup=%.2fx\n",
-          mc.label, ms_w4a8, ms_w4a4, (ms_w4a4 > 0.0f) ? (ms_w4a8 / ms_w4a4) : 0.0f);
+          "[Cycle7 Microbench MoE %s] W4A8=%.3f ms | W4A4-Pair-BF16=%.3f ms | "
+          "W4A4-Direct-BF16=%.3f ms (%.2fx vs Pair)\n",
+          mc.label, ms_w4a8, ms_w4a4_pair, ms_w4a4_dir,
+          (ms_w4a4_dir > 0.0f) ? (ms_w4a4_pair / ms_w4a4_dir) : 0.0f);
     }
     if (dW1) cudaFree(dW1);
     if (dS1) cudaFree(dS1);
@@ -3379,7 +3755,10 @@ int main(int argc, char** argv) {
   // 9. Cycle 6 tests: BF16 MoE output + BF16-accum shared expert + BF16 posted HC kernels
   if (!run_cycle6_bf16_moe_and_hc_tests(nk, rng)) return 12;
 
-  // 10. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 vs W4A8 MoE)
+  // 10. Cycle 7 tests: L2-resident W2-direct BF16 MoE + Native 8-Warp Split-D Sparse Attn Prefill
+  if (!run_cycle7_w2_direct_and_sparse_attn_tests(nk, rng)) return 13;
+
+  // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 
   std::printf("ALL DSV41 NATIVE MXFP4 + FP8 + BF16 + TC MOE + CUDA GRAPH + ROPE + TP=4 TESTS PASS!\n");

@@ -124,4 +124,13 @@ int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_
 int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
                           size_t top_k, int min_k, float cum_thresh, bool renorm, Stream stream);
 
+// Native Blackwell SM120a/SM121a 8-warp Split-D Tensor-Core Sparse Attention Prefill
+// with fused inverse RoPE on the trailing 64 rope dims (hl=16, hd=512, rd_dim=64, window=128).
+// Supports window-only (n_idx==0) and window + compressed FP4 KV (split-half E2M1 + E4M3FN 1x16).
+int launch_dsv41_sparse_attn_prefill_sm120(
+    uint64_t q_bf16, uint64_t wsrc_bf16, uint64_t wlo_i64, uint64_t comp_codes_u8,
+    uint64_t comp_scales_u8, uint64_t idx_i64, uint64_t pos_i64, uint64_t sink_f32,
+    uint64_t cos_f32, uint64_t sin_f32, uint64_t out_bf16, float scale, size_t rows,
+    size_t h_stride, size_t wsrc_rows, size_t n_idx, Stream stream);
+
 }  // namespace bf::dsv41

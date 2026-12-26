@@ -272,6 +272,19 @@ struct SweepResults {
   double moe_pair_ms = 0.0, moe_pair_tflops = 0.0, moe_pair_gbs = 0.0;
   double moe_sub_shared_ms = 0.0, moe_sub_group_ms = 0.0, moe_sub_quant_x_ms = 0.0;
   double moe_sub_w13_ms = 0.0, moe_sub_w2_ms = 0.0;
+  struct MoeSweepRow {
+    int mgroup = 512;
+    int cg = 2;
+    int fused_sh = 1;
+    double ms = 0.0;
+    double tflops = 0.0;
+    double shared_ms = 0.0;
+    double group_ms = 0.0;
+    double quant_x_ms = 0.0;
+    double w13_ms = 0.0;
+    double w2_ms = 0.0;
+  };
+  std::vector<MoeSweepRow> moe_sweep;
   double moe_sqnr_vs_pair = 0.0, moe_cos_vs_pair = 0.0;
   double moe_sqnr_vs_exact = 0.0, moe_cos_vs_exact = 0.0;
   bool moe_ok = true;
@@ -491,9 +504,13 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   EnvGuard g_pf4("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
   EnvGuard g_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
   EnvGuard g_cg("BLACKFOLD_DSV41_W2_COL_GROUP");
+  EnvGuard g_mg("BLACKFOLD_DSV41_MOE_L2_MGROUP");
+  EnvGuard g_fsh("BLACKFOLD_DSV41_FUSED_SHARED_PF");
   EnvGuard g_sp("BLACKFOLD_DSV41_MOE_SUBPROF");
   g_w4a4.set("1");
   g_pf4.set("1");
+  g_mg.set("512");
+  g_fsh.set("1");
   g_sp.unset();
 
   auto run_cfg = [&](const char* dir_val, const char* cg_val, double& out_ms, double& out_tf,
@@ -516,33 +533,67 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   run_cfg("1", "2", res.moe_direct_cg2_ms, res.moe_direct_cg2_tflops, res.moe_direct_cg2_gbs);
   run_cfg("1", "1", res.moe_direct_cg1_ms, res.moe_direct_cg1_tflops, res.moe_direct_cg1_gbs);
 
-  // Fine-grained sub-stage breakdown on W2_DIRECT cg=4
-  g_dir.set("1");
-  g_cg.set("4");
-  g_sp.set("1");
-  Dsv41NativeKernels::reset_moe_subprof();
-  for (int i = 0; i < warmup; ++i) {
-    nk.experts(nullptr, ex, dX, H, dPick, dWts, dOut, dScratch, R, slots, swiglu_limit, err, 0,
-               true);
+  // Fine-grained sub-stage breakdown on Wave 2A default (MGROUP=512, CG=2, FUSED_SHARED_PF=1)
+  auto run_subprof = [&](int mg, int cg, int fsh, int sp_warm, int sp_iters) {
+    char mg_s[16], cg_s[16], fsh_s[16];
+    std::snprintf(mg_s, sizeof(mg_s), "%d", mg);
+    std::snprintf(cg_s, sizeof(cg_s), "%d", cg);
+    std::snprintf(fsh_s, sizeof(fsh_s), "%d", fsh);
+    g_dir.set("1");
+    g_mg.set(mg_s);
+    g_cg.set(cg_s);
+    g_fsh.set(fsh_s);
+    g_sp.unset();
+    const double ms = bench_ms(sp_warm, sp_iters, [&]() {
+      nk.experts(nullptr, ex, dX, H, dPick, dWts, dOut, dScratch, R, slots, swiglu_limit, err, 0,
+                 true);
+    });
+    g_sp.set("1");
+    Dsv41NativeKernels::reset_moe_subprof();
+    for (int i = 0; i < std::max(1, sp_iters / 2); ++i) {
+      nk.experts(nullptr, ex, dX, H, dPick, dWts, dOut, dScratch, R, slots, swiglu_limit, err, 0,
+                 true);
+    }
+    const auto sp = Dsv41NativeKernels::get_moe_subprof();
+    g_sp.unset();
+    const double inv = (sp.calls > 0) ? (1.0 / static_cast<double>(sp.calls)) : 0.0;
+    SweepResults::MoeSweepRow row{};
+    row.mgroup = mg;
+    row.cg = cg;
+    row.fused_sh = fsh;
+    row.ms = ms;
+    row.tflops = flops / (ms * 1e9);
+    row.shared_ms = sp.shared_ms * inv;
+    row.group_ms = sp.group_ms * inv;
+    row.quant_x_ms = sp.quant_x_ms * inv;
+    row.w13_ms = sp.w13_swiglu_ms * inv;
+    row.w2_ms = sp.w2_direct_ms * inv;
+    return row;
+  };
+
+  {
+    const auto def_sp = run_subprof(512, 2, 1, warmup, iters);
+    res.moe_sub_shared_ms = def_sp.shared_ms;
+    res.moe_sub_group_ms = def_sp.group_ms;
+    res.moe_sub_quant_x_ms = def_sp.quant_x_ms;
+    res.moe_sub_w13_ms = def_sp.w13_ms;
+    res.moe_sub_w2_ms = def_sp.w2_ms;
   }
-  Dsv41NativeKernels::reset_moe_subprof();
-  for (int i = 0; i < iters; ++i) {
-    nk.experts(nullptr, ex, dX, H, dPick, dWts, dOut, dScratch, R, slots, swiglu_limit, err, 0,
-               true);
+
+  // Wave 2A sweep: MOE_L2_MGROUP in {128, 256, 512, 1024} x W2_COL_GROUP in {1, 2, 4} + FUSED_SHARED_PF {0, 1}
+  const int sw_warm = std::min(warmup, 2);
+  const int sw_iters = std::min(iters, 6);
+  res.moe_sweep.push_back(run_subprof(512, 2, 0, sw_warm, sw_iters));
+  for (int mg : {128, 256, 512, 1024}) {
+    for (int cg : {1, 2, 4}) {
+      res.moe_sweep.push_back(run_subprof(mg, cg, 1, sw_warm, sw_iters));
+    }
   }
-  const auto sp = Dsv41NativeKernels::get_moe_subprof();
-  if (sp.calls > 0) {
-    const double inv = 1.0 / static_cast<double>(sp.calls);
-    res.moe_sub_shared_ms = sp.shared_ms * inv;
-    res.moe_sub_group_ms = sp.group_ms * inv;
-    res.moe_sub_quant_x_ms = sp.quant_x_ms * inv;
-    res.moe_sub_w13_ms = sp.w13_swiglu_ms * inv;
-    res.moe_sub_w2_ms = sp.w2_direct_ms * inv;
-  }
-  g_sp.unset();
 
   // Pair path last (allocates 960 MiB w2_pair_bf16 inside nk workspace, freed on suite exit)
-  run_cfg("0", "4", res.moe_pair_ms, res.moe_pair_tflops, res.moe_pair_gbs);
+  g_mg.set("512");
+  g_fsh.set("1");
+  run_cfg("0", "2", res.moe_pair_ms, res.moe_pair_tflops, res.moe_pair_gbs);
 
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
@@ -561,12 +612,20 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   std::printf("  %-20s %9.3f %10.1f %10.1f %10.1f\n", "W2_PAIR (FP8-red)", res.moe_pair_ms,
               res.moe_pair_tflops, res.moe_pair_gbs, res.moe_pair_ms * 40.0);
   std::printf(
-      "  Sub-profile (cg=4): shared=%.3f ms | group=%.3f ms | quant_x=%.3f ms | w13_swiglu=%.3f ms "
-      "| w2_direct=%.3f ms (sum=%.3f ms)\n",
+      "  Sub-profile (mg=512 cg=2 fsh=1): shared=%.3f ms | group=%.3f ms | quant_x=%.3f ms | "
+      "w13=%.3f ms | w2=%.3f ms (sum=%.3f ms)\n",
       res.moe_sub_shared_ms, res.moe_sub_group_ms, res.moe_sub_quant_x_ms, res.moe_sub_w13_ms,
       res.moe_sub_w2_ms,
       res.moe_sub_shared_ms + res.moe_sub_group_ms + res.moe_sub_quant_x_ms + res.moe_sub_w13_ms +
           res.moe_sub_w2_ms);
+  std::printf("\n  --- Wave 2A MoE Sweep (MGROUP x COL_GROUP x FUSED_SHARED_PF) ---\n");
+  std::printf("  %6s %4s %4s | %8s %7s | %7s %6s %7s %8s %8s\n", "mgroup", "cg", "fsh", "total",
+              "TFLOPS", "shared", "group", "quantx", "w13_ms", "w2_ms");
+  for (const auto& sw : res.moe_sweep) {
+    std::printf("  %6d %4d %4d | %8.3f %7.1f | %7.3f %6.3f %7.3f %8.3f %8.3f\n", sw.mgroup, sw.cg,
+                sw.fused_sh, sw.ms, sw.tflops, sw.shared_ms, sw.group_ms, sw.quant_x_ms, sw.w13_ms,
+                sw.w2_ms);
+  }
   std::printf("  SQNR (R=256): vs Pair=%.2f dB (cos=%.6f) | vs Exact=%.2f dB (cos=%.5f) [%s]\n",
               res.moe_sqnr_vs_pair, res.moe_cos_vs_pair, res.moe_sqnr_vs_exact,
               res.moe_cos_vs_exact, res.moe_ok ? "PASS" : "FAIL");
@@ -1224,8 +1283,19 @@ void write_json(const std::string& path, const SweepResults& r) {
     o << "    \"cos_vs_pair\": " << std::setprecision(6) << r.moe_cos_vs_pair << ",\n";
     o << "    \"sqnr_vs_exact_db\": " << std::setprecision(4) << r.moe_sqnr_vs_exact << ",\n";
     o << "    \"cos_vs_exact\": " << std::setprecision(6) << r.moe_cos_vs_exact << ",\n";
-    o << "    \"ok\": " << (r.moe_ok ? "true" : "false") << "\n";
-    o << "  }" << std::setprecision(4);
+    o << "    \"ok\": " << (r.moe_ok ? "true" : "false") << ",\n";
+    o << "    \"sweep\": [\n";
+    o << std::setprecision(4);
+    for (size_t i = 0; i < r.moe_sweep.size(); ++i) {
+      const auto& sw = r.moe_sweep[i];
+      o << "      {\"mgroup\": " << sw.mgroup << ", \"cg\": " << sw.cg
+        << ", \"fused_sh\": " << sw.fused_sh << ", \"ms\": " << sw.ms
+        << ", \"tflops\": " << sw.tflops << ", \"shared_ms\": " << sw.shared_ms
+        << ", \"group_ms\": " << sw.group_ms << ", \"quant_x_ms\": " << sw.quant_x_ms
+        << ", \"w13_ms\": " << sw.w13_ms << ", \"w2_ms\": " << sw.w2_ms << "}"
+        << (i + 1 < r.moe_sweep.size() ? "," : "") << "\n";
+    }
+    o << "    ]\n  }";
   }
 
   if (r.has_sa) {

@@ -71,6 +71,15 @@ class Dsv41NativeKernels {
                                                     uint64_t out_q4, uint64_t out_s8, size_t n,
                                                     size_t k, std::string& err);
 
+  // Fast vectorized BF16 [R, K] -> H_32-rotated MXFP4 (and single-pass dual raw + H_32 MXFP4).
+  static bool quantize_bf16_to_mxfp4_h32(Stream stream, uint64_t x_bf16, size_t ldx,
+                                         uint64_t out_q4, uint64_t out_s8, size_t r, size_t k,
+                                         std::string& err);
+  static bool quantize_bf16_to_mxfp4_dual(Stream stream, uint64_t x_bf16, size_t ldx,
+                                          uint64_t out_raw_q4, uint64_t out_raw_s8,
+                                          uint64_t out_h32_q4, uint64_t out_h32_s8, size_t r,
+                                          size_t k, std::string& err);
+
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during
   // teacher-forced prompt NLL evaluation.
   static void set_force_exact_moe(bool v) noexcept;

@@ -3155,6 +3155,309 @@ bool run_wave1_batched_decode_tc_tests(bf::dsv41::Dsv41NativeKernels& nk, std::m
   return true;
 }
 
+bool run_wave2a_prefill_moe_and_h32_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
+  using namespace bf::dsv41;
+  int dev = 0, major = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      major < 12) {
+    return true;
+  }
+  std::uniform_real_distribution<float> uf(-0.75f, 0.75f);
+  std::uniform_int_distribution<int> u8(0, 255), us(123, 127), us_fp8(118, 122);
+  std::string err;
+
+  // 2A.1 Vectorized 4-thread-per-block H32 quant + Dual (raw+H32) quant bit-exact / >=50 dB parity
+  //      Tests BOTH K=576 (non-multiple of 256 -> partial warp tail!) and K=2048.
+  for (int K : {576, 2048}) {
+    constexpr int R = 37;
+    const size_t nblk = static_cast<size_t>(K / 32);
+    const size_t ldx_unaligned = static_cast<size_t>(K + 1);  // forces scalar fwht32_warp path!
+    std::vector<__nv_bfloat16> hX(R * K), hXu(R * ldx_unaligned, f2bf(0.0f));
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < K; ++c) {
+        const __nv_bfloat16 v = f2bf(uf(rng));
+        hX[r * K + c] = v;
+        hXu[r * ldx_unaligned + c] = v;
+      }
+    }
+
+    std::vector<void*> allocs;
+    auto up = [&](const void* src, size_t bytes) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, bytes);
+      if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+      allocs.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+    const uint64_t dX = up(hX.data(), hX.size() * 2);
+    const uint64_t dXu = up(hXu.data(), hXu.size() * 2);
+    const uint64_t dH32RefQ = up(nullptr, R * (K / 2));
+    const uint64_t dH32RefS = up(nullptr, R * nblk);
+    const uint64_t dH32VecQ = up(nullptr, R * (K / 2));
+    const uint64_t dH32VecS = up(nullptr, R * nblk);
+    const uint64_t dDualRawQ = up(nullptr, R * (K / 2));
+    const uint64_t dDualRawS = up(nullptr, R * nblk);
+    const uint64_t dDualH32Q = up(nullptr, R * (K / 2));
+    const uint64_t dDualH32S = up(nullptr, R * nblk);
+    const uint64_t dRefRawQ = up(nullptr, R * (K / 2));
+    const uint64_t dRefRawS = up(nullptr, R * nblk);
+    const uint64_t dRefDualH32Q = up(nullptr, R * (K / 2));
+    const uint64_t dRefDualH32S = up(nullptr, R * nblk);
+
+    if (!Dsv41NativeKernels::quantize_bf16_to_mxfp4_h32(nullptr, dXu, ldx_unaligned, dH32RefQ,
+                                                        dH32RefS, R, K, err) ||
+        !Dsv41NativeKernels::quantize_bf16_to_mxfp4_h32(nullptr, dX, K, dH32VecQ, dH32VecS, R, K,
+                                                        err) ||
+        !Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual(nullptr, dX, K, dDualRawQ, dDualRawS,
+                                                         dDualH32Q, dDualH32S, R, K, err) ||
+        !Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual(nullptr, dXu, ldx_unaligned, dRefRawQ,
+                                                         dRefRawS, dRefDualH32Q, dRefDualH32S, R, K,
+                                                         err)) {
+      std::fprintf(stderr, "FAIL: Wave2A quant K=%d failed: %s\n", K, err.c_str());
+      for (void* p : allocs) cudaFree(p);
+      return false;
+    }
+    cudaDeviceSynchronize();
+
+    auto dl_dequant = [&](uint64_t dq, uint64_t ds, std::vector<uint8_t>& q,
+                          std::vector<uint8_t>& s) -> std::vector<float> {
+      q.resize(R * (K / 2));
+      s.resize(R * nblk);
+      cudaMemcpy(q.data(), reinterpret_cast<void*>(dq), q.size(), cudaMemcpyDeviceToHost);
+      cudaMemcpy(s.data(), reinterpret_cast<void*>(ds), s.size(), cudaMemcpyDeviceToHost);
+      std::vector<float> f(R * K);
+      for (int r = 0; r < R; ++r) {
+        for (int b = 0; b < static_cast<int>(nblk); ++b) {
+          const float sc = host_ue8m0(s[r * nblk + b]);
+          for (int i = 0; i < 16; ++i) {
+            const uint8_t pk = q[r * (K / 2) + b * 16 + i];
+            f[r * K + b * 32 + 2 * i] = host_e2m1(pk & 15u) * sc;
+            f[r * K + b * 32 + 2 * i + 1] = host_e2m1((pk >> 4) & 15u) * sc;
+          }
+        }
+      }
+      return f;
+    };
+
+    std::vector<uint8_t> q0, s0, q1, s1, q2, s2, qr0, sr0, qr1, sr1;
+    auto fH32Ref = dl_dequant(dH32RefQ, dH32RefS, q0, s0);
+    auto fH32Vec = dl_dequant(dH32VecQ, dH32VecS, q1, s1);
+    auto fDualH32 = dl_dequant(dDualH32Q, dDualH32S, q2, s2);
+    auto fRefRaw = dl_dequant(dRefRawQ, dRefRawS, qr0, sr0);
+    auto fDualRaw = dl_dequant(dDualRawQ, dDualRawS, qr1, sr1);
+
+    float ma_h = 0.0f, ma_r = 0.0f;
+    const double db_h32 = sqnr_db(fH32Ref, fH32Vec, ma_h);
+    const double db_raw = sqnr_db(fRefRaw, fDualRaw, ma_r);
+    const bool dual_h32_eq = (q1 == q2 && s1 == s2);
+    const bool h32_bit_eq = (q0 == q1 && s0 == s1);
+    const bool raw_bit_eq = (qr0 == qr1 && sr0 == sr1);
+    std::printf("[Wave2A Vec4+Dual Quant K=%4d] h32_vs_warp=%.2f dB (bit_eq=%d) | "
+                "dual_h32_eq=%d | raw_vs_ref=%.2f dB (bit_eq=%d)\n",
+                K, db_h32, h32_bit_eq ? 1 : 0, dual_h32_eq ? 1 : 0, db_raw, raw_bit_eq ? 1 : 0);
+    for (void* p : allocs) cudaFree(p);
+    if (!dual_h32_eq || db_h32 < 50.0 || db_raw < 50.0) {
+      std::fprintf(stderr, "FAIL: Wave2A Vec4+Dual Quant K=%d mismatch\n", K);
+      return false;
+    }
+  }
+
+  // 2A.2 Fused Shared W13+SwiGLU+H32 + Expert-Persistent MOE_L2_MGROUP={128,256,512,1024}
+  //      x W2_COL_GROUP={1,2,4} on R=4096, E=16 (experts have ~1536 tokens -> multi-m_sub + tail!)
+  {
+    constexpr int R = 4096, E = 16, H = 512, W = 192, top_k = 6, slots = top_k + 1;
+    constexpr float limit = 10.0f;
+    std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32));
+    std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32));
+    std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32));
+    std::vector<uint8_t> hSh1(W * H), hShS1((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh3(W * H), hShS3((W / 32) * (H / 32));
+    std::vector<uint8_t> hSh2(H * W), hShS2((H / 32) * (W / 32));
+    for (auto* v : {&hW1, &hW3, &hW2})
+      for (auto& b : *v) b = static_cast<uint8_t>(u8(rng));
+    for (auto* v : {&hS1, &hS3, &hS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us(rng));
+    for (auto* v : {&hShS1, &hShS3, &hShS2})
+      for (auto& b : *v) b = static_cast<uint8_t>(us_fp8(rng));
+    for (auto* v : {&hSh1, &hSh3, &hSh2})
+      for (auto& b : *v) {
+        uint8_t x = static_cast<uint8_t>(u8(rng));
+        if ((x & 0x7Fu) == 0x7Fu) x = 0x38;
+        b = x;
+      }
+
+    std::vector<__nv_bfloat16> hX(R * H);
+    for (auto& v : hX) v = f2bf(uf(rng));
+    std::vector<int32_t> hPick(R * slots);
+    std::vector<float> hWts(R * slots);
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        // Non-uniform expert counts (some > 1600, some partial tails % 128 != 0)
+        hPick[r * slots + s] = (s == 0 && (r % 5 != 0)) ? 0 : ((r * 3 + s * 5) % E);
+        hWts[r * slots + s] = 0.14f + 0.03f * static_cast<float>(s);
+      }
+      hPick[r * slots + top_k] = E;
+      hWts[r * slots + top_k] = 1.0f;
+    }
+
+    std::vector<void*> allocs;
+    auto up = [&](const void* src, size_t bytes) -> uint64_t {
+      void* p = nullptr;
+      cudaMalloc(&p, bytes);
+      if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+      allocs.push_back(p);
+      return reinterpret_cast<uint64_t>(p);
+    };
+
+    Dsv41Experts ex{};
+    ex.is_native = true;
+    ex.count = E + 1;
+    ex.dims = H;
+    ex.width = W;
+    ex.mxfp4_w1 = up(hW1.data(), hW1.size()); ex.mxfp4_s1 = up(hS1.data(), hS1.size());
+    ex.mxfp4_w3 = up(hW3.data(), hW3.size()); ex.mxfp4_s3 = up(hS3.data(), hS3.size());
+    ex.mxfp4_w2 = up(hW2.data(), hW2.size()); ex.mxfp4_s2 = up(hS2.data(), hS2.size());
+
+    auto mk_sh = [&](const std::vector<uint8_t>& w, const std::vector<uint8_t>& s, uint32_t n,
+                     uint32_t k) -> Dsv41Linear {
+      Dsv41Linear l{};
+      l.words = up(w.data(), w.size());
+      l.scales = up(s.data(), s.size());
+      l.n = n;
+      l.k = k;
+      l.fmt = 1;
+      l.pf4_words = up(nullptr, n * (k / 2));
+      l.pf4_scales = up(nullptr, n * (k / 32));
+      if (!Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_h32_ue8m0(nullptr, l.words, l.scales,
+                                                                     l.pf4_words, l.pf4_scales, n,
+                                                                     k, err)) {
+        std::fprintf(stderr, "FAIL: Wave2A shared H32 quant failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      return l;
+    };
+    ex.sh_w1 = mk_sh(hSh1, hShS1, W, H);
+    ex.sh_w3 = mk_sh(hSh3, hShS3, W, H);
+    ex.sh_w2 = mk_sh(hSh2, hShS2, H, W);
+
+    const uint64_t dX = up(hX.data(), hX.size() * 2);
+    const uint64_t dPick = up(hPick.data(), hPick.size() * 4);
+    const uint64_t dWts = up(hWts.data(), hWts.size() * 4);
+    const uint64_t dOutRef = up(nullptr, R * H * 2);
+    const uint64_t dOutCand = up(nullptr, R * H * 2);
+    const uint64_t dOutExact = up(nullptr, R * H * 4);
+    const uint64_t dScr = up(nullptr, R * slots * W * 2);
+    const uint64_t dWs = up(nullptr, W * H * 2);
+
+    EnvGuard g_w4a4("BLACKFOLD_DSV41_PREFILL_W4A4");
+    EnvGuard g_pf4("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+    EnvGuard g_dir("BLACKFOLD_DSV41_W2_DIRECT_BF16");
+    EnvGuard g_cg("BLACKFOLD_DSV41_W2_COL_GROUP");
+    EnvGuard g_mg("BLACKFOLD_DSV41_MOE_L2_MGROUP");
+    EnvGuard g_fsh("BLACKFOLD_DSV41_FUSED_SHARED_PF");
+    g_w4a4.set("1");
+    g_pf4.set("1");
+    g_dir.set("1");
+
+    // Baseline unfused (MGROUP=128, CG=1, FUSED_SHARED_PF=0) + Exact FP32 ref
+    g_mg.set("128");
+    g_cg.set("1");
+    g_fsh.set("0");
+    if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutRef, dScr, R, slots, limit, err, dWs,
+                    true)) {
+      std::fprintf(stderr, "FAIL: Wave2A ref (mg=128 fsh=0) failed: %s\n", err.c_str());
+      for (void* p : allocs) cudaFree(p);
+      return false;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutExact, dScr, R, slots, limit, err, dWs,
+                    false)) {
+      Dsv41NativeKernels::set_force_exact_moe(false);
+      std::fprintf(stderr, "FAIL: Wave2A exact failed: %s\n", err.c_str());
+      for (void* p : allocs) cudaFree(p);
+      return false;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    cudaDeviceSynchronize();
+
+    auto dl_bf16 = [&](uint64_t p) {
+      std::vector<__nv_bfloat16> b(R * H);
+      cudaMemcpy(b.data(), reinterpret_cast<void*>(p), b.size() * 2, cudaMemcpyDeviceToHost);
+      std::vector<float> f(R * H);
+      for (size_t i = 0; i < f.size(); ++i) f[i] = bf2f(b[i]);
+      return f;
+    };
+    auto fRefUnfused = dl_bf16(dOutRef);
+    std::vector<float> fExact(R * H);
+    cudaMemcpy(fExact.data(), reinterpret_cast<void*>(dOutExact), fExact.size() * 4,
+               cudaMemcpyDeviceToHost);
+
+    // Check FUSED_SHARED_PF=1 vs FUSED_SHARED_PF=0 at MGROUP=128 (pure fused shared parity!)
+    g_fsh.set("1");
+    g_mg.set("128");
+    g_cg.set("1");
+    if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutCand, dScr, R, slots, limit, err, dWs,
+                    true)) {
+      std::fprintf(stderr, "FAIL: Wave2A fused shared failed: %s\n", err.c_str());
+      for (void* p : allocs) cudaFree(p);
+      return false;
+    }
+    cudaDeviceSynchronize();
+    auto fFusedBase = dl_bf16(dOutCand);
+    float ma_f = 0.0f;
+    const double db_fsh = sqnr_db(fRefUnfused, fFusedBase, ma_f);
+    const double cs_fsh = cosine_sim(fRefUnfused, fFusedBase);
+    const double cs_fsh_ex = cosine_sim(fExact, fFusedBase);
+    std::printf("[Wave2A Fused Shared W13+SwiGLU+H32 R=%d] vs_unfused=%.2f dB (cos=%.6f) | "
+                "vs_exact_cos=%.5f\n",
+                R, db_fsh, cs_fsh, cs_fsh_ex);
+    if (db_fsh < 24.0 || cs_fsh < 0.9995 || cs_fsh_ex < 0.96) {
+      std::fprintf(stderr, "FAIL: Wave2A Fused Shared parity failed (db=%.2f cos=%.6f)\n", db_fsh,
+                   cs_fsh);
+      for (void* p : allocs) cudaFree(p);
+      return false;
+    }
+
+    // Check MOE_L2_MGROUP={128,256,512,1024} x W2_COL_GROUP={1,2,4} vs MGROUP=128 (fFusedBase)
+    for (const char* mg_s : {"128", "256", "512", "1024"}) {
+      for (const char* cg_s : {"1", "2", "4"}) {
+        g_mg.set(mg_s);
+        g_cg.set(cg_s);
+        cudaMemset(reinterpret_cast<void*>(dOutCand), 0x33, R * H * 2);
+        if (!nk.experts(nullptr, ex, dX, H, dPick, dWts, dOutCand, dScr, R, slots, limit, err, dWs,
+                        true)) {
+          std::fprintf(stderr, "FAIL: Wave2A mg=%s cg=%s failed: %s\n", mg_s, cg_s, err.c_str());
+          for (void* p : allocs) cudaFree(p);
+          return false;
+        }
+        cudaDeviceSynchronize();
+        auto fGot = dl_bf16(dOutCand);
+        bool fin = true;
+        for (float v : fGot)
+          if (!std::isfinite(v)) fin = false;
+        float ma = 0.0f;
+        const double db = sqnr_db(fFusedBase, fGot, ma);
+        const double cs = cosine_sim(fFusedBase, fGot);
+        const double cs_ex = cosine_sim(fExact, fGot);
+        if (std::strcmp(cg_s, "2") == 0) {
+          std::printf("[Wave2A L2-MGroup R=%d E=%d mg=%4s cg=%s] vs_mg128=%.2f dB (cos=%.6f) | "
+                      "vs_exact_cos=%.5f finite=%d\n",
+                      R, E, mg_s, cg_s, db, cs, cs_ex, fin ? 1 : 0);
+        }
+        if (!fin || db < 50.0 || cs < 0.9999 || cs_ex < 0.96) {
+          std::fprintf(stderr, "FAIL: Wave2A L2-MGroup mg=%s cg=%s db=%.2f cos=%.6f\n", mg_s, cg_s,
+                       db, cs);
+          for (void* p : allocs) cudaFree(p);
+          return false;
+        }
+      }
+    }
+    for (void* p : allocs) cudaFree(p);
+  }
+  return true;
+}
+
 void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
   using namespace bf::dsv41;
   int dev = 0, major = 0;
@@ -4220,6 +4523,9 @@ int main(int argc, char** argv) {
 
   // 10b. Wave 1 tests: W4A16 TC batched dense/shared + BM=16 batched TC MoE + CUDA Graph dual replay
   if (!run_wave1_batched_decode_tc_tests(nk, rng)) return 14;
+
+  // 10c. Wave 2A tests: Vec4+Dual H32 quant + Fused Shared W13+SwiGLU+H32 + L2 M-Grouping
+  if (!run_wave2a_prefill_moe_and_h32_tests(nk, rng)) return 15;
 
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);

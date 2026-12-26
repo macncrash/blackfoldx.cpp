@@ -76,6 +76,19 @@ class Dsv41NativeKernels {
   static void set_force_exact_moe(bool v) noexcept;
   static bool force_exact_moe() noexcept;
 
+  // Optional zero-overhead sub-stage timing breakdown for W2-direct W4A4 prefill MoE.
+  // Only active when env BLACKFOLD_DSV41_MOE_SUBPROF=1 is set and stream is not capturing.
+  struct MoeSubprof {
+    double shared_ms = 0.0;
+    double group_ms = 0.0;
+    double quant_x_ms = 0.0;
+    double w13_swiglu_ms = 0.0;
+    double w2_direct_ms = 0.0;
+    uint64_t calls = 0;
+  };
+  static void reset_moe_subprof() noexcept;
+  static MoeSubprof get_moe_subprof() noexcept;
+
  private:
   struct MoeWorkspace;
   cublasContext* cublas_ = nullptr;

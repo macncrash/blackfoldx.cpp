@@ -27,10 +27,15 @@ namespace bf::dsv41 {
 
 namespace {
 thread_local bool g_force_exact_moe = false;
+thread_local Dsv41NativeKernels::MoeSubprof g_moe_subprof{};
 }  // namespace
 
 void Dsv41NativeKernels::set_force_exact_moe(bool v) noexcept { g_force_exact_moe = v; }
 bool Dsv41NativeKernels::force_exact_moe() noexcept { return g_force_exact_moe; }
+void Dsv41NativeKernels::reset_moe_subprof() noexcept { g_moe_subprof = MoeSubprof{}; }
+Dsv41NativeKernels::MoeSubprof Dsv41NativeKernels::get_moe_subprof() noexcept {
+  return g_moe_subprof;
+}
 namespace {
 
 constexpr int kMaxGroupedExperts = 1024;
@@ -58,6 +63,11 @@ inline bool dsv41_prefill_dense_fp4_enabled() {
 inline bool dsv41_w2_direct_bf16_enabled() {
   const char* e = std::getenv("BLACKFOLD_DSV41_W2_DIRECT_BF16");
   return !e || e[0] != '0';
+}
+
+inline bool dsv41_moe_subprof_enabled() {
+  const char* e = std::getenv("BLACKFOLD_DSV41_MOE_SUBPROF");
+  return e != nullptr && e[0] == '1';
 }
 
 inline int dsv41_w2_col_group(int hidden) {
@@ -6132,6 +6142,12 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                          ws_->ensure_grouping(P, max_tiles, cu_s) &&
                          ws_->ensure_w4a4(x_q4_need, x_s8_need, a_q4_need, a_s8_need, cu_s));
     if (direct_ready) {
+      const bool do_subprof = dsv41_moe_subprof_enabled() && !MoeWorkspace::is_capturing(cu_s);
+      cudaEvent_t sp_ev[6]{};
+      if (do_subprof) {
+        for (int i = 0; i < 6; ++i) cudaEventCreate(&sp_ev[i]);
+        cudaEventRecord(sp_ev[0], cu_s);
+      }
       if (ex.sh_w1.present()) {
         float* sh_g = nullptr;
         float* sh_u = nullptr;
@@ -6250,15 +6266,18 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
       }
 
       if (shared_done) {
+        if (do_subprof) cudaEventRecord(sp_ev[1], cu_s);
         k_mxfp4_group_experts<<<1, 256, 0, cu_s>>>(
             reinterpret_cast<const int32_t*>(pick_i32), static_cast<int>(r),
             static_cast<int>(slots), top_k, n_routed, kW4A4BM,
             ws_->sorted_pair, ws_->tiles, ws_->num_tiles);
+        if (do_subprof) cudaEventRecord(sp_ev[2], cu_s);
 
         dim3 qg_x(static_cast<uint32_t>(((hidden >> 5) + 15) / 16), static_cast<uint32_t>(r));
         k_quant_bf16_to_mxfp4<<<qg_x, 128, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
             reinterpret_cast<uint16_t*>(ws_->w4a4_q4), ws_->w4a4_s8, static_cast<int>(r), hidden);
+        if (do_subprof) cudaEventRecord(sp_ev[3], cu_s);
 
         dim3 g1(static_cast<uint32_t>((width + kW4A4BN - 1) / kW4A4BN),
                 static_cast<uint32_t>(max_tiles));
@@ -6273,6 +6292,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
             reinterpret_cast<uint16_t*>(ws_->w4a4_a_q4), ws_->w4a4_a_s8,
             static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+        if (do_subprof) cudaEventRecord(sp_ev[4], cu_s);
 
         // L2-swizzled multi-col-group grid: blockIdx.x = tile_idx, blockIdx.y = col_group_idx
         // (reuses 36 KB A_q4 tile L1-hot across kColGroup 128-col slices while keeping out_bf16
@@ -6306,8 +6326,27 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
               reinterpret_cast<__nv_bfloat16*>(out_f32), top_k, width, hidden);
         }
+        if (do_subprof) {
+          cudaEventRecord(sp_ev[5], cu_s);
+          cudaEventSynchronize(sp_ev[5]);
+          float ms01 = 0, ms12 = 0, ms23 = 0, ms34 = 0, ms45 = 0;
+          cudaEventElapsedTime(&ms01, sp_ev[0], sp_ev[1]);
+          cudaEventElapsedTime(&ms12, sp_ev[1], sp_ev[2]);
+          cudaEventElapsedTime(&ms23, sp_ev[2], sp_ev[3]);
+          cudaEventElapsedTime(&ms34, sp_ev[3], sp_ev[4]);
+          cudaEventElapsedTime(&ms45, sp_ev[4], sp_ev[5]);
+          g_moe_subprof.shared_ms += ms01;
+          g_moe_subprof.group_ms += ms12;
+          g_moe_subprof.quant_x_ms += ms23;
+          g_moe_subprof.w13_swiglu_ms += ms34;
+          g_moe_subprof.w2_direct_ms += ms45;
+          g_moe_subprof.calls += 1;
+        }
 
         ran_grouped = true;
+      }
+      if (do_subprof) {
+        for (int i = 0; i < 6; ++i) cudaEventDestroy(sp_ev[i]);
       }
     }
   }

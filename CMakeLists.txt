@@ -147,6 +147,9 @@ if(BLACKFOLD_ENABLE_CUDA)
 
         add_executable(blackfold_dsv41_mxfp4_test tests/dsv41_mxfp4_test.cu)
         target_link_libraries(blackfold_dsv41_mxfp4_test PRIVATE blackfold_cuda CUDA::cublas)
+
+        add_executable(blackfold_dsv41_sweep tests/dsv41_sweep.cu)
+        target_link_libraries(blackfold_dsv41_sweep PRIVATE blackfold_cuda CUDA::cublas)
     endif()
 elseif(BLACKFOLD_ENABLE_XPU)
     add_library(blackfold_xpu STATIC

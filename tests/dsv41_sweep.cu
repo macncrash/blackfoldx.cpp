@@ -300,6 +300,8 @@ struct SweepResults {
     double proj_40l_ms = 0.0;
   };
   std::vector<SaRow> sa_rows;
+  double sa_win_16k_mq1_ms = 0.0;
+  double sa_win_16k_mq4_ms = 0.0;
   double sa_sqnr = 0.0, sa_cos = 0.0;
   bool sa_ok = true;
 
@@ -348,6 +350,10 @@ struct SweepResults {
   double hc_ms = 0.0;
   double hc_gbs = 0.0;
   double hc_x80_ms = 0.0;
+  double hc_sep_h32_ms = 0.0;
+  double hc_fused_h32_ms = 0.0;
+  double hc_sep_dual_ms = 0.0;
+  double hc_fused_dual_ms = 0.0;
   bool hc_ok = true;
 };
 
@@ -509,7 +515,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   EnvGuard g_sp("BLACKFOLD_DSV41_MOE_SUBPROF");
   g_w4a4.set("1");
   g_pf4.set("1");
-  g_mg.set("512");
+  g_mg.set("128");
   g_fsh.set("1");
   g_sp.unset();
 
@@ -572,7 +578,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   };
 
   {
-    const auto def_sp = run_subprof(512, 2, 1, warmup, iters);
+    const auto def_sp = run_subprof(128, 2, 1, warmup, iters);
     res.moe_sub_shared_ms = def_sp.shared_ms;
     res.moe_sub_group_ms = def_sp.group_ms;
     res.moe_sub_quant_x_ms = def_sp.quant_x_ms;
@@ -580,18 +586,18 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
     res.moe_sub_w2_ms = def_sp.w2_ms;
   }
 
-  // Wave 2A sweep: MOE_L2_MGROUP in {128, 256, 512, 1024} x W2_COL_GROUP in {1, 2, 4} + FUSED_SHARED_PF {0, 1}
+  // Wave 2B sweep: MOE_L2_MGROUP in {128, 256, 512} x W2_COL_GROUP in {1, 2, 4} + FUSED_SHARED_PF {0, 1}
   const int sw_warm = std::min(warmup, 2);
   const int sw_iters = std::min(iters, 6);
-  res.moe_sweep.push_back(run_subprof(512, 2, 0, sw_warm, sw_iters));
-  for (int mg : {128, 256, 512, 1024}) {
+  res.moe_sweep.push_back(run_subprof(128, 2, 0, sw_warm, sw_iters));
+  for (int mg : {128, 256, 512}) {
     for (int cg : {1, 2, 4}) {
       res.moe_sweep.push_back(run_subprof(mg, cg, 1, sw_warm, sw_iters));
     }
   }
 
   // Pair path last (allocates 960 MiB w2_pair_bf16 inside nk workspace, freed on suite exit)
-  g_mg.set("512");
+  g_mg.set("128");
   g_fsh.set("1");
   run_cfg("0", "2", res.moe_pair_ms, res.moe_pair_tflops, res.moe_pair_gbs);
 
@@ -612,7 +618,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
   std::printf("  %-20s %9.3f %10.1f %10.1f %10.1f\n", "W2_PAIR (FP8-red)", res.moe_pair_ms,
               res.moe_pair_tflops, res.moe_pair_gbs, res.moe_pair_ms * 40.0);
   std::printf(
-      "  Sub-profile (mg=512 cg=2 fsh=1): shared=%.3f ms | group=%.3f ms | quant_x=%.3f ms | "
+      "  Sub-profile (mg=128 cg=2 fsh=1): shared=%.3f ms | group=%.3f ms | quant_x=%.3f ms | "
       "w13=%.3f ms | w2=%.3f ms (sum=%.3f ms)\n",
       res.moe_sub_shared_ms, res.moe_sub_group_ms, res.moe_sub_quant_x_ms, res.moe_sub_w13_ms,
       res.moe_sub_w2_ms,
@@ -829,6 +835,28 @@ void run_suite_sa(int warmup, int iters, SweepResults& res) {
   }
   std::printf("  SQNR (rows=16 n_idx=64): %.2f dB (cos=%.6f) [%s]\n", res.sa_sqnr, res.sa_cos,
               res.sa_ok ? "PASS" : "FAIL");
+
+  // Wave 2B A/B: SA_WIN_MQ4=0 vs 1 on sliding-window-only (n_idx=0, R=16384)
+  {
+    EnvGuard g_mq4("BLACKFOLD_DSV41_SA_WIN_MQ4");
+    g_mq4.set("0");
+    res.sa_win_16k_mq1_ms = bench_ms(warmup, iters, [&]() {
+      launch_dsv41_sparse_attn_prefill_sm120(dQ, dWsrc, dWlo, dCC, dCS, dIdx, dPos, dSink, dCos,
+                                             dSin, dOut, scale, 16384, HL, wsrc_rows, 0, nullptr);
+    });
+    g_mq4.set("1");
+    res.sa_win_16k_mq4_ms = bench_ms(warmup, iters, [&]() {
+      launch_dsv41_sparse_attn_prefill_sm120(dQ, dWsrc, dWlo, dCC, dCS, dIdx, dPos, dSink, dCos,
+                                             dSin, dOut, scale, 16384, HL, wsrc_rows, 0, nullptr);
+    });
+    std::printf(
+        "  Wave 2B SA_WIN_MQ4 (R=16384 n_idx=0): mq1=%.3f ms -> mq4=%.3f ms (%.2fx, %+.3f ms/L, "
+        "x20L: %+.1f ms)\n",
+        res.sa_win_16k_mq1_ms, res.sa_win_16k_mq4_ms,
+        res.sa_win_16k_mq1_ms / std::max(1e-9, res.sa_win_16k_mq4_ms),
+        res.sa_win_16k_mq4_ms - res.sa_win_16k_mq1_ms,
+        (res.sa_win_16k_mq4_ms - res.sa_win_16k_mq1_ms) * 20.0);
+  }
 }
 
 void run_suite_dense(int warmup, int iters, SweepResults& res) {
@@ -1191,6 +1219,10 @@ void run_suite_hc(int warmup, int iters, SweepResults& res) {
   const uint64_t dPostOut = pool.alloc(R * 4 * 4);
   const uint64_t dCombOut = pool.alloc(R * 16 * 4);
   const uint64_t dWs = pool.alloc(R * 32 * 4);
+  const uint64_t dH32Q = pool.alloc(R * (D >> 1));
+  const uint64_t dH32S = pool.alloc(R * (D >> 5));
+  const uint64_t dRawQ = pool.alloc(R * (D >> 1));
+  const uint64_t dRawS = pool.alloc(R * (D >> 5));
 
   fill_bf16(dHIn, R * HC * D, 801u, 0.5f);
   fill_bf16(dPosted, R * D, 802u, 0.5f);
@@ -1203,12 +1235,47 @@ void run_suite_hc(int warmup, int iters, SweepResults& res) {
   fill_f32(dCombIn, R * 16, 809u, 0.1f, 0.35f);
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  std::string err;
   const double ms = bench_ms(warmup, iters, [&]() {
     const int rc = launch_hc_fused_pre_tc(dHIn, dHOut, true, dPosted, dWhc, dScale, dBase, dPreIn,
                                           dPostIn, dCombIn, dNormW, dXOut, dPreOut, dPostOut,
                                           dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr, true);
     if (rc != 0) {
       std::fprintf(stderr, "FAIL: launch_hc_fused_pre_tc rc=%d\n", rc);
+      std::exit(1);
+    }
+  });
+  const double ms_sep_h32 = bench_ms(warmup, iters, [&]() {
+    launch_hc_fused_pre_tc(dHIn, dHOut, true, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn,
+                           dCombIn, dNormW, dXOut, dPreOut, dPostOut, dCombOut, dWs, R, D, 4,
+                           1e-6f, 1e-6f, nullptr, true);
+    Dsv41NativeKernels::quantize_bf16_to_mxfp4_h32(nullptr, dXOut, D, dH32Q, dH32S, R, D, err);
+  });
+  const double ms_fused_h32 = bench_ms(warmup, iters, [&]() {
+    const int rc = launch_hc_fused_pre_tc(
+        dHIn, dHOut, true, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn, dNormW, dXOut,
+        dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr, true,
+        reinterpret_cast<uint32_t*>(dH32Q), reinterpret_cast<uint8_t*>(dH32S), nullptr, nullptr);
+    if (rc != 0) {
+      std::fprintf(stderr, "FAIL: launch_hc_fused_pre_tc(h32) rc=%d\n", rc);
+      std::exit(1);
+    }
+  });
+  const double ms_sep_dual = bench_ms(warmup, iters, [&]() {
+    launch_hc_fused_pre_tc(dHIn, dHOut, true, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn,
+                           dCombIn, dNormW, dXOut, dPreOut, dPostOut, dCombOut, dWs, R, D, 4,
+                           1e-6f, 1e-6f, nullptr, true);
+    Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual(nullptr, dXOut, D, dRawQ, dRawS, dH32Q, dH32S,
+                                                    R, D, err);
+  });
+  const double ms_fused_dual = bench_ms(warmup, iters, [&]() {
+    const int rc = launch_hc_fused_pre_tc(
+        dHIn, dHOut, true, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn, dNormW, dXOut,
+        dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr, true,
+        reinterpret_cast<uint32_t*>(dH32Q), reinterpret_cast<uint8_t*>(dH32S),
+        reinterpret_cast<uint32_t*>(dRawQ), reinterpret_cast<uint8_t*>(dRawS));
+    if (rc != 0) {
+      std::fprintf(stderr, "FAIL: launch_hc_fused_pre_tc(dual) rc=%d\n", rc);
       std::exit(1);
     }
   });
@@ -1233,14 +1300,28 @@ void run_suite_hc(int warmup, int iters, SweepResults& res) {
   res.hc_ms = ms;
   res.hc_gbs = bytes / (ms * 1e6);
   res.hc_x80_ms = ms * 80.0;
+  res.hc_sep_h32_ms = ms_sep_h32;
+  res.hc_fused_h32_ms = ms_fused_h32;
+  res.hc_sep_dual_ms = ms_sep_dual;
+  res.hc_fused_dual_ms = ms_fused_dual;
   res.hc_vram_gib = static_cast<double>(pool.total_bytes) / (1024.0 * 1024.0 * 1024.0);
   res.has_hc = true;
 
+  const double net_save_per_layer =
+      (ms_sep_h32 - ms_fused_h32) + (ms_sep_dual - ms_fused_dual);
   std::printf("\n=== SUITE: hc (R=%zu, D=%zu, hc=%zu, posted_bf16=true, pool=%.2f GiB) ===\n", R, D,
               HC, res.hc_vram_gib);
   std::printf("  hc_fused_pre_tc: %.3f ms/call | eff %.1f GB/s | x80 calls (40L amix+fmix): %.1f ms "
               "[%s]\n",
               res.hc_ms, res.hc_gbs, res.hc_x80_ms, res.hc_ok ? "PASS" : "FAIL");
+  std::printf("  Wave 2B amix (hc + h32) : sep=%.3f ms -> fused=%.3f ms (%.2fx, %+.3f ms/L)\n",
+              ms_sep_h32, ms_fused_h32, ms_sep_h32 / std::max(1e-9, ms_fused_h32),
+              ms_fused_h32 - ms_sep_h32);
+  std::printf("  Wave 2B fmix (hc + dual): sep=%.3f ms -> fused=%.3f ms (%.2fx, %+.3f ms/L)\n",
+              ms_sep_dual, ms_fused_dual, ms_sep_dual / std::max(1e-9, ms_fused_dual),
+              ms_fused_dual - ms_sep_dual);
+  std::printf("  Wave 2B net HC+Quant savings: %.3f ms/L (x40L: %.1f ms/16K)\n",
+              net_save_per_layer, net_save_per_layer * 40.0);
 }
 
 std::string json_escape(const std::string& s) {
@@ -1304,6 +1385,8 @@ void write_json(const std::string& path, const SweepResults& r) {
     o << "    \"sqnr_db\": " << r.sa_sqnr << ",\n";
     o << "    \"cos\": " << std::setprecision(6) << r.sa_cos << std::setprecision(4) << ",\n";
     o << "    \"ok\": " << (r.sa_ok ? "true" : "false") << ",\n";
+    o << "    \"win_16k_mq1_ms\": " << r.sa_win_16k_mq1_ms << ",\n";
+    o << "    \"win_16k_mq4_ms\": " << r.sa_win_16k_mq4_ms << ",\n";
     o << "    \"cases\": [\n";
     for (size_t i = 0; i < r.sa_rows.size(); ++i) {
       const auto& sr = r.sa_rows[i];
@@ -1364,6 +1447,10 @@ void write_json(const std::string& path, const SweepResults& r) {
     o << "    \"ms\": " << r.hc_ms << ",\n";
     o << "    \"gbs\": " << r.hc_gbs << ",\n";
     o << "    \"x80_ms\": " << r.hc_x80_ms << ",\n";
+    o << "    \"sep_h32_ms\": " << r.hc_sep_h32_ms << ",\n";
+    o << "    \"fused_h32_ms\": " << r.hc_fused_h32_ms << ",\n";
+    o << "    \"sep_dual_ms\": " << r.hc_sep_dual_ms << ",\n";
+    o << "    \"fused_dual_ms\": " << r.hc_fused_dual_ms << ",\n";
     o << "    \"ok\": " << (r.hc_ok ? "true" : "false") << "\n";
     o << "  }";
   }

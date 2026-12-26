@@ -3155,6 +3155,325 @@ bool run_wave1_batched_decode_tc_tests(bf::dsv41::Dsv41NativeKernels& nk, std::m
   return true;
 }
 
+bool run_wave2b_hc_quant_and_sa_mq4_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
+  using namespace bf::dsv41;
+  int dev = 0, major = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      major < 12) {
+    return true;
+  }
+  std::uniform_real_distribution<float> uf(-0.75f, 0.75f);
+  std::string err;
+
+  // 2B.1 Fused HC-Pre -> H32 & Raw MXFP4 Quant: 100% BIT-EXACT parity vs standalone
+  //      launch_hc_fused_pre_tc + Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual
+  //      across rows={256, 1024}, D=5120, HasPosted={true(BF16), true(F32), false}.
+  {
+    constexpr size_t D = 5120, HC = 4, wide = HC * D;
+    constexpr size_t nblk = D >> 5;
+    struct HcQCase {
+      size_t rows;
+      bool has_posted;
+      bool posted_bf16;
+      const char* name;
+    };
+    const HcQCase cases[] = {
+        {256, true, true, "R256_postBF16"},
+        {256, true, false, "R256_postF32"},
+        {256, false, false, "R256_noPost"},
+        {1024, true, true, "R1024_postBF16"},
+    };
+    for (const auto& tc : cases) {
+      const size_t R = tc.rows;
+      std::vector<void*> allocs;
+      auto up = [&](const void* src, size_t bytes) -> uint64_t {
+        void* p = nullptr;
+        cudaMalloc(&p, bytes);
+        if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+        allocs.push_back(p);
+        return reinterpret_cast<uint64_t>(p);
+      };
+
+      std::vector<__nv_bfloat16> hH(R * wide), hWhc(24 * wide), hNw(D), hPostBf(R * D);
+      std::vector<float> hPostF32(R * D), hPreIn(R * 4), hPostIn(R * 4), hCombIn(R * 16);
+      std::vector<float> hBase(24), hScale(3);
+      for (auto& v : hH) v = f2bf(uf(rng));
+      for (auto& v : hWhc) v = f2bf(uf(rng) * 0.25f);
+      for (auto& v : hNw) v = f2bf(0.5f + 0.5f * uf(rng));
+      for (size_t i = 0; i < R * D; ++i) {
+        const __nv_bfloat16 b = f2bf(uf(rng));
+        hPostBf[i] = b;
+        hPostF32[i] = bf2f(b);
+      }
+      for (auto& v : hPreIn) v = 0.25f + 0.25f * std::fabs(uf(rng));
+      for (auto& v : hPostIn) v = 0.5f + 0.25f * std::fabs(uf(rng));
+      for (auto& v : hCombIn) v = 0.1f + 0.15f * std::fabs(uf(rng));
+      for (auto& v : hBase) v = uf(rng) * 0.2f;
+      for (auto& v : hScale) v = 0.05f + 0.05f * std::fabs(uf(rng));
+
+      const uint64_t dHIn = up(hH.data(), hH.size() * 2);
+      const uint64_t dHOutRef = up(nullptr, hH.size() * 2);
+      const uint64_t dHOutFus = up(nullptr, hH.size() * 2);
+      const uint64_t dPosted = tc.posted_bf16 ? up(hPostBf.data(), hPostBf.size() * 2)
+                                              : up(hPostF32.data(), hPostF32.size() * 4);
+      const uint64_t dWhc = up(hWhc.data(), hWhc.size() * 2);
+      const uint64_t dNw = up(hNw.data(), hNw.size() * 2);
+      const uint64_t dPreIn = up(hPreIn.data(), hPreIn.size() * 4);
+      const uint64_t dPostIn = up(hPostIn.data(), hPostIn.size() * 4);
+      const uint64_t dCombIn = up(hCombIn.data(), hCombIn.size() * 4);
+      const uint64_t dBase = up(hBase.data(), hBase.size() * 4);
+      const uint64_t dScale = up(hScale.data(), hScale.size() * 4);
+      const uint64_t dXRef = up(nullptr, R * D * 2);
+      const uint64_t dXFus = up(nullptr, R * D * 2);
+      const uint64_t dPreOut = up(nullptr, R * 4 * 4);
+      const uint64_t dPostOut = up(nullptr, R * 4 * 4);
+      const uint64_t dCombOut = up(nullptr, R * 16 * 4);
+      const uint64_t dWs = up(nullptr, R * 32 * 4);
+
+      const uint64_t dRefRawQ = up(nullptr, R * (D >> 1));
+      const uint64_t dRefRawS = up(nullptr, R * nblk);
+      const uint64_t dRefH32Q = up(nullptr, R * (D >> 1));
+      const uint64_t dRefH32S = up(nullptr, R * nblk);
+      const uint64_t dFusRawQ = up(nullptr, R * (D >> 1));
+      const uint64_t dFusRawS = up(nullptr, R * nblk);
+      const uint64_t dFusH32Q = up(nullptr, R * (D >> 1));
+      const uint64_t dFusH32S = up(nullptr, R * nblk);
+
+      if (!hc_fused_pre_tc_supports_quant(R, D, dHIn, dHOutFus, tc.has_posted, dPosted, dWhc, dNw,
+                                          dXFus)) {
+        std::fprintf(stderr, "FAIL: hc_fused_pre_tc_supports_quant(%s) expected true\n", tc.name);
+        for (void* p : allocs) cudaFree(p);
+        return false;
+      }
+      const int rc0 = launch_hc_fused_pre_tc(
+          dHIn, dHOutRef, tc.has_posted, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn,
+          dNw, dXRef, dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr,
+          tc.posted_bf16);
+      const bool ok_q = Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual(
+          nullptr, dXRef, D, dRefRawQ, dRefRawS, dRefH32Q, dRefH32S, R, D, err);
+      const int rc1 = launch_hc_fused_pre_tc(
+          dHIn, dHOutFus, tc.has_posted, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn,
+          dNw, dXFus, dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr,
+          tc.posted_bf16, reinterpret_cast<uint32_t*>(dFusH32Q),
+          reinterpret_cast<uint8_t*>(dFusH32S), reinterpret_cast<uint32_t*>(dFusRawQ),
+          reinterpret_cast<uint8_t*>(dFusRawS));
+      cudaDeviceSynchronize();
+
+      auto dl8 = [&](uint64_t p, size_t n) {
+        std::vector<uint8_t> v(n);
+        cudaMemcpy(v.data(), reinterpret_cast<void*>(p), n, cudaMemcpyDeviceToHost);
+        return v;
+      };
+      const bool x_eq = (dl8(dXRef, R * D * 2) == dl8(dXFus, R * D * 2));
+      const bool h32q_eq = (dl8(dRefH32Q, R * (D >> 1)) == dl8(dFusH32Q, R * (D >> 1)));
+      const bool h32s_eq = (dl8(dRefH32S, R * nblk) == dl8(dFusH32S, R * nblk));
+      const bool rawq_eq = (dl8(dRefRawQ, R * (D >> 1)) == dl8(dFusRawQ, R * (D >> 1)));
+      const bool raws_eq = (dl8(dRefRawS, R * nblk) == dl8(dFusRawS, R * nblk));
+      std::printf("[Wave2B HC-Pre Fused Quant %-14s] rc=(%d,%d) x_eq=%d h32=(%d,%d) raw=(%d,%d)\n",
+                  tc.name, rc0, rc1, x_eq ? 1 : 0, h32q_eq ? 1 : 0, h32s_eq ? 1 : 0,
+                  rawq_eq ? 1 : 0, raws_eq ? 1 : 0);
+      for (void* p : allocs) cudaFree(p);
+      if (rc0 != 0 || rc1 != 0 || !ok_q || !x_eq || !h32q_eq || !h32s_eq || !rawq_eq || !raws_eq) {
+        std::fprintf(stderr, "FAIL: Wave2B HC-Pre Fused Quant mismatch on %s\n", tc.name);
+        return false;
+      }
+    }
+
+    // Verify prepare_fused_hc_quant / mark_fused_hc_quant cache wiring + exact-mode bypass
+    uint32_t *qh = nullptr, *qr = nullptr;
+    uint8_t *sh = nullptr, *sr = nullptr;
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    const bool exact_blocked =
+        !nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, true, &qh, &sh, &qr, &sr);
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    const bool ok_h32_prep =
+        nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, false, &qh, &sh, &qr, &sr) &&
+        (qh != nullptr && sh != nullptr && qr == nullptr && sr == nullptr);
+    const bool ok_dual_prep =
+        nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, true, &qh, &sh, &qr, &sr) &&
+        (qh != nullptr && sh != nullptr && qr != nullptr && sr != nullptr && qh != qr);
+    nk.invalidate_quant_cache();
+    std::printf("[Wave2B HC-Pre Workspace Guards] exact_blocked=%d h32_prep=%d dual_prep=%d\n",
+                exact_blocked ? 1 : 0, ok_h32_prep ? 1 : 0, ok_dual_prep ? 1 : 0);
+    if (!exact_blocked || !ok_h32_prep || !ok_dual_prep) {
+      std::fprintf(stderr, "FAIL: Wave2B HC-Pre workspace guard check failed\n");
+      return false;
+    }
+  }
+
+  // 2B.2 Multi-Query M_q=4, BN=16 Sliding-Window Sparse Attention Prefill (n_idx == 0)
+  //      Test rows={1, 3, 4, 7, 16, 131, 512}, causal boundary (q_pos<128), non-contiguous POS
+  //      (gap > 192), SINK==nullptr, h_stride=32, and exact interleaved inverse RoPE!
+  {
+    constexpr int HL = 16, HD = 512, RD = 64, WIN = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    struct SaMq4Case {
+      int rows;
+      int h_stride;
+      int64_t wlo;
+      int64_t pos0;
+      bool has_sink;
+      bool non_contig;
+      bool cpu_ref;
+      const char* name;
+    };
+    const SaMq4Case cases[] = {
+        {1, 16, 0, 5, true, false, true, "R1_start"},
+        {3, 16, 0, 10, true, false, true, "R3_tail"},
+        {4, 32, 0, 60, true, false, true, "R4_stride32"},
+        {7, 16, 0, 125, true, false, true, "R7_causal_cross128"},
+        {16, 32, 64, 200, false, false, true, "R16_nosink_wlo64"},
+        {16, 16, 0, 10, true, true, true, "R16_noncontig_gap"},
+        {131, 32, 0, 150, true, false, false, "R131_odd_tail"},
+        {512, 32, 0, 200, true, false, false, "R512_full"},
+    };
+    EnvGuard g_mq4("BLACKFOLD_DSV41_SA_WIN_MQ4");
+    for (const auto& tc : cases) {
+      const int rows = tc.rows;
+      const int hs = tc.h_stride;
+      std::vector<int64_t> hPos(rows);
+      int64_t max_pos = tc.pos0;
+      for (int r = 0; r < rows; ++r) {
+        if (tc.non_contig) {
+          hPos[r] = tc.pos0 + static_cast<int64_t>(r) * 75;  // 4-row span = 225 > 192!
+        } else {
+          hPos[r] = tc.pos0 + r;
+        }
+        if (hPos[r] > max_pos) max_pos = hPos[r];
+      }
+      const int wsrc_rows = static_cast<int>(max_pos - tc.wlo + 4);
+      std::vector<__nv_bfloat16> hQ(static_cast<size_t>(rows) * hs * HD, f2bf(0.0f));
+      std::vector<__nv_bfloat16> hWsrc(static_cast<size_t>(wsrc_rows) * HD);
+      for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < HL; ++h)
+          for (int d = 0; d < HD; ++d) hQ[(r * hs + h) * HD + d] = f2bf(uf(rng));
+      for (auto& v : hWsrc) v = f2bf(uf(rng));
+      std::vector<float> hSink(HL);
+      for (int h = 0; h < HL; ++h) hSink[h] = -1.1f + 0.15f * static_cast<float>(h);
+      const int cos_rows = static_cast<int>(max_pos + 16);
+      std::vector<float> hCos(static_cast<size_t>(cos_rows) * (RD / 2));
+      std::vector<float> hSin(static_cast<size_t>(cos_rows) * (RD / 2));
+      for (int p = 0; p < cos_rows; ++p) {
+        for (int k = 0; k < RD / 2; ++k) {
+          const double inv_f = std::pow(10000.0, -2.0 * static_cast<double>(k) / RD);
+          const double ang = static_cast<double>(p) * inv_f;
+          hCos[p * (RD / 2) + k] = static_cast<float>(std::cos(ang));
+          hSin[p * (RD / 2) + k] = static_cast<float>(std::sin(ang));
+        }
+      }
+      std::vector<int64_t> hWlo(1, tc.wlo);
+
+      std::vector<void*> allocs;
+      auto up = [&](const void* src, size_t bytes) -> uint64_t {
+        void* p = nullptr;
+        cudaMalloc(&p, bytes);
+        if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+        allocs.push_back(p);
+        return reinterpret_cast<uint64_t>(p);
+      };
+      const uint64_t dQ = up(hQ.data(), hQ.size() * 2);
+      const uint64_t dWsrc = up(hWsrc.data(), hWsrc.size() * 2);
+      const uint64_t dWlo = up(hWlo.data(), 8);
+      const uint64_t dPos = up(hPos.data(), hPos.size() * 8);
+      const uint64_t dSink = tc.has_sink ? up(hSink.data(), hSink.size() * 4) : 0ull;
+      const uint64_t dCos = up(hCos.data(), hCos.size() * 4);
+      const uint64_t dSin = up(hSin.data(), hSin.size() * 4);
+      const uint64_t dOut0 = up(nullptr, static_cast<size_t>(rows) * hs * HD * 2);
+      const uint64_t dOut1 = up(nullptr, static_cast<size_t>(rows) * hs * HD * 2);
+      cudaMemset(reinterpret_cast<void*>(dOut0), 0, static_cast<size_t>(rows) * hs * HD * 2);
+      cudaMemset(reinterpret_cast<void*>(dOut1), 0, static_cast<size_t>(rows) * hs * HD * 2);
+
+      g_mq4.set("0");
+      const int rc0 = launch_dsv41_sparse_attn_prefill_sm120(
+          dQ, dWsrc, dWlo, 0, 0, 0, dPos, dSink, dCos, dSin, dOut0, scale, rows, hs, wsrc_rows, 0,
+          nullptr);
+      g_mq4.set("1");
+      const int rc1 = launch_dsv41_sparse_attn_prefill_sm120(
+          dQ, dWsrc, dWlo, 0, 0, 0, dPos, dSink, dCos, dSin, dOut1, scale, rows, hs, wsrc_rows, 0,
+          nullptr);
+      cudaDeviceSynchronize();
+
+      auto dl_live = [&](uint64_t p) {
+        std::vector<__nv_bfloat16> b(static_cast<size_t>(rows) * hs * HD);
+        cudaMemcpy(b.data(), reinterpret_cast<void*>(p), b.size() * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> f(static_cast<size_t>(rows) * HL * HD);
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < HL; ++h)
+            for (int d = 0; d < HD; ++d)
+              f[(r * HL + h) * HD + d] = bf2f(b[(r * hs + h) * HD + d]);
+        return f;
+      };
+      auto f0 = dl_live(dOut0);
+      auto f1 = dl_live(dOut1);
+      bool fin = (rc0 == 0 && rc1 == 0) && all_finite(f1);
+      float ma_g = 0.0f;
+      const double db_gpu = sqnr_db(f0, f1, ma_g);
+      const double cs_gpu = cosine_sim(f0, f1);
+
+      double db_cpu = 120.0, cs_cpu = 1.0;
+      if (tc.cpu_ref) {
+        std::vector<float> ref(static_cast<size_t>(rows) * HL * HD, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+          const int64_t qp = hPos[r];
+          const int64_t ks = std::max(tc.wlo, qp - (WIN - 1));
+          std::vector<int64_t> sr_list;
+          for (int64_t kp = ks; kp <= qp; ++kp) {
+            const int64_t sr = kp - tc.wlo;
+            if (sr >= 0 && sr < wsrc_rows) sr_list.push_back(sr);
+          }
+          for (int h = 0; h < HL; ++h) {
+            std::vector<float> sc(sr_list.size());
+            float mx = tc.has_sink ? hSink[h] : -1e38f;
+            for (size_t j = 0; j < sr_list.size(); ++j) {
+              double dot = 0.0;
+              for (int d = 0; d < HD; ++d)
+                dot += static_cast<double>(bf2f(hQ[(r * hs + h) * HD + d])) *
+                       static_cast<double>(bf2f(hWsrc[sr_list[j] * HD + d]));
+              sc[j] = static_cast<float>(dot) * scale;
+              if (sc[j] > mx) mx = sc[j];
+            }
+            double denom = tc.has_sink ? std::exp(static_cast<double>(hSink[h] - mx)) : 0.0;
+            std::vector<double> acc(HD, 0.0);
+            for (size_t j = 0; j < sr_list.size(); ++j) {
+              const double p = std::exp(static_cast<double>(sc[j] - mx));
+              denom += p;
+              for (int d = 0; d < HD; ++d)
+                acc[d] += p * static_cast<double>(bf2f(hWsrc[sr_list[j] * HD + d]));
+            }
+            const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+            std::vector<float> out_h(HD);
+            for (int d = 0; d < HD; ++d) out_h[d] = static_cast<float>(acc[d] * inv);
+            const int roff = HD - RD;
+            for (int k = 0; k < RD / 2; ++k) {
+              const float c = hCos[qp * (RD / 2) + k];
+              const float s = -hSin[qp * (RD / 2) + k];
+              const float a = out_h[roff + 2 * k];
+              const float b = out_h[roff + 2 * k + 1];
+              out_h[roff + 2 * k] = a * c - b * s;
+              out_h[roff + 2 * k + 1] = b * c + a * s;
+            }
+            for (int d = 0; d < HD; ++d) ref[(r * HL + h) * HD + d] = out_h[d];
+          }
+        }
+        float ma_c = 0.0f;
+        db_cpu = sqnr_db(ref, f1, ma_c);
+        cs_cpu = cosine_sim(ref, f1);
+      }
+
+      std::printf("[Wave2B SA-Win-Mq4 %-18s] vs_mq1=%.2f dB (cos=%.6f) | vs_cpu=%.2f dB (cos=%.6f) "
+                  "finite=%d\n",
+                  tc.name, db_gpu, cs_gpu, db_cpu, cs_cpu, fin ? 1 : 0);
+      for (void* p : allocs) cudaFree(p);
+      if (!fin || db_gpu < 45.0 || cs_gpu < 0.99999 || db_cpu < 45.0 || cs_cpu < 0.99999) {
+        std::fprintf(stderr, "FAIL: Wave2B SA-Win-Mq4 %s mismatch\n", tc.name);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool run_wave2a_prefill_moe_and_h32_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
   using namespace bf::dsv41;
   int dev = 0, major = 0;
@@ -3477,6 +3796,325 @@ bool run_wave2a_prefill_moe_and_h32_tests(bf::dsv41::Dsv41NativeKernels& nk, std
       }
     }
     for (void* p : allocs) cudaFree(p);
+  }
+  return true;
+}
+
+bool run_wave2b_hc_quant_and_sa_mq4_tests(bf::dsv41::Dsv41NativeKernels& nk, std::mt19937& rng) {
+  using namespace bf::dsv41;
+  int dev = 0, major = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      major < 12) {
+    return true;
+  }
+  std::uniform_real_distribution<float> uf(-0.75f, 0.75f);
+  std::string err;
+
+  // 2B.1 Fused HC-Pre -> H32 & Raw MXFP4 Quant: 100% BIT-EXACT parity vs standalone
+  //      launch_hc_fused_pre_tc + Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual
+  //      across rows={256, 1024}, D=5120, HasPosted={true(BF16), true(F32), false}.
+  {
+    constexpr size_t D = 5120, HC = 4, wide = HC * D;
+    constexpr size_t nblk = D >> 5;
+    struct HcQCase {
+      size_t rows;
+      bool has_posted;
+      bool posted_bf16;
+      const char* name;
+    };
+    const HcQCase cases[] = {
+        {256, true, true, "R256_postBF16"},
+        {256, true, false, "R256_postF32"},
+        {256, false, false, "R256_noPost"},
+        {1024, true, true, "R1024_postBF16"},
+    };
+    for (const auto& tc : cases) {
+      const size_t R = tc.rows;
+      std::vector<void*> allocs;
+      auto up = [&](const void* src, size_t bytes) -> uint64_t {
+        void* p = nullptr;
+        cudaMalloc(&p, bytes);
+        if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+        allocs.push_back(p);
+        return reinterpret_cast<uint64_t>(p);
+      };
+
+      std::vector<__nv_bfloat16> hH(R * wide), hWhc(24 * wide), hNw(D), hPostBf(R * D);
+      std::vector<float> hPostF32(R * D), hPreIn(R * 4), hPostIn(R * 4), hCombIn(R * 16);
+      std::vector<float> hBase(24), hScale(3);
+      for (auto& v : hH) v = f2bf(uf(rng));
+      for (auto& v : hWhc) v = f2bf(uf(rng) * 0.25f);
+      for (auto& v : hNw) v = f2bf(0.5f + 0.5f * uf(rng));
+      for (size_t i = 0; i < R * D; ++i) {
+        const __nv_bfloat16 b = f2bf(uf(rng));
+        hPostBf[i] = b;
+        hPostF32[i] = bf2f(b);
+      }
+      for (auto& v : hPreIn) v = 0.25f + 0.25f * std::fabs(uf(rng));
+      for (auto& v : hPostIn) v = 0.5f + 0.25f * std::fabs(uf(rng));
+      for (auto& v : hCombIn) v = 0.1f + 0.15f * std::fabs(uf(rng));
+      for (auto& v : hBase) v = uf(rng) * 0.2f;
+      for (auto& v : hScale) v = 0.05f + 0.05f * std::fabs(uf(rng));
+
+      const uint64_t dHIn = up(hH.data(), hH.size() * 2);
+      const uint64_t dHOutRef = up(nullptr, hH.size() * 2);
+      const uint64_t dHOutFus = up(nullptr, hH.size() * 2);
+      const uint64_t dPosted = tc.posted_bf16 ? up(hPostBf.data(), hPostBf.size() * 2)
+                                              : up(hPostF32.data(), hPostF32.size() * 4);
+      const uint64_t dWhc = up(hWhc.data(), hWhc.size() * 2);
+      const uint64_t dNw = up(hNw.data(), hNw.size() * 2);
+      const uint64_t dPreIn = up(hPreIn.data(), hPreIn.size() * 4);
+      const uint64_t dPostIn = up(hPostIn.data(), hPostIn.size() * 4);
+      const uint64_t dCombIn = up(hCombIn.data(), hCombIn.size() * 4);
+      const uint64_t dBase = up(hBase.data(), hBase.size() * 4);
+      const uint64_t dScale = up(hScale.data(), hScale.size() * 4);
+      const uint64_t dXRef = up(nullptr, R * D * 2);
+      const uint64_t dXFus = up(nullptr, R * D * 2);
+      const uint64_t dPreOut = up(nullptr, R * 4 * 4);
+      const uint64_t dPostOut = up(nullptr, R * 4 * 4);
+      const uint64_t dCombOut = up(nullptr, R * 16 * 4);
+      const uint64_t dWs = up(nullptr, R * 32 * 4);
+
+      const uint64_t dRefRawQ = up(nullptr, R * (D >> 1));
+      const uint64_t dRefRawS = up(nullptr, R * nblk);
+      const uint64_t dRefH32Q = up(nullptr, R * (D >> 1));
+      const uint64_t dRefH32S = up(nullptr, R * nblk);
+      const uint64_t dFusRawQ = up(nullptr, R * (D >> 1));
+      const uint64_t dFusRawS = up(nullptr, R * nblk);
+      const uint64_t dFusH32Q = up(nullptr, R * (D >> 1));
+      const uint64_t dFusH32S = up(nullptr, R * nblk);
+
+      if (!hc_fused_pre_tc_supports_quant(R, D, dHIn, dHOutFus, tc.has_posted, dPosted, dWhc, dNw,
+                                          dXFus)) {
+        std::fprintf(stderr, "FAIL: hc_fused_pre_tc_supports_quant(%s) expected true\n", tc.name);
+        for (void* p : allocs) cudaFree(p);
+        return false;
+      }
+      const int rc0 = launch_hc_fused_pre_tc(
+          dHIn, dHOutRef, tc.has_posted, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn,
+          dNw, dXRef, dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr,
+          tc.posted_bf16);
+      const bool ok_q = Dsv41NativeKernels::quantize_bf16_to_mxfp4_dual(
+          nullptr, dXRef, D, dRefRawQ, dRefRawS, dRefH32Q, dRefH32S, R, D, err);
+      const int rc1 = launch_hc_fused_pre_tc(
+          dHIn, dHOutFus, tc.has_posted, dPosted, dWhc, dScale, dBase, dPreIn, dPostIn, dCombIn,
+          dNw, dXFus, dPreOut, dPostOut, dCombOut, dWs, R, D, 4, 1e-6f, 1e-6f, nullptr,
+          tc.posted_bf16, reinterpret_cast<uint32_t*>(dFusH32Q),
+          reinterpret_cast<uint8_t*>(dFusH32S), reinterpret_cast<uint32_t*>(dFusRawQ),
+          reinterpret_cast<uint8_t*>(dFusRawS));
+      cudaDeviceSynchronize();
+
+      auto dl8 = [&](uint64_t p, size_t n) {
+        std::vector<uint8_t> v(n);
+        cudaMemcpy(v.data(), reinterpret_cast<void*>(p), n, cudaMemcpyDeviceToHost);
+        return v;
+      };
+      const bool x_eq = (dl8(dXRef, R * D * 2) == dl8(dXFus, R * D * 2));
+      const bool h32q_eq = (dl8(dRefH32Q, R * (D >> 1)) == dl8(dFusH32Q, R * (D >> 1)));
+      const bool h32s_eq = (dl8(dRefH32S, R * nblk) == dl8(dFusH32S, R * nblk));
+      const bool rawq_eq = (dl8(dRefRawQ, R * (D >> 1)) == dl8(dFusRawQ, R * (D >> 1)));
+      const bool raws_eq = (dl8(dRefRawS, R * nblk) == dl8(dFusRawS, R * nblk));
+      std::printf("[Wave2B HC-Pre Fused Quant %-14s] rc=(%d,%d) x_eq=%d h32=(%d,%d) raw=(%d,%d)\n",
+                  tc.name, rc0, rc1, x_eq ? 1 : 0, h32q_eq ? 1 : 0, h32s_eq ? 1 : 0,
+                  rawq_eq ? 1 : 0, raws_eq ? 1 : 0);
+      for (void* p : allocs) cudaFree(p);
+      if (rc0 != 0 || rc1 != 0 || !ok_q || !x_eq || !h32q_eq || !h32s_eq || !rawq_eq || !raws_eq) {
+        std::fprintf(stderr, "FAIL: Wave2B HC-Pre Fused Quant mismatch on %s\n", tc.name);
+        return false;
+      }
+    }
+
+    // Verify prepare_fused_hc_quant / mark_fused_hc_quant cache wiring + exact-mode bypass
+    uint32_t *qh = nullptr, *qr = nullptr;
+    uint8_t *sh = nullptr, *sr = nullptr;
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    const bool exact_blocked =
+        !nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, true, &qh, &sh, &qr, &sr);
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    const bool ok_h32_prep =
+        nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, false, &qh, &sh, &qr, &sr) &&
+        (qh != nullptr && sh != nullptr && qr == nullptr && sr == nullptr);
+    const bool ok_dual_prep =
+        nk.prepare_fused_hc_quant(nullptr, 256, 5120, true, true, &qh, &sh, &qr, &sr) &&
+        (qh != nullptr && sh != nullptr && qr != nullptr && sr != nullptr && qh != qr);
+    nk.invalidate_quant_cache();
+    std::printf("[Wave2B HC-Pre Workspace Guards] exact_blocked=%d h32_prep=%d dual_prep=%d\n",
+                exact_blocked ? 1 : 0, ok_h32_prep ? 1 : 0, ok_dual_prep ? 1 : 0);
+    if (!exact_blocked || !ok_h32_prep || !ok_dual_prep) {
+      std::fprintf(stderr, "FAIL: Wave2B HC-Pre workspace guard check failed\n");
+      return false;
+    }
+  }
+
+  // 2B.2 Multi-Query M_q=4, BN=16 Sliding-Window Sparse Attention Prefill (n_idx == 0)
+  //      Test rows={1, 3, 4, 7, 16, 131, 512}, causal boundary (q_pos<128), non-contiguous POS
+  //      (gap > 192), SINK==nullptr, h_stride=32, and exact interleaved inverse RoPE!
+  {
+    constexpr int HL = 16, HD = 512, RD = 64, WIN = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    struct SaMq4Case {
+      int rows;
+      int h_stride;
+      int64_t wlo;
+      int64_t pos0;
+      bool has_sink;
+      bool non_contig;
+      bool cpu_ref;
+      const char* name;
+    };
+    const SaMq4Case cases[] = {
+        {1, 16, 0, 5, true, false, true, "R1_start"},
+        {3, 16, 0, 10, true, false, true, "R3_tail"},
+        {4, 32, 0, 60, true, false, true, "R4_stride32"},
+        {7, 16, 0, 125, true, false, true, "R7_causal_cross128"},
+        {16, 32, 64, 200, false, false, true, "R16_nosink_wlo64"},
+        {16, 16, 0, 10, true, true, true, "R16_noncontig_gap"},
+        {131, 32, 0, 150, true, false, false, "R131_odd_tail"},
+        {512, 32, 0, 200, true, false, false, "R512_full"},
+    };
+    EnvGuard g_mq4("BLACKFOLD_DSV41_SA_WIN_MQ4");
+    for (const auto& tc : cases) {
+      const int rows = tc.rows;
+      const int hs = tc.h_stride;
+      std::vector<int64_t> hPos(rows);
+      int64_t max_pos = tc.pos0;
+      for (int r = 0; r < rows; ++r) {
+        if (tc.non_contig) {
+          hPos[r] = tc.pos0 + static_cast<int64_t>(r) * 75;  // 4-row span = 225 > 192!
+        } else {
+          hPos[r] = tc.pos0 + r;
+        }
+        if (hPos[r] > max_pos) max_pos = hPos[r];
+      }
+      const int wsrc_rows = static_cast<int>(max_pos - tc.wlo + 4);
+      std::vector<__nv_bfloat16> hQ(static_cast<size_t>(rows) * hs * HD, f2bf(0.0f));
+      std::vector<__nv_bfloat16> hWsrc(static_cast<size_t>(wsrc_rows) * HD);
+      for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < HL; ++h)
+          for (int d = 0; d < HD; ++d) hQ[(r * hs + h) * HD + d] = f2bf(uf(rng));
+      for (auto& v : hWsrc) v = f2bf(uf(rng));
+      std::vector<float> hSink(HL);
+      for (int h = 0; h < HL; ++h) hSink[h] = -1.1f + 0.15f * static_cast<float>(h);
+      const int cos_rows = static_cast<int>(max_pos + 16);
+      std::vector<float> hCos(static_cast<size_t>(cos_rows) * (RD / 2));
+      std::vector<float> hSin(static_cast<size_t>(cos_rows) * (RD / 2));
+      for (int p = 0; p < cos_rows; ++p) {
+        for (int k = 0; k < RD / 2; ++k) {
+          const double inv_f = std::pow(10000.0, -2.0 * static_cast<double>(k) / RD);
+          const double ang = static_cast<double>(p) * inv_f;
+          hCos[p * (RD / 2) + k] = static_cast<float>(std::cos(ang));
+          hSin[p * (RD / 2) + k] = static_cast<float>(std::sin(ang));
+        }
+      }
+      std::vector<int64_t> hWlo(1, tc.wlo);
+
+      std::vector<void*> allocs;
+      auto up = [&](const void* src, size_t bytes) -> uint64_t {
+        void* p = nullptr;
+        cudaMalloc(&p, bytes);
+        if (src) cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice);
+        allocs.push_back(p);
+        return reinterpret_cast<uint64_t>(p);
+      };
+      const uint64_t dQ = up(hQ.data(), hQ.size() * 2);
+      const uint64_t dWsrc = up(hWsrc.data(), hWsrc.size() * 2);
+      const uint64_t dWlo = up(hWlo.data(), 8);
+      const uint64_t dPos = up(hPos.data(), hPos.size() * 8);
+      const uint64_t dSink = tc.has_sink ? up(hSink.data(), hSink.size() * 4) : 0ull;
+      const uint64_t dCos = up(hCos.data(), hCos.size() * 4);
+      const uint64_t dSin = up(hSin.data(), hSin.size() * 4);
+      const uint64_t dOut0 = up(nullptr, static_cast<size_t>(rows) * hs * HD * 2);
+      const uint64_t dOut1 = up(nullptr, static_cast<size_t>(rows) * hs * HD * 2);
+      cudaMemset(reinterpret_cast<void*>(dOut0), 0, static_cast<size_t>(rows) * hs * HD * 2);
+      cudaMemset(reinterpret_cast<void*>(dOut1), 0, static_cast<size_t>(rows) * hs * HD * 2);
+
+      g_mq4.set("0");
+      const int rc0 = launch_dsv41_sparse_attn_prefill_sm120(
+          dQ, dWsrc, dWlo, 0, 0, 0, dPos, dSink, dCos, dSin, dOut0, scale, rows, hs, wsrc_rows, 0,
+          nullptr);
+      g_mq4.set("1");
+      const int rc1 = launch_dsv41_sparse_attn_prefill_sm120(
+          dQ, dWsrc, dWlo, 0, 0, 0, dPos, dSink, dCos, dSin, dOut1, scale, rows, hs, wsrc_rows, 0,
+          nullptr);
+      cudaDeviceSynchronize();
+
+      auto dl_live = [&](uint64_t p) {
+        std::vector<__nv_bfloat16> b(static_cast<size_t>(rows) * hs * HD);
+        cudaMemcpy(b.data(), reinterpret_cast<void*>(p), b.size() * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> f(static_cast<size_t>(rows) * HL * HD);
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < HL; ++h)
+            for (int d = 0; d < HD; ++d)
+              f[(r * HL + h) * HD + d] = bf2f(b[(r * hs + h) * HD + d]);
+        return f;
+      };
+      auto f0 = dl_live(dOut0);
+      auto f1 = dl_live(dOut1);
+      bool fin = (rc0 == 0 && rc1 == 0) && all_finite(f1);
+      float ma_g = 0.0f;
+      const double db_gpu = sqnr_db(f0, f1, ma_g);
+      const double cs_gpu = cosine_sim(f0, f1);
+
+      double db_cpu = 120.0, cs_cpu = 1.0;
+      if (tc.cpu_ref) {
+        std::vector<float> ref(static_cast<size_t>(rows) * HL * HD, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+          const int64_t qp = hPos[r];
+          const int64_t ks = std::max(tc.wlo, qp - (WIN - 1));
+          std::vector<int64_t> sr_list;
+          for (int64_t kp = ks; kp <= qp; ++kp) {
+            const int64_t sr = kp - tc.wlo;
+            if (sr >= 0 && sr < wsrc_rows) sr_list.push_back(sr);
+          }
+          for (int h = 0; h < HL; ++h) {
+            std::vector<float> sc(sr_list.size());
+            float mx = tc.has_sink ? hSink[h] : -1e38f;
+            for (size_t j = 0; j < sr_list.size(); ++j) {
+              double dot = 0.0;
+              for (int d = 0; d < HD; ++d)
+                dot += static_cast<double>(bf2f(hQ[(r * hs + h) * HD + d])) *
+                       static_cast<double>(bf2f(hWsrc[sr_list[j] * HD + d]));
+              sc[j] = static_cast<float>(dot) * scale;
+              if (sc[j] > mx) mx = sc[j];
+            }
+            double denom = tc.has_sink ? std::exp(static_cast<double>(hSink[h] - mx)) : 0.0;
+            std::vector<double> acc(HD, 0.0);
+            for (size_t j = 0; j < sr_list.size(); ++j) {
+              const double p = std::exp(static_cast<double>(sc[j] - mx));
+              denom += p;
+              for (int d = 0; d < HD; ++d)
+                acc[d] += p * static_cast<double>(bf2f(hWsrc[sr_list[j] * HD + d]));
+            }
+            const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+            std::vector<float> out_h(HD);
+            for (int d = 0; d < HD; ++d) out_h[d] = static_cast<float>(acc[d] * inv);
+            const int roff = HD - RD;
+            for (int k = 0; k < RD / 2; ++k) {
+              const float c = hCos[qp * (RD / 2) + k];
+              const float s = -hSin[qp * (RD / 2) + k];
+              const float a = out_h[roff + 2 * k];
+              const float b = out_h[roff + 2 * k + 1];
+              out_h[roff + 2 * k] = a * c - b * s;
+              out_h[roff + 2 * k + 1] = b * c + a * s;
+            }
+            for (int d = 0; d < HD; ++d) ref[(r * HL + h) * HD + d] = out_h[d];
+          }
+        }
+        float ma_c = 0.0f;
+        db_cpu = sqnr_db(ref, f1, ma_c);
+        cs_cpu = cosine_sim(ref, f1);
+      }
+
+      std::printf("[Wave2B SA-Win-Mq4 %-18s] vs_mq1=%.2f dB (cos=%.6f) | vs_cpu=%.2f dB (cos=%.6f) "
+                  "finite=%d\n",
+                  tc.name, db_gpu, cs_gpu, db_cpu, cs_cpu, fin ? 1 : 0);
+      for (void* p : allocs) cudaFree(p);
+      if (!fin || db_gpu < 45.0 || cs_gpu < 0.99999 || db_cpu < 45.0 || cs_cpu < 0.99999) {
+        std::fprintf(stderr, "FAIL: Wave2B SA-Win-Mq4 %s mismatch\n", tc.name);
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -4549,6 +5187,9 @@ int main(int argc, char** argv) {
 
   // 10c. Wave 2A tests: Vec4+Dual H32 quant + Fused Shared W13+SwiGLU+H32 + L2 M-Grouping
   if (!run_wave2a_prefill_moe_and_h32_tests(nk, rng)) return 15;
+
+  // 10d. Wave 2B tests: Fused HC-Pre H32+Raw Quant (bit-exact) + M_q=4 Sliding-Window SA
+  if (!run_wave2b_hc_quant_and_sa_mq4_tests(nk, rng)) return 16;
 
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);

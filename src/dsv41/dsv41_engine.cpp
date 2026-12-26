@@ -2478,7 +2478,9 @@ struct DeepSeekV41Engine::Impl {
   bool prompt_hc_pre_tc(uint64_t& h_inout, uint64_t& h_alt_inout, bool has_posted, uint64_t posted,
                         const uint64_t hc_params[3], uint64_t hc_fn_bf16, uint64_t pre_in,
                         uint64_t norm_w, uint64_t pre_out, std::string& err,
-                        bool posted_bf16 = false) {
+                        bool posted_bf16 = false, bool want_h32_quant = false,
+                        bool want_raw_quant = false, bool* did_fused_quant = nullptr) {
+    if (did_fused_quant) *did_fused_quant = false;
     const size_t n = ch.n;
     const size_t d = cfg.hidden;
     const size_t wide = 4 * d;
@@ -2489,16 +2491,35 @@ struct DeepSeekV41Engine::Impl {
       fn_bf16 = ch.ws_w;
     }
     if (fused_hc_on) {
+      uint32_t* x_h32_q4 = nullptr;
+      uint8_t* x_h32_s8 = nullptr;
+      uint32_t* x_raw_q4 = nullptr;
+      uint8_t* x_raw_s8 = nullptr;
+      bool do_q = (want_h32_quant || want_raw_quant) && !Dsv41NativeKernels::force_exact_moe() &&
+                  hc_fused_pre_tc_supports_quant(n, d, h_inout, h_alt_inout, has_posted, posted,
+                                                 fn_bf16, norm_w, ch.x) &&
+                  native.prepare_fused_hc_quant(cu_stream(), n, d, want_h32_quant, want_raw_quant,
+                                                &x_h32_q4, &x_h32_s8, &x_raw_q4, &x_raw_s8);
       if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
                                  hc_params[2], pre_in, ch.post, ch.comb, norm_w, ch.x, pre_out,
                                  ch.post, ch.comb, ch.part_tc, n, d, cfg.hc_iters, cfg.eps,
-                                 cfg.hc_eps, cu_stream(), posted_bf16) != 0) {
+                                 cfg.hc_eps, cu_stream(), posted_bf16,
+                                 do_q ? x_h32_q4 : nullptr, do_q ? x_h32_s8 : nullptr,
+                                 do_q ? x_raw_q4 : nullptr, do_q ? x_raw_s8 : nullptr) != 0) {
+        native.invalidate_quant_cache();
         err = "launch_hc_fused_pre_tc failed";
         return false;
+      }
+      if (do_q) {
+        native.mark_fused_hc_quant(cu_stream(), ch.x, n, d, want_h32_quant, want_raw_quant);
+        if (did_fused_quant) *did_fused_quant = true;
+      } else {
+        native.invalidate_quant_cache();
       }
       if (has_posted) std::swap(h_inout, h_alt_inout);
       return true;
     }
+    native.invalidate_quant_cache();
     if (has_posted && posted_bf16) {
       err = "prompt_hc_pre_tc(posted_bf16=true) requires BLACKFOLD_DSV41_FUSED_HC=1";
       return false;
@@ -2537,16 +2558,22 @@ struct DeepSeekV41Engine::Impl {
     return tctx().run("_hc_finish", tri::u32(n), 1, 1, af, 12, cf, 4, err);
   }
 
-  bool prompt_attn_mixes(int li, std::string& err) {
+  bool prompt_attn_mixes(int li, std::string& err, bool* fused_x_h32 = nullptr) {
+    if (fused_x_h32) *fused_x_h32 = false;
     const auto& lay = w.layers[li];
     if (use_rdma_sum() && ch.n >= 64) {
       const bool had_pending = ch.pending;
       const bool had_bf16 = ch.pending_bf16;
       ch.pending = false;
       ch.pending_bf16 = false;
+      const bool want_h32 =
+          (fused_x_h32 != nullptr) && (ch.n > 128) && (lay.wq_a.pf4_words != 0) &&
+          (lay.wq_a.pf4_scales != 0);
       return prompt_hc_pre_tc(ch.h, ch.h_alt, had_pending, ch.gm, lay.hc_attn, hc_attn_bf16[li],
-                              ch.pre, lay.attn_norm, ch.pre_a, err, had_bf16);
+                              ch.pre, lay.attn_norm, ch.pre_a, err, had_bf16, want_h32, false,
+                              fused_x_h32);
     }
+    native.invalidate_quant_cache();
     if (ch.pending) {
       if (ch.pending_bf16) {
         if (!flush_pending_hc_post(err)) return false;
@@ -2756,7 +2783,7 @@ struct DeepSeekV41Engine::Impl {
 
   bool prompt_attention(int li, size_t floor, bool kv_done, PromptShared& sh, int slot_id,
                         std::string& err, AttnProfAccum* attn_prof = nullptr,
-                        bool out_bf16_pa = false) {
+                        bool out_bf16_pa = false, bool reuse_hc_x = false) {
     using Clock = std::chrono::steady_clock;
     auto amark = [&](double& acc, auto&& fn) -> bool {
       if (!attn_prof) return fn();
@@ -2790,7 +2817,8 @@ struct DeepSeekV41Engine::Impl {
     const uint64_t kv = ch.wsrc + (start - lo) * hd * 2;
     if (!amark(attn_prof ? attn_prof->in_ms : dummy_prof_, [&]() -> bool {
           if (n > 128) {
-            if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err)) return false;
+            if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err, reuse_hc_x))
+              return false;
             const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
             if (!mm_chunk(lay.wkv, ch.x, cfg.hidden, ch.y, false, hd, err, reuse_x)) return false;
           } else {
@@ -3204,11 +3232,12 @@ struct DeepSeekV41Engine::Impl {
           }
         }
       }
-      if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err); })) return false;
+      bool hc_amix_h32 = false;
+      if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err, &hc_amix_h32); })) return false;
       const bool attn_bf16 = (ch.n >= 64) && can_use_prefill_bf16_ar(ch.n * cfg.hidden);
       if (!pmark(pf_attn, [&]() {
             return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr,
-                                    attn_bf16);
+                                    attn_bf16, hc_amix_h32);
           }))
         return false;
       if (!pmark(pf_ga, [&]() {
@@ -3220,9 +3249,18 @@ struct DeepSeekV41Engine::Impl {
       if (!pmark(pf_fmix, [&]() {
             const auto& lay = w.layers[li];
             if (use_rdma_sum() && ch.n >= 64) {
+              const bool want_ffn_dual =
+                  (ch.n >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+                  (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
+                  (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
+                  (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0) &&
+                  can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
+                  Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
               return prompt_hc_pre_tc(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
-                                      ch.pre_a, lay.ffn_norm, ch.pre_f, err, attn_bf16);
+                                      ch.pre_a, lay.ffn_norm, ch.pre_f, err, attn_bf16,
+                                      want_ffn_dual, want_ffn_dual);
             }
+            native.invalidate_quant_cache();
             uint64_t src = 0;
             tri::Posted ps{ch.ga, posted_world(), ch.h_alt, true};
             if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2],

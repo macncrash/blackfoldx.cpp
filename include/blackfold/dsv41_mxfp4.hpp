@@ -80,6 +80,21 @@ class Dsv41NativeKernels {
                                           uint64_t out_h32_q4, uint64_t out_h32_s8, size_t r,
                                           size_t k, std::string& err);
 
+  // Fused HC-Pre -> H32/Raw MXFP4 workspace provisioning & cache tagging:
+  // - prepare_fused_hc_quant ensures workspace buffers for fused HC-Pre quantization and outputs
+  //   device pointers (H32 -> w4a4_q4/s8 when !need_raw; Raw -> w4a4_q4/s8 & H32 -> w4a4_h32_q4/s8
+  //   when need_raw). Returns false cleanly if disabled, exact mode, capturing with insufficient cap,
+  //   or unsupported shapes.
+  // - mark_fused_hc_quant tags the workspace cache so the immediately following linear()/experts()
+  //   on (x_bf16, ldx=d, rows, d, stream) skips standalone quantization.
+  // - invalidate_quant_cache clears all cached activation quant tags.
+  bool prepare_fused_hc_quant(Stream stream, size_t rows, size_t d, bool need_h32, bool need_raw,
+                              uint32_t** out_h32_q4, uint8_t** out_h32_s8, uint32_t** out_raw_q4,
+                              uint8_t** out_raw_s8) const;
+  void mark_fused_hc_quant(Stream stream, uint64_t x_bf16, size_t rows, size_t d, bool has_h32,
+                           bool has_raw) const;
+  void invalidate_quant_cache() const;
+
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during
   // teacher-forced prompt NLL evaluation.
   static void set_force_exact_moe(bool v) noexcept;

@@ -87,10 +87,18 @@ int launch_hc_sinkhorn(uint64_t proj_sq_f32, size_t proj_stride, uint64_t hc_bas
                        uint64_t comb_out_f32, size_t rows, size_t d, int hc_iters, float eps,
                        float hc_eps, Stream stream);
 
+// Returns true iff launch_hc_fused_pre_tc supports fused H32/Raw MXFP4 output quantization
+// for the given row count, hidden dim, and alignment on the current device.
+bool hc_fused_pre_tc_supports_quant(size_t rows, size_t d, uint64_t h_in_bf16, uint64_t h_out_bf16,
+                                    bool has_posted, uint64_t posted_ptr, uint64_t w_hc_bf16,
+                                    uint64_t norm_w_bf16, uint64_t x_out_bf16);
+
 // Single-pass fused HC prefill (replaces hc_post_sum_sq + cublasGemmEx + Triton _hc_finish):
 // Reads h_in (+ posted if has_posted) ONCE, writes h_out (if has_posted) and
 // x_out = RMSNorm(pre_in @ h_new, norm_w, eps), accumulates [rows, 25] (proj24 + sum_sq)
 // into ws_f32 (requires >= rows * 32 * sizeof(float) bytes), then runs launch_hc_sinkhorn.
+// Optionally fuses H_32-rotated MXFP4 (x_h32_q4/s8) and/or raw MXFP4 (x_raw_q4/s8) quantization
+// directly in Phase 3 registers with zero extra DRAM reads of x_out.
 // Aliasing post_out == post_in, comb_out == comb_in, pre_out == pre_in is safe.
 int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_posted,
                            uint64_t posted_ptr, uint64_t w_hc_bf16, uint64_t hc_scale_f32,
@@ -98,7 +106,9 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
                            uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
                            uint64_t pre_out_f32, uint64_t post_out_f32, uint64_t comb_out_f32,
                            uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
-                           float hc_eps, Stream stream, bool posted_bf16 = false);
+                           float hc_eps, Stream stream, bool posted_bf16 = false,
+                           uint32_t* x_h32_q4 = nullptr, uint8_t* x_h32_s8 = nullptr,
+                           uint32_t* x_raw_q4 = nullptr, uint8_t* x_raw_s8 = nullptr);
 
 // Device-side index array generators (eliminates pageable host cudaMemcpyAsync sync stalls).
 int launch_fill_iota_step_i64(uint64_t out_i64, int64_t start, int64_t step, size_t n,

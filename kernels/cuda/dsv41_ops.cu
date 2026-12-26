@@ -2221,42 +2221,19 @@ __device__ __forceinline__ void sa_mma_m16n8k16_bf16(
 #endif
 }
 
-__device__ __forceinline__ void sa_cp_async16_cg(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(addr), "l"(gmem_ptr));
-#else
-  *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-#endif
-}
-
-__device__ __forceinline__ void sa_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
-__device__ __forceinline__ void sa_cp_async_wait_all() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-#endif
-}
-
-// 45,696 bytes <= 50,176 bytes -> guarantees 2 CTAs/SM on SM120a/SM121a while adding
-// double-buffered cp.async.cg FP4 codes/scales prefetch + non-aliasing s_part / p_bf16.
+// 49,664 bytes <= 50,176 bytes -> guarantees 2 CTAs/SM on SM120a/SM121a.
 struct alignas(128) SparseAttnPrefillSmem {
-  uint4 s_kv[32][64];                  // 32,768 B (XOR-swizzled: c8 ^ (row & 7))
-  alignas(16) uint8_t s_fp4[32][256];  //  8,192 B (cp.async.cg FP4 codes prefetch)
-  alignas(16) uint8_t s_sc[32][32];    //  1,024 B (cp.async.cg E4M3FN scales prefetch)
-  float s_part[16][32];                //  2,048 B (shared atomicAdd across 8 warps)
-  __nv_bfloat16 p_bf16[16][32];        //  1,024 B (disjoint from s_part -> 1 fewer barrier!)
-  float m[16];                         //     64 B
-  float l[16];                         //     64 B
-  float alpha[16];                     //     64 B
-  int64_t s_cidx_next[32];             //    256 B
-  uint8_t s_kvalid[32];                //     32 B
-  uint8_t s_kvalid_next[32];           //     32 B
-  int32_t s_any_valid_next;            //      4 B
+  uint4 s_kv[32][64];  // 32,768 B (XOR-swizzled: c8 ^ (row & 7), zero bank conflicts)
+  union {
+    float s_part[8][16][32];       // 16,384 B (8 warps x 16 heads x 32 keys)
+    __nv_bfloat16 p_bf16[16][32];  // 1,024 B (16 heads x 32 keys)
+  } u;
+  float m[16];          // 64 B
+  float l[16];          // 64 B
+  float alpha[16];      // 64 B
+  int64_t s_cidx[32];   // 256 B
+  uint8_t s_kvalid[32]; // 32 B
+  int32_t s_any_valid;  // 4 B
 };
 static_assert(sizeof(SparseAttnPrefillSmem) <= 50176,
               "SparseAttnPrefillSmem must fit 2 CTAs/SM on SM121a");
@@ -2265,8 +2242,6 @@ static_assert(sizeof(SparseAttnPrefillSmem) <= 50176,
 //   - Grid: dim3(rows), Block: 256 threads (8 warps), 1 query token per CTA.
 //   - hl = 16, hd = 512 (warp w owns dims [w*64, w*64+63]), rd_dim = 64 (Warp 7 = dims 448..511),
 //     window = 128 (4 x BN=32 tiles), optional compressed FP4 KV (split-half E2M1 + E4M3FN 1x16).
-//   - Cycle 8 upgrades: shared-atomic s_part[16][32] disjoint from p_bf16 (eliminates union
-//     barrier), double-buffered cp.async.cg FP4 prefetch overlapped behind TC MMA, and exp2f.
 __global__ void __launch_bounds__(256, 2)
 k_dsv41_sparse_attn_prefill_sm120(
     const __nv_bfloat16* __restrict__ Q, const uint4* __restrict__ WSRC,
@@ -2299,9 +2274,6 @@ k_dsv41_sparse_attn_prefill_sm120(
     smem.m[tid] = (sk > -1e30f) ? (sk * kLog2E) : ninf;
     smem.l[tid] = (sk > -1e30f) ? 1.0f : 0.0f;
   }
-  // Zero s_part[16][32] once (each subsequent tile resets s_part in-place right after reading it).
-  smem.s_part[wid * 2 + 0][lane] = 0.0f;
-  smem.s_part[wid * 2 + 1][lane] = 0.0f;
   __syncthreads();
 
   // Load Q[r, 0..15, wid*64 .. wid*64+63] into registers as 4 x m16n8k16 A-fragments.
@@ -2334,7 +2306,7 @@ k_dsv41_sparse_attn_prefill_sm120(
   }
 
   const auto process_kv_tile = [&]() {
-    // 1. QK^T: S_part[16, 32] = sum_w Q[16, 64] @ K_tile[32, 64]^T via m16n8k16 BF16 Tensor Cores.
+    // 1. QK^T: S_part[16, 32] = Q[16, 64] @ K_tile[32, 64]^T via m16n8k16 BF16 Tensor Cores.
     float s_acc[4][4];
 #pragma unroll
     for (int ki = 0; ki < 4; ++ki) {
@@ -2358,28 +2330,28 @@ k_dsv41_sparse_attn_prefill_sm120(
       }
     }
 
-    // Stagger ki order by warp id to minimize shared-memory atomic contention.
 #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      const int ki = (ks + wid) & 3;
-      const int c0 = ki * 8 + 2 * t4;
-      atomicAdd(&smem.s_part[gid][c0], s_acc[ki][0]);
-      atomicAdd(&smem.s_part[gid][c0 + 1], s_acc[ki][1]);
-      atomicAdd(&smem.s_part[gid + 8][c0], s_acc[ki][2]);
-      atomicAdd(&smem.s_part[gid + 8][c0 + 1], s_acc[ki][3]);
+    for (int ki = 0; ki < 4; ++ki) {
+      smem.u.s_part[wid][gid][ki * 8 + 2 * t4] = s_acc[ki][0];
+      smem.u.s_part[wid][gid][ki * 8 + 2 * t4 + 1] = s_acc[ki][1];
+      smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4] = s_acc[ki][2];
+      smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4 + 1] = s_acc[ki][3];
     }
     __syncthreads();
 
-    // 2. Online softmax (hardware exp2f) across 8 warps: warp wid owns heads (wid*2, wid*2+1).
-    //    Resets smem.s_part[h][lane] = 0.0f immediately after reading and writes disjoint p_bf16.
+    // 2. Online softmax across 8 warps: warp wid reduces heads (wid*2, wid*2+1), lane = key 0..31.
     const bool k_valid = (smem.s_kvalid[lane] != 0u);
+    __nv_bfloat16 p_reg[2];
 #pragma unroll
     for (int hi = 0; hi < 2; ++hi) {
       const int h = wid * 2 + hi;
-      const float sum = smem.s_part[h][lane];
-      smem.s_part[h][lane] = 0.0f;
-      const float sc = k_valid ? (sum * scale_log2e) : ninf;
-
+      float sc = ninf;
+      if (k_valid) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += smem.u.s_part[w][h][lane];
+        sc = sum * scale_log2e;
+      }
       float row_max = sc;
       row_max = fmaxf(row_max, __shfl_xor_sync(0xFFFFFFFFu, row_max, 16));
       row_max = fmaxf(row_max, __shfl_xor_sync(0xFFFFFFFFu, row_max, 8));
@@ -2403,8 +2375,12 @@ k_dsv41_sparse_attn_prefill_sm120(
         smem.m[h] = m_new;
         smem.l[h] = smem.l[h] * alpha + p_sum;
       }
-      smem.p_bf16[h][lane] = __float2bfloat16_rn(p);
+      p_reg[hi] = __float2bfloat16_rn(p);
     }
+    __syncthreads();  // Finish reading smem.u.s_part before writing smem.u.p_bf16.
+
+    smem.u.p_bf16[wid * 2 + 0][lane] = p_reg[0];
+    smem.u.p_bf16[wid * 2 + 1][lane] = p_reg[1];
     __syncthreads();
 
     // 3. Rescale O and accumulate PV: O[16, 64] += P[16, 32] @ V_tile[32, 64].
@@ -2418,7 +2394,7 @@ k_dsv41_sparse_attn_prefill_sm120(
       o_acc[ni][3] *= a1;
     }
 
-    const uint32_t* p_u32 = reinterpret_cast<const uint32_t*>(&smem.p_bf16[0][0]);
+    const uint32_t* p_u32 = reinterpret_cast<const uint32_t*>(&smem.u.p_bf16[0][0]);
 #pragma unroll
     for (int k16 = 0; k16 < 2; ++k16) {
       const uint32_t pa0 = p_u32[gid * 16 + k16 * 8 + t4];
@@ -2436,68 +2412,7 @@ k_dsv41_sparse_attn_prefill_sm120(
                              pa3, b0, b1);
       }
     }
-    __syncthreads();  // Finish reading smem.s_kv and smem.s_kvalid before next tile overwrites them.
-  };
-
-  // Phase B helper: scan forward for next non-empty compressed FP4 block and issue cp.async.cg
-  // into disjoint prefetch buffers (s_fp4, s_sc, s_cidx_next, s_kvalid_next) so global gather
-  // latency overlaps completely behind process_kv_tile().
-  const bool has_comp =
-      (n_idx > 0 && COMP_CODES != nullptr && COMP_SCALES != nullptr && IDX != nullptr);
-  const int64_t* idx_row = has_comp ? (IDX + static_cast<int64_t>(r) * n_idx) : nullptr;
-  const int n_cblk = has_comp ? ((n_idx + 31) >> 5) : 0;
-
-  const auto find_and_prefetch_fp4 = [&](int start_cb) -> int {
-    for (int cb = start_cb; cb < n_cblk; ++cb) {
-      if (tid < 32) {
-        const int ci = cb * 32 + tid;
-        const int64_t cidx = (ci < n_idx) ? __ldg(idx_row + ci) : -1;
-        smem.s_cidx_next[tid] = cidx;
-        const bool valid = (cidx >= 0);
-        smem.s_kvalid_next[tid] = valid ? 1u : 0u;
-        const int any = __any_sync(0xFFFFFFFFu, valid ? 1 : 0);
-        if (tid == 0) smem.s_any_valid_next = any;
-      }
-      __syncthreads();
-      if (smem.s_any_valid_next == 0) {
-        __syncthreads();
-        continue;
-      }
-
-      // 256 threads x 2 passes = 512 x 16B = 8,192 B for COMP_CODES
-      const int fp_r0 = tid >> 4;   // 0..15
-      const int fp_c16 = tid & 15;  // 0..15
-      const int64_t cidx0 = smem.s_cidx_next[fp_r0];
-      if (cidx0 >= 0) {
-        sa_cp_async16_cg(&smem.s_fp4[fp_r0][fp_c16 * 16],
-                         COMP_CODES + cidx0 * 256 + fp_c16 * 16);
-      } else {
-        *reinterpret_cast<uint4*>(&smem.s_fp4[fp_r0][fp_c16 * 16]) = make_uint4(0u, 0u, 0u, 0u);
-      }
-      const int64_t cidx1 = smem.s_cidx_next[fp_r0 + 16];
-      if (cidx1 >= 0) {
-        sa_cp_async16_cg(&smem.s_fp4[fp_r0 + 16][fp_c16 * 16],
-                         COMP_CODES + cidx1 * 256 + fp_c16 * 16);
-      } else {
-        *reinterpret_cast<uint4*>(&smem.s_fp4[fp_r0 + 16][fp_c16 * 16]) =
-            make_uint4(0u, 0u, 0u, 0u);
-      }
-      // 64 threads = 64 x 16B = 1,024 B for COMP_SCALES
-      if (tid < 64) {
-        const int sc_r = tid >> 1;  // 0..31
-        const int sc_h = tid & 1;   // 0..1
-        const int64_t sc_cidx = smem.s_cidx_next[sc_r];
-        if (sc_cidx >= 0) {
-          sa_cp_async16_cg(&smem.s_sc[sc_r][sc_h * 16],
-                           COMP_SCALES + sc_cidx * 32 + sc_h * 16);
-        } else {
-          *reinterpret_cast<uint4*>(&smem.s_sc[sc_r][sc_h * 16]) = make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-      sa_cp_async_commit();
-      return cb;
-    }
-    return -1;
+    __syncthreads();  // Finish reading smem.s_kv before next tile overwrites it.
   };
 
   // Phase A: Causal Sliding Window (WIN = 128, up to 4 x BN=32 tiles).
@@ -2507,8 +2422,6 @@ k_dsv41_sparse_attn_prefill_sm120(
   const int n_wblk = (n_win + 31) >> 5;
   const int w_row_base = tid >> 6;  // 0..3
   const int w_c8 = tid & 63;        // 0..63
-  int cur_cb = -1;
-  bool started_comp_prefetch = false;
 
   for (int wb = 0; wb < n_wblk; ++wb) {
     if (tid < 32) {
@@ -2527,83 +2440,73 @@ k_dsv41_sparse_attn_prefill_sm120(
           valid ? __ldg(WSRC + src_row * 64 + w_c8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
-    // Overlap the FIRST compressed FP4 tile prefetch behind the LAST window tile's TC MMA!
-    if (has_comp && wb + 1 == n_wblk) {
-      cur_cb = find_and_prefetch_fp4(0);
-      started_comp_prefetch = true;
-    }
     process_kv_tile();
   }
 
-  // Phase B: Software-Pipelined Compressed FP4 KV (split-half E2M1 [n_comp, 256] + E4M3FN [n_comp, 32]).
-  if (has_comp) {
-    if (!started_comp_prefetch) {
-      cur_cb = find_and_prefetch_fp4(0);
-    }
-    const int u_r0 = tid >> 4;   // 0..15
-    const int u_g16 = tid & 15;  // 0..15 (16B = 16 lo dims + 16 hi dims = 2 uint4s each)
+  // Phase B: Compressed FP4 KV (split-half E2M1 nibbles [n_comp, 256] + E4M3FN scales [n_comp, 32]).
+  if (n_idx > 0 && COMP_CODES != nullptr && COMP_SCALES != nullptr && IDX != nullptr) {
+    const int64_t* idx_row = IDX + static_cast<int64_t>(r) * n_idx;
+    const int n_cblk = (n_idx + 31) >> 5;
+    const int c_row_base = tid >> 5;  // 0..7
+    const int c_g = tid & 31;         // 0..31 (8 bytes -> 8 lo dims + 8 hi dims)
 
-    while (cur_cb >= 0) {
-      sa_cp_async_wait_all();
-      __syncthreads();
-
+    for (int cb = 0; cb < n_cblk; ++cb) {
       if (tid < 32) {
-        smem.s_kvalid[tid] = smem.s_kvalid_next[tid];
+        const int ci = cb * 32 + tid;
+        const int64_t cidx = (ci < n_idx) ? __ldg(idx_row + ci) : -1;
+        smem.s_cidx[tid] = cidx;
+        const bool valid = (cidx >= 0);
+        smem.s_kvalid[tid] = valid ? 1u : 0u;
+        const int any = __any_sync(0xFFFFFFFFu, valid ? 1 : 0);
+        if (tid == 0) smem.s_any_valid = any;
       }
+      __syncthreads();
+      if (smem.s_any_valid == 0) {
+        __syncthreads();
+        continue;
+      }
+
 #pragma unroll
-      for (int p = 0; p < 2; ++p) {
-        const int j = p * 16 + u_r0;
-        const int swz_m = j & 7;
-        const int c8_lo = u_g16 * 2;
-        const int c8_hi = 32 + u_g16 * 2;
-        if (smem.s_kvalid_next[j] != 0u) {
-          const uint4 raw16 = *reinterpret_cast<const uint4*>(&smem.s_fp4[j][u_g16 * 16]);
-          const float sc_lo = sa_e4m3fn_to_f32(smem.s_sc[j][u_g16]);
-          const float sc_hi = sa_e4m3fn_to_f32(smem.s_sc[j][16 + u_g16]);
+      for (int rr = 0; rr < 4; ++rr) {
+        const int j = rr * 8 + c_row_base;
+        const int64_t cidx = smem.s_cidx[j];
+        if (cidx >= 0) {
+          const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
+              COMP_CODES + cidx * 256 + static_cast<int64_t>(c_g) * 8));
+          const float sc_lo = sa_e4m3fn_to_f32(__ldg(COMP_SCALES + cidx * 32 + (c_g >> 1)));
+          const float sc_hi = sa_e4m3fn_to_f32(__ldg(COMP_SCALES + cidx * 32 + 16 + (c_g >> 1)));
 
-          const uint32_t w0 = raw16.x;
-          const uint32_t w1 = raw16.y;
-          const uint32_t w2 = raw16.z;
-          const uint32_t w3 = raw16.w;
+          const uint32_t w0 = raw8.x;
+          const uint32_t w1 = raw8.y;
+          const uint32_t b0 = w0 & 0xFFu;
+          const uint32_t b1 = (w0 >> 8) & 0xFFu;
+          const uint32_t b2 = (w0 >> 16) & 0xFFu;
+          const uint32_t b3 = (w0 >> 24) & 0xFFu;
+          const uint32_t b4 = w1 & 0xFFu;
+          const uint32_t b5 = (w1 >> 8) & 0xFFu;
+          const uint32_t b6 = (w1 >> 16) & 0xFFu;
+          const uint32_t b7 = (w1 >> 24) & 0xFFu;
 
-          const uint4 v_lo0 = make_uint4(
-              sa_e2m1_pair_to_bf16x2((w0 & 0x0Fu) | (((w0 >> 8) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2(((w0 >> 16) & 0x0Fu) | (((w0 >> 24) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2((w1 & 0x0Fu) | (((w1 >> 8) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2(((w1 >> 16) & 0x0Fu) | (((w1 >> 24) & 0x0Fu) << 4), sc_lo));
-          const uint4 v_lo1 = make_uint4(
-              sa_e2m1_pair_to_bf16x2((w2 & 0x0Fu) | (((w2 >> 8) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2(((w2 >> 16) & 0x0Fu) | (((w2 >> 24) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2((w3 & 0x0Fu) | (((w3 >> 8) & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2(((w3 >> 16) & 0x0Fu) | (((w3 >> 24) & 0x0Fu) << 4), sc_lo));
+          const uint4 v_lo = make_uint4(
+              sa_e2m1_pair_to_bf16x2((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4), sc_lo),
+              sa_e2m1_pair_to_bf16x2((b2 & 0x0Fu) | ((b3 & 0x0Fu) << 4), sc_lo),
+              sa_e2m1_pair_to_bf16x2((b4 & 0x0Fu) | ((b5 & 0x0Fu) << 4), sc_lo),
+              sa_e2m1_pair_to_bf16x2((b6 & 0x0Fu) | ((b7 & 0x0Fu) << 4), sc_lo));
+          const uint4 v_hi = make_uint4(
+              sa_e2m1_pair_to_bf16x2((b0 >> 4) | (b1 & 0xF0u), sc_hi),
+              sa_e2m1_pair_to_bf16x2((b2 >> 4) | (b3 & 0xF0u), sc_hi),
+              sa_e2m1_pair_to_bf16x2((b4 >> 4) | (b5 & 0xF0u), sc_hi),
+              sa_e2m1_pair_to_bf16x2((b6 >> 4) | (b7 & 0xF0u), sc_hi));
 
-          const uint4 v_hi0 = make_uint4(
-              sa_e2m1_pair_to_bf16x2(((w0 >> 4) & 0x0Fu) | ((w0 >> 8) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w0 >> 20) & 0x0Fu) | ((w0 >> 24) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w1 >> 4) & 0x0Fu) | ((w1 >> 8) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w1 >> 20) & 0x0Fu) | ((w1 >> 24) & 0xF0u), sc_hi));
-          const uint4 v_hi1 = make_uint4(
-              sa_e2m1_pair_to_bf16x2(((w2 >> 4) & 0x0Fu) | ((w2 >> 8) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w2 >> 20) & 0x0Fu) | ((w2 >> 24) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w3 >> 4) & 0x0Fu) | ((w3 >> 8) & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2(((w3 >> 20) & 0x0Fu) | ((w3 >> 24) & 0xF0u), sc_hi));
-
-          smem.s_kv[j][(c8_lo + 0) ^ swz_m] = v_lo0;
-          smem.s_kv[j][(c8_lo + 1) ^ swz_m] = v_lo1;
-          smem.s_kv[j][(c8_hi + 0) ^ swz_m] = v_hi0;
-          smem.s_kv[j][(c8_hi + 1) ^ swz_m] = v_hi1;
+          smem.s_kv[j][c_g ^ (j & 7)] = v_lo;
+          smem.s_kv[j][(32 + c_g) ^ (j & 7)] = v_hi;
         } else {
-          smem.s_kv[j][(c8_lo + 0) ^ swz_m] = make_uint4(0u, 0u, 0u, 0u);
-          smem.s_kv[j][(c8_lo + 1) ^ swz_m] = make_uint4(0u, 0u, 0u, 0u);
-          smem.s_kv[j][(c8_hi + 0) ^ swz_m] = make_uint4(0u, 0u, 0u, 0u);
-          smem.s_kv[j][(c8_hi + 1) ^ swz_m] = make_uint4(0u, 0u, 0u, 0u);
+          smem.s_kv[j][c_g ^ (j & 7)] = make_uint4(0u, 0u, 0u, 0u);
+          smem.s_kv[j][(32 + c_g) ^ (j & 7)] = make_uint4(0u, 0u, 0u, 0u);
         }
       }
-      __syncthreads();  // Done reading s_fp4/s_sc/s_kvalid_next and writing s_kv/s_kvalid.
-
-      const int next_cb = find_and_prefetch_fp4(cur_cb + 1);
+      __syncthreads();
       process_kv_tile();
-      cur_cb = next_cb;
     }
   }
 

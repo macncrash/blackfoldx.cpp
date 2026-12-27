@@ -3017,16 +3017,18 @@ __device__ __forceinline__ uint32_t sa_pack_bf16x2(float lo, float hi) {
   return static_cast<uint32_t>(r.x) | (static_cast<uint32_t>(r.y) << 16);
 }
 
-__device__ __forceinline__ uint32_t sa_e2m1_pair_to_bf16x2(uint32_t pair_byte, float sc) {
+__device__ __forceinline__ uint32_t sa_e2m1_pair_to_bf16x2_h2(uint32_t pair_byte, __half2 sc_h2) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-  const float2 f = __half22float2(static_cast<__half2>(
-      __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(pair_byte & 0xFFu),
-                                 __NV_E2M1)));
-  return sa_pack_bf16x2(f.x * sc, f.y * sc);
+  const __half2 h = __hmul2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(
+                                static_cast<__nv_fp4x2_storage_t>(pair_byte & 0xFFu), __NV_E2M1)),
+                            sc_h2);
+  const float2 f = __half22float2(h);
+  return sa_pack_bf16x2(f.x, f.y);
 #else
   static constexpr float kLut[16] = {
        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  const float sc = __half2float(__low2half(sc_h2));
   return sa_pack_bf16x2(kLut[pair_byte & 15u] * sc, kLut[(pair_byte >> 4) & 15u] * sc);
 #endif
 }
@@ -3339,8 +3341,8 @@ k_dsv41_sparse_attn_prefill_sm120(
       for (int rr = 0; rr < 4; ++rr) {
         const int j = rr * 8 + c_row_base;
         if (valid_arr[rr]) {
-          const float sc_lo = sa_e4m3fn_to_f32(sc_lo_b[rr]);
-          const float sc_hi = sa_e4m3fn_to_f32(sc_hi_b[rr]);
+          const __half2 sc_lo_h2 = __half2half2(__float2half_rn(sa_e4m3fn_to_f32(sc_lo_b[rr])));
+          const __half2 sc_hi_h2 = __half2half2(__float2half_rn(sa_e4m3fn_to_f32(sc_hi_b[rr])));
           const uint32_t w0 = raw8_arr[rr].x;
           const uint32_t w1 = raw8_arr[rr].y;
           const uint32_t b0 = w0 & 0xFFu;
@@ -3353,15 +3355,15 @@ k_dsv41_sparse_attn_prefill_sm120(
           const uint32_t b7 = (w1 >> 24) & 0xFFu;
 
           const uint4 v_lo = make_uint4(
-              sa_e2m1_pair_to_bf16x2((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2((b2 & 0x0Fu) | ((b3 & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2((b4 & 0x0Fu) | ((b5 & 0x0Fu) << 4), sc_lo),
-              sa_e2m1_pair_to_bf16x2((b6 & 0x0Fu) | ((b7 & 0x0Fu) << 4), sc_lo));
+              sa_e2m1_pair_to_bf16x2_h2((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4), sc_lo_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b2 & 0x0Fu) | ((b3 & 0x0Fu) << 4), sc_lo_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b4 & 0x0Fu) | ((b5 & 0x0Fu) << 4), sc_lo_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b6 & 0x0Fu) | ((b7 & 0x0Fu) << 4), sc_lo_h2));
           const uint4 v_hi = make_uint4(
-              sa_e2m1_pair_to_bf16x2((b0 >> 4) | (b1 & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2((b2 >> 4) | (b3 & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2((b4 >> 4) | (b5 & 0xF0u), sc_hi),
-              sa_e2m1_pair_to_bf16x2((b6 >> 4) | (b7 & 0xF0u), sc_hi));
+              sa_e2m1_pair_to_bf16x2_h2((b0 >> 4) | (b1 & 0xF0u), sc_hi_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b2 >> 4) | (b3 & 0xF0u), sc_hi_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b4 >> 4) | (b5 & 0xF0u), sc_hi_h2),
+              sa_e2m1_pair_to_bf16x2_h2((b6 >> 4) | (b7 & 0xF0u), sc_hi_h2));
 
           smem.s_kv[j][c_g ^ (j & 7)] = v_lo;
           smem.s_kv[j][(32 + c_g) ^ (j & 7)] = v_hi;

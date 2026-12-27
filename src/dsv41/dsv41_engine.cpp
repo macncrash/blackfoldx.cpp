@@ -1751,7 +1751,7 @@ struct DeepSeekV41Engine::Impl {
     size_t chunk_cap = (opts.pool_cap >= 131072) ? kChunkRows : std::min<size_t>(kChunkRows, 8192);
     if (const char* e = std::getenv("BLACKFOLD_DSV41_CHUNK_ROWS")) {
       long parsed = std::strtol(e, nullptr, 10);
-      if (parsed >= 256 && parsed <= static_cast<long>(kChunkRows)) {
+      if (parsed >= 256 && parsed <= 32768) {
         chunk_cap = static_cast<size_t>(parsed);
       }
     }

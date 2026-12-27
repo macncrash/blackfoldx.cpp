@@ -2826,6 +2826,179 @@ k_oea_prune_pick(int32_t* __restrict__ pick, float* __restrict__ wts, int rows, 
   }
 }
 
+// Fused native DSV41 sqrtsoftplus router + bias-steered top-k + norm/scale + in-register OEA prune.
+// One 128-thread CTA per row (handles up to 512 experts, 4 experts/thread in registers).
+__global__ void __launch_bounds__(128)
+k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict__ bias,
+                       int32_t* __restrict__ pick, float* __restrict__ wts,
+                       int rows, int n_experts, int top_k, int slots, int32_t shared_id,
+                       float routed_scaling, int oea_min_k, float oea_thresh, int oea_renorm) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= rows || top_k <= 0 || top_k > 16 || top_k > slots) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float ninf = -__int_as_float(0x7f800000);
+
+  const float* lrow = logits + static_cast<int64_t>(r) * n_experts;
+  float my_score[4];
+  float my_biased[4];
+  int my_eid[4];
+  int my_cnt = 0;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int e = tid + c * 128;
+    if (e < n_experts) {
+      const float x = lrow[e];
+      const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+      const float s = sqrtf(fmaxf(sp, 0.0f));
+      my_score[c] = s;
+      my_biased[c] = s + bias[e];
+      my_eid[c] = e;
+      ++my_cnt;
+    } else {
+      my_score[c] = 0.0f;
+      my_biased[c] = ninf;
+      my_eid[c] = 0x7fffffff;
+    }
+  }
+
+  __shared__ float s_wv[4];
+  __shared__ float s_ws[4];
+  __shared__ int s_we[4];
+  __shared__ int s_pick_e;
+
+  int32_t top_e[16];
+  float top_s[16];
+
+  for (int k = 0; k < top_k; ++k) {
+    float bv = ninf;
+    float bs = 0.0f;
+    int be = 0x7fffffff;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < my_cnt) {
+        const float v = my_biased[c];
+        const int e = my_eid[c];
+        if (v > bv || (v == bv && e < be)) {
+          bv = v;
+          bs = my_score[c];
+          be = e;
+        }
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      const float os = __shfl_down_sync(0xffffffffu, bs, off);
+      const int oe = __shfl_down_sync(0xffffffffu, be, off);
+      if (ov > bv || (ov == bv && oe < be)) {
+        bv = ov;
+        bs = os;
+        be = oe;
+      }
+    }
+    if (lane == 0) {
+      s_wv[warp] = bv;
+      s_ws[warp] = bs;
+      s_we[warp] = be;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float gv = s_wv[0];
+      float gs = s_ws[0];
+      int ge = s_we[0];
+#pragma unroll
+      for (int w = 1; w < 4; ++w) {
+        if (s_wv[w] > gv || (s_wv[w] == gv && s_we[w] < ge)) {
+          gv = s_wv[w];
+          gs = s_ws[w];
+          ge = s_we[w];
+        }
+      }
+      top_e[k] = ge;
+      top_s[k] = gs;
+      s_pick_e = ge;
+    }
+    __syncthreads();
+    const int chosen = s_pick_e;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (my_eid[c] == chosen) {
+        my_biased[c] = ninf;
+      }
+    }
+  }
+
+  if (tid != 0) return;
+
+  float sum_s = 0.0f;
+  for (int k = 0; k < top_k; ++k) sum_s += top_s[k];
+  const float inv = (top_k > 1) ? (routed_scaling / (sum_s + 1e-20f)) : routed_scaling;
+  float top_w[16];
+  float w_tot = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    top_w[k] = top_s[k] * inv;
+    w_tot += top_w[k];
+  }
+
+  int32_t* prow = pick + static_cast<int64_t>(r) * slots;
+  float* wrow = wts + static_cast<int64_t>(r) * slots;
+  for (int k = 0; k < top_k; ++k) {
+    prow[k] = top_e[k];
+    wrow[k] = top_w[k];
+  }
+  for (int k = top_k; k < slots; ++k) {
+    prow[k] = shared_id;
+    wrow[k] = 1.0f;
+  }
+
+  const int eff_min_k = (oea_min_k < 1) ? 1 : ((oea_min_k > top_k) ? top_k : oea_min_k);
+  if (oea_thresh > 0.0f && oea_thresh < 1.0f && eff_min_k < top_k && w_tot > 0.0f) {
+    int32_t idx[16];
+    float val[16];
+    for (int k = 0; k < top_k; ++k) {
+      idx[k] = k;
+      val[k] = top_w[k];
+    }
+    for (int i = 1; i < top_k; ++i) {
+      const int32_t ki = idx[i];
+      const float kv = val[i];
+      int j = i - 1;
+      while (j >= 0 && (val[j] < kv || (val[j] == kv && idx[j] > ki))) {
+        idx[j + 1] = idx[j];
+        val[j + 1] = val[j];
+        --j;
+      }
+      idx[j + 1] = ki;
+      val[j + 1] = kv;
+    }
+    const float target = oea_thresh * w_tot;
+    float cum_w = 0.0f;
+    int kept = 0;
+    for (int i = 0; i < top_k; ++i) {
+      cum_w += val[i];
+      ++kept;
+      if (kept >= eff_min_k && cum_w >= target) break;
+    }
+    if (kept < top_k) {
+      for (int i = kept; i < top_k; ++i) {
+        const int s = idx[i];
+        prow[s] = -1;
+        wrow[s] = 0.0f;
+      }
+      if (oea_renorm && cum_w > 0.0f) {
+        const float rscale = w_tot / cum_w;
+        for (int i = 0; i < kept; ++i) {
+          const int s = idx[i];
+          wrow[s] = val[i] * rscale;
+        }
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ float sa_e4m3fn_to_f32(uint8_t b) {
   const uint32_t u = b;
   const uint32_t abs_u = u & 0x7Fu;
@@ -3631,6 +3804,21 @@ int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size
       reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
       static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k), min_k, cum_thresh,
       renorm ? 1 : 0);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
+                                uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
+                                size_t slots, int32_t shared_id, float routed_scaling,
+                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream) {
+  if (rows == 0 || n_experts == 0 || n_experts > 512 || top_k == 0 || top_k > 16 || top_k > slots)
+    return 0;
+  k_dsv41_route_topk_oea<<<static_cast<uint32_t>(rows), 128, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), reinterpret_cast<const float*>(bias_f32),
+      reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
+      static_cast<int>(rows), static_cast<int>(n_experts), static_cast<int>(top_k),
+      static_cast<int>(slots), shared_id, routed_scaling, oea_min_k, oea_thresh,
+      oea_renorm ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

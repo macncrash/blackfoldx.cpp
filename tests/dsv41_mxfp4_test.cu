@@ -5873,6 +5873,100 @@ int main(int argc, char** argv) {
     cudaFree(dLog); cudaFree(dPairs); cudaFree(dOutRef); cudaFree(dOutSh);
   }
 
+  // Wave D4 test: Fused native sqrtsoftplus router + bias-steered top-k + in-register OEA prune
+  {
+    const int R = 32, E = 384, top_k = 6, slots = 7, shared_id = E;
+    const float rscale = 1.5f;
+    std::mt19937 rng_d4(20261231);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<float> hLog(R * E), hBias(E);
+    for (auto& v : hLog) v = dist(rng_d4);
+    for (auto& v : hBias) v = dist(rng_d4) * 0.25f;
+    // Inject a big logit (> 20) to verify softplus threshold branch
+    hLog[0 * E + 17] = 25.5f;
+
+    void *dLog = nullptr, *dBias = nullptr, *dPick = nullptr, *dWts = nullptr;
+    cudaMalloc(&dLog, hLog.size() * 4);
+    cudaMalloc(&dBias, hBias.size() * 4);
+    cudaMalloc(&dPick, R * slots * 4);
+    cudaMalloc(&dWts, R * slots * 4);
+    cudaMemcpy(dLog, hLog.data(), hLog.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dBias, hBias.data(), hBias.size() * 4, cudaMemcpyHostToDevice);
+
+    for (int mode = 0; mode < 2; ++mode) {
+      const float oea_t = (mode == 0) ? 0.0f : 0.72f;
+      const int oea_mk = (mode == 0) ? top_k : 3;
+      if (launch_dsv41_route_topk_oea(
+              reinterpret_cast<uint64_t>(dLog), reinterpret_cast<uint64_t>(dBias),
+              reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts), R, E, top_k,
+              slots, shared_id, rscale, oea_mk, oea_t, true, nullptr) != 0) {
+        std::fprintf(stderr, "FAIL: launch_dsv41_route_topk_oea failed\n");
+        return 24;
+      }
+      cudaDeviceSynchronize();
+      std::vector<int32_t> gPick(R * slots);
+      std::vector<float> gWts(R * slots);
+      cudaMemcpy(gPick.data(), dPick, gPick.size() * 4, cudaMemcpyDeviceToHost);
+      cudaMemcpy(gWts.data(), dWts, gWts.size() * 4, cudaMemcpyDeviceToHost);
+
+      float max_w_diff = 0.0f;
+      for (int r = 0; r < R; ++r) {
+        std::vector<std::tuple<float, int, float>> sc(E);
+        for (int e = 0; e < E; ++e) {
+          float x = hLog[r * E + e];
+          float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+          float s = std::sqrt(std::max(sp, 0.0f));
+          sc[e] = {s + hBias[e], -e, s};
+        }
+        std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+          if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) > std::get<0>(b);
+          return std::get<1>(a) > std::get<1>(b);
+        });
+        std::vector<int32_t> rp(slots, shared_id);
+        std::vector<float> rw(slots, 1.0f);
+        float sum_s = 0.0f;
+        for (int k = 0; k < top_k; ++k) sum_s += std::get<2>(sc[k]);
+        float w_tot = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+          rp[k] = -std::get<1>(sc[k]);
+          rw[k] = std::get<2>(sc[k]) * (rscale / (sum_s + 1e-20f));
+          w_tot += rw[k];
+        }
+        if (oea_t > 0.0f) {
+          std::vector<int> ord(top_k);
+          for (int k = 0; k < top_k; ++k) ord[k] = k;
+          std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return rw[a] > rw[b]; });
+          float cum = 0.0f;
+          int kept = 0;
+          for (int i = 0; i < top_k; ++i) {
+            cum += rw[ord[i]];
+            ++kept;
+            if (kept >= oea_mk && cum >= oea_t * w_tot) break;
+          }
+          if (kept < top_k) {
+            for (int i = kept; i < top_k; ++i) { rp[ord[i]] = -1; rw[ord[i]] = 0.0f; }
+            for (int i = 0; i < kept; ++i) rw[ord[i]] *= (w_tot / cum);
+          }
+        }
+        for (int s = 0; s < slots; ++s) {
+          if (rp[s] != gPick[r * slots + s]) {
+            std::fprintf(stderr, "FAIL: route_topk_oea mode=%d r=%d s=%d pick ref=%d got=%d\n",
+                         mode, r, s, rp[s], gPick[r * slots + s]);
+            return 24;
+          }
+          max_w_diff = std::max(max_w_diff, std::fabs(rw[s] - gWts[r * slots + s]));
+        }
+      }
+      if (!(max_w_diff < 1e-5f)) {
+        std::fprintf(stderr, "FAIL: route_topk_oea mode=%d max_w_diff=%.6g\n", mode, max_w_diff);
+        return 24;
+      }
+      std::printf("[Wave D4 Fused Route+TopK+OEA] mode=%d R=%d E=%d max_w_diff=%.2e: PASS!\n",
+                  mode, R, E, max_w_diff);
+    }
+    cudaFree(dLog); cudaFree(dBias); cudaFree(dPick); cudaFree(dWts);
+  }
+
   // 10f. Wave E tests: Fused HC-Pre -> NVFP4 (bit-exact single & 4-band) + Prefill OEA (R=4096, E=384)
   if (!run_waveE_hc_nvfp4_and_prefill_oea_tests(nk, rng)) return 24;
 

@@ -160,6 +160,13 @@ int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_
 int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
                           size_t top_k, int min_k, float cum_thresh, bool renorm, Stream stream);
 
+// Fused DSV4.1 gate sqrt(softplus(logits)) + bias-steered top-k + norm/scale + shared slot
+// + optional in-register OEA pruning (set oea_thresh <= 0.0f || oea_thresh >= 1.0f to disable).
+int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
+                                uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
+                                size_t slots, int32_t shared_id, float routed_scaling,
+                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream);
+
 // Native Blackwell SM120a/SM121a 8-warp Split-D Tensor-Core Sparse Attention Prefill
 // with fused inverse RoPE on the trailing 64 rope dims (hl=16, hd=512, rd_dim=64, window=128).
 // Supports window-only (n_idx==0) and window + compressed FP4 KV (split-half E2M1 + E4M3FN 1x16).

@@ -691,7 +691,7 @@ struct DeepSeekV41Engine::Impl {
     static const size_t k_b4 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
     static const size_t k_b8 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 4, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 5, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
     if (B == 2) return k_b2;
     if (B <= 4) return k_b4;
@@ -4473,14 +4473,30 @@ struct DeepSeekV41Engine::Impl {
           if (!grouped(R, &lay.idx_wk, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
           if (!tri::rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, cfg.eps, R, id, err))
             return false;
-          if (!tri::rope_heads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id, err))
+          if (w.is_native && rd_dim <= 512) {
+            if (launch_rope_heads_bf16(rd.ik, 1, rope.cos, rope.sin, gpos, R, 1, id, rd_dim, false,
+                                       cu_stream()) != 0) {
+              err = "launch_rope_heads_bf16(rd.ik) failed";
+              return false;
+            }
+          } else if (!tri::rope_heads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id,
+                                      err)) {
             return false;
+          }
           if (!tri::fp4_store(t, rd.ik, id, caches.idx_codes[li], caches.idx_scales[li], ctarget, R,
                               id, 32, false, err))
             return false;
         }
-        if (!tri::rope_heads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd, err))
+        if (w.is_native && rd_dim <= 512) {
+          if (launch_rope_heads_bf16(rd.lat, 1, rope.cos, rope.sin, gpos, R, 1, hd, rd_dim, false,
+                                     cu_stream()) != 0) {
+            err = "launch_rope_heads_bf16(rd.lat) failed";
+            return false;
+          }
+        } else if (!tri::rope_heads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd,
+                                    err)) {
           return false;
+        }
         if (!tri::fp4_store(t, rd.lat, hd, caches.comp_codes[li], caches.comp_scales[li], ctarget,
                             R, hd, 16, true, err))
           return false;
@@ -4493,8 +4509,16 @@ struct DeepSeekV41Engine::Impl {
         rd.kk = nb;
       } else if (lay.idx_wq_b.present()) {
         const size_t ih = cfg.index_heads, id = cfg.index_head_dim;
-        if (!tri::rope_heads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id, err))
+        if (w.is_native && rd_dim <= 512) {
+          if (launch_rope_heads_bf16(rd.iq, ih, rope.cos, rope.sin, pos, R, ih, id, rd_dim, false,
+                                     cu_stream()) != 0) {
+            err = "launch_rope_heads_bf16(rd.iq) failed";
+            return false;
+          }
+        } else if (!tri::rope_heads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id,
+                                    err)) {
           return false;
+        }
         if (!tri::fp4_qd_p2(t, rd.iq, rd.iq4, R * ih * id, err)) return false;
         if (!tri::rowmm_wts(t, rd.x, cfg.hidden, lay.idx_proj_h, index_scale(id, ih), rd.iw, R,
                             cfg.hidden, ih, err))
@@ -4785,12 +4809,21 @@ struct DeepSeekV41Engine::Impl {
         }();
         const int oea_min_k = std::clamp(oea_min_k_raw, 1, std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
-              if (R <= tri::kDecodeRowsDefault) {
+              const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
+                                  oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
+              if (R < 16) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
                 if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
                                 lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
                   return false;
+                if (do_oea) {
+                  if (launch_oea_prune_pick(rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
+                                            oea_min_k, oea_thresh, oea_renorm, cu_stream()) != 0) {
+                    err = "launch_oea_prune_pick failed";
+                    return false;
+                  }
+                }
               } else {
                 uint64_t gw_bf16 = gate_w_bf16[l];
                 if (!gw_bf16) {
@@ -4799,16 +4832,27 @@ struct DeepSeekV41Engine::Impl {
                 }
                 if (!blas_bf16_xwT_f32(rd.x, gw_bf16, rd.gl, R, d, cfg.experts, cfg.experts, err))
                   return false;
-                if (!tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
-                                lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
-                  return false;
-              }
-              if (lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
-                  oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k) {
-                if (launch_oea_prune_pick(rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
-                                          oea_min_k, oea_thresh, oea_renorm, cu_stream()) != 0) {
-                  err = "launch_oea_prune_pick failed";
-                  return false;
+                if (cfg.experts <= 512 && cfg.top_k <= 16) {
+                  if (launch_dsv41_route_topk_oea(
+                          rd.gl, lay.gate_b, rd.pick, rd.mw, R, static_cast<size_t>(cfg.experts),
+                          static_cast<size_t>(cfg.top_k), sl,
+                          static_cast<int32_t>(lay.experts.count - 1), cfg.routed_scaling,
+                          do_oea ? oea_min_k : cfg.top_k, do_oea ? oea_thresh : 0.0f, oea_renorm,
+                          cu_stream()) != 0) {
+                    err = "launch_dsv41_route_topk_oea failed";
+                    return false;
+                  }
+                } else {
+                  if (!tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                  lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
+                    return false;
+                  if (do_oea) {
+                    if (launch_oea_prune_pick(rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
+                                              oea_min_k, oea_thresh, oea_renorm, cu_stream()) != 0) {
+                      err = "launch_oea_prune_pick failed";
+                      return false;
+                    }
+                  }
                 }
               }
               return true;
@@ -5455,9 +5499,18 @@ struct DeepSeekV41Engine::Impl {
             return false;
         } else {
           if (!blas_bf16_xwT_f32(dr.x, dr.gate_f[j], dr.gl, R, d, ne, ne, err)) return false;
-          if (!tri::route(t, dr.gl, 0, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
-                          R, ne, dr.slots_moe, err))
+          if (ne <= 512 && dr.topk <= 16) {
+            if (launch_dsv41_route_topk_oea(dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk,
+                                            dr.slots_moe, static_cast<int32_t>(ne),
+                                            cfg.routed_scaling, static_cast<int>(dr.topk), 0.0f,
+                                            false, cu_stream()) != 0) {
+              err = "launch_dsv41_route_topk_oea(drafter) failed";
+              return false;
+            }
+          } else if (!tri::route(t, dr.gl, 0, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick,
+                                 dr.mw, R, ne, dr.slots_moe, err)) {
             return false;
+          }
         }
         if (lay.experts.is_native) {
           if (!native.experts(cu_stream(), lay.experts, dr.x, d, dr.pick, dr.mw, dr.pm,
@@ -6353,9 +6406,19 @@ struct DeepSeekV41Engine::Impl {
         }
         if (!blas_bf16_xwT_f32(ch.x, gw_bf16, ch.logits, N, d, cfg.experts, cfg.experts, err))
           return false;
-        if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling, shared_id,
-                        ch.pick, ch.wts, N, cfg.experts, sl, err))
+        if (cfg.experts <= 512 && cfg.top_k <= 16) {
+          if (launch_dsv41_route_topk_oea(ch.logits, lay.gate_b, ch.pick, ch.wts, N,
+                                          static_cast<size_t>(cfg.experts),
+                                          static_cast<size_t>(cfg.top_k), sl,
+                                          static_cast<int32_t>(shared_id), cfg.routed_scaling,
+                                          cfg.top_k, 0.0f, false, cu_stream()) != 0) {
+            err = "launch_dsv41_route_topk_oea(short_batch) failed";
+            return false;
+          }
+        } else if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                               shared_id, ch.pick, ch.wts, N, cfg.experts, sl, err)) {
           return false;
+        }
       }
       const bool moe_bf16 = (N >= 256) && can_use_prefill_bf16_ar(N * d) &&
                             Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, N);
@@ -7494,12 +7557,26 @@ struct DeepSeekV41Engine::Impl {
       }
     }
 
-    // Joint greedy bucketed R selection for B >= 3:
-    // Allocates verify rows to the highest-survival draft tokens across all B streams while
-    // snapping total R to a small fixed set of multiples of 4/8 (<= 5 CUDA graphs total,
-    // eliminating variable-R CUDA graph capture thrash and broken per-stream cost scaling).
+    // Joint tail-aware greedy bucketed R selection for B >= 3:
+    // Allocates verify rows to the highest-priority draft tokens across all B streams (giving a
+    // bounded priority boost to lagging streams with more remaining tokens so all B streams finish
+    // together and minimize straggler tail), while snapping total R to a small fixed set of
+    // multiples of 4/8 (<= 5 CUDA graphs total) using true expected accepted tokens.
     if (bucketed_spec_on && B >= 3) {
+      static const float lag_boost = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LAG_BOOST"); e && e[0]) {
+          const float v = std::strtof(e, nullptr);
+          if (v >= 0.0f && v <= 2.0f) return v;
+        }
+        return 0.35f;
+      }();
+      size_t min_rem = remaining[0], max_rem = remaining[0];
+      for (size_t b = 1; b < B; ++b) {
+        if (remaining[b] < min_rem) min_rem = remaining[b];
+        if (remaining[b] > max_rem) max_rem = remaining[b];
+      }
       struct CandDraft {
+        float prio;
         float surv;
         uint16_t b;
         uint16_t j;
@@ -7507,11 +7584,18 @@ struct DeepSeekV41Engine::Impl {
       std::vector<CandDraft> cands;
       cands.reserve(kRoundMaxRows);
       for (size_t b = 0; b < B; ++b) {
+        const float lag = (max_rem > min_rem)
+                              ? static_cast<float>(remaining[b] - min_rem) /
+                                    static_cast<float>(max_rem - min_rem)
+                              : 0.0f;
+        const float mult = 1.0f + lag_boost * lag;
         for (size_t j = 0; j < cand_kmax[b]; ++j) {
-          cands.push_back({draft_surv[b][j], static_cast<uint16_t>(b), static_cast<uint16_t>(j)});
+          const float s = draft_surv[b][j];
+          cands.push_back({s * mult, s, static_cast<uint16_t>(b), static_cast<uint16_t>(j)});
         }
       }
       std::sort(cands.begin(), cands.end(), [](const CandDraft& a, const CandDraft& c) {
+        if (a.prio != c.prio) return a.prio > c.prio;
         if (a.surv != c.surv) return a.surv > c.surv;
         if (a.j != c.j) return a.j < c.j;
         return a.b < c.b;

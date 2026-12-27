@@ -3774,9 +3774,9 @@ struct DeepSeekV41Engine::Impl {
                                 shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
                   return false;
               }
-              if (!Dsv41NativeKernels::force_exact_moe() && lay.experts.is_native && li >= 2 &&
-                  li <= cfg.layers - 2 && ch.n >= 256 && prefill_oea_thresh > 0.0f &&
-                  prefill_oea_thresh < 1.0f && prefill_oea_min_k < cfg.top_k) {
+              if (lay.experts.is_native && li >= 2 && li <= cfg.layers - 2 && ch.n >= 256 &&
+                  prefill_oea_thresh > 0.0f && prefill_oea_thresh < 1.0f &&
+                  prefill_oea_min_k < cfg.top_k) {
                 if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
                                           static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
                                           prefill_oea_thresh, prefill_oea_renorm,

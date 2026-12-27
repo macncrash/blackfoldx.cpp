@@ -4137,12 +4137,19 @@ bool run_waveE_hc_nvfp4_and_prefill_oea_tests(bf::dsv41::Dsv41NativeKernels& nk,
         nk.experts(nullptr, ex, dX, H, dPickPr, dWtsPr, dOutPr, dScratch, R, slots, swiglu_limit,
                    err, 0, /*out_bf16=*/true);
 
-    // Also verify force_exact_moe bypass gate & clean handling of pick < 0 on exact BF16 TC path
-    const uint64_t dOutExact = up(nullptr, static_cast<size_t>(64) * H * 4);
+    // Verify honest Prefill OEA parity under force_exact_moe=true (exact BF16 TC path used by
+    // echo=true prompt logprobs): both unpruned and pruned (pick == -1) run cleanly and match!
+    constexpr int R_ex = 256;
+    const uint64_t dOutExactUn = up(nullptr, static_cast<size_t>(R_ex) * H * 4);
+    const uint64_t dOutExactPr = up(nullptr, static_cast<size_t>(R_ex) * H * 4);
     Dsv41NativeKernels::set_force_exact_moe(true);
     const bool exact_flag_on = Dsv41NativeKernels::force_exact_moe();
+    const bool ok_exact_un =
+        nk.experts(nullptr, ex, dX, H, dPickUn, dWtsUn, dOutExactUn, dScratch, R_ex, slots,
+                   swiglu_limit, err, 0, /*out_bf16=*/false);
     const bool ok_exact_pr =
-        nk.experts(nullptr, ex, dX, H, dPickPr, dWtsPr, dOutExact, dScratch, 64, slots,
+        ok_exact_un &&
+        nk.experts(nullptr, ex, dX, H, dPickPr, dWtsPr, dOutExactPr, dScratch, R_ex, slots,
                    swiglu_limit, err, 0, /*out_bf16=*/false);
     Dsv41NativeKernels::set_force_exact_moe(false);
     const bool exact_flag_off = !Dsv41NativeKernels::force_exact_moe();
@@ -4151,14 +4158,17 @@ bool run_waveE_hc_nvfp4_and_prefill_oea_tests(bf::dsv41::Dsv41NativeKernels& nk,
     std::vector<int32_t> gotPick(static_cast<size_t>(R) * slots);
     std::vector<__nv_bfloat16> hOutUn(static_cast<size_t>(R) * H),
         hOutPr(static_cast<size_t>(R) * H);
-    std::vector<float> hOutEx(64 * H);
+    std::vector<float> hOutExUn(static_cast<size_t>(R_ex) * H),
+        hOutExPr(static_cast<size_t>(R_ex) * H);
     cudaMemcpy(gotPick.data(), reinterpret_cast<void*>(dPickPr), gotPick.size() * 4,
                cudaMemcpyDeviceToHost);
     cudaMemcpy(hOutUn.data(), reinterpret_cast<void*>(dOutUn), hOutUn.size() * 2,
                cudaMemcpyDeviceToHost);
     cudaMemcpy(hOutPr.data(), reinterpret_cast<void*>(dOutPr), hOutPr.size() * 2,
                cudaMemcpyDeviceToHost);
-    cudaMemcpy(hOutEx.data(), reinterpret_cast<void*>(dOutExact), hOutEx.size() * 4,
+    cudaMemcpy(hOutExUn.data(), reinterpret_cast<void*>(dOutExactUn), hOutExUn.size() * 4,
+               cudaMemcpyDeviceToHost);
+    cudaMemcpy(hOutExPr.data(), reinterpret_cast<void*>(dOutExactPr), hOutExPr.size() * 4,
                cudaMemcpyDeviceToHost);
 
     size_t active_pairs = 0;
@@ -4180,23 +4190,30 @@ bool run_waveE_hc_nvfp4_and_prefill_oea_tests(bf::dsv41::Dsv41NativeKernels& nk,
       fPr[i] = bf2f(hOutPr[i]);
       if (!std::isfinite(fUn[i]) || !std::isfinite(fPr[i])) all_fin = false;
     }
-    for (float v : hOutEx) {
-      if (!std::isfinite(v)) all_fin = false;
+    for (size_t i = 0; i < hOutExPr.size(); ++i) {
+      if (!std::isfinite(hOutExUn[i]) || !std::isfinite(hOutExPr[i])) all_fin = false;
     }
+    std::vector<float> fPrSlice(fPr.begin(), fPr.begin() + static_cast<ptrdiff_t>(R_ex * H));
     const double cos_v = cosine_sim(fUn, fPr);
+    const double cos_ex = cosine_sim(hOutExUn, hOutExPr);
+    const double cos_w4_vs_ex = cosine_sim(hOutExPr, fPrSlice);
     const double active_pct =
         100.0 * static_cast<double>(active_pairs) / static_cast<double>(R * top_k);
-    std::printf("[WaveE Prefill OEA R=%d E=%d] ok=(%d,%d,%d) active=%zu/%d (%.1f%%) cos=%.5f "
-                "finite=%d shared_intact=%d exact_bypass=(%d,%d)\n",
-                R, E, ok_un ? 1 : 0, ok_pr ? 1 : 0, ok_exact_pr ? 1 : 0, active_pairs, R * top_k,
-                active_pct, cos_v, all_fin ? 1 : 0, shared_intact ? 1 : 0,
-                exact_flag_on ? 1 : 0, exact_flag_off ? 1 : 0);
+    std::printf("[WaveE Prefill OEA R=%d E=%d] ok=(%d,%d,%d,%d) active=%zu/%d (%.1f%%) "
+                "cos_w4=%.5f cos_exact=%.5f cos_w4_vs_exact=%.5f finite=%d shared_intact=%d\n",
+                R, E, ok_un ? 1 : 0, ok_pr ? 1 : 0, ok_exact_un ? 1 : 0, ok_exact_pr ? 1 : 0,
+                active_pairs, R * top_k, active_pct, cos_v, cos_ex, cos_w4_vs_ex,
+                all_fin ? 1 : 0, shared_intact ? 1 : 0);
     for (void* p : allocs) cudaFree(p);
-    if (!ok_un || rc_oea != 0 || !ok_pr || !ok_exact_pr || !exact_flag_on || !exact_flag_off ||
-        !all_fin || !shared_intact || active_pairs >= static_cast<size_t>(R * top_k) ||
-        active_pairs < static_cast<size_t>(R * 3) || cos_v < 0.99) {
-      std::fprintf(stderr, "FAIL: WaveE Prefill OEA test failed (cos=%.5f active=%zu)\n", cos_v,
-                   active_pairs);
+    if (!ok_un || rc_oea != 0 || !ok_pr || !ok_exact_un || !ok_exact_pr || !exact_flag_on ||
+        !exact_flag_off || !all_fin || !shared_intact ||
+        active_pairs >= static_cast<size_t>(R * top_k) ||
+        active_pairs < static_cast<size_t>(R * 3) || cos_v < 0.99 || cos_ex < 0.99 ||
+        cos_w4_vs_ex < 0.94) {
+      std::fprintf(stderr,
+                   "FAIL: WaveE Prefill OEA test failed (cos_w4=%.5f cos_ex=%.5f w4_vs_ex=%.5f "
+                   "active=%zu)\n",
+                   cos_v, cos_ex, cos_w4_vs_ex, active_pairs);
       return false;
     }
   }

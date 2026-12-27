@@ -1210,7 +1210,7 @@ struct Dsv41RdmaRing::Impl {
     return true;
   }
 
-  bool reduce_sum_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, bool bf16_wire,
+  bool reduce_sum_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, int wire_mode,
                            Stream stream, std::string& err, bool overlap_mode = false) {
     if (failed.load(std::memory_order_acquire)) {
       err = "RDMA ring failed: " + fail_msg;
@@ -1229,7 +1229,7 @@ struct Dsv41RdmaRing::Impl {
         meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),
         static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
         meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0, nullptr, static_cast<int>(n4),
-        static_cast<int64_t>(n4), static_cast<int>(st_blocks), cfg.pdl, stream, bf16_wire);
+        static_cast<int64_t>(n4), static_cast<int>(st_blocks), cfg.pdl, stream, wire_mode);
     if (rc != 0) {
       err = "launch_rdma_stage(sum) failed (rc=" + std::to_string(rc) + ")";
       return false;
@@ -1239,7 +1239,7 @@ struct Dsv41RdmaRing::Impl {
         static_cast<int>(n4), recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
         static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes, nullptr,
         meta_dev(abort_word()), cfg.unroll ? 1 : 0, co_blocks, cfg.collect_grain, cfg.pdl, stream,
-        bf16_wire);
+        wire_mode);
     if (rc != 0) {
       err = "launch_rdma_collect_sum failed (rc=" + std::to_string(rc) + ")";
       return false;
@@ -1295,6 +1295,10 @@ struct Dsv41RdmaRing::Impl {
     }();
     static const bool fp8_env_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FP8");
+      return !e || e[0] != '0';
+    }();
+    static const bool fp8_dec_env_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_DEC_FP8");
       return !e || e[0] != '0';
     }();
     static const size_t bf16_min_elems = [] {
@@ -1485,16 +1489,21 @@ struct Dsv41RdmaRing::Impl {
       err = "all_reduce_sum_bf16 requires world >= 4 and RS+AG-aligned count_elems";
       return false;
     }
-    if (total_n4 <= max_n4) {
-      return reduce_sum_one_slot(src_dev, dst_dev, static_cast<uint32_t>(total_n4), use_bf16,
+    // 1-hop FP8-1x32 wire for decode all-reduce (2x less bytes than BF16, zero extra hop!)
+    const bool use_fp8_1hop = use_bf16 && fp8_env_on && fp8_dec_env_on && ((total_n4 & 7u) == 0);
+    const int wire_mode_1hop = use_fp8_1hop ? 2 : (use_bf16 ? 1 : 0);
+    const size_t max_n4_1hop =
+        use_fp8_1hop ? (((cfg.max_bytes & ~size_t(15)) / 33ull) * 8ull) : max_n4;
+    if (total_n4 <= max_n4_1hop) {
+      return reduce_sum_one_slot(src_dev, dst_dev, static_cast<uint32_t>(total_n4), wire_mode_1hop,
                                  stream, err, overlap_mode);
     }
     // Pipeline across ring slots directly into dst_dev + off (zero malloc, zero host sync).
-    for (size_t off4 = 0; off4 < total_n4; off4 += max_n4) {
-      const size_t cn4 = std::min(max_n4, total_n4 - off4);
+    for (size_t off4 = 0; off4 < total_n4; off4 += max_n4_1hop) {
+      const size_t cn4 = std::min(max_n4_1hop, total_n4 - off4);
       const size_t off_bytes = off4 * 16ull;
       if (!reduce_sum_one_slot(src_dev + off_bytes, dst_dev + off_bytes,
-                               static_cast<uint32_t>(cn4), use_bf16, stream, err,
+                               static_cast<uint32_t>(cn4), wire_mode_1hop, stream, err,
                                overlap_mode)) {
         return false;
       }

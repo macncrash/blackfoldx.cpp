@@ -92,6 +92,84 @@ __global__ void k_scatter_rows(const uint8_t* src, int64_t sld, const int64_t* i
   }
 }
 
+__global__ void k_scatter_pair_rows_f32(const float* __restrict__ src0,
+                                        const float* __restrict__ src1,
+                                        const int64_t* __restrict__ idx, float* __restrict__ dst0,
+                                        float* __restrict__ dst1, int elems, int rows) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int64_t dst_row = idx[r];
+  const int n4 = elems >> 2;
+  const auto* s0 = reinterpret_cast<const float4*>(src0 + static_cast<int64_t>(r) * elems);
+  const auto* s1 = reinterpret_cast<const float4*>(src1 + static_cast<int64_t>(r) * elems);
+  auto* d0 = reinterpret_cast<float4*>(dst0 + dst_row * elems);
+  auto* d1 = reinterpret_cast<float4*>(dst1 + dst_row * elems);
+  for (int j = threadIdx.x; j < n4; j += blockDim.x) {
+    d0[j] = s0[j];
+    d1[j] = s1[j];
+  }
+}
+
+// Fused gather(raw_kv, raw_score) + exact_compress2 + rmsnorm for ratio==2 decode compressor.
+// Eliminates 4 intermediate kernel launches and rd.kvg / rd.sg / rd.lat2 DRAM traffic.
+__global__ void k_gather_compress2_rmsnorm(const float* __restrict__ raw_kv,
+                                           const float* __restrict__ raw_score,
+                                           const int64_t* __restrict__ gi,
+                                           const __nv_bfloat16* __restrict__ norm_w,
+                                           __nv_bfloat16* __restrict__ out, int rows, int hd,
+                                           float eps) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int tid = threadIdx.x;
+  const int64_t r0 = gi[r * 2];
+  const int64_t r1 = gi[r * 2 + 1];
+  const float* kv0 = raw_kv + r0 * hd;
+  const float* kv1 = raw_kv + r1 * hd;
+  const float* sc0 = raw_score + r0 * hd;
+  const float* sc1 = raw_score + r1 * hd;
+
+  float vals[4];
+  int nv = 0;
+  float sq = 0.0f;
+  for (int c = tid; c < hd; c += 256) {
+    const float s0 = sc0[c];
+    const float s1 = sc1[c];
+    const float m = fmaxf(s0, s1);
+    const float e0 = expf(__fsub_rn(s0, m));
+    const float e1 = expf(__fsub_rn(s1, m));
+    const float sum = __fadd_rn(e0, e1);
+    const float y = __fadd_rn(__fmul_rn(kv0[c], __fdiv_rn(e0, sum)),
+                              __fmul_rn(kv1[c], __fdiv_rn(e1, sum)));
+    // Match exact_compress2 BF16 intermediate quantization before RMSNorm.
+    const float yb = __bfloat162float(__float2bfloat16_rn(y));
+    vals[nv++] = yb;
+    sq = __fadd_rn(sq, __fmul_rn(yb, yb));
+  }
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  for (int off = 16; off > 0; off >>= 1) {
+    sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, off));
+  }
+  __shared__ float wsum[8];
+  if (lane == 0) wsum[warp] = sq;
+  __syncthreads();
+  float tot = (tid < 8) ? wsum[tid] : 0.0f;
+  if (warp == 0) {
+    for (int off = 4; off > 0; off >>= 1) {
+      tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+    }
+    if (lane == 0) wsum[0] = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / static_cast<float>(hd)), eps));
+  }
+  __syncthreads();
+  const float inv = wsum[0];
+  __nv_bfloat16* o = out + static_cast<int64_t>(r) * hd;
+  int idx = 0;
+  for (int c = tid; c < hd; c += 256) {
+    const float y = __fmul_rn(vals[idx++], inv);
+    o[c] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(norm_w[c]), y));
+  }
+}
+
 __global__ void k_gather_rows(const uint8_t* src, int64_t sld, const int64_t* idx, uint8_t* dst,
                               int64_t dld, int64_t bytes, int rows) {
   const int r = blockIdx.x;
@@ -717,6 +795,28 @@ int launch_scatter_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uin
       reinterpret_cast<const uint8_t*>(src), static_cast<int64_t>(src_ld_bytes),
       reinterpret_cast<const int64_t*>(idx_i64), reinterpret_cast<uint8_t*>(dst),
       static_cast<int64_t>(dst_ld_bytes), static_cast<int64_t>(row_bytes), static_cast<int>(rows));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_scatter_pair_rows_f32(uint64_t src0, uint64_t src1, uint64_t idx_i64, uint64_t dst0,
+                                 uint64_t dst1, size_t elems_per_row, size_t rows, Stream stream) {
+  if (rows == 0) return 0;
+  k_scatter_pair_rows_f32<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(src0), reinterpret_cast<const float*>(src1),
+      reinterpret_cast<const int64_t*>(idx_i64), reinterpret_cast<float*>(dst0),
+      reinterpret_cast<float*>(dst1), static_cast<int>(elems_per_row), static_cast<int>(rows));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_gather_compress2_rmsnorm(uint64_t raw_kv_f32, uint64_t raw_score_f32, uint64_t gi_i64,
+                                    uint64_t norm_w_bf16, uint64_t out_bf16, size_t rows,
+                                    size_t hd, float eps, Stream stream) {
+  if (rows == 0) return 0;
+  k_gather_compress2_rmsnorm<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const float*>(raw_kv_f32), reinterpret_cast<const float*>(raw_score_f32),
+      reinterpret_cast<const int64_t*>(gi_i64), reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), static_cast<int>(rows), static_cast<int>(hd),
+      eps);
   return static_cast<int>(cudaGetLastError());
 }
 

@@ -150,12 +150,16 @@ __global__ void __launch_bounds__(kStageThreads)
                             uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
                             uint64_t* probe, const uint64_t* abort_word, uint32_t* staged,
                             int fence_mode, float4* __restrict__ own_dst, int own_row4,
-                            long long own_stride4, int pdl, int bf16_wire) {
+                            long long own_stride4, int pdl, int wire_mode) {
   __shared__ uint64_t s_seq;
   __shared__ int s_last;
   pdl_enter(pdl);
   const uint64_t t0 = now_ns();
-  const uint64_t wire_bytes = static_cast<uint64_t>(n4) * (bf16_wire ? 8ull : 16ull);
+  const uint64_t wire_bytes =
+      (wire_mode == 2)
+          ? (((static_cast<uint64_t>(n4) * 4ull + static_cast<uint64_t>(n4 >> 3)) + 15ull) &
+             ~15ull)
+          : (static_cast<uint64_t>(n4) * (wire_mode == 1 ? 8ull : 16ull));
   if (threadIdx.x == 0) {
     const uint64_t q = *seq + 1;
     const int slot = static_cast<int>(q % slots);
@@ -174,7 +178,13 @@ __global__ void __launch_bounds__(kStageThreads)
   const uint64_t q = s_seq;
   const int slot = static_cast<int>(q % slots);
   char* slot_dst = send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes;
-  if (bf16_wire) {
+  if (wire_mode == 2) {
+    auto* out_q8 = reinterpret_cast<uint32_t*>(slot_dst);
+    auto* out_s8 = reinterpret_cast<uint8_t*>(slot_dst + static_cast<size_t>(n4) * 4ull);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+      pack_and_store_fp8_block(src[i], i, out_q8, out_s8);
+    }
+  } else if (wire_mode == 1) {
     auto* dst = reinterpret_cast<uint2*>(slot_dst);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
       dst[i] = pack_f4_to_bf16x4(src[i]);
@@ -293,7 +303,7 @@ __global__ void __launch_bounds__(kCollectThreads)
                                   const char* recv_ring, const uint64_t* flags, const uint64_t* seq,
                                   int rank, int world, int slots, uint64_t max_bytes,
                                   uint64_t* probe, const uint64_t* abort_word, int pdl,
-                                  int bf16_wire) {
+                                  int wire_mode) {
   pdl_enter(pdl);
   const uint64_t q = *seq;
   const int slot = static_cast<int>(q % slots);
@@ -307,7 +317,24 @@ __global__ void __launch_bounds__(kCollectThreads)
   __syncthreads();
   const uint64_t t2 = now_ns();
   const int stride = gridDim.x * blockDim.x;
-  if (bf16_wire) {
+  if (wire_mode == 2) {
+    const size_t s8_off = static_cast<size_t>(n4) * 4ull;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+      float4 acc = own[i];
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        const char* base = recv_ring + (static_cast<size_t>(slot) * world + p) * max_bytes;
+        const float4 v = load_and_unpack_fp8_f4(
+            reinterpret_cast<const uint32_t*>(base),
+            reinterpret_cast<const uint8_t*>(base + s8_off), i);
+        acc.x += v.x;
+        acc.y += v.y;
+        acc.z += v.z;
+        acc.w += v.w;
+      }
+      dst[i] = acc;
+    }
+  } else if (wire_mode == 1) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
       float4 acc = own[i];
       for (int p = 0; p < world; ++p) {
@@ -797,10 +824,9 @@ int launch_rdma_stage(const void* src, int n4, void* send_ring, uint64_t* sizes,
                       uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word,
                       uint32_t* staged, int fence_mode, void* own_dst, int own_row4,
                       int64_t own_stride4, int stage_blocks, bool pdl, Stream stream,
-                      bool bf16_wire) {
+                      int wire_mode) {
   const int blocks = std::clamp((n4 + 1023) / 1024, 1, std::max(1, stage_blocks));
   int pdl_i = pdl ? 1 : 0;
-  int bf16_i = bf16_wire ? 1 : 0;
   long long stride4_ll = static_cast<long long>(own_stride4);
   if (pdl) {
     cudaLaunchConfig_t cfg{};
@@ -817,13 +843,13 @@ int launch_rdma_stage(const void* src, int n4, void* send_ring, uint64_t* sizes,
         &cfg, dsv41_rdma_stage_kernel, static_cast<const float4*>(src), n4,
         static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
         probe, abort_word, staged, fence_mode, static_cast<float4*>(own_dst), own_row4, stride4_ll,
-        pdl_i, bf16_i);
+        pdl_i, wire_mode);
     return static_cast<int>(ce);
   }
   dsv41_rdma_stage_kernel<<<blocks, kStageThreads, 0, stream>>>(
       static_cast<const float4*>(src), n4, static_cast<char*>(send_ring), sizes, doorbell, sent,
       seq, rank, world, slots, max_bytes, probe, abort_word, staged, fence_mode,
-      static_cast<float4*>(own_dst), own_row4, stride4_ll, pdl_i, bf16_i);
+      static_cast<float4*>(own_dst), own_row4, stride4_ll, pdl_i, wire_mode);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -866,14 +892,13 @@ int launch_rdma_collect_sum(const void* own, void* dst, int n4, const void* recv
                             const uint64_t* flags, const uint64_t* seq, int rank, int world,
                             int slots, uint64_t max_bytes, uint64_t* probe,
                             const uint64_t* abort_word, int unroll, uint32_t collect_blocks,
-                            uint32_t collect_grain, bool pdl, Stream stream, bool bf16_wire) {
+                            uint32_t collect_grain, bool pdl, Stream stream, int wire_mode) {
   (void)unroll;
   const uint64_t per = static_cast<uint64_t>(kCollectThreads) * std::max<uint32_t>(1, collect_grain);
   const uint64_t raw_b = (static_cast<uint64_t>(n4) + per - 1) / per;
   const int blocks =
       static_cast<int>(std::clamp<uint64_t>(raw_b, 1, std::max<uint32_t>(1, collect_blocks)));
   int pdl_i = pdl ? 1 : 0;
-  int bf16_i = bf16_wire ? 1 : 0;
   if (pdl) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(static_cast<unsigned>(blocks), 1, 1);
@@ -888,13 +913,13 @@ int launch_rdma_collect_sum(const void* own, void* dst, int n4, const void* recv
     cudaError_t ce = cudaLaunchKernelEx(
         &cfg, dsv41_rdma_collect_sum_kernel, static_cast<const float4*>(own),
         static_cast<float4*>(dst), n4, static_cast<const char*>(recv_ring), flags, seq, rank, world,
-        slots, max_bytes, probe, abort_word, pdl_i, bf16_i);
+        slots, max_bytes, probe, abort_word, pdl_i, wire_mode);
     return static_cast<int>(ce);
   }
   dsv41_rdma_collect_sum_kernel<<<blocks, kCollectThreads, 0, stream>>>(
       static_cast<const float4*>(own), static_cast<float4*>(dst), n4,
       static_cast<const char*>(recv_ring), flags, seq, rank, world, slots, max_bytes, probe,
-      abort_word, pdl_i, bf16_i);
+      abort_word, pdl_i, wire_mode);
   return static_cast<int>(cudaGetLastError());
 }
 

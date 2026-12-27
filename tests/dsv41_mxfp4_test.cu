@@ -4994,6 +4994,104 @@ int main(int argc, char** argv) {
     cudaFree(dKeys);
   }
 
+  // 10b. Wave C4 fused ratio==2 decode compressor exact parity test
+  {
+    const int R = 8, hd = 512, n_raw = 32;
+    const float eps = 1e-6f;
+    std::mt19937 rng_c4(20261227);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> hCkv(R * hd), hCgate(R * hd), hRawKv(n_raw * hd), hRawSc(n_raw * hd);
+    std::vector<__nv_bfloat16> hNormW(hd);
+    for (auto& v : hCkv) v = dist(rng_c4);
+    for (auto& v : hCgate) v = dist(rng_c4);
+    for (auto& v : hRawKv) v = dist(rng_c4);
+    for (auto& v : hRawSc) v = dist(rng_c4);
+    for (auto& v : hNormW) v = f2bf(0.5f + 0.5f * dist(rng_c4));
+    std::vector<int64_t> hRslot(R), hGi(2 * R);
+    for (int r = 0; r < R; ++r) {
+      hRslot[r] = (r * 3 + 5) % n_raw;
+      hGi[2 * r] = (r * 3 + 4) % n_raw;
+      hGi[2 * r + 1] = hRslot[r];  // read-after-write on same step!
+    }
+    float *dCkv = nullptr, *dCgate = nullptr, *dRawKv1 = nullptr, *dRawSc1 = nullptr;
+    float *dRawKv2 = nullptr, *dRawSc2 = nullptr, *dKvg = nullptr, *dSg = nullptr;
+    int64_t *dRslot = nullptr, *dGi = nullptr;
+    __nv_bfloat16 *dNormW = nullptr, *dLat2 = nullptr, *dOutRef = nullptr, *dOutGot = nullptr;
+    cudaMalloc(&dCkv, hCkv.size() * 4);
+    cudaMalloc(&dCgate, hCgate.size() * 4);
+    cudaMalloc(&dRawKv1, hRawKv.size() * 4);
+    cudaMalloc(&dRawSc1, hRawSc.size() * 4);
+    cudaMalloc(&dRawKv2, hRawKv.size() * 4);
+    cudaMalloc(&dRawSc2, hRawSc.size() * 4);
+    cudaMalloc(&dKvg, 2 * R * hd * 4);
+    cudaMalloc(&dSg, 2 * R * hd * 4);
+    cudaMalloc(&dRslot, R * 8);
+    cudaMalloc(&dGi, 2 * R * 8);
+    cudaMalloc(&dNormW, hd * 2);
+    cudaMalloc(&dLat2, R * hd * 2);
+    cudaMalloc(&dOutRef, R * hd * 2);
+    cudaMalloc(&dOutGot, R * hd * 2);
+    cudaMemcpy(dCkv, hCkv.data(), hCkv.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dCgate, hCgate.data(), hCgate.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRawKv1, hRawKv.data(), hRawKv.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRawSc1, hRawSc.data(), hRawSc.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRawKv2, hRawKv.data(), hRawKv.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRawSc2, hRawSc.data(), hRawSc.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRslot, hRslot.data(), R * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dGi, hGi.data(), 2 * R * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dNormW, hNormW.data(), hd * 2, cudaMemcpyHostToDevice);
+
+    // Reference 6-kernel path
+    launch_scatter_rows(reinterpret_cast<uint64_t>(dCkv), hd * 4,
+                        reinterpret_cast<uint64_t>(dRslot), reinterpret_cast<uint64_t>(dRawKv1),
+                        hd * 4, hd * 4, R, nullptr);
+    launch_scatter_rows(reinterpret_cast<uint64_t>(dCgate), hd * 4,
+                        reinterpret_cast<uint64_t>(dRslot), reinterpret_cast<uint64_t>(dRawSc1),
+                        hd * 4, hd * 4, R, nullptr);
+    launch_gather_rows(reinterpret_cast<uint64_t>(dRawKv1), hd * 4,
+                       reinterpret_cast<uint64_t>(dGi), reinterpret_cast<uint64_t>(dKvg),
+                       hd * 4, hd * 4, 2 * R, nullptr);
+    launch_gather_rows(reinterpret_cast<uint64_t>(dRawSc1), hd * 4,
+                       reinterpret_cast<uint64_t>(dGi), reinterpret_cast<uint64_t>(dSg),
+                       hd * 4, hd * 4, 2 * R, nullptr);
+    launch_exact_compress2(reinterpret_cast<uint64_t>(dKvg), reinterpret_cast<uint64_t>(dSg),
+                           reinterpret_cast<uint64_t>(dLat2), R, hd, nullptr);
+    launch_exact_rms_norm(reinterpret_cast<uint64_t>(dLat2), hd,
+                          reinterpret_cast<uint64_t>(dNormW), reinterpret_cast<uint64_t>(dOutRef),
+                          hd, R, hd, eps, nullptr);
+
+    // Fused 2-kernel path
+    launch_scatter_pair_rows_f32(reinterpret_cast<uint64_t>(dCkv),
+                                 reinterpret_cast<uint64_t>(dCgate),
+                                 reinterpret_cast<uint64_t>(dRslot),
+                                 reinterpret_cast<uint64_t>(dRawKv2),
+                                 reinterpret_cast<uint64_t>(dRawSc2), hd, R, nullptr);
+    launch_gather_compress2_rmsnorm(reinterpret_cast<uint64_t>(dRawKv2),
+                                    reinterpret_cast<uint64_t>(dRawSc2),
+                                    reinterpret_cast<uint64_t>(dGi),
+                                    reinterpret_cast<uint64_t>(dNormW),
+                                    reinterpret_cast<uint64_t>(dOutGot), R, hd, eps, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<__nv_bfloat16> ref(R * hd), got(R * hd);
+    cudaMemcpy(ref.data(), dOutRef, ref.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(got.data(), dOutGot, got.size() * 2, cudaMemcpyDeviceToHost);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_diff = std::max(max_diff, std::fabs(bf2f(ref[i]) - bf2f(got[i])));
+    }
+    if (max_diff > 1e-2f) {
+      std::fprintf(stderr, "FAIL: fused compress2_rmsnorm max_diff=%g\n", max_diff);
+      return 18;
+    }
+    std::printf("[Wave C4 Fused Compress2+RMSNorm] R=%d hd=%d max_diff=%g: PASS!\n", R, hd,
+                max_diff);
+    cudaFree(dCkv); cudaFree(dCgate); cudaFree(dRawKv1); cudaFree(dRawSc1);
+    cudaFree(dRawKv2); cudaFree(dRawSc2); cudaFree(dKvg); cudaFree(dSg);
+    cudaFree(dRslot); cudaFree(dGi); cudaFree(dNormW); cudaFree(dLat2);
+    cudaFree(dOutRef); cudaFree(dOutGot);
+  }
+
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 

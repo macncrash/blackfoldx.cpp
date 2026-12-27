@@ -7264,7 +7264,7 @@ struct Dsv41NativeKernels::MoeWorkspace {
     if (floats_need > sh_gu_cap) {
       if (is_capturing(cu_s)) return nullptr;
       if (sh_gu_f32) { cudaFree(sh_gu_f32); sh_gu_f32 = nullptr; sh_gu_cap = 0; }
-      const size_t cap = std::max<size_t>(floats_need, 32ull * 2304ull * 2ull);
+      const size_t cap = std::max<size_t>(floats_need, 64ull * 5120ull * 2ull);
       if (cudaMalloc(&sh_gu_f32, cap * sizeof(float)) != cudaSuccess) return nullptr;
       sh_gu_cap = cap;
     }
@@ -7656,6 +7656,7 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
         dsv41_dec_dense_tc_enabled() && (m >= static_cast<size_t>(dsv41_dec_dense_tc_min_m())) &&
         (m <= 64) && ((l.n & 31) == 0) && ((l.k & 31) == 0) && dsv41_device_is_sm120();
     if (use_mxfp4_dec_tc) {
+      if (ws_) ws_->ensure_sh_gu(64ull * 5120ull * 2ull, cu_s);
       launch_mxfp4_f16s_tc_gemm(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                 static_cast<int64_t>(ldx),
                                 reinterpret_cast<const uint8_t*>(l.fp4_words),

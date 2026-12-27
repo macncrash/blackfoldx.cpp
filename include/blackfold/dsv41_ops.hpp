@@ -20,6 +20,11 @@ int launch_copy_rows(uint64_t src, size_t src_ld_bytes, uint64_t dst, size_t dst
                      size_t row_bytes, size_t rows, Stream stream);
 int launch_scatter_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
                         size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream);
+int launch_scatter_pair_rows_f32(uint64_t src0, uint64_t src1, uint64_t idx_i64, uint64_t dst0,
+                                 uint64_t dst1, size_t elems_per_row, size_t rows, Stream stream);
+int launch_gather_compress2_rmsnorm(uint64_t raw_kv_f32, uint64_t raw_score_f32, uint64_t gi_i64,
+                                    uint64_t norm_w_bf16, uint64_t out_bf16, size_t rows,
+                                    size_t hd, float eps, Stream stream);
 int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
                        size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream);
 

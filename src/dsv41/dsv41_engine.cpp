@@ -1947,8 +1947,26 @@ struct DeepSeekV41Engine::Impl {
         bytes_quant += q4_bytes + s16_bytes;
         return true;
       };
+      static const bool decode_attn_fp4_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_DECODE_ATTN_FP4");
+        return !e || e[0] != '0';
+      }();
+      static const bool decode_comp_fp4_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_DECODE_COMP_FP4");
+        return !e || e[0] != '0';
+      }();
       for (int li = 2; li <= cfg.layers - 2; ++li) {
         auto& lay = w.layers[li];
+        if (decode_attn_fp4_on) {
+          if (!quant_lin(lay.wq_a)) return false;
+          if (!quant_lin(lay.wkv)) return false;
+          if (!quant_lin(lay.wq_b)) return false;
+          if (!quant_lin(lay.idx_wq_b)) return false;
+        }
+        if (decode_comp_fp4_on) {
+          if (!quant_lin(lay.comp_wkv)) return false;
+          if (!quant_lin(lay.comp_wgate)) return false;
+        }
         for (uint32_t g = 0; g < lay.groups && g < 4; ++g) {
           if (!quant_lin(lay.wo_a[g])) return false;
         }
@@ -4202,6 +4220,11 @@ struct DeepSeekV41Engine::Impl {
         if (ratio == 1) {
           if (!tri::rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, cfg.eps, R, hd, err))
             return false;
+        } else if (hd <= 1024 && (hd & 3) == 0) {
+          launch_scatter_pair_rows_f32(rd.ckv, rd.cgate, rd.g(kRslot), caches.raw_kv[li],
+                                       caches.raw_score[li], hd, R, cu_stream());
+          launch_gather_compress2_rmsnorm(caches.raw_kv[li], caches.raw_score[li], rd.g(kGi),
+                                          lay.comp_norm, rd.lat, R, hd, cfg.eps, cu_stream());
         } else {
           launch_scatter_rows(rd.ckv, hd * 4, rd.g(kRslot), caches.raw_kv[li], hd * 4, hd * 4, R,
                               cu_stream());

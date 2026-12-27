@@ -2934,8 +2934,11 @@ struct DeepSeekV41Engine::Impl {
       }
     }
 
+    uint64_t cur_vis_i64 = 0;
     auto topk_cb = [&](uint64_t keys, size_t ks, size_t rows, size_t nn, size_t k, uint64_t top) {
-      return launch_topk_i64(keys, ks, rows, nn, k, top, cu_stream()) == 0;
+      // Only pass causal `vis` when running full-width topk (nn == n_comp_end), not pruned tile-max.
+      const uint64_t v = (nn == n_comp_end) ? cur_vis_i64 : 0;
+      return launch_topk_i64(keys, ks, rows, nn, k, top, cu_stream(), v) == 0;
     };
 
     for (size_t r0 = 0; r0 < n; r0 += rb) {
@@ -2947,6 +2950,7 @@ struct DeepSeekV41Engine::Impl {
         launch_copy_rows(vr, m * 8, ch.vis_blk, m * 8, m * 8, 1, cu_stream());
         vr = ch.vis_blk;
       }
+      cur_vis_i64 = vr;
       const uint64_t out = ch.cidx + r0 * kk * 8;
       if (keyed) {
         if (use_mxfp4_idx) {
@@ -4480,8 +4484,12 @@ struct DeepSeekV41Engine::Impl {
           ++ntap;
         }
       }
+      static const bool dec_bf16_rdma = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_DECODE_BF16_RDMA");
+        return !e || e[0] != '0';
+      }();
       if (!dmark(dp_attn, [&]() { return round_attention(l, sh, err); })) return false;
-      if (!dmark(dp_ga, [&]() { return reduce_sum_f32(rd.pa, rd.ga, R * d, err, false); }))
+      if (!dmark(dp_ga, [&]() { return reduce_sum_f32(rd.pa, rd.ga, R * d, err, dec_bf16_rdma); }))
         return false;
       pending = rd.ga;
 
@@ -4528,13 +4536,7 @@ struct DeepSeekV41Engine::Impl {
                   launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * d, cu_stream());
                   gw_bf16 = ch.ws_w;
                 }
-                Dsv41Linear gate_lin{};
-                gate_lin.fmt = 2;
-                gate_lin.words = gw_bf16;
-                gate_lin.n = cfg.experts;
-                gate_lin.k = d;
-                if (!native.linear(cu_stream(), gate_lin, rd.x, d, rd.gl, cfg.experts,
-                                   Exl3DType::F32, R, /*ws_w_bf16=*/0, nullptr, err))
+                if (!blas_bf16_xwT_f32(rd.x, gw_bf16, rd.gl, R, d, cfg.experts, cfg.experts, err))
                   return false;
                 if (!tri::route(t, rd.gl, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
                                 lay.experts.count - 1, rd.pick, rd.mw, R, cfg.experts, sl, err))
@@ -4580,7 +4582,7 @@ struct DeepSeekV41Engine::Impl {
           round_prefetch(r, 1, 16ull << 20, R);
         }
       }
-      if (!dmark(dp_gm, [&]() { return reduce_sum_f32(rd.pm, rd.gm, R * d, err, false); }))
+      if (!dmark(dp_gm, [&]() { return reduce_sum_f32(rd.pm, rd.gm, R * d, err, dec_bf16_rdma); }))
         return false;
       pending = rd.gm;
       std::swap(pre, pre_f);

@@ -105,7 +105,7 @@ inline int dsv41_dec_dense_tc_min_m() {
       if (v >= 1) return static_cast<int>(v);
     }
   }
-  return 10;
+  return 4;
 }
 
 inline int dsv41_tc_moe_min_r() {
@@ -1183,11 +1183,222 @@ k_mxfp4_f16s_tc_gemm(const __nv_bfloat16* __restrict__ X, int64_t ldx,
   }
 }
 
+// Zero-barrier L2-resident 4-warp Split-K Blackwell Tensor-Core m16n8k16 W4A16 Batched Dense GEMM:
+//   Y[M, N] = X[M, K] @ W[N, K]^T (or Y += ... when kAccum=true), for M <= kBM <= 64.
+//   kN2 = 1 -> BN=16 per CTA (4x CTAs, ideal for M<=16);
+//   kN2 = 2 -> BN=32 per CTA (reuses X register loads across 2 N-tiles, 2x less L2 X-traffic for M>16).
+//   4 warps split K with ZERO __syncthreads() in the K-loop, reading X (<480 KB) directly from L2
+//   via 64-bit __ldg, followed by a single final smem reduction (zero global atomics).
+template <int kBM, int kN2, bool kOutF32, bool kAccum>
+__global__ void __launch_bounds__(128, (kBM * kN2 <= 32) ? 4 : 2)
+k_mxfp4_f16s_tc_gemm_sk(const __nv_bfloat16* __restrict__ X, int64_t ldx,
+                        const uint8_t* __restrict__ W, const __half* __restrict__ S,
+                        void* __restrict__ Y, int64_t ldy, int M, int N, int K) {
+  static_assert((kBM % 8) == 0 && kBM >= 8 && kBM <= 64, "kBM must be 8..64 multiple of 8");
+  static_assert(kN2 == 1 || kN2 == 2, "kN2 must be 1 (BN=16) or 2 (BN=32)");
+  constexpr int kMi = kBM / 8;
+
+  __shared__ float s_red[3][kN2][kMi][32][4];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int n0 = static_cast<int>(blockIdx.x) * (16 * kN2);
+  const int nb = K >> 5;
+  const int64_t w_stride_u32 = K >> 3;
+  const bool x_vec8 = ((ldx & 3) == 0) && ((reinterpret_cast<uintptr_t>(X) & 7u) == 0);
+
+  int row0[kN2], row1[kN2];
+  bool live0[kN2], live1[kN2];
+  const uint32_t* w_r0[kN2];
+  const uint32_t* w_r1[kN2];
+  const __half* s_r0[kN2];
+  const __half* s_r1[kN2];
+#pragma unroll
+  for (int ni = 0; ni < kN2; ++ni) {
+    row0[ni] = n0 + ni * 16 + g;
+    row1[ni] = row0[ni] + 8;
+    live0[ni] = (row0[ni] < N);
+    live1[ni] = (row1[ni] < N);
+    w_r0[ni] = reinterpret_cast<const uint32_t*>(W) +
+               static_cast<int64_t>(live0[ni] ? row0[ni] : 0) * w_stride_u32;
+    w_r1[ni] = reinterpret_cast<const uint32_t*>(W) +
+               static_cast<int64_t>(live1[ni] ? row1[ni] : 0) * w_stride_u32;
+    s_r0[ni] = S + static_cast<int64_t>(live0[ni] ? row0[ni] : 0) * nb;
+    s_r1[ni] = S + static_cast<int64_t>(live1[ni] ? row1[ni] : 0) * nb;
+  }
+
+  float acc[kN2][kMi][4] = {};
+
+  for (int b = wid; b < nb; b += 4) {
+    uint32_t pk0[kN2], pk1[kN2];
+    float sc0[kN2], sc1[kN2];
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+      pk0[ni] = live0[ni] ? __ldg(w_r0[ni] + b * 4 + t) : 0u;
+      pk1[ni] = live1[ni] ? __ldg(w_r1[ni] + b * 4 + t) : 0u;
+      sc0[ni] = live0[ni] ? __half2float(__ldg(s_r0[ni] + b)) : 0.0f;
+      sc1[ni] = live1[ni] ? __half2float(__ldg(s_r1[ni] + b)) : 0.0f;
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int sh0 = ks * 16;
+      const int sh1 = sh0 + 8;
+      const int x_col = b * 32 + 8 * t + ks * 4;
+      uint32_t b0[kMi], b1[kMi];
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        const int xr = mi * 8 + g;
+        b0[mi] = 0u;
+        b1[mi] = 0u;
+        if (xr < M) {
+          const __nv_bfloat16* xp = X + static_cast<int64_t>(xr) * ldx + x_col;
+          if (x_vec8) {
+            const uint2 xv = __ldg(reinterpret_cast<const uint2*>(xp));
+            b0[mi] = xv.x;
+            b1[mi] = xv.y;
+          } else {
+            const uint16_t* u16 = reinterpret_cast<const uint16_t*>(xp);
+            b0[mi] = static_cast<uint32_t>(__ldg(u16 + 0)) |
+                     (static_cast<uint32_t>(__ldg(u16 + 1)) << 16);
+            b1[mi] = static_cast<uint32_t>(__ldg(u16 + 2)) |
+                     (static_cast<uint32_t>(__ldg(u16 + 3)) << 16);
+          }
+        }
+      }
+#pragma unroll
+      for (int ni = 0; ni < kN2; ++ni) {
+        const uint32_t a0 = e2m1_byte_to_bf16x2((pk0[ni] >> sh0) & 0xFFu, sc0[ni]);
+        const uint32_t a1 = e2m1_byte_to_bf16x2((pk1[ni] >> sh0) & 0xFFu, sc1[ni]);
+        const uint32_t a2 = e2m1_byte_to_bf16x2((pk0[ni] >> sh1) & 0xFFu, sc0[ni]);
+        const uint32_t a3 = e2m1_byte_to_bf16x2((pk1[ni] >> sh1) & 0xFFu, sc1[ni]);
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+          mma_bf16_16816(acc[ni][mi], a0, a1, a2, a3, b0[mi], b1[mi]);
+        }
+      }
+    }
+  }
+
+  if (wid > 0) {
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        s_red[wid - 1][ni][mi][lane][0] = acc[ni][mi][0];
+        s_red[wid - 1][ni][mi][lane][1] = acc[ni][mi][1];
+        s_red[wid - 1][ni][mi][lane][2] = acc[ni][mi][2];
+        s_red[wid - 1][ni][mi][lane][3] = acc[ni][mi][3];
+      }
+    }
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        const float v0 = acc[ni][mi][0] + s_red[0][ni][mi][lane][0] + s_red[1][ni][mi][lane][0] +
+                         s_red[2][ni][mi][lane][0];
+        const float v1 = acc[ni][mi][1] + s_red[0][ni][mi][lane][1] + s_red[1][ni][mi][lane][1] +
+                         s_red[2][ni][mi][lane][1];
+        const float v2 = acc[ni][mi][2] + s_red[0][ni][mi][lane][2] + s_red[1][ni][mi][lane][2] +
+                         s_red[2][ni][mi][lane][2];
+        const float v3 = acc[ni][mi][3] + s_red[0][ni][mi][lane][3] + s_red[1][ni][mi][lane][3] +
+                         s_red[2][ni][mi][lane][3];
+        const int m0 = mi * 8 + 2 * t;
+        const int m1 = m0 + 1;
+        if constexpr (kOutF32) {
+          float* Yf = static_cast<float*>(Y);
+          if (m0 < M) {
+            if (live0[ni]) {
+              float& dst = Yf[static_cast<int64_t>(m0) * ldy + row0[ni]];
+              dst = kAccum ? (dst + v0) : v0;
+            }
+            if (live1[ni]) {
+              float& dst = Yf[static_cast<int64_t>(m0) * ldy + row1[ni]];
+              dst = kAccum ? (dst + v2) : v2;
+            }
+          }
+          if (m1 < M) {
+            if (live0[ni]) {
+              float& dst = Yf[static_cast<int64_t>(m1) * ldy + row0[ni]];
+              dst = kAccum ? (dst + v1) : v1;
+            }
+            if (live1[ni]) {
+              float& dst = Yf[static_cast<int64_t>(m1) * ldy + row1[ni]];
+              dst = kAccum ? (dst + v3) : v3;
+            }
+          }
+        } else {
+          __nv_bfloat16* Yb = static_cast<__nv_bfloat16*>(Y);
+          if (m0 < M) {
+            if (live0[ni]) {
+              __nv_bfloat16& dst = Yb[static_cast<int64_t>(m0) * ldy + row0[ni]];
+              dst = __float2bfloat16_rn(kAccum ? (__bfloat162float(dst) + v0) : v0);
+            }
+            if (live1[ni]) {
+              __nv_bfloat16& dst = Yb[static_cast<int64_t>(m0) * ldy + row1[ni]];
+              dst = __float2bfloat16_rn(kAccum ? (__bfloat162float(dst) + v2) : v2);
+            }
+          }
+          if (m1 < M) {
+            if (live0[ni]) {
+              __nv_bfloat16& dst = Yb[static_cast<int64_t>(m1) * ldy + row0[ni]];
+              dst = __float2bfloat16_rn(kAccum ? (__bfloat162float(dst) + v1) : v1);
+            }
+            if (live1[ni]) {
+              __nv_bfloat16& dst = Yb[static_cast<int64_t>(m1) * ldy + row1[ni]];
+              dst = __float2bfloat16_rn(kAccum ? (__bfloat162float(dst) + v3) : v3);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool kOutF32, bool kAccum>
+inline void dispatch_mxfp4_f16s_tc_gemm_sk(const __nv_bfloat16* X, int64_t ldx, const uint8_t* W,
+                                           const __half* S, void* Y, int64_t ldy, int M, int N,
+                                           int K, cudaStream_t cu_s) {
+  const uint32_t g16 = static_cast<uint32_t>((N + 15) / 16);
+  const uint32_t g32 = static_cast<uint32_t>((N + 31) / 32);
+  if (M <= 8)
+    k_mxfp4_f16s_tc_gemm_sk<8, 1, kOutF32, kAccum><<<g16, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+  else if (M <= 16)
+    k_mxfp4_f16s_tc_gemm_sk<16, 1, kOutF32, kAccum><<<g16, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+  else if (M <= 24)
+    k_mxfp4_f16s_tc_gemm_sk<24, 2, kOutF32, kAccum><<<g32, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+  else if (M <= 32)
+    k_mxfp4_f16s_tc_gemm_sk<32, 2, kOutF32, kAccum><<<g32, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+  else if (M <= 48)
+    k_mxfp4_f16s_tc_gemm_sk<48, 2, kOutF32, kAccum><<<g32, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+  else
+    k_mxfp4_f16s_tc_gemm_sk<64, 2, kOutF32, kAccum><<<g32, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
+}
+
 void launch_mxfp4_f16s_tc_gemm(const __nv_bfloat16* X, int64_t ldx, const uint8_t* W,
                                const __half* S, void* Y, int64_t ldy, int y_f32, size_t m, int N,
                                int K, cudaStream_t cu_s) {
-  const uint32_t grid = static_cast<uint32_t>((N + 63) / 64);
+  static const bool use_sk = [] {
+    const char* e = std::getenv("BLACKFOLD_DSV41_DEC_TC_SK");
+    return !e || e[0] != '0';
+  }();
   const int M = static_cast<int>(m);
+  if (use_sk && (K >= 256)) {
+    if (y_f32)
+      dispatch_mxfp4_f16s_tc_gemm_sk<true, false>(X, ldx, W, S, Y, ldy, M, N, K, cu_s);
+    else
+      dispatch_mxfp4_f16s_tc_gemm_sk<false, false>(X, ldx, W, S, Y, ldy, M, N, K, cu_s);
+    return;
+  }
+  const uint32_t grid = static_cast<uint32_t>((N + 63) / 64);
   if (y_f32) {
     if (M <= 16)
       k_mxfp4_f16s_tc_gemm<16, true, false><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, M, N, K);
@@ -6441,30 +6652,43 @@ void launch_mxfp4_f16s_shared_tc(const Dsv41Experts& ex, const __nv_bfloat16* X,
   const auto* s3 = reinterpret_cast<const __half*>(ex.sh_w3.fp4_scales);
   const auto* w2 = reinterpret_cast<const uint8_t*>(ex.sh_w2.fp4_words);
   const auto* s2 = reinterpret_cast<const __half*>(ex.sh_w2.fp4_scales);
+  static const bool use_sk = [] {
+    const char* e = std::getenv("BLACKFOLD_DSV41_DEC_TC_SK");
+    return !e || e[0] != '0';
+  }();
   const uint32_t g1 = static_cast<uint32_t>((width + 63) / 64);
   const uint32_t g2 = static_cast<uint32_t>((hidden + 63) / 64);
   const int M = static_cast<int>(r);
   if (M <= 16) {
     k_mxfp4_f16s_shared_tc_w13_swiglu<16><<<g1, 128, 0, cu_s>>>(
         w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
+  } else if (M <= 32) {
+    k_mxfp4_f16s_shared_tc_w13_swiglu<32><<<g1, 128, 0, cu_s>>>(
+        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
+  } else if (M <= 48) {
+    k_mxfp4_f16s_shared_tc_w13_swiglu<48><<<g1, 128, 0, cu_s>>>(
+        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
+  } else {
+    k_mxfp4_f16s_shared_tc_w13_swiglu<64><<<g1, 128, 0, cu_s>>>(
+        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
+  }
+  if (use_sk && (width >= 256)) {
+    dispatch_mxfp4_f16s_tc_gemm_sk<true, true>(
+        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+        hidden, width, cu_s);
+  } else if (M <= 16) {
     k_mxfp4_f16s_tc_gemm<16, true, true><<<g2, 128, 0, cu_s>>>(
         shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
         hidden, width);
   } else if (M <= 32) {
-    k_mxfp4_f16s_shared_tc_w13_swiglu<32><<<g1, 128, 0, cu_s>>>(
-        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
     k_mxfp4_f16s_tc_gemm<32, true, true><<<g2, 128, 0, cu_s>>>(
         shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
         hidden, width);
   } else if (M <= 48) {
-    k_mxfp4_f16s_shared_tc_w13_swiglu<48><<<g1, 128, 0, cu_s>>>(
-        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
     k_mxfp4_f16s_tc_gemm<48, true, true><<<g2, 128, 0, cu_s>>>(
         shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
         hidden, width);
   } else {
-    k_mxfp4_f16s_shared_tc_w13_swiglu<64><<<g1, 128, 0, cu_s>>>(
-        w1, s1, w3, s3, X, x_stride, shared_act, M, width, hidden, swiglu_limit);
     k_mxfp4_f16s_tc_gemm<64, true, true><<<g2, 128, 0, cu_s>>>(
         shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
         hidden, width);

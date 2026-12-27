@@ -118,13 +118,30 @@ __device__ __forceinline__ unsigned long long score_key(float x, int j) {
   return key ^ 0x8000000000000000ull;
 }
 
-__global__ void __launch_bounds__(1024) k_topk_i64(const long long* keys, long long ks, int n,
-                                                   int k, long long* top) {
-  __shared__ unsigned int hist[256];
+// Fast 6-pass 11-bit radix top-k over unsigned 64-bit keys (with optional causal `vis` row cap).
+// Early-exits as soon as the k-th bucket is exact (typically 2 passes vs 8 in 8-bit radix),
+// skips histogram entirely when n_eff <= k, and uses 512 threads/block (8 KB smem) for high occupancy.
+__global__ void __launch_bounds__(512, 2)
+    k_topk_i64(const long long* __restrict__ keys, long long ks, int n, int k,
+               const long long* __restrict__ vis, long long* __restrict__ top) {
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int chunk_sums[32];
   __shared__ unsigned long long prefix_s, mask_s;
   __shared__ int want_s, count_s, done_s;
   const long long* row = keys + static_cast<long long>(blockIdx.x) * ks;
   long long* out = top + static_cast<long long>(blockIdx.x) * k;
+
+  int n_eff = n;
+  if (vis != nullptr) {
+    const long long v = vis[blockIdx.x];
+    if (v < static_cast<long long>(n_eff)) n_eff = (v > 0) ? static_cast<int>(v) : 0;
+  }
+  if (n_eff <= k) {
+    const int lim = (k < n) ? k : n;
+    for (int i = threadIdx.x; i < lim; i += blockDim.x) out[i] = row[i];
+    return;
+  }
+
   if (threadIdx.x == 0) {
     prefix_s = 0;
     mask_s = 0;
@@ -133,35 +150,62 @@ __global__ void __launch_bounds__(1024) k_topk_i64(const long long* keys, long l
     done_s = 0;
   }
   __syncthreads();
-  for (int d = 7; d >= 0; --d) {
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+
+  constexpr int kShifts[6] = {53, 42, 31, 20, 10, 0};
+  constexpr unsigned long long kMasks[6] = {2047ull, 2047ull, 2047ull, 2047ull, 1023ull, 1023ull};
+  constexpr int kBins[6] = {2048, 2048, 2048, 2048, 1024, 1024};
+
+  for (int p = 0; p < 6; ++p) {
+    const int nbins = kBins[p];
+    const int sh = kShifts[p];
+    const unsigned long long bm = kMasks[p];
+    for (int b = threadIdx.x; b < nbins; b += blockDim.x) hist[b] = 0u;
     __syncthreads();
+
     const unsigned long long prefix = prefix_s, mask = mask_s;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
       const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
-      if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+      if ((u & mask) == prefix) atomicAdd(&hist[(u >> sh) & bm], 1u);
     }
     __syncthreads();
+
+    // Parallel chunk reduction (32 chunks of 64 or 32 bins) so thread 0 scans <= 64 bins.
+    const int chunk_sz = nbins >> 5;
+    if (threadIdx.x < 32) {
+      unsigned int s = 0;
+      const int base = threadIdx.x * chunk_sz;
+      for (int j = 0; j < chunk_sz; ++j) s += hist[base + j];
+      chunk_sums[threadIdx.x] = s;
+    }
+    __syncthreads();
+
     if (threadIdx.x == 0) {
       int want = want_s;
-      int b = 255;
-      for (; b > 0; --b) {
-        if (static_cast<int>(hist[b]) >= want) break;
-        want -= static_cast<int>(hist[b]);
+      int ch = 31;
+      for (; ch > 0; --ch) {
+        const int cs = static_cast<int>(chunk_sums[ch]);
+        if (cs >= want) break;
+        want -= cs;
       }
-      prefix_s = prefix | (static_cast<unsigned long long>(b) << (8 * d));
-      mask_s = mask | (0xffull << (8 * d));
-      if (static_cast<int>(hist[b]) == want) {
-        done_s = 1;
+      int b = (ch + 1) * chunk_sz - 1;
+      const int b_lo = ch * chunk_sz;
+      for (; b > b_lo; --b) {
+        const int hb = static_cast<int>(hist[b]);
+        if (hb >= want) break;
+        want -= hb;
       }
+      prefix_s = prefix | (static_cast<unsigned long long>(b) << sh);
+      mask_s = mask | (bm << sh);
+      if (static_cast<int>(hist[b]) == want) done_s = 1;
       want_s = want;
     }
     __syncthreads();
     if (done_s) break;
   }
+
   const unsigned long long kth = prefix_s;
   if (done_s) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
       const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
       if (u >= kth) {
         const int at = atomicAdd(&count_s, 1);
@@ -170,12 +214,12 @@ __global__ void __launch_bounds__(1024) k_topk_i64(const long long* keys, long l
     }
     return;
   }
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+  for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
     const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
     if (u > kth) out[atomicAdd(&count_s, 1)] = row[i];
   }
   __syncthreads();
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+  for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
     const unsigned long long u = static_cast<unsigned long long>(row[i]) ^ 0x8000000000000000ull;
     if (u == kth) {
       const int at = atomicAdd(&count_s, 1);
@@ -184,14 +228,27 @@ __global__ void __launch_bounds__(1024) k_topk_i64(const long long* keys, long l
   }
 }
 
-__global__ void __launch_bounds__(1024) k_topk_indices(const float* score, long long ss, int n,
-                                                       int k, const long long* vis,
-                                                       long long* out) {
-  __shared__ unsigned int hist[256];
+__global__ void __launch_bounds__(512, 2)
+    k_topk_indices(const float* __restrict__ score, long long ss, int n, int k,
+                   const long long* __restrict__ vis, long long* __restrict__ out) {
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int chunk_sums[32];
   __shared__ unsigned long long prefix_s, mask_s;
   __shared__ int want_s, count_s, done_s;
   __shared__ long long cols[2048];
   const float* row = score + static_cast<long long>(blockIdx.x) * ss;
+  const long long v = vis[blockIdx.x];
+  long long* o = out + static_cast<long long>(blockIdx.x) * k;
+
+  int n_eff = (v < static_cast<long long>(n)) ? static_cast<int>(v) : n;
+  if (n_eff < 0) n_eff = 0;
+  if (n_eff <= k) {
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+      o[i] = (i < n_eff) ? static_cast<long long>(i) : -1ll;
+    }
+    return;
+  }
+
   if (threadIdx.x == 0) {
     prefix_s = 0;
     mask_s = 0;
@@ -200,37 +257,79 @@ __global__ void __launch_bounds__(1024) k_topk_indices(const float* score, long 
     done_s = 0;
   }
   __syncthreads();
-  for (int d = 7; d >= 0; --d) {
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+
+  constexpr int kShifts[6] = {53, 42, 31, 20, 10, 0};
+  constexpr unsigned long long kMasks[6] = {2047ull, 2047ull, 2047ull, 2047ull, 1023ull, 1023ull};
+  constexpr int kBins[6] = {2048, 2048, 2048, 2048, 1024, 1024};
+
+  for (int p = 0; p < 6; ++p) {
+    const int nbins = kBins[p];
+    const int sh = kShifts[p];
+    const unsigned long long bm = kMasks[p];
+    for (int b = threadIdx.x; b < nbins; b += blockDim.x) hist[b] = 0u;
     __syncthreads();
+
     const unsigned long long prefix = prefix_s, mask = mask_s;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
       const unsigned long long u = score_key(row[i], i);
-      if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+      if ((u & mask) == prefix) atomicAdd(&hist[(u >> sh) & bm], 1u);
     }
     __syncthreads();
+
+    const int chunk_sz = nbins >> 5;
+    if (threadIdx.x < 32) {
+      unsigned int s = 0;
+      const int base = threadIdx.x * chunk_sz;
+      for (int j = 0; j < chunk_sz; ++j) s += hist[base + j];
+      chunk_sums[threadIdx.x] = s;
+    }
+    __syncthreads();
+
     if (threadIdx.x == 0) {
       int want = want_s;
-      int b = 255;
-      for (; b > 0; --b) {
-        if (static_cast<int>(hist[b]) >= want) break;
-        want -= static_cast<int>(hist[b]);
+      int ch = 31;
+      for (; ch > 0; --ch) {
+        const int cs = static_cast<int>(chunk_sums[ch]);
+        if (cs >= want) break;
+        want -= cs;
       }
-      prefix_s = prefix | (static_cast<unsigned long long>(b) << (8 * d));
-      mask_s = mask | (0xffull << (8 * d));
-      if (static_cast<int>(hist[b]) == want) {
-        done_s = 1;
+      int b = (ch + 1) * chunk_sz - 1;
+      const int b_lo = ch * chunk_sz;
+      for (; b > b_lo; --b) {
+        const int hb = static_cast<int>(hist[b]);
+        if (hb >= want) break;
+        want -= hb;
       }
+      prefix_s = prefix | (static_cast<unsigned long long>(b) << sh);
+      mask_s = mask | (bm << sh);
+      if (static_cast<int>(hist[b]) == want) done_s = 1;
       want_s = want;
     }
     __syncthreads();
     if (done_s) break;
   }
+
   const unsigned long long kth = prefix_s;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    if (score_key(row[i], i) >= kth) {
-      const int at = atomicAdd(&count_s, 1);
-      if (at < k) cols[at] = i;
+  if (done_s) {
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
+      if (score_key(row[i], i) >= kth) {
+        const int at = atomicAdd(&count_s, 1);
+        if (at < k) cols[at] = i;
+      }
+    }
+  } else {
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
+      if (score_key(row[i], i) > kth) {
+        const int at = atomicAdd(&count_s, 1);
+        if (at < k) cols[at] = i;
+      }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_eff; i += blockDim.x) {
+      if (score_key(row[i], i) == kth) {
+        const int at = atomicAdd(&count_s, 1);
+        if (at < k) cols[at] = i;
+      }
     }
   }
   int p = 1;
@@ -253,8 +352,6 @@ __global__ void __launch_bounds__(1024) k_topk_indices(const float* score, long 
     }
   }
   __syncthreads();
-  const long long v = vis[blockIdx.x];
-  long long* o = out + static_cast<long long>(blockIdx.x) * k;
   for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = (cols[i] < v) ? cols[i] : -1;
 }
 
@@ -634,18 +731,19 @@ int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint
 }
 
 int launch_topk_i64(uint64_t keys_i64, size_t ks, size_t rows, size_t n, size_t k, uint64_t top_i64,
-                    Stream stream) {
+                    Stream stream, uint64_t vis_i64) {
   if (rows == 0) return 0;
-  k_topk_i64<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+  k_topk_i64<<<static_cast<uint32_t>(rows), 512, 0, stream>>>(
       reinterpret_cast<const long long*>(keys_i64), static_cast<long long>(ks), static_cast<int>(n),
-      static_cast<int>(k), reinterpret_cast<long long*>(top_i64));
+      static_cast<int>(k), reinterpret_cast<const long long*>(vis_i64),
+      reinterpret_cast<long long*>(top_i64));
   return static_cast<int>(cudaGetLastError());
 }
 
 int launch_topk_indices(uint64_t score_f32, size_t ss, size_t rows, size_t n, size_t k,
                         uint64_t vis_i64, uint64_t out_i64, Stream stream) {
   if (rows == 0) return 0;
-  k_topk_indices<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+  k_topk_indices<<<static_cast<uint32_t>(rows), 512, 0, stream>>>(
       reinterpret_cast<const float*>(score_f32), static_cast<long long>(ss), static_cast<int>(n),
       static_cast<int>(k), reinterpret_cast<const long long*>(vis_i64),
       reinterpret_cast<long long*>(out_i64));

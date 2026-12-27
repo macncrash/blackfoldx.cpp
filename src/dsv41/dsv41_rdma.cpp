@@ -1303,16 +1303,13 @@ struct Dsv41RdmaRing::Impl {
     const size_t total_n4 = count_elems / 4;
     const bool use_fp8_rs_ag = use_bf16 && fp8_env_on && world >= 4 && (count_elems >= 65536) &&
                                ((total_n4 % (static_cast<size_t>(world) * 8ull)) == 0);
-    // 2-phase Reduce-Scatter + All-Gather for large world>=4 prefill payloads:
-    // - FP8 E4M3 1x32 block-scaled wire when enabled (1.03125 B/elem, 1.94x less wire than BF16)
-    // - BF16 wire fallback otherwise (2.0 B/elem, 2x less wire than FP32)
-    // Pipelines micro-stripes across the 8-slot RDMA ring so GPU pack/reduce/unpack overlaps with
-    // full-duplex dual-rail multi-QP RS + AG on ConnectX-7 (configurable via
-    // BLACKFOLD_DSV41_RDMA_STRIPE_KB or BLACKFOLD_DSV41_RDMA_STRIPE_MB).
+    // 2-phase Reduce-Scatter + All-Gather for large world>=4 payloads (>= 131072 elems = 256 KiB BF16):
+    // Smaller decode batches (32K..128K elems, R=7..25) stay on 1-hop BF16 wire (2x less wire bytes
+    // than FP32 without paying a second RDMA hop latency!).
     const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
     const size_t blk_align = static_cast<size_t>(world) * shard_align;
     const bool rs_ag_eligible =
-        use_bf16 && world >= 4 &&
+        use_bf16 && world >= 4 && (io_bf16 || count_elems >= 131072) &&
         (io_bf16 ? ((total_n4 % blk_align) == 0) : ((total_n4 % world) == 0));
     if (rs_ag_eligible) {
       static const size_t env_stripe_bytes = [] {

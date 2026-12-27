@@ -4871,6 +4871,129 @@ int main(int argc, char** argv) {
   // 10d. Wave 2B tests: Fused HC-Pre H32+Raw Quant (bit-exact) + M_q=4 Sliding-Window SA
   if (!run_wave2b_hc_quant_and_sa_mq4_tests(nk, rng)) return 16;
 
+  // 10e. Wave A tests: 6-pass 11-bit radix topk_indices & topk_i64 (vis cap, ties, NaN, n_eff<=k)
+  {
+    using namespace bf::dsv41;
+    const int rows = 16;
+    const int n = 8192;
+    const int k = 512;
+    std::vector<float> hScore(rows * n);
+    std::vector<int64_t> hVis = {0, 1, 17, 511, 512, 513, 1024, 2048,
+                                 4095, 4096, 6000, 8191, 8192, 9999, 8192, 8192};
+    for (int r = 0; r < rows; ++r) {
+      for (int j = 0; j < n; ++j) {
+        if (r == 14) {
+          // Heavy tie stress test (only 4 distinct values including -0.0f / +0.0f)
+          const int mod = (j * 7 + r) & 3;
+          hScore[r * n + j] = (mod == 0) ? 1.5f : ((mod == 1) ? -0.0f : ((mod == 2) ? 0.0f : -2.0f));
+        } else if (r == 15) {
+          // NaN quarantine + extreme negatives
+          hScore[r * n + j] = ((j % 5) == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                             : (uf(rng) * 100.0f);
+        } else {
+          hScore[r * n + j] = uf(rng) * 20.0f;
+        }
+      }
+    }
+    auto host_score_key = [](float x, int j) -> uint64_t {
+      if (std::isnan(x)) x = -std::numeric_limits<float>::infinity();
+      uint32_t bits = 0;
+      std::memcpy(&bits, &x, 4);
+      if (bits == 0x80000000u) bits = 0u;
+      const int32_t sb = static_cast<int32_t>(bits);
+      const int32_t ord = (sb < 0) ? (sb ^ 0x7FFFFFFF) : sb;
+      const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ord)) << 32) |
+                           static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(j));
+      return key ^ 0x8000000000000000ull;
+    };
+
+    float* dScore = nullptr;
+    int64_t *dVis = nullptr, *dOut = nullptr;
+    cudaMalloc(&dScore, hScore.size() * sizeof(float));
+    cudaMalloc(&dVis, hVis.size() * sizeof(int64_t));
+    cudaMalloc(&dOut, static_cast<size_t>(rows) * k * sizeof(int64_t));
+    cudaMemcpy(dScore, hScore.data(), hScore.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dVis, hVis.data(), hVis.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+
+    if (launch_topk_indices(reinterpret_cast<uint64_t>(dScore), n, rows, n, k,
+                            reinterpret_cast<uint64_t>(dVis), reinterpret_cast<uint64_t>(dOut),
+                            nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_topk_indices returned error\n");
+      return 17;
+    }
+    cudaDeviceSynchronize();
+    std::vector<int64_t> got(rows * k);
+    cudaMemcpy(got.data(), dOut, got.size() * sizeof(int64_t), cudaMemcpyDeviceToHost);
+
+    for (int r = 0; r < rows; ++r) {
+      const int n_eff = std::max<int>(0, static_cast<int>(std::min<int64_t>(hVis[r], n)));
+      std::vector<int64_t> ref(k, -1);
+      if (n_eff <= k) {
+        for (int j = 0; j < n_eff; ++j) ref[j] = j;
+      } else {
+        std::vector<std::pair<uint64_t, int>> items(n_eff);
+        for (int j = 0; j < n_eff; ++j) items[j] = {host_score_key(hScore[r * n + j], j), j};
+        std::nth_element(items.begin(), items.begin() + k, items.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        items.resize(k);
+        std::sort(items.begin(), items.end(),
+                  [](const auto& a, const auto& b) { return a.second < b.second; });
+        for (int i = 0; i < k; ++i) ref[i] = items[i].second;
+      }
+      for (int i = 0; i < k; ++i) {
+        if (got[r * k + i] != ref[i]) {
+          std::fprintf(stderr,
+                       "FAIL: topk_indices mismatch r=%d (vis=%lld) i=%d got=%lld ref=%lld\n",
+                       r, static_cast<long long>(hVis[r]), i,
+                       static_cast<long long>(got[r * k + i]), static_cast<long long>(ref[i]));
+          return 17;
+        }
+      }
+    }
+
+    // Also test launch_topk_i64 with and without causal vis
+    std::vector<int64_t> hKeys(rows * n);
+    for (int r = 0; r < rows; ++r) {
+      const int n_eff = std::max<int>(0, static_cast<int>(std::min<int64_t>(hVis[r], n)));
+      for (int j = 0; j < n; ++j) {
+        const float sc = (j < n_eff) ? hScore[r * n + j] : -std::numeric_limits<float>::infinity();
+        const uint64_t u = host_score_key(sc, j) ^ 0x8000000000000000ull;
+        hKeys[r * n + j] = static_cast<int64_t>(u);
+      }
+    }
+    int64_t* dKeys = nullptr;
+    cudaMalloc(&dKeys, hKeys.size() * sizeof(int64_t));
+    cudaMemcpy(dKeys, hKeys.data(), hKeys.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
+    for (int pass = 0; pass < 2; ++pass) {
+      const uint64_t vis_arg = (pass == 0) ? 0 : reinterpret_cast<uint64_t>(dVis);
+      if (launch_topk_i64(reinterpret_cast<uint64_t>(dKeys), n, rows, n, k,
+                          reinterpret_cast<uint64_t>(dOut), nullptr, vis_arg) != 0) {
+        std::fprintf(stderr, "FAIL: launch_topk_i64 pass=%d returned error\n", pass);
+        return 17;
+      }
+      cudaDeviceSynchronize();
+      cudaMemcpy(got.data(), dOut, got.size() * sizeof(int64_t), cudaMemcpyDeviceToHost);
+      for (int r = 0; r < rows; ++r) {
+        std::vector<int64_t> ref(hKeys.begin() + r * n, hKeys.begin() + (r + 1) * n);
+        std::nth_element(ref.begin(), ref.begin() + k, ref.end(), std::greater<int64_t>());
+        ref.resize(k);
+        std::sort(ref.begin(), ref.end());
+        std::vector<int64_t> gv(got.begin() + r * k, got.begin() + (r + 1) * k);
+        std::sort(gv.begin(), gv.end());
+        if (gv != ref) {
+          std::fprintf(stderr, "FAIL: topk_i64 mismatch pass=%d r=%d vis=%lld\n", pass, r,
+                       static_cast<long long>(hVis[r]));
+          return 17;
+        }
+      }
+    }
+    std::printf("[Wave A Radix-11 TopK] topk_indices + topk_i64 (vis/novis, ties, NaN): EXACT PASS!\n");
+    cudaFree(dScore);
+    cudaFree(dVis);
+    cudaFree(dOut);
+    cudaFree(dKeys);
+  }
+
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 

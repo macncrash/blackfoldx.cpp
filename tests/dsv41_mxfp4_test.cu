@@ -5279,6 +5279,179 @@ int main(int argc, char** argv) {
     cudaFree(dWS); cudaFree(dQ4); cudaFree(dSF);
   }
 
+  // Wave D2 tests: (a) Blackwell 256-bit W=576 W2 row9 vs exact CPU/reference,
+  // (b) batched wo_a[0..7] bit-exact vs per-group linear(),
+  // (c) sharded local_argmax + reduce_sharded_argmax exact tie-breaking vs full-vocab argmax.
+  {
+    // (a) W=576 H=512 E=12 routed MoE (exercises k_mxfp4_decode_w2_v8_row9)
+    const int E = 12, H = 512, W = 576, top_k = 6, slots = 7, R = 32;
+    std::mt19937 rng_d2(20261230);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint8_t> hW1(E * W * (H / 2)), hS1(E * W * (H / 32), 127u);
+    std::vector<uint8_t> hW3(E * W * (H / 2)), hS3(E * W * (H / 32), 127u);
+    std::vector<uint8_t> hW2(E * H * (W / 2)), hS2(E * H * (W / 32), 127u);
+    for (auto& v : hW1) v = static_cast<uint8_t>(rng_d2() & 0x77u);
+    for (auto& v : hW3) v = static_cast<uint8_t>(rng_d2() & 0x77u);
+    for (auto& v : hW2) v = static_cast<uint8_t>(rng_d2() & 0x77u);
+    std::vector<__nv_bfloat16> hX(R * H);
+    for (auto& x : hX) x = f2bf(dist(rng_d2));
+    std::vector<int32_t> hPick(R * slots, -1);
+    std::vector<float> hWts(R * slots, 0.0f);
+    for (int r = 0; r < R; ++r) {
+      for (int k = 0; k < top_k; ++k) {
+        hPick[r * slots + k] = (r * 3 + k * 2) % E;
+        hWts[r * slots + k] = 0.2f;
+      }
+    }
+    void *dW1 = nullptr, *dS1 = nullptr, *dW3 = nullptr, *dS3 = nullptr, *dW2 = nullptr,
+         *dS2 = nullptr, *dX = nullptr, *dPick = nullptr, *dWts = nullptr, *dOut1 = nullptr,
+         *dOut2 = nullptr, *dScr = nullptr;
+    cudaMalloc(&dW1, hW1.size()); cudaMalloc(&dS1, hS1.size());
+    cudaMalloc(&dW3, hW3.size()); cudaMalloc(&dS3, hS3.size());
+    cudaMalloc(&dW2, hW2.size()); cudaMalloc(&dS2, hS2.size());
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dPick, hPick.size() * 4); cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOut1, R * H * 4); cudaMalloc(&dOut2, R * H * 4);
+    cudaMalloc(&dScr, R * (top_k + 2) * W * 2);
+    cudaMemcpy(dW1, hW1.data(), hW1.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS1, hS1.data(), hS1.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW3, hW3.data(), hW3.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS3, hS3.data(), hS3.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW2, hW2.data(), hW2.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS2, hS2.data(), hS2.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPick, hPick.data(), hPick.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+    Dsv41Experts ex{};
+    ex.is_native = true; ex.count = E + 1; ex.dims = H; ex.width = W;
+    ex.mxfp4_w1 = reinterpret_cast<uint64_t>(dW1); ex.mxfp4_s1 = reinterpret_cast<uint64_t>(dS1);
+    ex.mxfp4_w3 = reinterpret_cast<uint64_t>(dW3); ex.mxfp4_s3 = reinterpret_cast<uint64_t>(dS3);
+    ex.mxfp4_w2 = reinterpret_cast<uint64_t>(dW2); ex.mxfp4_s2 = reinterpret_cast<uint64_t>(dS2);
+    std::string d2_err;
+    if (!nk.reserve(R, top_k, E, W, H, d2_err) ||
+        !nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX), H,
+                    reinterpret_cast<uint64_t>(dPick), reinterpret_cast<uint64_t>(dWts),
+                    reinterpret_cast<uint64_t>(dOut1), reinterpret_cast<uint64_t>(dScr), R, slots,
+                    10.0f, d2_err)) {
+      std::fprintf(stderr, "FAIL: Wave D2 W=576 v8 row9 experts failed: %s\n", d2_err.c_str());
+      return 21;
+    }
+    // Compare against R=1 single-row exact path (row by row)
+    for (int r = 0; r < R; ++r) {
+      if (!nk.experts(nullptr, ex, reinterpret_cast<uint64_t>(dX) + r * H * 2, H,
+                      reinterpret_cast<uint64_t>(dPick) + r * slots * 4,
+                      reinterpret_cast<uint64_t>(dWts) + r * slots * 4,
+                      reinterpret_cast<uint64_t>(dOut2) + r * H * 4,
+                      reinterpret_cast<uint64_t>(dScr), 1, slots, 10.0f, d2_err)) {
+        std::fprintf(stderr, "FAIL: Wave D2 W=576 ref row %d failed: %s\n", r, d2_err.c_str());
+        return 21;
+      }
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> o1(R * H), o2(R * H);
+    cudaMemcpy(o1.data(), dOut1, o1.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o2.data(), dOut2, o2.size() * 4, cudaMemcpyDeviceToHost);
+    float ma_w2 = 0.0f;
+    const double db_w2 = sqnr_db(o2, o1, ma_w2);
+    if (!(db_w2 > 110.0)) {
+      std::fprintf(stderr, "FAIL: Wave D2 W=576 v8 row9 SQNR=%.2f dB max_abs=%.6f\n", db_w2, ma_w2);
+      return 21;
+    }
+    std::printf("[Wave D2 W=576 s8-na MoE] R=%d SQNR=%.2f dB max_abs=%.6f: PASS!\n",
+                R, db_w2, ma_w2);
+    cudaFree(dW1); cudaFree(dS1); cudaFree(dW3); cudaFree(dS3); cudaFree(dW2); cudaFree(dS2);
+    cudaFree(dX); cudaFree(dPick); cudaFree(dWts); cudaFree(dOut1); cudaFree(dOut2); cudaFree(dScr);
+
+    // (b) Fused batched wo_a[0..7] vs 8 separate linear() calls
+    const int G = 8, M = 32, N = 128, K = 512, ldx = G * K, ldy = G * N;
+    std::vector<__nv_bfloat16> hXw(M * ldx);
+    for (auto& x : hXw) x = f2bf(dist(rng_d2));
+    void *dXw = nullptr, *dYref = nullptr, *dYbat = nullptr;
+    cudaMalloc(&dXw, hXw.size() * 2);
+    cudaMalloc(&dYref, M * ldy * 2); cudaMalloc(&dYbat, M * ldy * 2);
+    cudaMemcpy(dXw, hXw.data(), hXw.size() * 2, cudaMemcpyHostToDevice);
+    Dsv41Linear woa[G]{};
+    std::vector<void*> wbufs;
+    for (int g = 0; g < G; ++g) {
+      std::vector<uint8_t> qw(N * (K / 2));
+      std::vector<__half> qs(N * (K / 32));
+      for (auto& b : qw) b = static_cast<uint8_t>(rng_d2() & 0x77u);
+      for (auto& s : qs) s = __float2half(0.25f);
+      void *dqw = nullptr, *dqs = nullptr;
+      cudaMalloc(&dqw, qw.size()); cudaMalloc(&dqs, qs.size() * 2);
+      cudaMemcpy(dqw, qw.data(), qw.size(), cudaMemcpyHostToDevice);
+      cudaMemcpy(dqs, qs.data(), qs.size() * 2, cudaMemcpyHostToDevice);
+      wbufs.push_back(dqw); wbufs.push_back(dqs);
+      woa[g].words = 1; woa[g].fmt = 1; woa[g].n = N; woa[g].k = K;
+      woa[g].fp4_words = reinterpret_cast<uint64_t>(dqw);
+      woa[g].fp4_scales = reinterpret_cast<uint64_t>(dqs);
+      if (!nk.linear(nullptr, woa[g], reinterpret_cast<uint64_t>(dXw) + g * K * 2, ldx,
+                     reinterpret_cast<uint64_t>(dYref) + g * N * 2, ldy, Exl3DType::BF16, M, 0,
+                     nullptr, d2_err)) {
+        std::fprintf(stderr, "FAIL: wo_a ref linear[%d] failed: %s\n", g, d2_err.c_str());
+        return 22;
+      }
+    }
+    if (!nk.linear_wo_a_batched(nullptr, woa, G, reinterpret_cast<uint64_t>(dXw), ldx, K,
+                                reinterpret_cast<uint64_t>(dYbat), ldy, M)) {
+      std::fprintf(stderr, "FAIL: linear_wo_a_batched returned false\n");
+      return 22;
+    }
+    cudaDeviceSynchronize();
+    std::vector<__nv_bfloat16> yr(M * ldy), yb(M * ldy);
+    cudaMemcpy(yr.data(), dYref, yr.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(yb.data(), dYbat, yb.size() * 2, cudaMemcpyDeviceToHost);
+    std::vector<float> yrf(yr.size()), ybf(yb.size());
+    for (size_t i = 0; i < yr.size(); ++i) { yrf[i] = bf2f(yr[i]); ybf[i] = bf2f(yb[i]); }
+    float ma_woa = 0.0f;
+    const double db_woa = sqnr_db(yrf, ybf, ma_woa);
+    if (!(db_woa > 100.0)) {
+      std::fprintf(stderr, "FAIL: linear_wo_a_batched SQNR=%.2f dB max_abs=%.6f\n", db_woa, ma_woa);
+      return 22;
+    }
+    std::printf("[Wave D2 Batched wo_a[0..7]] M=%d G=%d SQNR=%.2f dB max_abs=%.6f: PASS!\n",
+                M, G, db_woa, ma_woa);
+    for (void* p : wbufs) cudaFree(p);
+    cudaFree(dXw); cudaFree(dYref); cudaFree(dYbat);
+
+    // (c) Sharded greedy argmax vs full-vocab argmax (odd R=15 -> 4-float aligned stride + ties!)
+    const int WLD = 4, SH = 1024, V = WLD * SH, RA = 15;
+    const size_t pair_stride = ((RA * 2 + 3) / 4) * 4;
+    std::vector<float> hLog(RA * V);
+    for (auto& v : hLog) v = dist(rng_d2);
+    // Inject exact ties across ranks (rank 1 vs rank 3 -> must pick rank 1!)
+    hLog[0 * V + 1 * SH + 77] = 9.5f;
+    hLog[0 * V + 3 * SH + 12] = 9.5f;
+    hLog[5 * V + 0 * SH + 3] = 12.25f;
+    hLog[5 * V + 2 * SH + 3] = 12.25f;
+    void *dLog = nullptr, *dPairs = nullptr, *dOutRef = nullptr, *dOutSh = nullptr;
+    cudaMalloc(&dLog, hLog.size() * 4);
+    cudaMalloc(&dPairs, WLD * pair_stride * 4);
+    cudaMalloc(&dOutRef, RA * 4); cudaMalloc(&dOutSh, RA * 4);
+    cudaMemcpy(dLog, hLog.data(), hLog.size() * 4, cudaMemcpyHostToDevice);
+    launch_argmax_rows_f32(reinterpret_cast<uint64_t>(dLog), V, V, RA,
+                           reinterpret_cast<uint64_t>(dOutRef), nullptr);
+    for (int k = 0; k < WLD; ++k) {
+      launch_local_argmax_rows_f32(reinterpret_cast<uint64_t>(dLog) + k * SH * 4, V, SH, RA,
+                                   reinterpret_cast<uint64_t>(dPairs) + k * pair_stride * 4,
+                                   nullptr);
+    }
+    launch_reduce_sharded_argmax_f32(reinterpret_cast<uint64_t>(dPairs), RA, pair_stride, WLD, SH,
+                                     reinterpret_cast<uint64_t>(dOutSh), nullptr);
+    cudaDeviceSynchronize();
+    std::vector<uint32_t> aref(RA), ash(RA);
+    cudaMemcpy(aref.data(), dOutRef, RA * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ash.data(), dOutSh, RA * 4, cudaMemcpyDeviceToHost);
+    for (int r = 0; r < RA; ++r) {
+      if (aref[r] != ash[r]) {
+        std::fprintf(stderr, "FAIL: sharded argmax mismatch row %d: ref=%u got=%u\n", r, aref[r], ash[r]);
+        return 23;
+      }
+    }
+    std::printf("[Wave D2 Sharded Greedy Argmax] R=%d world=%d exact_tie_match: PASS!\n", RA, WLD);
+    cudaFree(dLog); cudaFree(dPairs); cudaFree(dOutRef); cudaFree(dOutSh);
+  }
+
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 

@@ -660,6 +660,79 @@ __global__ void __launch_bounds__(1024) k_argmax_rows_f32(const float* logits, u
   }
 }
 
+__global__ void __launch_bounds__(1024)
+k_local_argmax_rows_f32(const float* __restrict__ logits, uint64_t ld, int n,
+                        float* __restrict__ out_pair) {
+  const float* row = logits + uint64_t(blockIdx.x) * ld;
+  const float ninf = -__int_as_float(0x7f800000);
+  float bv = ninf;
+  int bi = 0x7fffffff;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const float v = row[i];
+    if (v == v && (v > bv || (v == bv && i < bi))) {
+      bv = v;
+      bi = i;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  __shared__ float sv[32];
+  __shared__ int si[32];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) {
+    sv[warp] = bv;
+    si[warp] = bi;
+  }
+  __syncthreads();
+  if (warp != 0) return;
+  const int nw = (blockDim.x + 31) >> 5;
+  bv = (lane < nw) ? sv[lane] : ninf;
+  bi = (lane < nw) ? si[lane] : 0x7fffffff;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  if (lane == 0) {
+    const uint32_t out_i = (bi == 0x7fffffff) ? 0x7fffffffu : static_cast<uint32_t>(bi);
+    out_pair[blockIdx.x * 2 + 0] = (bi == 0x7fffffff) ? ninf : bv;
+    out_pair[blockIdx.x * 2 + 1] = __uint_as_float(out_i);
+  }
+}
+
+__global__ void __launch_bounds__(64)
+k_reduce_sharded_argmax_f32(const float* __restrict__ gathered_pairs, int rows,
+                            size_t rank_stride_f32, int world, uint32_t shard_n,
+                            uint32_t* __restrict__ out_u32) {
+  const int r = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+  if (r >= rows) return;
+  const float ninf = -__int_as_float(0x7f800000);
+  float bv = ninf;
+  uint32_t best_global = 0x7fffffffu;
+  for (int k = 0; k < world; ++k) {
+    const size_t off = static_cast<size_t>(k) * rank_stride_f32 + static_cast<size_t>(r) * 2u;
+    const float v = gathered_pairs[off + 0];
+    const uint32_t li = __float_as_uint(gathered_pairs[off + 1]);
+    if (li == 0x7fffffffu || v != v) continue;
+    const uint32_t gi = static_cast<uint32_t>(k) * shard_n + li;
+    if (v > bv || (v == bv && gi < best_global)) {
+      bv = v;
+      best_global = gi;
+    }
+  }
+  out_u32[r] = (best_global == 0x7fffffffu) ? 0u : best_global;
+}
+
 __global__ void __launch_bounds__(256)
 k_row_target_logprob_f32(const float* __restrict__ logits, uint64_t ld, int vocab,
                          const int32_t* __restrict__ targets, float* __restrict__ out_lp) {
@@ -1050,6 +1123,27 @@ int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows
   if (rows == 0 || n == 0) return 0;
   k_argmax_rows_f32<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
       reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
+      reinterpret_cast<uint32_t*>(out_u32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_local_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows,
+                                 uint64_t out_pair_f32, Stream stream) {
+  if (rows == 0 || n == 0) return 0;
+  k_local_argmax_rows_f32<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
+      reinterpret_cast<float*>(out_pair_f32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_reduce_sharded_argmax_f32(uint64_t gathered_pairs_f32, size_t rows,
+                                     size_t rank_stride_f32, size_t world, size_t shard_n,
+                                     uint64_t out_u32, Stream stream) {
+  if (rows == 0 || world == 0) return 0;
+  const uint32_t grid = static_cast<uint32_t>((rows + 63) / 64);
+  k_reduce_sharded_argmax_f32<<<grid, 64, 0, stream>>>(
+      reinterpret_cast<const float*>(gathered_pairs_f32), static_cast<int>(rows), rank_stride_f32,
+      static_cast<int>(world), static_cast<uint32_t>(shard_n),
       reinterpret_cast<uint32_t*>(out_u32));
   return static_cast<int>(cudaGetLastError());
 }

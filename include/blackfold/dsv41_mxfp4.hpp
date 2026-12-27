@@ -38,6 +38,13 @@ class Dsv41NativeKernels {
               size_t ldy, Exl3DType y_dtype, size_t m, uint64_t ws_w_bf16,
               const Exl3RopeOut* rope, std::string& err, bool reuse_x_q8 = false) const;
 
+  // Fused multi-group decode-dense MXFP4 TC linear for wo_a[0..groups-1] (groups <= 8, BF16 out):
+  // Launches all groups simultaneously in ONE kernel across gridDim.z = groups.
+  // Returns true if executed on the fused path, false to cleanly fall back to per-group linear().
+  bool linear_wo_a_batched(Stream stream, const Dsv41Linear* ls, size_t groups, uint64_t x_bf16,
+                           size_t ldx, size_t x_group_stride, uint64_t y_bf16, size_t ldy,
+                           size_t m) const;
+
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
   // Output `out_f32` is [r, hidden] FP32 (or BF16 when `out_bf16 == true`, matching
   // `supports_bf16_experts_out(ex, r)`).

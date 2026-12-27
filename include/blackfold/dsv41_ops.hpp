@@ -51,6 +51,16 @@ int launch_apply_pool(uint64_t score_f32, size_t ss, size_t width, size_t bsize,
                       size_t ms, size_t rows, Stream stream);
 int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows, uint64_t out_u32,
                            Stream stream);
+// Sharded greedy argmax helpers (16,000x less RDMA traffic than gathering full FP32 vocab logits):
+//   1. Each rank writes [max_val_f32, __uint_as_float(local_idx)] into out_pair_f32[rows * 2].
+//   2. gather_f32 exchanges 2 * rows floats across all ranks into gathered_f32[world * rows * 2].
+//   3. launch_reduce_sharded_argmax_f32 computes global token ID = best_rank * shard_n + local_idx
+//      with bit-exact lowest-index tie-breaking identical to full-vocab launch_argmax_rows_f32.
+int launch_local_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows,
+                                 uint64_t out_pair_f32, Stream stream);
+int launch_reduce_sharded_argmax_f32(uint64_t gathered_pairs_f32, size_t rows,
+                                     size_t rank_stride_f32, size_t world, size_t shard_n,
+                                     uint64_t out_u32, Stream stream);
 int launch_row_target_logprob_f32(uint64_t logits_f32, size_t ld, size_t vocab,
                                   const uint64_t targets_i32, uint64_t out_lp_f32, size_t rows,
                                   Stream stream);

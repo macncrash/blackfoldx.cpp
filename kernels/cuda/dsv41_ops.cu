@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1768,12 +1769,25 @@ __device__ __forceinline__ void hc_quant_e2m1_sub4(const float (&v)[8], uint32_t
   out_sc_u8 = sc_u8;
 }
 
+// cuBLASLt VEC16_UE4M3 128x4 swizzle index for (row, kb) where kb = k / 16.
+__device__ __host__ __forceinline__ size_t hc_nvfp4_sf_offset(int row, int kb, int K_blocks_pad4) {
+  const size_t tile_r = static_cast<size_t>(row >> 7);
+  const size_t tile_k = static_cast<size_t>(kb >> 2);
+  const size_t r4 = static_cast<size_t>((row >> 5) & 3);
+  const size_t r32 = static_cast<size_t>(row & 31);
+  const size_t k4 = static_cast<size_t>(kb & 3);
+  return ((tile_r * static_cast<size_t>(K_blocks_pad4 >> 2) + tile_k) << 9) + (r32 << 4) +
+         (r4 << 2) + k4;
+}
+
 // Kernel 1 (fast coalesced Tensor Core path):
 // 8 rows/CTA, 512 threads (16 warps, 2 warps/row = 512B full-warp contiguous DRAM bursts),
 // __ldcs/__stcs streaming hints to keep W_hc_bf16 (983 KB) 100% L2-resident,
 // dynamic SMEM = s_y[8][d8] (80 KB for D=5120) + s_h[2][8][64] (16 KB) = 96 KB,
-// optionally fuses Phase 3 H32 & Raw MXFP4 quantization directly from registers.
-template <bool HasPosted, bool PostedBf16, bool EmitH32 = false, bool EmitRaw = false>
+// optionally fuses Phase 3 H32/Raw MXFP4 or NVFP4 (VEC16_UE4M3) quantization directly from
+// registers.
+template <bool HasPosted, bool PostedBf16, bool EmitH32 = false, bool EmitRaw = false,
+          bool EmitNvfp4 = false>
 __global__ void __launch_bounds__(512, 1)
 k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8,
                      const void* __restrict__ posted_ptr, const uint4* __restrict__ w_hc8,
@@ -1784,7 +1798,10 @@ k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8
                      uint32_t* __restrict__ x_h32_q4 = nullptr,
                      uint8_t* __restrict__ x_h32_s8 = nullptr,
                      uint32_t* __restrict__ x_raw_q4 = nullptr,
-                     uint8_t* __restrict__ x_raw_s8 = nullptr) {
+                     uint8_t* __restrict__ x_raw_s8 = nullptr,
+                     uint8_t* __restrict__ x_nv_q4 = nullptr,
+                     uint8_t* __restrict__ x_nv_sf = nullptr,
+                     size_t nv_row_offset = 0) {
   extern __shared__ uint4 dyn[];
   const size_t d8 = d >> 3;
   const size_t wide8 = d8 * 4;
@@ -2027,6 +2044,41 @@ k_hc_fused_pre_tc_b8(const uint4* __restrict__ h_in8, uint4* __restrict__ h_out8
             if (sub == 0) x_h32_s8[s8_off] = sc_rot;
           }
         }
+        if constexpr (EmitNvfp4) {
+          const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_u4.x));
+          const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_u4.y));
+          const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_u4.z));
+          const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_u4.w));
+          float am = fmaxf(
+              fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+              fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+          const int sub2 = lane & 1;
+          const uint32_t sub2_mask = 0x3u << (lane & 30);
+          am = fmaxf(am, __shfl_xor_sync(sub2_mask, am, 1, 2));
+          const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+          const __nv_fp8_storage_t sc_raw =
+              __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+          const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+          const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+          const uint8_t b0 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+              make_float2(f0.x * inv_sc, f0.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+          const uint8_t b1 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+              make_float2(f1.x * inv_sc, f1.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+          const uint8_t b2 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+              make_float2(f2.x * inv_sc, f2.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+          const uint8_t b3 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+              make_float2(f3.x * inv_sc, f3.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+          const uint32_t packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+                                  (static_cast<uint32_t>(b2) << 16) |
+                                  (static_cast<uint32_t>(b3) << 24);
+          const size_t nv_row = nv_row_offset + my_row;
+          reinterpret_cast<uint32_t*>(x_nv_q4)[nv_row * d8 + col8] = packed;
+          if (sub2 == 0) {
+            const int kb_pad4 = static_cast<int>((((d >> 4) + 3) / 4) * 4);
+            x_nv_sf[hc_nvfp4_sf_offset(static_cast<int>(nv_row), static_cast<int>(col8 >> 1),
+                                       kb_pad4)] = static_cast<uint8_t>(sc_raw);
+          }
+        }
       }
     }
   }
@@ -2207,31 +2259,33 @@ k_hc_sinkhorn(const float* __restrict__ proj_sq, size_t proj_stride,
   }
 }
 
-template <bool HasPosted, bool PostedBf16, bool EmitH32, bool EmitRaw>
+template <bool HasPosted, bool PostedBf16, bool EmitH32, bool EmitRaw, bool EmitNvfp4 = false>
 int launch_hc_fused_b8_impl(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t posted_ptr,
                             uint64_t w_hc_bf16, uint64_t pre_in_f32, uint64_t post_in_f32,
                             uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
                             uint64_t ws_f32, size_t rows, size_t d, float eps, Stream stream,
                             uint32_t* x_h32_q4, uint8_t* x_h32_s8, uint32_t* x_raw_q4,
-                            uint8_t* x_raw_s8) {
+                            uint8_t* x_raw_s8, uint8_t* x_nv_q4 = nullptr,
+                            uint8_t* x_nv_sf = nullptr, size_t nv_row_offset = 0) {
   const size_t d8 = d >> 3;
   const size_t dyn_smem = (8 * d8 + 1024) * sizeof(uint4);
   static size_t configured_smem = 49152;
   if (dyn_smem > configured_smem) {
     cudaError_t attr_err = cudaFuncSetAttribute(
-        k_hc_fused_pre_tc_b8<HasPosted, PostedBf16, EmitH32, EmitRaw>,
+        k_hc_fused_pre_tc_b8<HasPosted, PostedBf16, EmitH32, EmitRaw, EmitNvfp4>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
     if (attr_err != cudaSuccess) return static_cast<int>(attr_err);
     configured_smem = dyn_smem;
   }
   const uint32_t grid = static_cast<uint32_t>((rows + 7) / 8);
-  k_hc_fused_pre_tc_b8<HasPosted, PostedBf16, EmitH32, EmitRaw><<<grid, 512, dyn_smem, stream>>>(
-      reinterpret_cast<const uint4*>(h_in_bf16), reinterpret_cast<uint4*>(h_out_bf16),
-      reinterpret_cast<const void*>(posted_ptr), reinterpret_cast<const uint4*>(w_hc_bf16),
-      reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
-      reinterpret_cast<const float*>(comb_in_f32), reinterpret_cast<const uint4*>(norm_w_bf16),
-      reinterpret_cast<uint4*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d, eps,
-      x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8);
+  k_hc_fused_pre_tc_b8<HasPosted, PostedBf16, EmitH32, EmitRaw, EmitNvfp4>
+      <<<grid, 512, dyn_smem, stream>>>(
+          reinterpret_cast<const uint4*>(h_in_bf16), reinterpret_cast<uint4*>(h_out_bf16),
+          reinterpret_cast<const void*>(posted_ptr), reinterpret_cast<const uint4*>(w_hc_bf16),
+          reinterpret_cast<const float*>(pre_in_f32), reinterpret_cast<const float*>(post_in_f32),
+          reinterpret_cast<const float*>(comb_in_f32), reinterpret_cast<const uint4*>(norm_w_bf16),
+          reinterpret_cast<uint4*>(x_out_bf16), reinterpret_cast<float*>(ws_f32), rows, d, eps,
+          x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8, x_nv_q4, x_nv_sf, nv_row_offset);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -2240,27 +2294,34 @@ int dispatch_hc_fused_b8_quant(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t
                                uint64_t w_hc_bf16, uint64_t pre_in_f32, uint64_t post_in_f32,
                                uint64_t comb_in_f32, uint64_t norm_w_bf16, uint64_t x_out_bf16,
                                uint64_t ws_f32, size_t rows, size_t d, float eps, Stream stream,
-                               bool want_h32, bool want_raw, uint32_t* x_h32_q4, uint8_t* x_h32_s8,
-                               uint32_t* x_raw_q4, uint8_t* x_raw_s8) {
+                               bool want_h32, bool want_raw, bool want_nvfp4, uint32_t* x_h32_q4,
+                               uint8_t* x_h32_s8, uint32_t* x_raw_q4, uint8_t* x_raw_s8,
+                               uint8_t* x_nv_q4, uint8_t* x_nv_sf, size_t nv_row_offset) {
+  if (want_nvfp4) {
+    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, false, true>(
+        h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
+        norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, nullptr, nullptr, nullptr, nullptr,
+        x_nv_q4, x_nv_sf, nv_row_offset);
+  }
   if (want_h32 && want_raw) {
-    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, true, true>(
+    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, true, true, false>(
         h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
         norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, x_h32_q4, x_h32_s8, x_raw_q4,
         x_raw_s8);
   }
   if (want_h32) {
-    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, true, false>(
+    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, true, false, false>(
         h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
         norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, x_h32_q4, x_h32_s8, nullptr,
         nullptr);
   }
   if (want_raw) {
-    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, true>(
+    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, true, false>(
         h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
         norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, nullptr, nullptr, x_raw_q4,
         x_raw_s8);
   }
-  return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, false>(
+  return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, false, false>(
       h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
       norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, nullptr, nullptr, nullptr, nullptr);
 }
@@ -2316,10 +2377,12 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
                            uint64_t pre_out_f32, uint64_t post_out_f32, uint64_t comb_out_f32,
                            uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
                            float hc_eps, Stream stream, bool posted_bf16, uint32_t* x_h32_q4,
-                           uint8_t* x_h32_s8, uint32_t* x_raw_q4, uint8_t* x_raw_s8) {
+                           uint8_t* x_h32_s8, uint32_t* x_raw_q4, uint8_t* x_raw_s8,
+                           uint8_t* x_nv_q4, uint8_t* x_nv_sf, size_t nv_row_offset) {
   if (rows == 0) return 0;
   const bool want_h32 = (x_h32_q4 != nullptr && x_h32_s8 != nullptr);
   const bool want_raw = (x_raw_q4 != nullptr && x_raw_s8 != nullptr);
+  const bool want_nvfp4 = (x_nv_q4 != nullptr && x_nv_sf != nullptr);
   const bool aligned16 =
       ((d & 7u) == 0) && ((h_in_bf16 & 15u) == 0) && ((w_hc_bf16 & 15u) == 0) &&
       ((norm_w_bf16 & 15u) == 0) && ((x_out_bf16 & 15u) == 0) &&
@@ -2331,6 +2394,11 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
   if ((want_h32 || want_raw) && (!can_b8 || (d & 31u) != 0u || !dsv41_ops_device_is_sm120())) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
+  if (want_nvfp4 &&
+      (want_h32 || want_raw || !can_b8 || (d & 63u) != 0u ||
+       (reinterpret_cast<uintptr_t>(x_nv_q4) & 3u) != 0u || !dsv41_ops_device_is_sm120())) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
 
   int rc = 0;
   if (can_b8) {
@@ -2339,16 +2407,18 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
                ? dispatch_hc_fused_b8_quant<true, true>(
                      h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32,
                      comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, want_h32,
-                     want_raw, x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8)
+                     want_raw, want_nvfp4, x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8, x_nv_q4,
+                     x_nv_sf, nv_row_offset)
                : dispatch_hc_fused_b8_quant<true, false>(
                      h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32,
                      comb_in_f32, norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, want_h32,
-                     want_raw, x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8);
+                     want_raw, want_nvfp4, x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8, x_nv_q4,
+                     x_nv_sf, nv_row_offset);
     } else {
       rc = dispatch_hc_fused_b8_quant<false, false>(
           h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
-          norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, want_h32, want_raw, x_h32_q4,
-          x_h32_s8, x_raw_q4, x_raw_s8);
+          norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, want_h32, want_raw, want_nvfp4,
+          x_h32_q4, x_h32_s8, x_raw_q4, x_raw_s8, x_nv_q4, x_nv_sf, nv_row_offset);
     }
   } else {
     if (has_posted) {

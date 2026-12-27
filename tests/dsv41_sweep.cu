@@ -285,6 +285,9 @@ struct SweepResults {
     double w2_ms = 0.0;
   };
   std::vector<MoeSweepRow> moe_sweep;
+  double moe_oea_base_ms = 0.0;
+  double moe_oea_pruned_ms = 0.0;
+  double moe_oea_active_frac = 1.0;
   double moe_sqnr_vs_pair = 0.0, moe_cos_vs_pair = 0.0;
   double moe_sqnr_vs_exact = 0.0, moe_cos_vs_exact = 0.0;
   bool moe_ok = true;
@@ -596,6 +599,54 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
     }
   }
 
+  // Wave E: Prefill OEA (thresh=0.0 vs 0.78, min_k=3, renorm=1) at R=16384, E=384
+  {
+    std::vector<int32_t> hPickOea = hPick;
+    std::vector<float> hWtsOea(static_cast<size_t>(R) * slots);
+    const float decays[3] = {0.95f, 0.65f, 0.40f};
+    for (int r = 0; r < R; ++r) {
+      float sum = 0.0f;
+      const float alpha = decays[r % 3];
+      for (int s = 0; s < top_k; ++s) {
+        const float w = std::exp(-alpha * static_cast<float>(s));
+        hWtsOea[static_cast<size_t>(r) * slots + s] = w;
+        sum += w;
+      }
+      for (int s = 0; s < top_k; ++s) hWtsOea[static_cast<size_t>(r) * slots + s] /= sum;
+      hWtsOea[static_cast<size_t>(r) * slots + top_k] = 1.0f;
+    }
+    const uint64_t dPickOea = pool.upload(hPickOea);
+    const uint64_t dWtsOea = pool.upload(hWtsOea);
+    g_dir.set("1");
+    g_mg.set("128");
+    g_cg.set("4");
+    g_fsh.set("1");
+    g_sp.unset();
+    res.moe_oea_base_ms = bench_ms(sw_warm, sw_iters, [&]() {
+      nk.experts(nullptr, ex, dX, H, dPickOea, dWtsOea, dOut, dScratch, R, slots, swiglu_limit, err,
+                 0, true);
+    });
+    if (launch_oea_prune_pick(dPickOea, dWtsOea, R, slots, top_k, 3, 0.78f, true, nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_oea_prune_pick in sweep moe\n");
+      std::exit(1);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(hPickOea.data(), reinterpret_cast<void*>(dPickOea),
+                          hPickOea.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    size_t active_pairs = 0;
+    for (int r = 0; r < R; ++r) {
+      for (int s = 0; s < top_k; ++s) {
+        if (hPickOea[static_cast<size_t>(r) * slots + s] >= 0) ++active_pairs;
+      }
+    }
+    res.moe_oea_active_frac =
+        static_cast<double>(active_pairs) / static_cast<double>(static_cast<size_t>(R) * top_k);
+    res.moe_oea_pruned_ms = bench_ms(sw_warm, sw_iters, [&]() {
+      nk.experts(nullptr, ex, dX, H, dPickOea, dWtsOea, dOut, dScratch, R, slots, swiglu_limit, err,
+                 0, true);
+    });
+  }
+
   // Pair path last (allocates 960 MiB w2_pair_bf16 inside nk workspace, freed on suite exit)
   g_mg.set("128");
   g_fsh.set("1");
@@ -632,6 +683,12 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
                 sw.fused_sh, sw.ms, sw.tflops, sw.shared_ms, sw.group_ms, sw.quant_x_ms, sw.w13_ms,
                 sw.w2_ms);
   }
+  std::printf("  Wave E Prefill OEA (cg=4, thresh=0.0 vs 0.78 min_k=3): base=%.3f ms -> "
+              "pruned=%.3f ms (%.2fx, active=%.1f%%, x40L: %.1f -> %.1f ms)\n",
+              res.moe_oea_base_ms, res.moe_oea_pruned_ms,
+              res.moe_oea_base_ms / std::max(1e-9, res.moe_oea_pruned_ms),
+              res.moe_oea_active_frac * 100.0, res.moe_oea_base_ms * 40.0,
+              res.moe_oea_pruned_ms * 40.0);
   std::printf("  SQNR (R=256): vs Pair=%.2f dB (cos=%.6f) | vs Exact=%.2f dB (cos=%.5f) [%s]\n",
               res.moe_sqnr_vs_pair, res.moe_cos_vs_pair, res.moe_sqnr_vs_exact,
               res.moe_cos_vs_exact, res.moe_ok ? "PASS" : "FAIL");
@@ -1353,6 +1410,11 @@ void write_json(const std::string& path, const SweepResults& r) {
     o << "    \"direct_cg2_ms\": " << r.moe_direct_cg2_ms << ",\n";
     o << "    \"direct_cg1_ms\": " << r.moe_direct_cg1_ms << ",\n";
     o << "    \"pair_ms\": " << r.moe_pair_ms << ",\n";
+    o << "    \"oea_base_ms\": " << r.moe_oea_base_ms << ",\n";
+    o << "    \"oea_pruned_ms\": " << r.moe_oea_pruned_ms << ",\n";
+    o << "    \"oea_active_frac\": " << r.moe_oea_active_frac << ",\n";
+    o << "    \"oea_speedup\": " << (r.moe_oea_base_ms / std::max(1e-9, r.moe_oea_pruned_ms))
+      << ",\n";
     o << "    \"subprof\": {\n";
     o << "      \"shared_ms\": " << r.moe_sub_shared_ms << ",\n";
     o << "      \"group_ms\": " << r.moe_sub_group_ms << ",\n";

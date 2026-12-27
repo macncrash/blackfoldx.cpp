@@ -94,19 +94,30 @@ class Dsv41NativeKernels {
                                           uint64_t out_h32_q4, uint64_t out_h32_s8, size_t r,
                                           size_t k, std::string& err);
 
-  // Fused HC-Pre -> H32/Raw MXFP4 workspace provisioning & cache tagging:
+  // Fast vectorized BF16 [M, K] -> cuBLASLt NVFP4 (packed E2M1 [M, K/2] + 128x4-swizzled
+  // VEC16_UE4M3 scales [M_pad128, K/16_pad4]).
+  static bool quantize_bf16_to_nvfp4(Stream stream, uint64_t x_bf16, size_t ldx, uint64_t out_q4,
+                                     uint64_t out_sf, size_t m, size_t k, std::string& err);
+
+  // Fused HC-Pre -> H32/Raw MXFP4 & NVFP4 workspace provisioning & cache tagging:
   // - prepare_fused_hc_quant ensures workspace buffers for fused HC-Pre quantization and outputs
   //   device pointers (H32 -> w4a4_q4/s8 when !need_raw; Raw -> w4a4_q4/s8 & H32 -> w4a4_h32_q4/s8
   //   when need_raw). Returns false cleanly if disabled, exact mode, capturing with insufficient cap,
   //   or unsupported shapes.
   // - mark_fused_hc_quant tags the workspace cache so the immediately following linear()/experts()
   //   on (x_bf16, ldx=d, rows, d, stream) skips standalone quantization.
+  // - prepare_fused_hc_nvfp4 / mark_fused_hc_nvfp4 provision & tag workspace buffers for fused
+  //   HC-Pre -> cuBLASLt NVFP4 (VEC16_UE4M3), gated to rows >= 512 && (rows & 127) == 0 &&
+  //   (d & 63) == 0 so nvfp4_sf needs zero tail memset and aligns cleanly on 128-row swizzle tiles.
   // - invalidate_quant_cache clears all cached activation quant tags.
   bool prepare_fused_hc_quant(Stream stream, size_t rows, size_t d, bool need_h32, bool need_raw,
                               uint32_t** out_h32_q4, uint8_t** out_h32_s8, uint32_t** out_raw_q4,
                               uint8_t** out_raw_s8) const;
   void mark_fused_hc_quant(Stream stream, uint64_t x_bf16, size_t rows, size_t d, bool has_h32,
                            bool has_raw) const;
+  bool prepare_fused_hc_nvfp4(Stream stream, size_t rows, size_t d, uint8_t** out_nv_q4,
+                              uint8_t** out_nv_sf) const;
+  void mark_fused_hc_nvfp4(Stream stream, uint64_t x_bf16, size_t rows, size_t d) const;
   void invalidate_quant_cache() const;
 
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during

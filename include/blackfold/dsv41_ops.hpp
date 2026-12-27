@@ -120,8 +120,9 @@ bool hc_fused_pre_tc_supports_quant(size_t rows, size_t d, uint64_t h_in_bf16, u
 // Reads h_in (+ posted if has_posted) ONCE, writes h_out (if has_posted) and
 // x_out = RMSNorm(pre_in @ h_new, norm_w, eps), accumulates [rows, 25] (proj24 + sum_sq)
 // into ws_f32 (requires >= rows * 32 * sizeof(float) bytes), then runs launch_hc_sinkhorn.
-// Optionally fuses H_32-rotated MXFP4 (x_h32_q4/s8) and/or raw MXFP4 (x_raw_q4/s8) quantization
-// directly in Phase 3 registers with zero extra DRAM reads of x_out.
+// Optionally fuses H_32-rotated MXFP4 (x_h32_q4/s8), raw MXFP4 (x_raw_q4/s8), or cuBLASLt
+// NVFP4 VEC16_UE4M3 (x_nv_q4/x_nv_sf at row offset nv_row_offset) quantization directly in
+// Phase 3 registers with zero extra DRAM reads of x_out.
 // Aliasing post_out == post_in, comb_out == comb_in, pre_out == pre_in is safe.
 int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_posted,
                            uint64_t posted_ptr, uint64_t w_hc_bf16, uint64_t hc_scale_f32,
@@ -131,7 +132,9 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
                            uint64_t ws_f32, size_t rows, size_t d, int hc_iters, float eps,
                            float hc_eps, Stream stream, bool posted_bf16 = false,
                            uint32_t* x_h32_q4 = nullptr, uint8_t* x_h32_s8 = nullptr,
-                           uint32_t* x_raw_q4 = nullptr, uint8_t* x_raw_s8 = nullptr);
+                           uint32_t* x_raw_q4 = nullptr, uint8_t* x_raw_s8 = nullptr,
+                           uint8_t* x_nv_q4 = nullptr, uint8_t* x_nv_sf = nullptr,
+                           size_t nv_row_offset = 0);
 
 // Device-side index array generators (eliminates pageable host cudaMemcpyAsync sync stalls).
 int launch_fill_iota_step_i64(uint64_t out_i64, int64_t start, int64_t step, size_t n,
@@ -150,7 +153,7 @@ int launch_mxfp4_index_score_sm120(uint64_t q_bf16, uint64_t k_mxfp4_u8, uint64_
                                    uint64_t scratch_qs_u8, size_t rows, size_t n_keys,
                                    bool keyed, bool has_tmax, Stream stream);
 
-// Decode-only Output-Energy-Aware (OEA) tail-expert skipping (CUDA-graph capturable).
+// Output-Energy-Aware (OEA) tail-expert skipping (prefill & CUDA-graph-capturable decode).
 // Keeps top experts in descending weight order per row until BOTH kept >= min_k AND
 // cum_w >= cum_thresh * W_tot, setting pruned routed slots (< top_k) to pick=-1, wts=0.0f.
 // Preserves shared expert slots (>= top_k) untouched; optionally renormalizes kept weights to W_tot.

@@ -100,6 +100,11 @@ inline bool dsv41_hc_fused_quant_enabled() {
   return !e || e[0] != '0';
 }
 
+inline bool dsv41_hc_fused_nvfp4_enabled() {
+  const char* e = std::getenv("BLACKFOLD_DSV41_HC_FUSED_NVFP4");
+  return !e || e[0] != '0';
+}
+
 inline bool dsv41_dec_dense_tc_enabled() {
   const char* e = std::getenv("BLACKFOLD_DSV41_DEC_DENSE_TC");
   return !e || e[0] != '0';
@@ -7996,6 +8001,35 @@ bool Dsv41NativeKernels::quantize_fp8_32x32_to_nvfp4_ue4m3(Stream stream, uint64
   return true;
 }
 
+bool Dsv41NativeKernels::quantize_bf16_to_nvfp4(Stream stream, uint64_t x_bf16, size_t ldx,
+                                                uint64_t out_q4, uint64_t out_sf, size_t m,
+                                                size_t k, std::string& err) {
+  if (m == 0 || k == 0) return true;
+  if ((k & 15u) != 0u || ldx < k) {
+    err = "quantize_bf16_to_nvfp4 requires K multiple of 16 and ldx >= K";
+    return false;
+  }
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const size_t m_pad128 = ((m + 127) / 128) * 128;
+  const int kb_pad4 = static_cast<int>((((k >> 4) + 3) / 4) * 4);
+  if ((m & 127u) != 0u || (k & 63u) != 0u) {
+    if (cudaMemsetAsync(reinterpret_cast<void*>(out_sf), 0,
+                        m_pad128 * static_cast<size_t>(kb_pad4), cu_s) != cudaSuccess) {
+      err = "cudaMemsetAsync failed in quantize_bf16_to_nvfp4";
+      return false;
+    }
+  }
+  launch_quant_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                             static_cast<int64_t>(ldx), reinterpret_cast<uint8_t*>(out_q4),
+                             reinterpret_cast<uint8_t*>(out_sf), m, static_cast<int>(k), cu_s);
+  const cudaError_t ce = cudaGetLastError();
+  if (ce != cudaSuccess) {
+    err = std::string("CUDA error in quantize_bf16_to_nvfp4: ") + cudaGetErrorString(ce);
+    return false;
+  }
+  return true;
+}
+
 bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_bf16, size_t ldx,
                                 uint64_t y, size_t ldy, Exl3DType y_dtype, size_t m,
                                 uint64_t ws_w_bf16, const Exl3RopeOut* rope,
@@ -8387,6 +8421,38 @@ void Dsv41NativeKernels::mark_fused_hc_quant(Stream stream, uint64_t x_bf16, siz
     ws_->dual_quant_k = d;
     ws_->dual_quant_stream = cu_s;
   }
+}
+
+bool Dsv41NativeKernels::prepare_fused_hc_nvfp4(Stream stream, size_t rows, size_t d,
+                                                uint8_t** out_nv_q4, uint8_t** out_nv_sf) const {
+  if (out_nv_q4) *out_nv_q4 = nullptr;
+  if (out_nv_sf) *out_nv_sf = nullptr;
+  if (ws_) ws_->reset_quant_cache();
+  if (!ws_ || !cublas_lt_ || g_force_exact_moe || !dsv41_hc_fused_nvfp4_enabled() ||
+      !dsv41_prefill_nvfp4_enabled() || !dsv41_device_is_sm120() || rows < 512 ||
+      (rows & 127u) != 0u || d == 0 || (d & 63u) != 0u) {
+    return false;
+  }
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const size_t q4_bytes = rows * (d >> 1);
+  const size_t sf_bytes = rows * (d >> 4);
+  if (!ws_->ensure_nvfp4(q4_bytes, sf_bytes, cu_s)) return false;
+  if (out_nv_q4) *out_nv_q4 = ws_->nvfp4_q4;
+  if (out_nv_sf) *out_nv_sf = ws_->nvfp4_sf;
+  return true;
+}
+
+void Dsv41NativeKernels::mark_fused_hc_nvfp4(Stream stream, uint64_t x_bf16, size_t rows,
+                                             size_t d) const {
+  if (!ws_) return;
+  ws_->reset_quant_cache();
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  ws_->last_quant_kind = MoeWorkspace::QuantCacheKind::Nvfp4;
+  ws_->last_quant_x = x_bf16;
+  ws_->last_quant_ldx = d;
+  ws_->last_quant_m = rows;
+  ws_->last_quant_k = d;
+  ws_->last_quant_stream = cu_s;
 }
 
 void Dsv41NativeKernels::invalidate_quant_cache() const {

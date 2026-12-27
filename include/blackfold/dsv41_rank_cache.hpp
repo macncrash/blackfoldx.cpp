@@ -23,8 +23,10 @@ struct Dsv41Linear {
   uint8_t fmt = 0;          // 0 = EXL3, 1 = FP8_32x32_UE8M0, 2 = BF16
   uint64_t fp4_words = 0;   // optional decode-FP4 shadow: E2M1 packed [N, K/2] (0.5 B/elem)
   uint64_t fp4_scales = 0;  // optional decode-FP4 shadow: __half 1x32 scales [N, K/32] (4.5 bpw)
-  uint64_t pf4_words = 0;   // optional prefill-FP4 shadow: H_32-rotated E2M1 packed [N, K/2] (0.5 B/elem)
-  uint64_t pf4_scales = 0;  // optional prefill-FP4 shadow: UE8M0 1x32 scales [N, K/32] (4.25 bpw)
+  uint64_t pf4_words = 0;    // optional prefill-FP4 shadow: H_32-rotated E2M1 packed [N, K/2] (0.5 B/elem)
+  uint64_t pf4_scales = 0;   // optional prefill-FP4 shadow: UE8M0 1x32 scales [N, K/32] (4.25 bpw)
+  uint64_t nvfp4_words = 0;  // optional cuBLASLt NVFP4 shadow: E2M1 packed [N, K/2] (0.5 B/elem)
+  uint64_t nvfp4_scales = 0; // optional cuBLASLt NVFP4 shadow: 128x4-swizzled UE4M3 1x16 scales (4.5 bpw)
   bool present() const { return words != 0; }
   bool is_native() const { return fmt != 0; }
 };

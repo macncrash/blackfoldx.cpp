@@ -5196,6 +5196,89 @@ int main(int argc, char** argv) {
     cudaFree(dPos); cudaFree(dSlots);
   }
 
+  // 10d. Wave C3 cuBLASLt NVFP4 prefill dense accuracy + strided ldy + silicon speed test
+  {
+    const int M = 512, N = 256, K = 512, ldy = 512;
+    std::mt19937 rng_c3(20261229);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<uint8_t> hW(N * K), hS((N / 32) * (K / 32));
+    std::vector<__nv_bfloat16> hX(M * K);
+    for (auto& s : hS) s = 127u;
+    for (auto& w : hW) {
+      w = static_cast<uint8_t>(__nv_cvt_float_to_fp8(dist(rng_c3), __NV_SATFINITE, __NV_E4M3));
+    }
+    for (auto& x : hX) x = f2bf(dist(rng_c3));
+
+    void *dW = nullptr, *dS = nullptr, *dX = nullptr, *dYref = nullptr, *dYnv = nullptr, *dWS = nullptr;
+    void *dQ4 = nullptr, *dSF = nullptr;
+    const size_t n_pad128 = ((N + 127) / 128) * 128;
+    const size_t kb_pad4 = (((K >> 4) + 3) / 4) * 4;
+    cudaMalloc(&dW, hW.size()); cudaMalloc(&dS, hS.size());
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dYref, M * ldy * 2); cudaMalloc(&dYnv, M * ldy * 2);
+    cudaMalloc(&dWS, N * K * 2);
+    cudaMalloc(&dQ4, N * (K / 2)); cudaMalloc(&dSF, n_pad128 * kb_pad4);
+    cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS, hS.data(), hS.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemset(dYref, 0, M * ldy * 2);
+    cudaMemset(dYnv, 0, M * ldy * 2);
+
+    std::string nv_err;
+    if (!Dsv41NativeKernels::quantize_fp8_32x32_to_nvfp4_ue4m3(
+            nullptr, reinterpret_cast<uint64_t>(dW), reinterpret_cast<uint64_t>(dS),
+            reinterpret_cast<uint64_t>(dQ4), reinterpret_cast<uint64_t>(dSF), N, K, nv_err)) {
+      std::fprintf(stderr, "FAIL: quantize_fp8_32x32_to_nvfp4_ue4m3: %s\n", nv_err.c_str());
+      return 20;
+    }
+    Dsv41Linear lin{};
+    lin.words = reinterpret_cast<uint64_t>(dW);
+    lin.scales = reinterpret_cast<uint64_t>(dS);
+    lin.k = K; lin.n = N; lin.fmt = 1;
+    Dsv41NativeKernels::set_force_exact_moe(true);
+    if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                   reinterpret_cast<uint64_t>(dYref), ldy, Exl3DType::BF16, M,
+                   reinterpret_cast<uint64_t>(dWS), nullptr, nv_err)) {
+      std::fprintf(stderr, "FAIL: exact ref linear: %s\n", nv_err.c_str());
+      return 20;
+    }
+    Dsv41NativeKernels::set_force_exact_moe(false);
+    lin.nvfp4_words = reinterpret_cast<uint64_t>(dQ4);
+    lin.nvfp4_scales = reinterpret_cast<uint64_t>(dSF);
+    if (!nk.linear(nullptr, lin, reinterpret_cast<uint64_t>(dX), K,
+                   reinterpret_cast<uint64_t>(dYnv), ldy, Exl3DType::BF16, M,
+                   reinterpret_cast<uint64_t>(dWS), nullptr, nv_err)) {
+      std::fprintf(stderr, "FAIL: NVFP4 linear: %s\n", nv_err.c_str());
+      return 20;
+    }
+    cudaDeviceSynchronize();
+    std::vector<__nv_bfloat16> yref(M * ldy), ynv(M * ldy);
+    cudaMemcpy(yref.data(), dYref, yref.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ynv.data(), dYnv, ynv.size() * 2, cudaMemcpyDeviceToHost);
+    double dot = 0, n1 = 0, n2 = 0;
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        double a = bf2f(yref[m * ldy + n]), b = bf2f(ynv[m * ldy + n]);
+        dot += a * b; n1 += a * a; n2 += b * b;
+      }
+      for (int n = N; n < ldy; ++n) {
+        if (bf2f(ynv[m * ldy + n]) != 0.0f) {
+          std::fprintf(stderr, "FAIL: NVFP4 strided ldy clobbered padding col %d\n", n);
+          return 20;
+        }
+      }
+    }
+    const double cos_nv = dot / (std::sqrt(n1) * std::sqrt(n2));
+    if (!(cos_nv > 0.985)) {
+      std::fprintf(stderr, "FAIL: NVFP4 linear cos=%.6f (< 0.985)\n", cos_nv);
+      return 20;
+    }
+    std::printf("[Wave C3 cuBLASLt NVFP4 Prefill] M=%d N=%d K=%d ldy=%d cos=%.6f: PASS!\n",
+                M, N, K, ldy, cos_nv);
+    cudaFree(dW); cudaFree(dS); cudaFree(dX); cudaFree(dYref); cudaFree(dYnv);
+    cudaFree(dWS); cudaFree(dQ4); cudaFree(dSF);
+  }
+
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 

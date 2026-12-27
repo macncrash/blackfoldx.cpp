@@ -2035,6 +2035,53 @@ struct DeepSeekV41Engine::Impl {
                      static_cast<double>(bytes_pf4) / (1024.0 * 1024.0));
       }
     }
+    // Runtime 4.5-bpw cuBLASLt NVFP4 (VEC16_UE4M3) shadow weights for L2..L38 prefill attention
+    // dense GEMMs (260-340 TFLOPS on GB10 SM121a vs 185 TFLOPS H32 MXFP4; default ON, opt-out =0).
+    static const bool prefill_nvfp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_NVFP4");
+      return !e || e[0] != '0';
+    }();
+    if (prefill_nvfp4_on && w.is_native && cfg.layers >= 4 && dsv41_ops_device_is_sm120()) {
+      size_t n_nv = 0;
+      size_t bytes_nv = 0;
+      auto quant_nv = [&](Dsv41Linear& lin) -> bool {
+        if (!lin.present() || lin.fmt != 1 || (lin.k & 63) != 0 || (lin.n & 31) != 0) return true;
+        const size_t q4_bytes = static_cast<size_t>(lin.n) * static_cast<size_t>(lin.k >> 1);
+        const size_t n_pad128 = ((static_cast<size_t>(lin.n) + 127) / 128) * 128;
+        const size_t kb_pad4 = (((static_cast<size_t>(lin.k) >> 4) + 3) / 4) * 4;
+        const size_t sf_bytes = n_pad128 * kb_pad4;
+        const uint64_t q4 = take(q4_bytes);
+        const uint64_t sf = take(sf_bytes);
+        if (!q4 || !sf) return false;
+        if (!Dsv41NativeKernels::quantize_fp8_32x32_to_nvfp4_ue4m3(
+                cu_stream(), lin.words, lin.scales, q4, sf, lin.n, lin.k, err)) {
+          return false;
+        }
+        lin.nvfp4_words = q4;
+        lin.nvfp4_scales = sf;
+        ++n_nv;
+        bytes_nv += q4_bytes + sf_bytes;
+        return true;
+      };
+      for (int li = 2; li <= cfg.layers - 2; ++li) {
+        auto& lay = w.layers[li];
+        if (!quant_nv(lay.wq_a)) return false;
+        if (!quant_nv(lay.wkv)) return false;
+        if (!quant_nv(lay.wq_b)) return false;
+        if (!quant_nv(lay.idx_wq_b)) return false;
+        for (uint32_t g = 0; g < lay.groups && g < 4; ++g) {
+          if (!quant_nv(lay.wo_a[g])) return false;
+        }
+        if (!quant_nv(lay.wo_b)) return false;
+      }
+      if (split.rank == 0 && n_nv > 0) {
+        std::fprintf(stderr,
+                     "[dsv41] runtime prefill-dense cuBLASLt NVFP4 (4.5 bpw, L2..L%d): quantized "
+                     "%zu matrices (%.1f MiB/rank)\n",
+                     cfg.layers - 2, n_nv,
+                     static_cast<double>(bytes_nv) / (1024.0 * 1024.0));
+      }
+    }
     ch.pre = take(cap * hc * 4);
     ch.pre_a = take(cap * hc * 4);
     ch.pre_f = take(cap * hc * 4);
@@ -2792,9 +2839,11 @@ struct DeepSeekV41Engine::Impl {
       if (use_rdma_sum() && ch.n >= 64 && ch.pending && ch.pending_bf16 && fused_hc_enabled()) {
         ch.pending = false;
         ch.pending_bf16 = false;
+        const bool will_use_nvfp4 =
+            (lay.wq_a.nvfp4_words != 0) && (ch.n >= 512) && ((ch.n & 15) == 0);
         const bool want_h32 =
-            (fused_x_h32 != nullptr) && (ch.n > 128) && (lay.wq_a.pf4_words != 0) &&
-            (lay.wq_a.pf4_scales != 0);
+            !will_use_nvfp4 && (fused_x_h32 != nullptr) && (ch.n > 128) &&
+            (lay.wq_a.pf4_words != 0) && (lay.wq_a.pf4_scales != 0);
         return prompt_hc_pre_tc_banded(ch.h, ch.h_alt, ch.gm, lay.hc_attn, hc_attn_bf16[li],
                                        ch.pre, lay.attn_norm, ch.pre_a, r0s, brs, bands, err,
                                        want_h32, false, fused_x_h32);
@@ -2806,9 +2855,11 @@ struct DeepSeekV41Engine::Impl {
       const bool had_bf16 = ch.pending_bf16;
       ch.pending = false;
       ch.pending_bf16 = false;
+      const bool will_use_nvfp4 =
+          (lay.wq_a.nvfp4_words != 0) && (ch.n >= 512) && ((ch.n & 15) == 0);
       const bool want_h32 =
-          (fused_x_h32 != nullptr) && (ch.n > 128) && (lay.wq_a.pf4_words != 0) &&
-          (lay.wq_a.pf4_scales != 0);
+          !will_use_nvfp4 && (fused_x_h32 != nullptr) && (ch.n > 128) &&
+          (lay.wq_a.pf4_words != 0) && (lay.wq_a.pf4_scales != 0);
       return prompt_hc_pre_tc(ch.h, ch.h_alt, had_pending, ch.gm, lay.hc_attn, hc_attn_bf16[li],
                               ch.pre, lay.attn_norm, ch.pre_a, err, had_bf16, want_h32, false,
                               fused_x_h32);

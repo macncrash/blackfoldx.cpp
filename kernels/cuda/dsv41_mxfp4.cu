@@ -11,6 +11,7 @@
 #include "blackfold/dsv41_mxfp4.hpp"
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 
 namespace bf::dsv41 {
 
@@ -58,6 +60,11 @@ inline bool dsv41_prefill_w4a4_enabled() {
 
 inline bool dsv41_prefill_dense_fp4_enabled() {
   const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_DENSE_FP4");
+  return !e || e[0] != '0';
+}
+
+inline bool dsv41_prefill_nvfp4_enabled() {
+  const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_NVFP4");
   return !e || e[0] != '0';
 }
 
@@ -7040,6 +7047,142 @@ k_swiglu_f32_to_bf16(const float* __restrict__ G, const float* __restrict__ U,
   }
 }
 
+// cuBLASLt VEC16_UE4M3 128x4 swizzle index for (row, kb) where kb = k / 16.
+__device__ __host__ __forceinline__ size_t nvfp4_sf_offset(int row, int kb, int K_blocks_pad4) {
+  const size_t tile_r = static_cast<size_t>(row >> 7);
+  const size_t tile_k = static_cast<size_t>(kb >> 2);
+  const size_t r4 = static_cast<size_t>((row >> 5) & 3);
+  const size_t r32 = static_cast<size_t>(row & 31);
+  const size_t k4 = static_cast<size_t>(kb & 3);
+  return ((tile_r * static_cast<size_t>(K_blocks_pad4 >> 2) + tile_k) << 9) + (r32 << 4) +
+         (r4 << 2) + k4;
+}
+
+// Load-time FP8 E4M3 + 32x32 UE8M0 [N, K] -> NVFP4 E2M1 [N, K/2] + 128x4-swizzled UE4M3 scales.
+__global__ void __launch_bounds__(128)
+k_quant_fp8_32x32_to_nvfp4_ue4m3(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                                 uint8_t* __restrict__ Q4, uint8_t* __restrict__ SF,
+                                 int N, int K, int K_blocks_pad4) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int kb = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 4);
+  const int lane = static_cast<int>(threadIdx.x) & 15;
+  const int kb_max = K >> 4;
+  if (row >= N || kb >= kb_max) return;
+  const unsigned mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+  const int ks = K >> 5;
+  const float bsc = ue8m0_to_f32(S[static_cast<int64_t>(row >> 5) * ks + (kb >> 1)]);
+  const uint8_t raw = W[static_cast<int64_t>(row) * K + kb * 16 + lane];
+  const float v = __half2float(__nv_cvt_fp8_to_halfraw(raw, __NV_E4M3)) * bsc;
+  float am = fabsf(v);
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 1, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 2, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 4, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 8, 16));
+  float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+  const __nv_fp8_storage_t sc_raw = __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+  const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+  const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+  const float q = v * inv_sc;
+  const float q_hi = __shfl_down_sync(mask, q, 1, 16);
+  if ((lane & 1) == 0) {
+    const __nv_fp4x2_storage_t p =
+        __nv_cvt_float2_to_fp4x2(make_float2(q, q_hi), __NV_E2M1, cudaRoundNearest);
+    Q4[static_cast<int64_t>(row) * (K >> 1) + kb * 8 + (lane >> 1)] = static_cast<uint8_t>(p);
+  }
+  if (lane == 0) {
+    SF[nvfp4_sf_offset(row, kb, K_blocks_pad4)] = static_cast<uint8_t>(sc_raw);
+  }
+}
+
+// Fast vectorized BF16 [M, K] -> NVFP4 E2M1 [M, K/2] + 128x4-swizzled UE4M3 scales.
+// Each thread loads 8 BF16s (16B uint4); 2 adjacent threads cooperate on 16-elem block via 1 shfl.
+__global__ void __launch_bounds__(256)
+k_quant_bf16_to_nvfp4_vec(const __nv_bfloat16* __restrict__ X, int64_t ldx,
+                          uint32_t* __restrict__ Q4_u32, uint8_t* __restrict__ SF,
+                          int M, int K, int K_blocks_pad4) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int kb = static_cast<int>(blockIdx.x) * 128 + (tid >> 1);
+  const int half_blk = tid & 1;
+  const int kb_max = K >> 4;
+  if (row >= M || kb >= kb_max) return;
+  const uint4 xv =
+      reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * ldx)[kb * 2 + half_blk];
+  const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+  const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+  const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+  const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+  float am = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                   fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1, 2));
+  const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+  const __nv_fp8_storage_t sc_raw = __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+  const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+  const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+  const uint8_t b0 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+      make_float2(f0.x * inv_sc, f0.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+  const uint8_t b1 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+      make_float2(f1.x * inv_sc, f1.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+  const uint8_t b2 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+      make_float2(f2.x * inv_sc, f2.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+  const uint8_t b3 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
+      make_float2(f3.x * inv_sc, f3.y * inv_sc), __NV_E2M1, cudaRoundNearest));
+  const uint32_t packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+                          (static_cast<uint32_t>(b2) << 16) | (static_cast<uint32_t>(b3) << 24);
+  Q4_u32[static_cast<int64_t>(row) * (K >> 3) + kb * 2 + half_blk] = packed;
+  if (half_blk == 0) {
+    SF[nvfp4_sf_offset(row, kb, K_blocks_pad4)] = static_cast<uint8_t>(sc_raw);
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_quant_bf16_to_nvfp4_scalar(const __nv_bfloat16* __restrict__ X, int64_t ldx,
+                             uint8_t* __restrict__ Q4, uint8_t* __restrict__ SF,
+                             int M, int K, int K_blocks_pad4) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int kb = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 4);
+  const int lane = static_cast<int>(threadIdx.x) & 15;
+  const int kb_max = K >> 4;
+  if (row >= M || kb >= kb_max) return;
+  const unsigned mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+  const float v = __bfloat162float(X[static_cast<int64_t>(row) * ldx + kb * 16 + lane]);
+  float am = fabsf(v);
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 1, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 2, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 4, 16));
+  am = fmaxf(am, __shfl_xor_sync(mask, am, 8, 16));
+  const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+  const __nv_fp8_storage_t sc_raw = __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+  const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+  const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+  const float q = v * inv_sc;
+  const float q_hi = __shfl_down_sync(mask, q, 1, 16);
+  if ((lane & 1) == 0) {
+    const __nv_fp4x2_storage_t p =
+        __nv_cvt_float2_to_fp4x2(make_float2(q, q_hi), __NV_E2M1, cudaRoundNearest);
+    Q4[static_cast<int64_t>(row) * (K >> 1) + kb * 8 + (lane >> 1)] = static_cast<uint8_t>(p);
+  }
+  if (lane == 0) {
+    SF[nvfp4_sf_offset(row, kb, K_blocks_pad4)] = static_cast<uint8_t>(sc_raw);
+  }
+}
+
+void launch_quant_bf16_to_nvfp4(const __nv_bfloat16* X, int64_t ldx, uint8_t* Q4, uint8_t* SF,
+                                size_t M, int K, cudaStream_t cu_s) {
+  const int kb_pad4 = (((K >> 4) + 3) / 4) * 4;
+  const bool fast_vec = ((K & 15) == 0) && ((ldx & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(X) & 15u) == 0);
+  if (fast_vec) {
+    dim3 g(static_cast<uint32_t>(((K >> 4) + 127) / 128), static_cast<uint32_t>(M));
+    k_quant_bf16_to_nvfp4_vec<<<g, 256, 0, cu_s>>>(
+        X, ldx, reinterpret_cast<uint32_t*>(Q4), SF, static_cast<int>(M), K, kb_pad4);
+  } else {
+    dim3 g(static_cast<uint32_t>(((K >> 4) + 7) / 8), static_cast<uint32_t>(M));
+    k_quant_bf16_to_nvfp4_scalar<<<g, 128, 0, cu_s>>>(X, ldx, Q4, SF, static_cast<int>(M), K,
+                                                      kb_pad4);
+  }
+}
+
 }  // namespace
 
 struct Dsv41NativeKernels::MoeWorkspace {
@@ -7083,8 +7226,21 @@ struct Dsv41NativeKernels::MoeWorkspace {
   uint8_t* mxfp8_x_s8 = nullptr;
   size_t mxfp8_x_s8_cap = 0;
 
+  // cuBLASLt NVFP4 prefill activation scratch + workspace + heuristic cache
+  uint8_t* nvfp4_q4 = nullptr;
+  size_t nvfp4_q4_cap = 0;
+  uint8_t* nvfp4_sf = nullptr;
+  size_t nvfp4_sf_cap = 0;
+  void* lt_ws = nullptr;
+  static constexpr size_t kLtWsBytes = 32ull << 20;
+  struct LtAlgoEntry {
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+  };
+  std::unordered_map<uint64_t, LtAlgoEntry> lt_algos;
+
   // Activation quantization cache tracking to prevent cross-format or stale reuse_x_q8 mismatches
-  enum class QuantCacheKind : uint8_t { None = 0, Mxfp8 = 1, Mxfp4H32 = 2 };
+  enum class QuantCacheKind : uint8_t { None = 0, Mxfp8 = 1, Mxfp4H32 = 2, Nvfp4 = 3 };
   QuantCacheKind last_quant_kind = QuantCacheKind::None;
   uint64_t last_quant_x = 0;
   size_t last_quant_ldx = 0;
@@ -7136,7 +7292,33 @@ struct Dsv41NativeKernels::MoeWorkspace {
     if (w2_pair_bf16) { cudaFree(w2_pair_bf16); w2_pair_bf16 = nullptr; w2_pair_bf16_cap = 0; }
     if (mxfp8_x_q8) { cudaFree(mxfp8_x_q8); mxfp8_x_q8 = nullptr; mxfp8_x_q8_cap = 0; }
     if (mxfp8_x_s8) { cudaFree(mxfp8_x_s8); mxfp8_x_s8 = nullptr; mxfp8_x_s8_cap = 0; }
+    if (nvfp4_q4) { cudaFree(nvfp4_q4); nvfp4_q4 = nullptr; nvfp4_q4_cap = 0; }
+    if (nvfp4_sf) { cudaFree(nvfp4_sf); nvfp4_sf = nullptr; nvfp4_sf_cap = 0; }
+    if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; }
+    lt_algos.clear();
     if (blas_ws) { cudaFree(blas_ws); blas_ws = nullptr; }
+  }
+
+  bool ensure_nvfp4(size_t q4_bytes, size_t sf_bytes, cudaStream_t cu_s) {
+    if (!lt_ws) {
+      if (is_capturing(cu_s)) return false;
+      if (cudaMalloc(&lt_ws, kLtWsBytes) != cudaSuccess) return false;
+    }
+    if (q4_bytes > nvfp4_q4_cap) {
+      if (is_capturing(cu_s)) return false;
+      reset_quant_cache();
+      if (nvfp4_q4) { cudaFree(nvfp4_q4); nvfp4_q4 = nullptr; nvfp4_q4_cap = 0; }
+      if (cudaMalloc(&nvfp4_q4, q4_bytes) != cudaSuccess) return false;
+      nvfp4_q4_cap = q4_bytes;
+    }
+    if (sf_bytes > nvfp4_sf_cap) {
+      if (is_capturing(cu_s)) return false;
+      reset_quant_cache();
+      if (nvfp4_sf) { cudaFree(nvfp4_sf); nvfp4_sf = nullptr; nvfp4_sf_cap = 0; }
+      if (cudaMalloc(&nvfp4_sf, sf_bytes) != cudaSuccess) return false;
+      nvfp4_sf_cap = sf_bytes;
+    }
+    return true;
   }
 
   bool ensure_w2_pair(size_t pair_bf16_elems, cudaStream_t cu_s) {
@@ -7295,6 +7477,10 @@ bool Dsv41NativeKernels::init(std::string& err) {
   }
   cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
   cublas_ = h;
+  cublasLtHandle_t lth = nullptr;
+  if (cublasLtCreate(&lth) == CUBLAS_STATUS_SUCCESS) {
+    cublas_lt_ = lth;
+  }
 
   ws_ = new MoeWorkspace();
   // Pre-allocate small grouping, shared-expert, and cuBLAS workspace buffers for R <= 32 so
@@ -7315,6 +7501,10 @@ void Dsv41NativeKernels::shutdown() {
     ws_->free_all();
     delete ws_;
     ws_ = nullptr;
+  }
+  if (cublas_lt_) {
+    cublasLtDestroy(cublas_lt_);
+    cublas_lt_ = nullptr;
   }
   if (cublas_) {
     cublasDestroy(cublas_);
@@ -7621,6 +7811,37 @@ inline void launch_mxfp8_32x32_gemm_sm120(dim3 grid, cudaStream_t stream,
       W, Sw, X, Sx, Y, ldy, M, N, K);
 }
 
+bool Dsv41NativeKernels::quantize_fp8_32x32_to_nvfp4_ue4m3(Stream stream, uint64_t w_fp8,
+                                                           uint64_t s_ue8m0, uint64_t out_q4,
+                                                           uint64_t out_sf, size_t n, size_t k,
+                                                           std::string& err) {
+  if (n == 0 || k == 0) return true;
+  if ((k & 31) != 0) {
+    err = "quantize_fp8_32x32_to_nvfp4_ue4m3 requires k % 32 == 0";
+    return false;
+  }
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const int kb_pad4 = static_cast<int>((((k >> 4) + 3) / 4) * 4);
+  const size_t n_pad128 = ((n + 127) / 128) * 128;
+  const size_t sf_bytes = n_pad128 * static_cast<size_t>(kb_pad4);
+  if (cudaMemsetAsync(reinterpret_cast<void*>(out_sf), 0, sf_bytes, cu_s) != cudaSuccess) {
+    err = "cudaMemsetAsync failed in quantize_fp8_32x32_to_nvfp4_ue4m3";
+    return false;
+  }
+  dim3 g(static_cast<uint32_t>(((k >> 4) + 7) / 8), static_cast<uint32_t>(n));
+  k_quant_fp8_32x32_to_nvfp4_ue4m3<<<g, 128, 0, cu_s>>>(
+      reinterpret_cast<const uint8_t*>(w_fp8), reinterpret_cast<const uint8_t*>(s_ue8m0),
+      reinterpret_cast<uint8_t*>(out_q4), reinterpret_cast<uint8_t*>(out_sf), static_cast<int>(n),
+      static_cast<int>(k), kb_pad4);
+  const cudaError_t ce = cudaGetLastError();
+  if (ce != cudaSuccess) {
+    err = std::string("CUDA error in quantize_fp8_32x32_to_nvfp4_ue4m3: ") +
+          cudaGetErrorString(ce);
+    return false;
+  }
+  return true;
+}
+
 bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_bf16, size_t ldx,
                                 uint64_t y, size_t ldy, Exl3DType y_dtype, size_t m,
                                 uint64_t ws_w_bf16, const Exl3RopeOut* rope,
@@ -7636,6 +7857,123 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
   const bool prefill_dense_fp4_on = dsv41_prefill_dense_fp4_enabled();
   const bool use_mxfp4_dec = !g_force_exact_moe && (l.fp4_words != 0) && (l.fp4_scales != 0) &&
                              (m <= 64) && ((l.k & 31) == 0);
+  const size_t nv_m_pad128 = ((m + 127) / 128) * 128;
+  const size_t nv_kb_pad4 = (((static_cast<size_t>(l.k) >> 4) + 3) / 4) * 4;
+  bool use_nvfp4_prefill =
+      !use_mxfp4_dec && !g_force_exact_moe && !y_f32 && dsv41_prefill_nvfp4_enabled() &&
+      (cublas_lt_ != nullptr) && (l.nvfp4_words != 0) && (l.nvfp4_scales != 0) && (m >= 512) &&
+      ((m & 15) == 0) && ((l.k & 63) == 0) && ((l.n & 31) == 0) && ((ldy & 15) == 0) &&
+      (ws_ != nullptr) && dsv41_device_is_sm120() &&
+      ws_->ensure_nvfp4(m * static_cast<size_t>(l.k >> 1), nv_m_pad128 * nv_kb_pad4, cu_s);
+  if (use_nvfp4_prefill) {
+    const uint64_t akey = (static_cast<uint64_t>(m & 0xFFFFu) << 48) ^
+                          (static_cast<uint64_t>(l.n & 0xFFFFu) << 32) ^
+                          (static_cast<uint64_t>(l.k & 0xFFFFu) << 16) ^
+                          static_cast<uint64_t>(ldy & 0xFFFFu);
+    auto it = ws_->lt_algos.find(akey);
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    const void* a_sf = reinterpret_cast<const void*>(l.nvfp4_scales);
+    const void* b_sf = reinterpret_cast<const void*>(ws_->nvfp4_sf);
+    bool lt_ok =
+        cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
+                                       sizeof(a_sf)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
+                                       sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&lA, CUDA_R_4F_E2M1, l.k, l.n, l.k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, l.k, m, l.k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF, l.n, m, static_cast<int64_t>(ldy)) ==
+            CUBLAS_STATUS_SUCCESS;
+    MoeWorkspace::LtAlgoEntry entry{};
+    if (lt_ok) {
+      if (it != ws_->lt_algos.end()) {
+        entry = it->second;
+      } else {
+        cublasLtMatmulPreference_t pref = nullptr;
+        size_t wsb = MoeWorkspace::kLtWsBytes;
+        cublasLtMatmulHeuristicResult_t heur{};
+        int ret = 0;
+        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                               &wsb, sizeof(wsb));
+          if (cublasLtMatmulAlgoGetHeuristic(cublas_lt_, desc, lA, lB, lC, lC, pref, 1, &heur,
+                                             &ret) == CUBLAS_STATUS_SUCCESS &&
+              ret > 0) {
+            entry.algo = heur.algo;
+            entry.ok = true;
+          }
+          cublasLtMatmulPreferenceDestroy(pref);
+        }
+        ws_->lt_algos.emplace(akey, entry);
+      }
+    }
+    if (lt_ok && entry.ok) {
+      const bool can_reuse = reuse_x_q8 &&
+                             ws_->last_quant_kind == MoeWorkspace::QuantCacheKind::Nvfp4 &&
+                             ws_->last_quant_x == x_bf16 && ws_->last_quant_ldx == ldx &&
+                             ws_->last_quant_m == m && ws_->last_quant_k == l.k &&
+                             ws_->last_quant_stream == cu_s;
+      if (!can_reuse) {
+        if ((m & 127u) != 0) {
+          cudaMemsetAsync(ws_->nvfp4_sf, 0, nv_m_pad128 * nv_kb_pad4, cu_s);
+        }
+        launch_quant_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                   static_cast<int64_t>(ldx), ws_->nvfp4_q4, ws_->nvfp4_sf, m,
+                                   static_cast<int>(l.k), cu_s);
+        ws_->last_quant_kind = MoeWorkspace::QuantCacheKind::Nvfp4;
+        ws_->last_quant_x = x_bf16;
+        ws_->last_quant_ldx = ldx;
+        ws_->last_quant_m = m;
+        ws_->last_quant_k = l.k;
+        ws_->last_quant_stream = cu_s;
+      }
+      const float alpha = 1.0f, beta = 0.0f;
+      cublasStatus_t st = cublasLtMatmul(
+          cublas_lt_, desc, &alpha, reinterpret_cast<const void*>(l.nvfp4_words), lA,
+          ws_->nvfp4_q4, lB, &beta, reinterpret_cast<void*>(y), lC, reinterpret_cast<void*>(y), lC,
+          &entry.algo, ws_->lt_ws, MoeWorkspace::kLtWsBytes, cu_s);
+      if (lC) cublasLtMatrixLayoutDestroy(lC);
+      if (lB) cublasLtMatrixLayoutDestroy(lB);
+      if (lA) cublasLtMatrixLayoutDestroy(lA);
+      if (desc) cublasLtMatmulDescDestroy(desc);
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasLtMatmul(NVFP4) failed in Dsv41NativeKernels::linear";
+        return false;
+      }
+      if (rope && rope->active && !y_f32) {
+        const int H = static_cast<int>(l.n / rope->hd);
+        dim3 rgrid(static_cast<uint32_t>(H), static_cast<uint32_t>(m));
+        k_rope_out_bf16<<<rgrid, rope->rd / 2, 0, cu_s>>>(
+            reinterpret_cast<__nv_bfloat16*>(y), static_cast<int64_t>(ldy),
+            reinterpret_cast<const float*>(rope->cos), reinterpret_cast<const float*>(rope->sin),
+            reinterpret_cast<const int64_t*>(rope->pos), static_cast<int>(m), H,
+            static_cast<int>(rope->hd), static_cast<int>(rope->rd));
+      }
+      cudaError_t ce = cudaGetLastError();
+      if (ce != cudaSuccess) {
+        err = std::string("CUDA error in Dsv41NativeKernels::linear(NVFP4): ") +
+              cudaGetErrorString(ce);
+        return false;
+      }
+      return true;
+    }
+    if (lC) cublasLtMatrixLayoutDestroy(lC);
+    if (lB) cublasLtMatrixLayoutDestroy(lB);
+    if (lA) cublasLtMatrixLayoutDestroy(lA);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+    use_nvfp4_prefill = false;
+  }
   const bool use_mxfp4_prefill =
       !use_mxfp4_dec && !g_force_exact_moe && prefill_dense_fp4_on &&
       (l.pf4_words != 0) && (l.pf4_scales != 0) && (m >= 128) && ((l.k & 63) == 0) &&

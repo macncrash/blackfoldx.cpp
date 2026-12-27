@@ -8,6 +8,7 @@
 #include "blackfold/dsv41_rank_cache.hpp"
 
 struct cublasContext;
+struct cublasLtContext;
 
 namespace bf::dsv41 {
 
@@ -71,6 +72,12 @@ class Dsv41NativeKernels {
                                                     uint64_t out_q4, uint64_t out_s8, size_t n,
                                                     size_t k, std::string& err);
 
+  // Quantize FP8 E4M3 + 32x32 UE8M0 [N, K] weight matrix to cuBLASLt NVFP4 (packed E2M1 [N, K/2]
+  // + 128x4-swizzled VEC16_UE4M3 scales [N_pad128, K/16_pad4]) for 260-340 TFLOPS prefill dense.
+  static bool quantize_fp8_32x32_to_nvfp4_ue4m3(Stream stream, uint64_t w_fp8, uint64_t s_ue8m0,
+                                                uint64_t out_q4, uint64_t out_sf, size_t n,
+                                                size_t k, std::string& err);
+
   // Fast vectorized BF16 [R, K] -> H_32-rotated MXFP4 (and single-pass dual raw + H_32 MXFP4).
   static bool quantize_bf16_to_mxfp4_h32(Stream stream, uint64_t x_bf16, size_t ldx,
                                          uint64_t out_q4, uint64_t out_s8, size_t r, size_t k,
@@ -116,6 +123,7 @@ class Dsv41NativeKernels {
  private:
   struct MoeWorkspace;
   cublasContext* cublas_ = nullptr;
+  cublasLtContext* cublas_lt_ = nullptr;
   mutable MoeWorkspace* ws_ = nullptr;
 };
 

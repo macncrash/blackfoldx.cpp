@@ -1318,13 +1318,20 @@ struct Dsv41RdmaRing::Impl {
     const size_t total_n4 = count_elems / 4;
     const bool use_fp8_rs_ag = use_bf16 && fp8_env_on && world >= 4 && (count_elems >= 65536) &&
                                ((total_n4 % (static_cast<size_t>(world) * 8ull)) == 0);
-    // 2-phase Reduce-Scatter + All-Gather for large world>=4 payloads (>= 131072 elems = 256 KiB BF16):
-    // Smaller decode batches (32K..128K elems, R=7..25) stay on 1-hop BF16 wire (2x less wire bytes
-    // than FP32 without paying a second RDMA hop latency!).
+    // 2-phase Reduce-Scatter + All-Gather for large prefill payloads (>= 524288 elems on FP32 I/O):
+    // Keep ALL decode & batch-spec verify batches (R <= 48, <= 245760 elems) on 1-hop FP8-1x32
+    // wire so R=26..48 avoids paying a 2nd RDMA hop latency (~3-4 ms/step saved at R=32..48!).
+    static const size_t rs_ag_min_f32_elems = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_RSAG_MIN_ELEMS"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0) return static_cast<size_t>(v);
+      }
+      return size_t(524288);
+    }();
     const size_t shard_align = use_fp8_rs_ag ? 8ull : 2ull;
     const size_t blk_align = static_cast<size_t>(world) * shard_align;
     const bool rs_ag_eligible =
-        use_bf16 && world >= 4 && (io_bf16 || count_elems >= 131072) &&
+        use_bf16 && world >= 4 && (io_bf16 || count_elems >= rs_ag_min_f32_elems) &&
         (io_bf16 ? ((total_n4 % blk_align) == 0) : ((total_n4 % world) == 0));
     if (rs_ag_eligible) {
       static const size_t env_stripe_bytes = [] {

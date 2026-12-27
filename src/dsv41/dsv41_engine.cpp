@@ -679,7 +679,7 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t batch_spec_max_b() {
     static const size_t v =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", 4, kRoundMaxRows);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_MAX_B", 8, kRoundMaxRows);
     return v;
   }
 
@@ -687,9 +687,9 @@ struct DeepSeekV41Engine::Impl {
     static const size_t k_b2 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B2", 5, kMaxDraftBlock);
     static const size_t k_b4 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 3, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
     static const size_t k_b8 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 0, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 4, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
     if (B == 2) return k_b2;
     if (B <= 4) return k_b4;
@@ -707,7 +707,7 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t prefetch_max_r() {
     static const size_t v =
-        parse_env_size_clamped("BLACKFOLD_DSV41_PREFETCH_MAX_R", 16, kRoundMaxRows);
+        parse_env_size_clamped("BLACKFOLD_DSV41_PREFETCH_MAX_R", 48, kRoundMaxRows);
     return v;
   }
 
@@ -1975,6 +1975,24 @@ struct DeepSeekV41Engine::Impl {
           if (!quant_lin(lay.experts.sh_w1)) return false;
           if (!quant_lin(lay.experts.sh_w3)) return false;
           if (!quant_lin(lay.experts.sh_w2)) return false;
+        }
+      }
+      if (w.dspark.present()) {
+        for (auto& dlay : w.dspark.blocks) {
+          if (decode_attn_fp4_on) {
+            if (!quant_lin(dlay.wq_a)) return false;
+            if (!quant_lin(dlay.wkv)) return false;
+            if (!quant_lin(dlay.wq_b)) return false;
+          }
+          for (uint32_t g = 0; g < dlay.groups && g < 4; ++g) {
+            if (!quant_lin(dlay.wo_a[g])) return false;
+          }
+          if (!quant_lin(dlay.wo_b)) return false;
+          if (dlay.experts.is_native) {
+            if (!quant_lin(dlay.experts.sh_w1)) return false;
+            if (!quant_lin(dlay.experts.sh_w3)) return false;
+            if (!quant_lin(dlay.experts.sh_w2)) return false;
+          }
         }
       }
       if (split.rank == 0 && n_quant > 0) {
@@ -4552,7 +4570,7 @@ struct DeepSeekV41Engine::Impl {
               Exl3DType dt = Exl3DType::F32;
               if (!grouped(R, &lay.engram_wkv, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
               const size_t en = lay.engram_wkv.n;
-              if (!reduce_sum_f32(rd.ek, rd.ekg, R * en, err, false)) return false;
+              if (!reduce_sum_f32(rd.ek, rd.ekg, R * en, err, true)) return false;
               if (use_rdma_sum()) {
                 launch_f32_to_bf16(rd.ekg, rd.ekv, R * en, cu_stream());
               } else if (split.world == 2) {
@@ -4703,7 +4721,7 @@ struct DeepSeekV41Engine::Impl {
     if (!dmark(dp_head, [&]() {
           if (!tri::collapse_norm(t, h, pre, w.norm, rd.xc, cfg.eps, R, d, err)) return false;
           {
-            const Dsv41Linear& head_lin = (R > 32 && head_bf16.present()) ? head_bf16 : w.head;
+            const Dsv41Linear& head_lin = (R > 12 && head_bf16.present()) ? head_bf16 : w.head;
             uint64_t x = rd.xc, out = rd.hl;
             size_t ldx = d, ldo = head_lin.n;
             Exl3DType dt = Exl3DType::F32;
@@ -5230,7 +5248,7 @@ struct DeepSeekV41Engine::Impl {
           if (!grouped_rotated(R, &bcall, 1, err)) return false;
         }
       }
-      if (!reduce_sum_f32(dr.pa, dr.ga, R * d, err, false)) return false;
+      if (!reduce_sum_f32(dr.pa, dr.ga, R * d, err, true)) return false;
       pending = dr.ga;
 
       {
@@ -5271,7 +5289,7 @@ struct DeepSeekV41Engine::Impl {
             return false;
         }
       }
-      if (!reduce_sum_f32(dr.pm, dr.gm, R * d, err, false)) return false;
+      if (!reduce_sum_f32(dr.pm, dr.gm, R * d, err, true)) return false;
       pending = dr.gm;
       std::swap(pre, pre_f);
     }
@@ -5280,7 +5298,7 @@ struct DeepSeekV41Engine::Impl {
     if (!tri::collapse(t, h, pre, dr.xc, R, d, err)) return false;
     if (!tri::rmsnorm(t, dr.xc, d, w.dspark.norm, dr.xn, d, cfg.eps, R, d, err)) return false;
     {
-      const Dsv41Linear& head_lin = (R > 32 && head_bf16.present()) ? head_bf16 : w.head;
+      const Dsv41Linear& head_lin = (R > 12 && head_bf16.present()) ? head_bf16 : w.head;
       uint64_t x = dr.xn, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;
@@ -7184,6 +7202,8 @@ struct DeepSeekV41Engine::Impl {
     std::vector<size_t> k_draft(B, 0);
     std::vector<bool> used_sam(B, false);
     std::vector<std::array<int64_t, kMaxDraftBlock>> drafts(B);
+    std::vector<std::array<float, kMaxDraftBlock>> draft_surv(B);
+    std::vector<size_t> cand_kmax(B, 0);
 
     // 1. Prompt-bounded Dual-SAM v2 per-slot suffix check (0.04 us/slot on Rank 0)
     if (use_sam_spec) {
@@ -7213,13 +7233,23 @@ struct DeepSeekV41Engine::Impl {
         while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params[b])) ++valid_k;
         if (valid_k >= 2) {
           k_draft[b] = static_cast<size_t>(valid_k);
-          for (int32_t j = 0; j < valid_k; ++j) drafts[b][j] = static_cast<int64_t>(sam_draft[j]);
+          cand_kmax[b] = static_cast<size_t>(valid_k);
+          float s_acc = 1.0f;
+          for (int32_t j = 0; j < valid_k; ++j) {
+            drafts[b][j] = static_cast<int64_t>(sam_draft[j]);
+            s_acc *= 0.92f;
+            draft_surv[b][j] = s_acc;
+          }
           used_sam[b] = true;
         }
       }
     }
 
-    // 2. Batched DSpark drafting (up to 4 streams per CUDA graph call) for remaining greedy slots
+    // 2. Batched DSpark drafting (up to 8 streams per CUDA graph call) for remaining greedy slots
+    static const bool bucketed_spec_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_BUCKETED_SPEC");
+      return !e || e[0] != '0';
+    }();
     if (use_dspark_spec) {
       std::vector<size_t> ds_idx;
       ds_idx.reserve(B);
@@ -7255,16 +7285,89 @@ struct DeepSeekV41Engine::Impl {
         for (size_t j = 0; j < N; ++j) {
           const size_t b = ds_idx[off + j];
           const size_t kmax = std::min<size_t>({g_steps, k_cap[b], remaining[b] - 1});
-          const size_t kk = choose_k_batched(g_confs + j * kMaxDraftBlock, kmax, B);
-          k_draft[b] = kk;
-          for (size_t t = 0; t < kk; ++t) drafts[b][t] = g_drafts[j * kMaxDraftBlock + t];
+          cand_kmax[b] = kmax;
+          float surv = 1.0f;
+          for (size_t t = 0; t < kmax; ++t) {
+            drafts[b][t] = g_drafts[j * kMaxDraftBlock + t];
+            surv *= 1.0f / (1.0f + std::exp(-g_confs[j * kMaxDraftBlock + t]));
+            draft_surv[b][t] = surv;
+          }
+          if (!bucketed_spec_on || B < 3) {
+            k_draft[b] = choose_k_batched(g_confs + j * kMaxDraftBlock, kmax, B);
+          }
         }
+      }
+    }
+
+    // Joint greedy bucketed R selection for B >= 3:
+    // Allocates verify rows to the highest-survival draft tokens across all B streams while
+    // snapping total R to a small fixed set of multiples of 4/8 (<= 5 CUDA graphs total,
+    // eliminating variable-R CUDA graph capture thrash and broken per-stream cost scaling).
+    if (bucketed_spec_on && B >= 3) {
+      struct CandDraft {
+        float surv;
+        uint16_t b;
+        uint16_t j;
+      };
+      std::vector<CandDraft> cands;
+      cands.reserve(kRoundMaxRows);
+      for (size_t b = 0; b < B; ++b) {
+        for (size_t j = 0; j < cand_kmax[b]; ++j) {
+          cands.push_back({draft_surv[b][j], static_cast<uint16_t>(b), static_cast<uint16_t>(j)});
+        }
+      }
+      std::sort(cands.begin(), cands.end(), [](const CandDraft& a, const CandDraft& c) {
+        if (a.surv != c.surv) return a.surv > c.surv;
+        if (a.j != c.j) return a.j < c.j;
+        return a.b < c.b;
+      });
+      const size_t max_t = std::min<size_t>(cands.size(), kRoundMaxRows - B);
+      std::vector<double> pref_surv(max_t + 1, 0.0);
+      for (size_t i = 0; i < max_t; ++i) pref_surv[i + 1] = pref_surv[i] + cands[i].surv;
+
+      static const double spec_base_ms = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_BASE_MS"); e && e[0]) {
+          const double v = std::strtod(e, nullptr);
+          if (v > 5.0 && v < 100.0) return v;
+        }
+        return 24.0;
+      }();
+      static const double spec_row_ms = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_ROW_MS"); e && e[0]) {
+          const double v = std::strtod(e, nullptr);
+          if (v > 0.2 && v < 20.0) return v;
+        }
+        return 1.85;
+      }();
+
+      const size_t step = (B >= 6) ? 8u : 4u;
+      size_t best_t = 0;
+      double best_rate = static_cast<double>(B) / (spec_base_ms + spec_row_ms * static_cast<double>(B));
+      auto try_t = [&](size_t t) {
+        if (t == 0 || t > max_t) return;
+        const size_t r_tot = B + t;
+        const double rate = (static_cast<double>(B) + pref_surv[t]) /
+                            (spec_base_ms + spec_row_ms * static_cast<double>(r_tot));
+        if (rate > best_rate) {
+          best_rate = rate;
+          best_t = t;
+        }
+      };
+      for (size_t r_cand = ((B / step) + 1) * step; r_cand <= B + max_t; r_cand += step) {
+        try_t(r_cand - B);
+      }
+      if (max_t > 0 && (B + max_t) < ((B / step) + 1) * step) {
+        try_t(max_t);
+      }
+      std::fill(k_draft.begin(), k_draft.end(), 0);
+      for (size_t i = 0; i < best_t; ++i) {
+        ++k_draft[cands[i].b];
       }
     }
 
     size_t total_drafts = 0;
     for (size_t b = 0; b < B; ++b) total_drafts += k_draft[b];
-    if (total_drafts == 0 || (B >= 3 && total_drafts < B)) {
+    if (total_drafts == 0) {
       return true;  // clean fallback to 1-token CUDA-graphed decode_batch_slots
     }
 

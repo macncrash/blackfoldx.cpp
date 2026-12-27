@@ -7986,8 +7986,8 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                          ws_->ensure_mxfp8(m * static_cast<size_t>(l.k),
                                            m * static_cast<size_t>(l.k >> 5), cu_s);
   const bool use_cublas =
-      !use_mxfp4_dec && !use_mxfp4_prefill && !use_mxfp8 && (m > 32) && (cublas_ != nullptr) &&
-      ((l.fmt == 2) || (l.fmt == 1 && ws_w_bf16 != 0));
+      !use_mxfp4_dec && !use_mxfp4_prefill && !use_mxfp8 && (cublas_ != nullptr) &&
+      ((l.fmt == 2 && m > 12) || (l.fmt == 1 && m > 32 && ws_w_bf16 != 0));
   if (use_mxfp4_dec) {
     if (ws_ && !reuse_x_q8) ws_->reset_quant_cache();
     const bool use_mxfp4_dec_tc =

@@ -599,7 +599,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
     }
   }
 
-  // Wave E: Prefill OEA (thresh=0.0 vs 0.78, min_k=3, renorm=1) at R=16384, E=384
+  // Wave E: Prefill OEA (thresh=0.0 vs 0.85, min_k=3, renorm=1) at R=16384, E=384
   {
     std::vector<int32_t> hPickOea = hPick;
     std::vector<float> hWtsOea(static_cast<size_t>(R) * slots);
@@ -626,7 +626,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
       nk.experts(nullptr, ex, dX, H, dPickOea, dWtsOea, dOut, dScratch, R, slots, swiglu_limit, err,
                  0, true);
     });
-    if (launch_oea_prune_pick(dPickOea, dWtsOea, R, slots, top_k, 3, 0.78f, true, nullptr) != 0) {
+    if (launch_oea_prune_pick(dPickOea, dWtsOea, R, slots, top_k, 3, 0.85f, true, nullptr) != 0) {
       std::fprintf(stderr, "FAIL: launch_oea_prune_pick in sweep moe\n");
       std::exit(1);
     }
@@ -683,7 +683,7 @@ void run_suite_moe(int warmup, int iters, SweepResults& res) {
                 sw.fused_sh, sw.ms, sw.tflops, sw.shared_ms, sw.group_ms, sw.quant_x_ms, sw.w13_ms,
                 sw.w2_ms);
   }
-  std::printf("  Wave E Prefill OEA (cg=4, thresh=0.0 vs 0.78 min_k=3): base=%.3f ms -> "
+  std::printf("  Wave E Prefill OEA (cg=4, thresh=0.0 vs 0.85 min_k=3): base=%.3f ms -> "
               "pruned=%.3f ms (%.2fx, active=%.1f%%, x40L: %.1f -> %.1f ms)\n",
               res.moe_oea_base_ms, res.moe_oea_pruned_ms,
               res.moe_oea_base_ms / std::max(1e-9, res.moe_oea_pruned_ms),

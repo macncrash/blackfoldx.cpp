@@ -4130,7 +4130,7 @@ bool run_waveE_hc_nvfp4_and_prefill_oea_tests(bf::dsv41::Dsv41NativeKernels& nk,
 
     const bool ok_un = nk.experts(nullptr, ex, dX, H, dPickUn, dWtsUn, dOutUn, dScratch, R, slots,
                                   swiglu_limit, err, 0, /*out_bf16=*/true);
-    const int rc_oea = launch_oea_prune_pick(dPickPr, dWtsPr, R, slots, top_k, 3, 0.78f, true,
+    const int rc_oea = launch_oea_prune_pick(dPickPr, dWtsPr, R, slots, top_k, 3, 0.85f, true,
                                              nullptr);
     const bool ok_pr =
         ok_un && rc_oea == 0 &&

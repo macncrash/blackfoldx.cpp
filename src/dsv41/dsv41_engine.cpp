@@ -1067,12 +1067,15 @@ struct DeepSeekV41Engine::Impl {
 
   bool use_mesh() const { return split.world > 2; }
 
+  std::vector<uint8_t> ctrl_tx_buf;
+
   bool send_ctrl_msg(const void* data, size_t len, std::string& err) {
     if (use_mesh()) {
-      uint32_t sz = static_cast<uint32_t>(len);
-      if (!mesh_link.broadcast(&sz, sizeof(sz), err)) return false;
-      if (sz > 0 && !mesh_link.broadcast(const_cast<void*>(data), sz, err)) return false;
-      return true;
+      const uint32_t sz = static_cast<uint32_t>(len);
+      ctrl_tx_buf.resize(sizeof(sz) + len);
+      std::memcpy(ctrl_tx_buf.data(), &sz, sizeof(sz));
+      if (len > 0) std::memcpy(ctrl_tx_buf.data() + sizeof(sz), data, len);
+      return mesh_link.broadcast(ctrl_tx_buf.data(), ctrl_tx_buf.size(), err);
     }
     return link.send_msg(data, len, err);
   }

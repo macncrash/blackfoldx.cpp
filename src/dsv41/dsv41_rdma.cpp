@@ -45,6 +45,10 @@ namespace {
 bool set_tcp_opts(int fd) {
   int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_BUSY_POLL
+  int busy_us = 50;
+  ::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &busy_us, sizeof(busy_us));
+#endif
   return true;
 }
 
@@ -1293,9 +1297,16 @@ struct Dsv41RdmaRing::Impl {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FP8");
       return !e || e[0] != '0';
     }();
+    static const size_t bf16_min_elems = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_BF16_MIN_ELEMS"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0) return static_cast<size_t>(v);
+      }
+      return size_t(16384);  // R >= 4 (covers C=1 spec R=6 & C=8 R=8 on 1-hop BF16 wire!)
+    }();
     const bool use_bf16 =
         io_bf16 ? ((count_elems & 7u) == 0)
-                : (allow_bf16_wire && bf16_env_on && (count_elems >= 32768) &&
+                : (allow_bf16_wire && bf16_env_on && (count_elems >= bf16_min_elems) &&
                    ((count_elems & 7u) == 0));
     const size_t wire_per_f4 = use_bf16 ? 8ull : 16ull;
     const size_t elem_bytes_per_4 = io_bf16 ? 8ull : 16ull;

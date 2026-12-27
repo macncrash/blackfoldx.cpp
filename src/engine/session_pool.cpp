@@ -683,9 +683,9 @@ void SessionPool::scheduler_loop() {
       // transient B=1 decode bubble.
       const bool was_idle = active.empty();
       const int idle_admit_limit =
-          std::max(max_prefills_per_step_, std::min(max_active_slots_, 4));
+          std::max(max_prefills_per_step_, std::min(max_active_slots_, 8));
       constexpr size_t kIdleShortPromptMaxTokens = 2048;
-      constexpr size_t kIdleBurstTokenBudget = 4096;
+      constexpr size_t kIdleBurstTokenBudget = 8192;
       int chunks_run = 0;
       size_t idle_burst_tokens = 0;
 

@@ -5092,6 +5092,110 @@ int main(int argc, char** argv) {
     cudaFree(dOutRef); cudaFree(dOutGot);
   }
 
+  // 10c. Wave C5 fused q_kv_norm_rope + rope_heads_bf16 exact parity test
+  {
+    const int R = 8, q_dim = 1280, hd = 512, rd_dim = 64, hl = 16, hl_stride = 32, ring_rows = 64;
+    const float eps = 1e-6f;
+    std::mt19937 rng_c5(20261228);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<__nv_bfloat16> hQa(R * q_dim), hQn(q_dim), hYkv(R * hd), hKvn(hd);
+    std::vector<__nv_bfloat16> hO(R * hl_stride * hd);
+    std::vector<float> hCos(64 * (rd_dim / 2)), hSin(64 * (rd_dim / 2));
+    for (auto& v : hQa) v = f2bf(dist(rng_c5));
+    for (auto& v : hQn) v = f2bf(0.5f + 0.5f * dist(rng_c5));
+    for (auto& v : hYkv) v = f2bf(dist(rng_c5));
+    for (auto& v : hKvn) v = f2bf(0.5f + 0.5f * dist(rng_c5));
+    for (auto& v : hO) v = f2bf(dist(rng_c5));
+    for (size_t i = 0; i < hCos.size(); ++i) {
+      float a = 0.05f * static_cast<float>(i);
+      hCos[i] = std::cos(a);
+      hSin[i] = std::sin(a);
+    }
+    std::vector<int64_t> hPos(R), hSlots(R);
+    for (int r = 0; r < R; ++r) {
+      hPos[r] = r * 5 + 3;
+      hSlots[r] = (r == 2) ? -1 : (r * 7 + 1);
+    }
+    __nv_bfloat16 *dQa, *dQn, *dQrRef, *dQrGot, *dYkv, *dKvn, *dKRef, *dKGot, *dRing, *dO;
+    float *dCos, *dSin;
+    int64_t *dPos, *dSlots;
+    cudaMalloc(&dQa, hQa.size() * 2); cudaMalloc(&dQn, hQn.size() * 2);
+    cudaMalloc(&dQrRef, hQa.size() * 2); cudaMalloc(&dQrGot, hQa.size() * 2);
+    cudaMalloc(&dYkv, hYkv.size() * 2); cudaMalloc(&dKvn, hKvn.size() * 2);
+    cudaMalloc(&dKRef, hYkv.size() * 2); cudaMalloc(&dKGot, hYkv.size() * 2);
+    cudaMalloc(&dRing, ring_rows * hd * 2); cudaMalloc(&dO, hO.size() * 2);
+    cudaMalloc(&dCos, hCos.size() * 4); cudaMalloc(&dSin, hSin.size() * 4);
+    cudaMalloc(&dPos, R * 8); cudaMalloc(&dSlots, R * 8);
+    cudaMemcpy(dQa, hQa.data(), hQa.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dQn, hQn.data(), hQn.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dYkv, hYkv.data(), hYkv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dKvn, hKvn.data(), hKvn.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemset(dRing, 0, ring_rows * hd * 2);
+    cudaMemcpy(dO, hO.data(), hO.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dCos, hCos.data(), hCos.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSin, hSin.data(), hSin.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dPos, hPos.data(), R * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSlots, hSlots.data(), R * 8, cudaMemcpyHostToDevice);
+
+    // Reference: exact_rms_norm + exact_rope
+    launch_exact_rms_norm(reinterpret_cast<uint64_t>(dQa), q_dim,
+                          reinterpret_cast<uint64_t>(dQn), reinterpret_cast<uint64_t>(dQrRef),
+                          q_dim, R, q_dim, eps, nullptr);
+    launch_exact_rms_norm(reinterpret_cast<uint64_t>(dYkv), hd,
+                          reinterpret_cast<uint64_t>(dKvn), reinterpret_cast<uint64_t>(dKRef),
+                          hd, R, hd, eps, nullptr);
+    launch_exact_rope(reinterpret_cast<uint64_t>(dKRef), hd, hd - rd_dim,
+                      reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+                      reinterpret_cast<uint64_t>(dPos), R, rd_dim / 2, false, nullptr);
+
+    // Fused Wave C5 kernel
+    launch_q_kv_norm_rope(reinterpret_cast<uint64_t>(dQa), reinterpret_cast<uint64_t>(dQn),
+                          reinterpret_cast<uint64_t>(dQrGot), q_dim,
+                          reinterpret_cast<uint64_t>(dYkv), reinterpret_cast<uint64_t>(dKvn),
+                          reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+                          reinterpret_cast<uint64_t>(dPos), reinterpret_cast<uint64_t>(dRing),
+                          ring_rows, reinterpret_cast<uint64_t>(dSlots),
+                          reinterpret_cast<uint64_t>(dKGot), hd, rd_dim, R, eps, nullptr);
+    // Forward + inverse rope_heads_bf16 round-trip check
+    launch_rope_heads_bf16(reinterpret_cast<uint64_t>(dO), hl_stride,
+                           reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+                           reinterpret_cast<uint64_t>(dPos), R, hl, hd, rd_dim, false, nullptr);
+    launch_rope_heads_bf16(reinterpret_cast<uint64_t>(dO), hl_stride,
+                           reinterpret_cast<uint64_t>(dCos), reinterpret_cast<uint64_t>(dSin),
+                           reinterpret_cast<uint64_t>(dPos), R, hl, hd, rd_dim, true, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<__nv_bfloat16> qr0(R * q_dim), qr1(R * q_dim), k0(R * hd), k1(R * hd);
+    std::vector<__nv_bfloat16> ring(ring_rows * hd), o1(hO.size());
+    cudaMemcpy(qr0.data(), dQrRef, qr0.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(qr1.data(), dQrGot, qr1.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(k0.data(), dKRef, k0.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(k1.data(), dKGot, k1.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ring.data(), dRing, ring.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o1.data(), dO, o1.size() * 2, cudaMemcpyDeviceToHost);
+
+    float dq = 0.0f, dk = 0.0f, dr = 0.0f, drope = 0.0f;
+    for (size_t i = 0; i < qr0.size(); ++i) dq = std::max(dq, std::fabs(bf2f(qr0[i]) - bf2f(qr1[i])));
+    for (size_t i = 0; i < k0.size(); ++i) dk = std::max(dk, std::fabs(bf2f(k0[i]) - bf2f(k1[i])));
+    for (int r = 0; r < R; ++r) {
+      if (hSlots[r] >= 0) {
+        for (int c = 0; c < hd; ++c)
+          dr = std::max(dr, std::fabs(bf2f(k1[r * hd + c]) - bf2f(ring[hSlots[r] * hd + c])));
+      }
+    }
+    for (size_t i = 0; i < hO.size(); ++i) drope = std::max(drope, std::fabs(bf2f(hO[i]) - bf2f(o1[i])));
+    if (dq > 2e-2f || dk > 2e-2f || dr > 0.0f || drope > 5e-2f) {
+      std::fprintf(stderr, "FAIL: Wave C5 norm/rope dq=%g dk=%g dr=%g drope=%g\n", dq, dk, dr, drope);
+      return 19;
+    }
+    std::printf("[Wave C5 Fused Q+KV NormRoPE + RopeHeads] dq=%g dk=%g dr=%g rope_rt=%g: PASS!\n",
+                dq, dk, dr, drope);
+    cudaFree(dQa); cudaFree(dQn); cudaFree(dQrRef); cudaFree(dQrGot);
+    cudaFree(dYkv); cudaFree(dKvn); cudaFree(dKRef); cudaFree(dKGot);
+    cudaFree(dRing); cudaFree(dO); cudaFree(dCos); cudaFree(dSin);
+    cudaFree(dPos); cudaFree(dSlots);
+  }
+
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);
 

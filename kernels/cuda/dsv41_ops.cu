@@ -170,6 +170,113 @@ __global__ void k_gather_compress2_rmsnorm(const float* __restrict__ raw_kv,
   }
 }
 
+// Fused parallel Q-RMSNorm + KV-RMSNorm-RoPE-RingStore for decode attention (grid=(2, R), 256t).
+// blockIdx.x == 0: RMSNorm(qa[r, 0..q_dim)) -> qr[r, 0..q_dim)
+// blockIdx.x == 1: RMSNorm(ykv[r, 0..hd)) + BF16 round + tail RoPE -> kout[r] & ring[slots[r]]
+__global__ void __launch_bounds__(256)
+k_q_kv_norm_rope(const __nv_bfloat16* __restrict__ qa, const __nv_bfloat16* __restrict__ q_norm,
+                 __nv_bfloat16* __restrict__ qr, int q_dim,
+                 const __nv_bfloat16* __restrict__ ykv, const __nv_bfloat16* __restrict__ kv_norm,
+                 const float* __restrict__ cos_t, const float* __restrict__ sin_t,
+                 const int64_t* __restrict__ pos, __nv_bfloat16* __restrict__ ring,
+                 int64_t ring_total_rows, const int64_t* __restrict__ slots,
+                 __nv_bfloat16* __restrict__ kout, int hd, int rd_dim, int rows, float eps) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  __shared__ float wsum[8];
+
+  if (blockIdx.x == 0) {
+    const __nv_bfloat16* x = qa + static_cast<int64_t>(r) * q_dim;
+    __nv_bfloat16* o = qr + static_cast<int64_t>(r) * q_dim;
+    float sq = 0.0f;
+    for (int c = tid; c < q_dim; c += 256) {
+      const float v = __bfloat162float(x[c]);
+      sq = __fadd_rn(sq, __fmul_rn(v, v));
+    }
+    for (int off = 16; off > 0; off >>= 1) sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, off));
+    if (lane == 0) wsum[warp] = sq;
+    __syncthreads();
+    float tot = (tid < 8) ? wsum[tid] : 0.0f;
+    if (warp == 0) {
+      for (int off = 4; off > 0; off >>= 1) tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+      if (lane == 0) wsum[0] = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / static_cast<float>(q_dim)), eps));
+    }
+    __syncthreads();
+    const float inv = wsum[0];
+    for (int c = tid; c < q_dim; c += 256) {
+      const float y = __fmul_rn(__bfloat162float(x[c]), inv);
+      o[c] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(q_norm[c]), y));
+    }
+    return;
+  }
+
+  // blockIdx.x == 1: KV RMSNorm + RoPE + RingStore (hd <= 1024)
+  const __nv_bfloat16* x = ykv + static_cast<int64_t>(r) * hd;
+  __shared__ __nv_bfloat16 s_kv[1024];
+  float sq = 0.0f;
+  for (int c = tid; c < hd; c += 256) {
+    const float v = __bfloat162float(x[c]);
+    sq = __fadd_rn(sq, __fmul_rn(v, v));
+  }
+  for (int off = 16; off > 0; off >>= 1) sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, off));
+  if (lane == 0) wsum[warp] = sq;
+  __syncthreads();
+  float tot = (tid < 8) ? wsum[tid] : 0.0f;
+  if (warp == 0) {
+    for (int off = 4; off > 0; off >>= 1) tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+    if (lane == 0) wsum[0] = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / static_cast<float>(hd)), eps));
+  }
+  __syncthreads();
+  const float inv = wsum[0];
+  for (int c = tid; c < hd; c += 256) {
+    const float y = __fmul_rn(__bfloat162float(x[c]), inv);
+    s_kv[c] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(kv_norm[c]), y));
+  }
+  __syncthreads();
+  const int half = rd_dim >> 1;
+  if (tid < half) {
+    const int off = hd - rd_dim + 2 * tid;
+    const float a = __bfloat162float(s_kv[off]);
+    const float b = __bfloat162float(s_kv[off + 1]);
+    const int64_t tp = pos[r] * half + tid;
+    const float cs = cos_t[tp];
+    const float sn = sin_t[tp];
+    s_kv[off] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, cs), __fmul_rn(b, sn)));
+    s_kv[off + 1] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, cs)));
+  }
+  __syncthreads();
+  __nv_bfloat16* ko = kout + static_cast<int64_t>(r) * hd;
+  const int64_t sl = slots[r];
+  __nv_bfloat16* ro = (sl >= 0 && sl < ring_total_rows) ? (ring + sl * hd) : nullptr;
+  for (int c = tid; c < hd; c += 256) {
+    const __nv_bfloat16 v = s_kv[c];
+    ko[c] = v;
+    if (ro != nullptr) ro[c] = v;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_rope_heads_bf16(__nv_bfloat16* __restrict__ X, int64_t h_stride, const float* __restrict__ cos_t,
+                  const float* __restrict__ sin_t, const int64_t* __restrict__ pos, int rows, int h,
+                  int hd, int rd_dim, int inverse) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int hi = static_cast<int>(blockIdx.x);
+  const int half = rd_dim >> 1;
+  const int j = static_cast<int>(threadIdx.x);
+  if (r >= rows || hi >= h || j >= half) return;
+  const int64_t tp = pos[r] * half + j;
+  const float cs = cos_t[tp];
+  const float sn = inverse ? -sin_t[tp] : sin_t[tp];
+  __nv_bfloat16* p = X + (static_cast<int64_t>(r) * h_stride + hi) * hd + (hd - rd_dim) + 2 * j;
+  const float a = __bfloat162float(p[0]);
+  const float b = __bfloat162float(p[1]);
+  p[0] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, cs), __fmul_rn(b, sn)));
+  p[1] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, cs)));
+}
+
 __global__ void k_gather_rows(const uint8_t* src, int64_t sld, const int64_t* idx, uint8_t* dst,
                               int64_t dld, int64_t bytes, int rows) {
   const int r = blockIdx.x;
@@ -817,6 +924,42 @@ int launch_gather_compress2_rmsnorm(uint64_t raw_kv_f32, uint64_t raw_score_f32,
       reinterpret_cast<const int64_t*>(gi_i64), reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
       reinterpret_cast<__nv_bfloat16*>(out_bf16), static_cast<int>(rows), static_cast<int>(hd),
       eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_q_kv_norm_rope(uint64_t qa_bf16, uint64_t q_norm_bf16, uint64_t qr_bf16, size_t q_dim,
+                          uint64_t ykv_bf16, uint64_t kv_norm_bf16, uint64_t cos_f32,
+                          uint64_t sin_f32, uint64_t pos_i64, uint64_t ring_bf16,
+                          size_t ring_total_rows, uint64_t slots_i64, uint64_t kout_bf16,
+                          size_t hd, size_t rd_dim, size_t rows, float eps, Stream stream) {
+  if (rows == 0) return 0;
+  dim3 grid(2u, static_cast<uint32_t>(rows));
+  k_q_kv_norm_rope<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(qa_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
+      reinterpret_cast<__nv_bfloat16*>(qr_bf16), static_cast<int>(q_dim),
+      reinterpret_cast<const __nv_bfloat16*>(ykv_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(kv_norm_bf16),
+      reinterpret_cast<const float*>(cos_f32), reinterpret_cast<const float*>(sin_f32),
+      reinterpret_cast<const int64_t*>(pos_i64), reinterpret_cast<__nv_bfloat16*>(ring_bf16),
+      static_cast<int64_t>(ring_total_rows), reinterpret_cast<const int64_t*>(slots_i64),
+      reinterpret_cast<__nv_bfloat16*>(kout_bf16), static_cast<int>(hd), static_cast<int>(rd_dim),
+      static_cast<int>(rows), eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rope_heads_bf16(uint64_t x_bf16, size_t h_stride, uint64_t cos_f32, uint64_t sin_f32,
+                           uint64_t pos_i64, size_t rows, size_t h, size_t hd, size_t rd_dim,
+                           bool inverse, Stream stream) {
+  if (rows == 0 || h == 0 || rd_dim == 0) return 0;
+  const uint32_t half = static_cast<uint32_t>(rd_dim >> 1);
+  const uint32_t threads = (half <= 32u) ? 32u : std::min<uint32_t>(256u, ((half + 31u) / 32u) * 32u);
+  dim3 grid(static_cast<uint32_t>(h), static_cast<uint32_t>(rows));
+  k_rope_heads_bf16<<<grid, threads, 0, stream>>>(
+      reinterpret_cast<__nv_bfloat16*>(x_bf16), static_cast<int64_t>(h_stride),
+      reinterpret_cast<const float*>(cos_f32), reinterpret_cast<const float*>(sin_f32),
+      reinterpret_cast<const int64_t*>(pos_i64), static_cast<int>(rows), static_cast<int>(h),
+      static_cast<int>(hd), static_cast<int>(rd_dim), inverse ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

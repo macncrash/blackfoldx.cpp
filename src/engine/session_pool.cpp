@@ -684,9 +684,29 @@ void SessionPool::scheduler_loop() {
         free_slots.size() >= 2 && !stop_requested_.load(std::memory_order_acquire)) {
       constexpr size_t kBatchShortMaxPromptLen = 128;
       constexpr size_t kBatchShortMaxTotalTokens = 1024;
+      static const int coalesce_us = [] {
+        if (const char* e = std::getenv("BLACKFOLD_SESSION_SHORT_COALESCE_US"); e && e[0]) {
+          const long v = std::strtol(e, nullptr, 10);
+          return (v > 0) ? static_cast<int>(std::min<long>(v, 5000)) : 0;
+        }
+        return 400;  // 0.4ms idle micro-coalesce so simultaneous C=4/C=8 HTTP arrivals batch in 1 pass
+      }();
       std::vector<std::shared_ptr<RequestState>> batch_reqs;
       {
-        std::lock_guard<std::mutex> plock(pool_mu_);
+        std::unique_lock<std::mutex> plock(pool_mu_);
+        // When completely idle and 1 short prompt has just arrived, wait up to coalesce_us
+        // (0.4ms) for concurrent HTTP requests in a burst to finish tokenizing & enqueueing
+        // so all B slots enter a SINGLE batched prefill instead of 1 + (B-1).
+        if (coalesce_us > 0 && active.empty() && !stopped_ && exclusive_waiters_ == 0 &&
+            queue_.size() == 1 && !queue_.front()->cancelled.load(std::memory_order_acquire)) {
+          const size_t pl0 = queue_.front()->req.prompt_tokens.size();
+          if (pl0 > 0 && pl0 <= kBatchShortMaxPromptLen) {
+            const size_t want_q = std::min<size_t>(free_slots.size(), 8);
+            pool_cv_.wait_for(plock, std::chrono::microseconds(coalesce_us), [&]() {
+              return stopped_ || exclusive_waiters_ > 0 || queue_.size() >= want_q;
+            });
+          }
+        }
         if (!stopped_ && exclusive_waiters_ == 0 && queue_.size() >= 2) {
           // Count eligible contiguous short prompts at front of queue (skipping pre-cancelled).
           size_t avail = std::min<size_t>(free_slots.size(), 8);

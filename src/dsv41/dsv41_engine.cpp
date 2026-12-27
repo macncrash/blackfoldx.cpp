@@ -4158,12 +4158,22 @@ struct DeepSeekV41Engine::Impl {
     // 2. q_kv_norm + wq_b (+ idx_wq_b)
     const size_t ring_total_rows = ring_rows * static_cast<size_t>(max_slots);
     if (w.is_native) {
-      if (!tri::rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, cfg.eps, R,
-                        lay.wq_a.n, err))
-        return false;
-      if (!tri::kv_norm_rope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_total_rows,
-                             rd.g(kWslot), cfg.eps, true, rd_dim, rd.kout, R, hd, err))
-        return false;
+      if (hd <= 1024 && rd_dim <= 512) {
+        if (launch_q_kv_norm_rope(rd.qa, lay.q_norm, rd.qr, lay.wq_a.n, rd.ykv, lay.kv_norm,
+                                  rope.cos, rope.sin, pos, ring, ring_total_rows, rd.g(kWslot),
+                                  rd.kout, hd, rd_dim, R, cfg.eps, cu_stream()) != 0) {
+          err = "launch_q_kv_norm_rope failed";
+          return false;
+        }
+      } else {
+        if (!tri::rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, cfg.eps, R,
+                          lay.wq_a.n, err))
+          return false;
+        if (!tri::kv_norm_rope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring,
+                               ring_total_rows, rd.g(kWslot), cfg.eps, true, rd_dim, rd.kout, R,
+                               hd, err))
+          return false;
+      }
       Exl3RopeOut qrope{rope.cos, rope.sin, pos, static_cast<uint32_t>(hd),
                         static_cast<uint32_t>(rd_dim), true};
       if (!native.linear(cu_stream(), lay.wq_b, rd.qr, lay.wq_a.n, rd.q, hl_stride * hd,
@@ -4378,9 +4388,16 @@ struct DeepSeekV41Engine::Impl {
 
     // 5. wo_a -> wo_b
     if (w.is_native) {
-      if (!tri::rope_heads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd, err,
-                           hl_stride))
+      if (rd_dim <= 512) {
+        if (launch_rope_heads_bf16(rd.o, hl_stride, rope.cos, rope.sin, pos, R, hl, hd, rd_dim,
+                                   true, cu_stream()) != 0) {
+          err = "launch_rope_heads_bf16(rd.o) failed";
+          return false;
+        }
+      } else if (!tri::rope_heads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd, err,
+                                  hl_stride)) {
         return false;
+      }
       const size_t uw = lay.groups * lay.wo_a[0].n;
       const size_t gk = hl * hd / lay.groups;
       size_t col = 0;

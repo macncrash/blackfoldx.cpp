@@ -25,6 +25,14 @@ int launch_scatter_pair_rows_f32(uint64_t src0, uint64_t src1, uint64_t idx_i64,
 int launch_gather_compress2_rmsnorm(uint64_t raw_kv_f32, uint64_t raw_score_f32, uint64_t gi_i64,
                                     uint64_t norm_w_bf16, uint64_t out_bf16, size_t rows,
                                     size_t hd, float eps, Stream stream);
+int launch_q_kv_norm_rope(uint64_t qa_bf16, uint64_t q_norm_bf16, uint64_t qr_bf16, size_t q_dim,
+                          uint64_t ykv_bf16, uint64_t kv_norm_bf16, uint64_t cos_f32,
+                          uint64_t sin_f32, uint64_t pos_i64, uint64_t ring_bf16,
+                          size_t ring_total_rows, uint64_t slots_i64, uint64_t kout_bf16,
+                          size_t hd, size_t rd_dim, size_t rows, float eps, Stream stream);
+int launch_rope_heads_bf16(uint64_t x_bf16, size_t h_stride, uint64_t cos_f32, uint64_t sin_f32,
+                           uint64_t pos_i64, size_t rows, size_t h, size_t hd, size_t rd_dim,
+                           bool inverse, Stream stream);
 int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint64_t dst,
                        size_t dst_ld_bytes, size_t row_bytes, size_t rows, Stream stream);
 

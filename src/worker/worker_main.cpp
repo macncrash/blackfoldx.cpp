@@ -43,6 +43,8 @@
 #include "blackfold/dsv41_engine.hpp"
 #include "blackfold/dsv41_rdma.hpp"
 #include "blackfold/glm5_engine.hpp"
+#endif
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
 #include "blackfold/inkling2_engine.hpp"
 #endif
 #endif
@@ -422,8 +424,10 @@ struct GpuRuntime {
   std::unique_ptr<bf::SessionPool> session_pool;
 #ifdef BLACKFOLD_HAS_CUDA
   bf::dsv41::DeepSeekV41Engine dsv41_engine;
-  bf::inkling2::Inkling2Engine inkling2_engine;
   bf::glm5::Glm5Engine glm5_engine;
+#endif
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
+  bf::inkling2::Inkling2Engine inkling2_engine;
 #endif
   std::mutex mu;
   uint32_t eos_token_id = 248044u;
@@ -434,7 +438,7 @@ struct GpuRuntime {
   bool ready = false;
 };
 
-#ifdef BLACKFOLD_HAS_CUDA
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
 class Inkling2BatchedBackend final : public bf::IBatchedModelBackend {
  public:
   explicit Inkling2BatchedBackend(bf::inkling2::Inkling2Engine& eng) : eng_(eng) {}
@@ -531,7 +535,9 @@ class Inkling2BatchedBackend final : public bf::IBatchedModelBackend {
  private:
   bf::inkling2::Inkling2Engine& eng_;
 };
+#endif
 
+#ifdef BLACKFOLD_HAS_CUDA
 class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
  public:
   explicit Dsv41BatchedBackend(bf::dsv41::DeepSeekV41Engine& eng) : eng_(eng) {}
@@ -1478,7 +1484,9 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
       prompt_tok_count, static_cast<uint32_t>(st.prefix_cache_hit_tokens), direct_seq});
   return conn.send_frame(eos, eos_raw.data(), eos_raw.size());
 }
+#endif
 
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
 // Translates Inkling-2 native channel tokens into standard `<think>...</think>` and
 // `<tool_call>...</tool_call>` markers for StreamTagParser in blackfold-router.
 struct Inkling2TokenDecoder {
@@ -1876,7 +1884,9 @@ bool serve_inkling2(bf::TcpTransport& conn, const bf::Frame& req) {
   eos.seq = static_cast<uint32_t>(generated.size());
   return conn.send_frame(eos, nullptr, 0);
 }
+#endif
 
+#ifdef BLACKFOLD_HAS_CUDA
 bool serve_glm5(bf::TcpTransport& conn, const bf::Frame& req) {
   const bool is_text = (req.header.flags & bf::wire_flags::kText) != 0;
   const int max_tokens = req.header.seq > 0 ? static_cast<int>(req.header.seq) : 256;
@@ -2066,6 +2076,8 @@ bool load_engine(const WorkerOptions& opt) {
     gpu().ready = true;
     return true;
   }
+#endif
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
   if (opt.arch == "inkling2") {
     if (opt.kv_quant_mode == 1) {
       std::cerr << "blackfold-worker: --kv-quant fp8 is not supported on --arch inkling2 "
@@ -2134,6 +2146,8 @@ bool load_engine(const WorkerOptions& opt) {
     gpu().ready = true;
     return true;
   }
+#endif
+#ifdef BLACKFOLD_HAS_CUDA
   if (opt.arch == "glm5") {
     if (opt.kv_quant_mode == 2) {
       std::cerr << "blackfold-worker: --kv-quant q4 is not yet supported on --arch glm5 "
@@ -2349,12 +2363,14 @@ void serve_router_conn(bf::TcpTransport conn) {
         if (!serve_dsv41(conn, req)) return;
         continue;
       }
-      if (gpu().is_inkling2) {
-        if (!serve_inkling2(conn, req)) return;
-        continue;
-      }
       if (gpu().is_glm5) {
         if (!serve_glm5(conn, req)) return;
+        continue;
+      }
+#endif
+#if defined(BLACKFOLD_HAS_CUDA) || defined(BLACKFOLD_HAS_XPU)
+      if (gpu().is_inkling2) {
+        if (!serve_inkling2(conn, req)) return;
         continue;
       }
 #endif

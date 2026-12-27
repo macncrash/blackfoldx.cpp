@@ -152,6 +152,7 @@ elseif(BLACKFOLD_ENABLE_XPU)
     add_library(blackfold_xpu STATIC
         backends/xpu/ze_runtime.cpp
         backends/xpu/qwen4_xpu_engine.cpp
+        backends/xpu/inkling2_xpu_engine.cpp
     )
     target_include_directories(blackfold_xpu PUBLIC include)
     target_compile_options(blackfold_xpu PRIVATE -Wall -Wextra)
@@ -172,6 +173,10 @@ elseif(BLACKFOLD_ENABLE_XPU)
     add_executable(blackfold-qwen4-cli tools/qwen4_cli.cpp)
     target_link_libraries(blackfold-qwen4-cli PRIVATE blackfold_engine)
     target_compile_options(blackfold-qwen4-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(blackfold-inkling2-cli tools/inkling2_cli.cpp)
+    target_link_libraries(blackfold-inkling2-cli PRIVATE blackfold_engine)
+    target_compile_options(blackfold-inkling2-cli PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(blackfold-worker

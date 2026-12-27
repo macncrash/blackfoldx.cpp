@@ -168,29 +168,22 @@ class Qwen4Engine {
 };
 
 #if defined(BLACKFOLD_HAS_XPU) && !defined(BLACKFOLD_HAS_CUDA)
-inline bool Qwen4Engine::generate_sampled(const std::vector<uint32_t>& prompt_tokens,
-                                          int max_new_tokens,
-                                          const SamplingParams& /*sampling*/,
-                                          const std::function<bool(uint32_t)>& on_token,
-                                          std::vector<uint32_t>& generated,
-                                          std::string& err) {
-  return generate_greedy(prompt_tokens, max_new_tokens, on_token, generated, err);
-}
-
 inline bool Qwen4Engine::generate_sampled_multimodal(
     const std::vector<uint32_t>& prompt_tokens,
     const std::vector<int32_t>& vis_slot_idx,
-    const std::vector<uint16_t>& vis_embeds_bf16,
-    const std::vector<int32_t>& mrope_pos_3d,
-    int32_t post_prefill_rope_delta,
+    const std::vector<uint16_t>& /*vis_embeds_bf16*/,
+    const std::vector<int32_t>& /*mrope_pos_3d*/,
+    int32_t /*post_prefill_rope_delta*/,
     int max_new_tokens,
-    const SamplingParams& /*sampling*/,
+    const SamplingParams& sampling,
     const std::function<bool(uint32_t)>& on_token,
     std::vector<uint32_t>& generated,
     std::string& err) {
-  return generate_greedy_multimodal(prompt_tokens, vis_slot_idx, vis_embeds_bf16, mrope_pos_3d,
-                                    post_prefill_rope_delta, max_new_tokens, on_token,
-                                    generated, err);
+  if (!vis_slot_idx.empty()) {
+    err = "multimodal vision generation is not yet supported on the XPU backend";
+    return false;
+  }
+  return generate_sampled(prompt_tokens, max_new_tokens, sampling, on_token, generated, err);
 }
 
 inline int Qwen4Engine::max_slots() const { return 1; }

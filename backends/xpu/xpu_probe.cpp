@@ -133,8 +133,8 @@ bool bench_gemv(Probe& c, const char* name, const char* kernel, int n, int k, si
   CHECK(c.mod.kernel(kernel, kern, err));
   const size_t wbytes = static_cast<size_t>(n) * w_bytes_per_row_x2 / 2;  // weight bytes
   size_t sbytes = 0;
-  if (mode == 1) sbytes = static_cast<size_t>(n) * (k / 32);  // MXFP8 UE8M0 scales
-  if (mode == 0) sbytes = static_cast<size_t>(n) * 4;         // W8A16 row scales
+  if (mode == 1 || mode == 11) sbytes = static_cast<size_t>(n) * (k / 32);  // MXFP8 UE8M0 scales
+  if (mode == 0 || mode == 10) sbytes = static_cast<size_t>(n) * 4;         // W8A16 row scales
   const size_t per = wbytes + sbytes;
   int copies = static_cast<int>(std::clamp<size_t>((384u << 20) / per, 1, 64));
   std::vector<Buffer> w(copies), s(copies);
@@ -146,10 +146,10 @@ bool bench_gemv(Probe& c, const char* name, const char* kernel, int n, int k, si
   for (int i = 0; i < copies; ++i) {
     w[i] = c.dev.alloc_device(wbytes, err);
     if (!w[i]) return false;
-    CHECK(c.dev.fill(w[i].ptr(), mode == 1 ? 0x38 : 0x01, wbytes, err));  // E4M3 1.0 / int8 1
+    CHECK(c.dev.fill(w[i].ptr(), (mode == 1 || mode == 11) ? 0x38 : 0x01, wbytes, err));  // E4M3 1.0 / int8 1
     s[i] = c.dev.alloc_device(std::max<size_t>(sbytes, 16), err);
     if (!s[i]) return false;
-    if (mode == 0) CHECK(c.dev.upload(s[i].ptr(), rs.data(), rs.size() * 4, err));
+    if (mode == 0 || mode == 10) CHECK(c.dev.upload(s[i].ptr(), rs.data(), rs.size() * 4, err));
     else CHECK(c.dev.fill(s[i].ptr(), 127, std::max<size_t>(sbytes, 16), err));  // UE8M0 2^0
   }
   CHECK(c.dev.synchronize(err));
@@ -159,6 +159,8 @@ bool bench_gemv(Probe& c, const char* name, const char* kernel, int n, int k, si
                      [&](int i) {
                        const int j = i % copies;
                        // w8a16: (x, w, row_scale, y, ...)   mxfp8: (x, w, ue8m0_scale, y, ...)
+                       if (mode == 10) return kern.launch(D1(cdiv(n, 16)), l, err, x.ptr(), w[j].ptr(), s[j].ptr(), y.ptr(), I(n), I(k));
+                       if (mode == 11) return kern.launch(g, l, err, x.ptr(), w[j].ptr(), s[j].ptr(), y.ptr(), I(n), I(k));
                        return kern.launch(g, l, err, x.ptr(), w[j].ptr(), s[j].ptr(), y.ptr(), I(1), I(n), I(k));
                      },
                      us, err));
@@ -226,6 +228,48 @@ bool bench_moe(Probe& c, Results& r, std::string& err) {
   r.have_moe = true;
   std::printf("  q4_moe_nvfp4 top_k=8 of 256 experts: %8.1f us/layer   %8.1f GB/s   (%.2f MB touched per layer; gate+up+down kernels)\n",
               us, r.moe_gbs, r.moe_bytes_layer / 1e6);
+  Kernel gu1, dn1;
+  if (c.mod.kernel("q4_moe_nvfp4_gate_up_r1", gu1, err) && c.mod.kernel("q4_moe_nvfp4_down_r1", dn1, err)) {
+    double us1 = 0;
+    CHECK(time_batched(c.dev, 8, sets,
+                       [&](int i) {
+                         void* pk = off(dp.ptr(), static_cast<size_t>(i % sets) * top_k * 4);
+                         return gu1.launch(D2(cdiv(inter, 16), top_k), D1(geom::kMoeWg), err, x.ptr(), pk, pr[0].tw.ptr(),
+                                           pr[0].ts.ptr(), pr[0].tg.ptr(), pr[1].tw.ptr(), pr[1].ts.ptr(), pr[1].tg.ptr(), h.ptr(),
+                                           I(top_k), I(hidden), I(inter), I(E)) &&
+                                dn1.launch(D2(cdiv(hidden, 32), top_k), D1(geom::kMoeWg), err, h.ptr(), pk, pr[2].tw.ptr(),
+                                           pr[2].ts.ptr(), pr[2].tg.ptr(), eo.ptr(), I(top_k), I(hidden), I(inter), I(E));
+                       },
+                       us1, err));
+    const double gbs1 = r.moe_bytes_layer / (us1 * 1e3);
+    r.moe_us = us1;
+    r.moe_gbs = gbs1;
+    std::printf("  q4_moe_nvfp4_r1 (SLM+shfl) top_k=8 : %8.1f us/layer   %8.1f GB/s\n", us1, gbs1);
+  }
+  return true;
+}
+
+bool bench_xmx(Probe& c, std::string& err) {
+  Kernel kbf, kmx;
+  if (!c.mod.kernel("q4_xmx_gemm_bf16", kbf, err) || !c.mod.kernel("q4_xmx_gemm_mxfp8", kmx, err)) return true;
+  const int M = 256, N = 8192, K = 2048;
+  Buffer x = c.dev.alloc_device(static_cast<size_t>(M) * K * 2, err);
+  Buffer wbf = c.dev.alloc_device(static_cast<size_t>(N) * K * 2, err);
+  Buffer wmx = c.dev.alloc_device(static_cast<size_t>(N) * K, err);
+  Buffer smx = c.dev.alloc_device(static_cast<size_t>(N) * (K / 32), err);
+  Buffer y = c.dev.alloc_device(static_cast<size_t>(M) * N * 2, err);
+  if (!x || !wbf || !wmx || !smx || !y) return false;
+  CHECK(c.dev.fill(x.ptr(), 0x3c, x.bytes(), err));
+  CHECK(c.dev.fill(wbf.ptr(), 0x3c, wbf.bytes(), err));
+  CHECK(c.dev.fill(wmx.ptr(), 0x38, wmx.bytes(), err));
+  CHECK(c.dev.fill(smx.ptr(), 127, smx.bytes(), err));
+  const Dim3 g = D2(cdiv(N, 64), cdiv(M, 32)), l = D1(128);
+  double us_bf = 0, us_mx = 0;
+  CHECK(time_batched(c.dev, 4, c.iters, [&](int) { return kbf.launch(g, l, err, x.ptr(), wbf.ptr(), y.ptr(), I(M), I(N), I(K)); }, us_bf, err));
+  CHECK(time_batched(c.dev, 4, c.iters, [&](int) { return kmx.launch(g, l, err, x.ptr(), wmx.ptr(), smx.ptr(), y.ptr(), I(M), I(N), I(K)); }, us_mx, err));
+  const double flops = 2.0 * M * N * K;
+  std::printf("  q4_xmx_gemm_bf16  [256,8192,2048]  : %8.1f us   %7.2f TFLOPS  (Battlemage Xe2 DPAS)\n", us_bf, flops / (us_bf * 1e6));
+  std::printf("  q4_xmx_gemm_mxfp8 [256,8192,2048]  : %8.1f us   %7.2f TFLOPS  (Battlemage Xe2 DPAS)\n", us_mx, flops / (us_mx * 1e6));
   return true;
 }
 
@@ -395,14 +439,17 @@ int main(int argc, char** argv) {
   if (ok) {
     double us = 0, gbs = 0;
     ok = bench_gemv(c, "q4_gemv_w8a16 [248320,2048] lm_head", "q4_gemv_w8a16", 248320, 2048, 2u * 2048, 0, us, gbs, err);
+    ok = ok && bench_gemv(c, "q4_gemv_w8a16_r1 [248320,2048] SLM ", "q4_gemv_w8a16_r1", 248320, 2048, 2u * 2048, 10, us, gbs, err);
     r.lm_head_us = us, r.lm_head_gbs = gbs, r.have_gemv = ok;
   }
   if (ok) {
     double us = 0, gbs = 0;
     ok = bench_gemv(c, "q4_gemv_mxfp8  [8192,2048] in_proj_qkv", "q4_gemv_mxfp8", 8192, 2048, 2u * 2048, 1, us, gbs, err);
+    ok = ok && bench_gemv(c, "q4_gemv_mxfp8_r1 [8192,2048] SLM+LUT ", "q4_gemv_mxfp8_r1", 8192, 2048, 2u * 2048, 11, us, gbs, err);
     r.mx_us = us, r.mx_gbs = gbs;
   }
   ok = ok && bench_moe(c, r, err);
+  ok = ok && bench_xmx(c, err);
   ok = ok && bench_ple(c, r, err);
   if (!ok) {
     std::fprintf(stderr, "benchmark failed: %s\n", err.c_str());

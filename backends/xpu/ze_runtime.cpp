@@ -266,6 +266,13 @@ struct ZeQueueDesc {
   uint32_t ordinal = 0, index = 0, flags = 0, mode = 0, priority = 0;
 };
 constexpr uint32_t kQueueInOrder = 1u << 1;
+struct ZeCommandListDesc {
+  uint32_t stype = 0xf;  // ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC
+  const void* pNext = nullptr;
+  uint32_t commandQueueGroupOrdinal = 0;
+  uint32_t flags = 0;
+};
+constexpr uint32_t kCmdListInOrder = 1u << 3;  // ZE_COMMAND_LIST_FLAG_IN_ORDER (ZE_BIT(3))
 struct ZeDeviceAllocDesc {
   uint32_t stype = 0x15;
   const void* pNext = nullptr;
@@ -326,8 +333,15 @@ struct Api {
   uint32_t (*zeDeviceGetMemoryProperties)(H, uint32_t*, ZeMemoryProperties*) = nullptr;
   uint32_t (*zeContextCreate)(H, const ZeContextDesc*, H*) = nullptr;
   uint32_t (*zeContextDestroy)(H) = nullptr;
+  uint32_t (*zeCommandQueueCreate)(H, H, const ZeQueueDesc*, H*) = nullptr;
+  uint32_t (*zeCommandQueueDestroy)(H) = nullptr;
+  uint32_t (*zeCommandQueueExecuteCommandLists)(H, uint32_t, H*, H) = nullptr;
+  uint32_t (*zeCommandQueueSynchronize)(H, uint64_t) = nullptr;
+  uint32_t (*zeCommandListCreate)(H, H, const ZeCommandListDesc*, H*) = nullptr;
   uint32_t (*zeCommandListCreateImmediate)(H, H, const ZeQueueDesc*, H*) = nullptr;
   uint32_t (*zeCommandListDestroy)(H) = nullptr;
+  uint32_t (*zeCommandListClose)(H) = nullptr;
+  uint32_t (*zeCommandListReset)(H) = nullptr;
   uint32_t (*zeCommandListHostSynchronize)(H, uint64_t) = nullptr;
   uint32_t (*zeCommandListAppendLaunchKernel)(H, H, const ZeGroupCount*, H, uint32_t, H*) = nullptr;
   uint32_t (*zeCommandListAppendMemoryCopy)(H, void*, const void*, size_t, H, uint32_t, H*) = nullptr;
@@ -363,7 +377,9 @@ std::string hex(uint32_t v) {
 struct Ctx {
   void* lib = nullptr;
   Api api;
-  H driver = nullptr, device = nullptr, context = nullptr, list = nullptr;
+  H driver = nullptr, device = nullptr, context = nullptr, list = nullptr, queue = nullptr;
+  H active_list = nullptr;
+  bool capture_needs_barrier = false;
   H pool = nullptr;
   H events[2] = {nullptr, nullptr};
   bool event_pending[2] = {false, false};
@@ -373,11 +389,13 @@ struct Ctx {
 
   ~Ctx() {
     if (list) api.zeCommandListHostSynchronize(list, kForever);
+    if (queue) api.zeCommandQueueSynchronize(queue, kForever);
     for (void*& s : staging)
       if (s) api.zeMemFree(context, s);
     for (H e : events)
       if (e) api.zeEventDestroy(e);
     if (pool) api.zeEventPoolDestroy(pool);
+    if (queue) api.zeCommandQueueDestroy(queue);
     if (list) api.zeCommandListDestroy(list);
     if (context) api.zeContextDestroy(context);
     // The loader stays mapped for the life of the process (other handles may outlive this Ctx).
@@ -417,8 +435,15 @@ bool load_api(Ctx& c, std::string& err) {
   BF_LOAD(zeDeviceGetMemoryProperties);
   BF_LOAD(zeContextCreate);
   BF_LOAD(zeContextDestroy);
+  BF_LOAD(zeCommandQueueCreate);
+  BF_LOAD(zeCommandQueueDestroy);
+  BF_LOAD(zeCommandQueueExecuteCommandLists);
+  BF_LOAD(zeCommandQueueSynchronize);
+  BF_LOAD(zeCommandListCreate);
   BF_LOAD(zeCommandListCreateImmediate);
   BF_LOAD(zeCommandListDestroy);
+  BF_LOAD(zeCommandListClose);
+  BF_LOAD(zeCommandListReset);
   BF_LOAD(zeCommandListHostSynchronize);
   BF_LOAD(zeCommandListAppendLaunchKernel);
   BF_LOAD(zeCommandListAppendMemoryCopy);
@@ -501,6 +526,13 @@ found:
     qd.mode = 2;  // asynchronous
     if (!ze_ok(a.zeCommandListCreateImmediate(c->context, c->device, &qd, &c->list), "zeCommandListCreateImmediate", err))
       return false;
+    c->active_list = c->list;
+    // Regular command queue for executing captured (reusable) command lists.
+    if (a.zeCommandQueueCreate(c->context, c->device, &qd, &c->queue) != 0) {
+      qd.flags = 0;
+      if (!ze_ok(a.zeCommandQueueCreate(c->context, c->device, &qd, &c->queue), "zeCommandQueueCreate", err))
+        return false;
+    }
 
     ZeEventPoolDesc pd;
     pd.flags = kPoolHostVisible;
@@ -611,25 +643,99 @@ void Buffer::reset() {
 bool Device::copy(void* dst, const void* src, size_t bytes, std::string& err) {
   if (!ctx_) return err = "device not open", false;
   if (bytes == 0) return true;
-  return ze_ok(ctx_->api.zeCommandListAppendMemoryCopy(ctx_->list, dst, src, bytes, nullptr, 0, nullptr),
-               "zeCommandListAppendMemoryCopy", err);
+  if (!ze_ok(ctx_->api.zeCommandListAppendMemoryCopy(ctx_->active_list, dst, src, bytes, nullptr, 0, nullptr),
+             "zeCommandListAppendMemoryCopy", err))
+    return false;
+  if (ctx_->capture_needs_barrier)
+    return ze_ok(ctx_->api.zeCommandListAppendBarrier(ctx_->active_list, nullptr, 0, nullptr),
+                 "zeCommandListAppendBarrier", err);
+  return true;
 }
 
 bool Device::fill(void* dst, uint8_t value, size_t bytes, std::string& err) {
   if (!ctx_) return err = "device not open", false;
   if (bytes == 0) return true;
-  return ze_ok(ctx_->api.zeCommandListAppendMemoryFill(ctx_->list, dst, &value, 1, bytes, nullptr, 0, nullptr),
-               "zeCommandListAppendMemoryFill", err);
+  if (!ze_ok(ctx_->api.zeCommandListAppendMemoryFill(ctx_->active_list, dst, &value, 1, bytes, nullptr, 0, nullptr),
+             "zeCommandListAppendMemoryFill", err))
+    return false;
+  if (ctx_->capture_needs_barrier)
+    return ze_ok(ctx_->api.zeCommandListAppendBarrier(ctx_->active_list, nullptr, 0, nullptr),
+                 "zeCommandListAppendBarrier", err);
+  return true;
 }
 
 bool Device::barrier(std::string& err) {
   if (!ctx_) return err = "device not open", false;
-  return ze_ok(ctx_->api.zeCommandListAppendBarrier(ctx_->list, nullptr, 0, nullptr), "zeCommandListAppendBarrier", err);
+  return ze_ok(ctx_->api.zeCommandListAppendBarrier(ctx_->active_list, nullptr, 0, nullptr),
+               "zeCommandListAppendBarrier", err);
 }
 
 bool Device::synchronize(std::string& err) {
   if (!ctx_) return err = "device not open", false;
   return ze_ok(ctx_->api.zeCommandListHostSynchronize(ctx_->list, kForever), "zeCommandListHostSynchronize", err);
+}
+
+CommandList::~CommandList() { reset(); }
+void CommandList::reset() {
+  if (ctx_ && handle_) ctx_->api.zeCommandListDestroy(handle_);
+  ctx_.reset();
+  handle_ = nullptr;
+  closed_ = false;
+  in_order_ = false;
+}
+
+bool Device::create_command_list(CommandList& out, std::string& err) {
+  if (!ctx_) return err = "device not open", false;
+  out.reset();
+  ZeCommandListDesc d;
+  d.commandQueueGroupOrdinal = 0;
+  d.flags = kCmdListInOrder;
+  H cl = nullptr;
+  bool in_order = true;
+  if (ctx_->api.zeCommandListCreate(ctx_->context, ctx_->device, &d, &cl) != 0) {
+    d.flags = 0;
+    in_order = false;
+    if (!ze_ok(ctx_->api.zeCommandListCreate(ctx_->context, ctx_->device, &d, &cl), "zeCommandListCreate", err))
+      return false;
+  }
+  out.ctx_ = ctx_;
+  out.handle_ = cl;
+  out.closed_ = false;
+  out.in_order_ = in_order;
+  return true;
+}
+
+bool Device::begin_capture(CommandList& cl, std::string& err) {
+  if (!ctx_) return err = "device not open", false;
+  if (!cl.valid()) return err = "command list not created", false;
+  if (ctx_->active_list != ctx_->list) return err = "capture already in progress", false;
+  if (cl.closed_) {
+    if (!ze_ok(ctx_->api.zeCommandListReset(cl.handle_), "zeCommandListReset", err)) return false;
+    cl.closed_ = false;
+  }
+  ctx_->active_list = cl.handle_;
+  ctx_->capture_needs_barrier = !cl.in_order_;
+  return true;
+}
+
+bool Device::end_capture(CommandList& cl, std::string& err) {
+  if (!ctx_) return err = "device not open", false;
+  if (ctx_->active_list != cl.handle_) return err = "command list is not currently capturing", false;
+  ctx_->active_list = ctx_->list;
+  ctx_->capture_needs_barrier = false;
+  if (!ze_ok(ctx_->api.zeCommandListClose(cl.handle_), "zeCommandListClose", err)) return false;
+  cl.closed_ = true;
+  return true;
+}
+
+bool Device::execute(CommandList& cl, std::string& err) {
+  if (!ctx_) return err = "device not open", false;
+  if (!cl.valid() || !cl.closed_) return err = "command list not closed", false;
+  H h = cl.handle_;
+  if (!ze_ok(ctx_->api.zeCommandQueueExecuteCommandLists(ctx_->queue, 1, &h, nullptr),
+             "zeCommandQueueExecuteCommandLists", err))
+    return false;
+  return ze_ok(ctx_->api.zeCommandQueueSynchronize(ctx_->queue, kForever), "zeCommandQueueSynchronize", err);
 }
 
 bool Device::upload(void* dst, const void* src, size_t bytes, std::string& err) {
@@ -755,10 +861,15 @@ bool Kernel::bind_arg(uint32_t index, const void* value, size_t size, std::strin
 
 bool Kernel::submit(Dim3 groups, std::string& err) {
   ZeGroupCount gc{groups.x, groups.y, groups.z};
-  if (!ze_ok(ctx_->api.zeCommandListAppendLaunchKernel(ctx_->list, handle_, &gc, nullptr, 0, nullptr),
+  if (!ze_ok(ctx_->api.zeCommandListAppendLaunchKernel(ctx_->active_list, handle_, &gc, nullptr, 0, nullptr),
              "zeCommandListAppendLaunchKernel", err)) {
     err += " (kernel " + name_ + ")";
     return false;
+  }
+  if (ctx_->capture_needs_barrier) {
+    if (!ze_ok(ctx_->api.zeCommandListAppendBarrier(ctx_->active_list, nullptr, 0, nullptr),
+               "zeCommandListAppendBarrier", err))
+      return false;
   }
   return true;
 }
@@ -775,6 +886,12 @@ bool Device::copy(void*, const void*, size_t, std::string& err) { return err = k
 bool Device::fill(void*, uint8_t, size_t, std::string& err) { return err = kNoZe, false; }
 bool Device::barrier(std::string& err) { return err = kNoZe, false; }
 bool Device::synchronize(std::string& err) { return err = kNoZe, false; }
+CommandList::~CommandList() = default;
+void CommandList::reset() {}
+bool Device::create_command_list(CommandList&, std::string& err) { return err = kNoZe, false; }
+bool Device::begin_capture(CommandList&, std::string& err) { return err = kNoZe, false; }
+bool Device::end_capture(CommandList&, std::string& err) { return err = kNoZe, false; }
+bool Device::execute(CommandList&, std::string& err) { return err = kNoZe, false; }
 bool Device::upload(void*, const void*, size_t, std::string& err) { return err = kNoZe, false; }
 bool Device::load_native(const std::vector<uint8_t>&, Module&, std::string& err) { return err = kNoZe, false; }
 bool Device::load_spirv(const std::vector<uint8_t>&, const std::string&, Module&, std::string& err) { return err = kNoZe, false; }
@@ -834,6 +951,25 @@ Module& Module::operator=(Module&& o) noexcept {
     handle_ = o.handle_;
     native_ = o.native_;
     o.handle_ = nullptr;
+  }
+  return *this;
+}
+CommandList::CommandList(CommandList&& o) noexcept
+    : ctx_(std::move(o.ctx_)), handle_(o.handle_), closed_(o.closed_), in_order_(o.in_order_) {
+  o.handle_ = nullptr;
+  o.closed_ = false;
+  o.in_order_ = false;
+}
+CommandList& CommandList::operator=(CommandList&& o) noexcept {
+  if (this != &o) {
+    reset();
+    ctx_ = std::move(o.ctx_);
+    handle_ = o.handle_;
+    closed_ = o.closed_;
+    in_order_ = o.in_order_;
+    o.handle_ = nullptr;
+    o.closed_ = false;
+    o.in_order_ = false;
   }
   return *this;
 }

@@ -161,6 +161,30 @@ class Module {
   bool native_ = true;
 };
 
+// Reusable regular Level Zero command list (graph equivalent).  Record once with
+// Device::begin_capture / end_capture, then replay with Device::execute.
+class CommandList {
+ public:
+  CommandList() = default;
+  ~CommandList();
+  CommandList(CommandList&&) noexcept;
+  CommandList& operator=(CommandList&&) noexcept;
+  CommandList(const CommandList&) = delete;
+  CommandList& operator=(const CommandList&) = delete;
+
+  bool valid() const { return handle_ != nullptr; }
+  bool closed() const { return closed_; }
+  bool in_order() const { return in_order_; }
+  void reset();
+
+ private:
+  friend class Device;
+  std::shared_ptr<Ctx> ctx_;
+  void* handle_ = nullptr;
+  bool closed_ = false;
+  bool in_order_ = false;
+};
+
 class Device {
  public:
   Device();
@@ -176,11 +200,17 @@ class Device {
   Buffer alloc_device(size_t bytes, std::string& err);
   Buffer alloc_host(size_t bytes, std::string& err);
 
-  // Asynchronous (submission order) ops on the immediate list.
+  // Asynchronous (submission order) ops on the active list (immediate list, or captured CommandList).
   bool copy(void* dst, const void* src, size_t bytes, std::string& err);
   bool fill(void* dst, uint8_t value, size_t bytes, std::string& err);
   bool barrier(std::string& err);
   bool synchronize(std::string& err);
+
+  // Regular command list capture & replay (Level Zero graph equivalent).
+  bool create_command_list(CommandList& out, std::string& err);
+  bool begin_capture(CommandList& cl, std::string& err);
+  bool end_capture(CommandList& cl, std::string& err);
+  bool execute(CommandList& cl, std::string& err);  // executes on regular queue and waits for completion
 
   // Host (pageable or mmap) -> USM through two pinned 32 MB staging buffers; returns once the data
   // is resident in `dst`.

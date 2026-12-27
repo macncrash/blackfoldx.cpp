@@ -682,14 +682,14 @@ void SessionPool::scheduler_loop() {
     bool did_short_batch = false;
     if (!prefilling_req && backend_.supports_batched_short_prefill() &&
         free_slots.size() >= 2 && !stop_requested_.load(std::memory_order_acquire)) {
-      constexpr size_t kBatchShortMaxPromptLen = 128;
-      constexpr size_t kBatchShortMaxTotalTokens = 1024;
+      constexpr size_t kBatchShortMaxPromptLen = 512;
+      constexpr size_t kBatchShortMaxTotalTokens = 4096;
       static const int coalesce_us = [] {
         if (const char* e = std::getenv("BLACKFOLD_SESSION_SHORT_COALESCE_US"); e && e[0]) {
           const long v = std::strtol(e, nullptr, 10);
           return (v > 0) ? static_cast<int>(std::min<long>(v, 5000)) : 0;
         }
-        return 400;  // 0.4ms idle micro-coalesce so simultaneous C=4/C=8 HTTP arrivals batch in 1 pass
+        return 2000;  // 2ms idle micro-coalesce so simultaneous C=4/C=8 HTTP arrivals batch in 1 pass
       }();
       std::vector<std::shared_ptr<RequestState>> batch_reqs;
       {

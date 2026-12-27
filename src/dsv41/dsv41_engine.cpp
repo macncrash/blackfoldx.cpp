@@ -5809,6 +5809,9 @@ struct DeepSeekV41Engine::Impl {
 
     std::vector<size_t> offs(B, 0), lens(B, 0);
     size_t N = 0;
+    size_t max_m = 0;
+    const size_t max_prompt = std::min<size_t>(512, static_cast<size_t>(cfg.index_topk));
+    const size_t max_total = std::min<size_t>(4096, ch.cap / 2);
     for (size_t b = 0; b < B; ++b) {
       const int s = slot_ids[b];
       if (s < 0 || static_cast<size_t>(s) >= slots.size()) {
@@ -5816,13 +5819,14 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       const size_t m = prompts[b].size();
-      if (m == 0 || m > static_cast<size_t>(cfg.window) || N + m > ch.cap / 2) {
+      if (m == 0 || m > max_prompt || N + m > max_total) {
         err = "prompt length out of range for prefill_short_batch";
         return false;
       }
       offs[b] = N;
       lens[b] = m;
       N += m;
+      if (m > max_m) max_m = m;
       auto& st = slots[s];
       st.active = false;
       st.prefilling = true;
@@ -5875,9 +5879,9 @@ struct DeepSeekV41Engine::Impl {
     if (!upload(ch.pos, pos64.data(), N * 8, err)) return false;
     if (!upload(ch.vis, vis_both.data(), 2 * N * 8, err)) return false;
     launch_fill_iota_step_i64(ch.wlo, 0, 0, 1, cu_stream());
-    // 256B-aligned [0..window-1] position vector shared across all slots for AOT Triton kernels
+    // 256B-aligned [0..max_m-1] position vector shared across all slots for AOT Triton kernels
     // (which require 16B pointer alignment, whereas ch.pos + off * 8 is 8B-aligned when off is odd).
-    launch_fill_iota_step_i64(ch.vis_blk, 0, 1, static_cast<size_t>(cfg.window), cu_stream());
+    launch_fill_iota_step_i64(ch.vis_blk, 0, 1, max_m, cu_stream());
     if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, N, cfg.hidden, cfg.hc, err))
       return false;
 
@@ -6126,8 +6130,15 @@ struct DeepSeekV41Engine::Impl {
                                err, hl_stride))
             return false;
         }
-        // Populate slot ring rows [0..m-1] (m <= 128 < ring_rows=144 -> zero wrap!)
-        launch_copy_rows(kv_b, hd * 2, slot_ring_ptr(li, s), hd * 2, hd * 2, m, cu_stream());
+        // Populate slot ring rows with last min(m, ring_rows) KV entries (wrapping if m > ring_rows)
+        if (m <= ring_rows) {
+          launch_copy_rows(kv_b, hd * 2, slot_ring_ptr(li, s), hd * 2, hd * 2, m, cu_stream());
+        } else {
+          launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(m - ring_rows),
+                                   static_cast<int64_t>(ring_rows), ring_rows, cu_stream());
+          launch_scatter_rows(kv_b + (m - ring_rows) * hd * 2, hd * 2, ch.ring_idx,
+                              slot_ring_ptr(li, s), hd * 2, hd * 2, ring_rows, cu_stream());
+        }
       }
 
       // Batched wo_a -> wo_b across ALL N rows
@@ -6297,11 +6308,13 @@ struct DeepSeekV41Engine::Impl {
       return true;  // clean fallback to per-slot prefill
     }
     size_t total_n = 0;
+    const size_t max_prompt = std::min<size_t>(512, static_cast<size_t>(cfg.index_topk));
+    const size_t max_total = std::min<size_t>(4096, ch.cap / 2);
     for (size_t b = 0; b < B; ++b) {
       const int s = slot_ids[b];
       if (s < 0 || static_cast<size_t>(s) >= slots.size()) return true;
       const size_t m = prompts[b].size();
-      if (m == 0 || m > static_cast<size_t>(cfg.window) || total_n + m > 1024) return true;
+      if (m == 0 || m > max_prompt || total_n + m > max_total) return true;
       // If slot 0 would get an exact-head cache hit, fall back to the 2ms exact-head fast path!
       if (s == 0 && opts.prefix_cache &&
           exact_head.match_mode(prompts[b].data(), prompts[b].size()) != 0) {

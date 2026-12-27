@@ -3586,7 +3586,7 @@ class ShortBatchMockBackend final : public bf::IBatchedModelBackend {
     if (bs > max_short_batch_size_) max_short_batch_size_ = bs;
     first_tokens.resize(slot_ids.size());
     for (size_t i = 0; i < slot_ids.size(); ++i) {
-      CHECK(prompts[i] != nullptr && prompts[i]->size() <= 128);
+      CHECK(prompts[i] != nullptr && prompts[i]->size() <= 512);
       if (!inner_.prefill_slot(slot_ids[i], *prompts[i], samplings[i], first_tokens[i], err)) {
         return false;
       }
@@ -3707,10 +3707,29 @@ void test_batched_short_prefill_and_fallback() {
     backend.force_fallback.store(false, std::memory_order_release);
   }
 
-  // 3. Long prompt (>128 tokens) at head of queue is NOT batched via prefill_short_batch.
+  // 3. Mid-length prompts (e.g. 200 tokens <= 512) ARE batched via prefill_short_batch.
+  {
+    std::vector<bf::BatchedPrefillRequest> reqs(4);
+    for (size_t i = 0; i < 4; ++i) {
+      reqs[i].prompt_tokens.assign(200, static_cast<uint32_t>(40 + i));
+      reqs[i].max_new_tokens = 4;
+      reqs[i].sampling.seed = 1400 + i;
+    }
+    const int before_succ = backend.short_batch_successes();
+    auto results = run_burst(reqs);
+    for (size_t i = 0; i < 4; ++i) {
+      CHECK(results[i].ok);
+      CHECK(results[i].generated_tokens == compute_serial_expected(reqs[i]));
+    }
+    CHECK(backend.short_batch_successes() == before_succ + 1);
+    CHECK(backend.allocated_slots_count() == 0);
+    CHECK(backend.violation_count() == 0);
+  }
+
+  // 4. Long prompt (>512 tokens) at head of queue is NOT batched via prefill_short_batch.
   {
     std::vector<bf::BatchedPrefillRequest> reqs(2);
-    reqs[0].prompt_tokens.assign(200, 42u);
+    reqs[0].prompt_tokens.assign(600, 42u);
     reqs[0].max_new_tokens = 4;
     reqs[0].sampling.seed = 1500;
     reqs[1].prompt_tokens = {10, 20, 30};

@@ -64,6 +64,23 @@ class IBatchedModelBackend {
     return false;
   }
 
+  // Optional batched short-prompt prefill: prefill B >= 2 short prompts simultaneously across
+  // `slot_ids` in one shared forward pass (amortizing MoE/dense weights across all B prompts).
+  // Returning true with `first_tokens.empty()` cleanly falls back to per-slot prefill.
+  virtual bool supports_batched_short_prefill() const noexcept { return false; }
+  virtual bool prefill_short_batch(const std::vector<int>& slot_ids,
+                                   const std::vector<const std::vector<uint32_t>*>& prompts,
+                                   const std::vector<SamplingParams>& samplings,
+                                   std::vector<uint32_t>& first_tokens,
+                                   std::string& err) {
+    (void)slot_ids;
+    (void)prompts;
+    (void)samplings;
+    first_tokens.clear();
+    (void)err;
+    return true;
+  }
+
   // Execute ONE batched decode step across all `slot_ids` simultaneously.
   // `input_tokens[i]` is the last emitted token for `slot_ids[i]`; writes `out_tokens[i]`.
   // Returns false on fatal backend/GPU error (setting `err`).

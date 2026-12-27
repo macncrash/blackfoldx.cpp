@@ -81,6 +81,7 @@ class DeepSeekV41Engine {
   size_t slot_max_ctx() const;
   bool supports_single_slot_spec() const;
   bool supports_multi_slot_spec() const;
+  bool supports_batched_short_prefill() const;
 
   // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with followers.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
@@ -94,6 +95,10 @@ class DeepSeekV41Engine {
   bool step_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids,
                          const Dsv41GenerateParams& params, int& offset, bool& done,
                          int32_t& first_token, std::string& err);
+  bool prefill_short_batch(const std::vector<int>& slot_ids,
+                           const std::vector<std::vector<int32_t>>& prompts,
+                           const std::vector<Dsv41GenerateParams>& params,
+                           std::vector<int32_t>& first_tokens, std::string& err);
   bool decode_batch_slots(const std::vector<int>& slot_ids,
                           const std::vector<int32_t>& input_tokens,
                           const std::vector<Dsv41GenerateParams>& params,

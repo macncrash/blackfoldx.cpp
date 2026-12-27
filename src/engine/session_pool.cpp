@@ -675,7 +675,216 @@ void SessionPool::scheduler_loop() {
       }
     }
 
-    if (chunked_prefill) {
+    // Multi-slot batched short-prompt prefill: whenever >= 2 short prompts (<= 128 tok each)
+    // are queued together and >= 2 slots are free (whether idle or staggered after request #1),
+    // prefill up to 8 of them in one shared forward pass so MoE/dense weights are read ONCE
+    // instead of B times and all B slots enter lockstep decode together.
+    bool did_short_batch = false;
+    if (!prefilling_req && backend_.supports_batched_short_prefill() &&
+        free_slots.size() >= 2 && !stop_requested_.load(std::memory_order_acquire)) {
+      constexpr size_t kBatchShortMaxPromptLen = 128;
+      constexpr size_t kBatchShortMaxTotalTokens = 1024;
+      std::vector<std::shared_ptr<RequestState>> batch_reqs;
+      {
+        std::lock_guard<std::mutex> plock(pool_mu_);
+        if (!stopped_ && exclusive_waiters_ == 0 && queue_.size() >= 2) {
+          // Count eligible contiguous short prompts at front of queue (skipping pre-cancelled).
+          size_t avail = std::min<size_t>(free_slots.size(), 8);
+          size_t total_tok = 0;
+          size_t eligible = 0;
+          for (const auto& q : queue_) {
+            if (eligible >= avail) break;
+            if (q->cancelled.load(std::memory_order_acquire)) continue;
+            const size_t pl = q->req.prompt_tokens.size();
+            if (pl == 0 || pl > kBatchShortMaxPromptLen ||
+                total_tok + pl > kBatchShortMaxTotalTokens) {
+              break;
+            }
+            total_tok += pl;
+            ++eligible;
+          }
+          if (eligible >= 2) {
+            batch_reqs.reserve(eligible);
+            while (batch_reqs.size() < eligible && !queue_.empty()) {
+              auto rq = std::move(queue_.front());
+              queue_.pop_front();
+              rq->in_queue = false;
+              if (rq->cancelled.load(std::memory_order_acquire)) {
+                {
+                  std::lock_guard<std::mutex> rlock(rq->mu);
+                  rq->queue_ms = elapsed_ms(rq->enqueue_time);
+                  rq->phase = RequestState::Phase::Finished;
+                  rq->done = true;
+                  rq->stopped_by_cancel = true;
+                  rq->ok = false;
+                }
+                rq->cv.notify_one();
+                continue;
+              }
+              ++active_count_;
+              batch_reqs.push_back(std::move(rq));
+            }
+          }
+        }
+      }
+      if (batch_reqs.size() >= 2) {
+        const size_t B = batch_reqs.size();
+        std::vector<int> b_slots(B);
+        std::vector<const std::vector<uint32_t>*> b_prompts(B);
+        std::vector<SamplingParams> b_samplings(B);
+        const auto t_bp = SteadyClock::now();
+        for (size_t i = 0; i < B; ++i) {
+          b_slots[i] = free_slots.back();
+          free_slots.pop_back();
+          batch_reqs[i]->slot_id = b_slots[i];
+          batch_reqs[i]->prefill_offset = 0;
+          batch_reqs[i]->prefill_start_time = t_bp;
+          b_prompts[i] = &batch_reqs[i]->req.prompt_tokens;
+          b_samplings[i] = batch_reqs[i]->req.sampling;
+          const double q_ms = elapsed_ms(batch_reqs[i]->enqueue_time);
+          {
+            std::lock_guard<std::mutex> rlock(batch_reqs[i]->mu);
+            batch_reqs[i]->queue_ms = q_ms;
+            batch_reqs[i]->phase = RequestState::Phase::Prefilling;
+          }
+          batch_reqs[i]->cv.notify_one();
+        }
+        std::vector<uint32_t> first_tokens;
+        std::string berr;
+        bool bok = false;
+        try {
+          bok = backend_.prefill_short_batch(b_slots, b_prompts, b_samplings, first_tokens, berr);
+        } catch (const std::exception& e) {
+          bok = false;
+          berr = std::string("prefill_short_batch exception: ") + e.what();
+        } catch (...) {
+          bok = false;
+          berr = "prefill_short_batch unknown exception";
+        }
+        if (bok && first_tokens.empty()) {
+          // Clean fallback: return slots & push requests back to front of queue_ in order.
+          for (size_t i = 0; i < B; ++i) {
+            return_free_slot(free_slots, b_slots[i]);
+            batch_reqs[i]->slot_id = -1;
+          }
+          {
+            std::lock_guard<std::mutex> plock(pool_mu_);
+            for (size_t i = B; i > 0; --i) {
+              if (active_count_ > 0) --active_count_;
+              batch_reqs[i - 1]->in_queue = true;
+              queue_.push_front(std::move(batch_reqs[i - 1]));
+            }
+          }
+        } else if (!bok || first_tokens.size() != B) {
+          const double p_ms = elapsed_ms(t_bp);
+          const std::string msg =
+              berr.empty() ? "prefill_short_batch failed" : berr;
+          for (size_t i = 0; i < B; ++i) {
+            safe_release_slot(b_slots[i]);
+            return_free_slot(free_slots, b_slots[i]);
+            {
+              std::lock_guard<std::mutex> plock(pool_mu_);
+              if (active_count_ > 0) --active_count_;
+            }
+            const bool was_c = batch_reqs[i]->cancelled.load(std::memory_order_acquire);
+            {
+              std::lock_guard<std::mutex> rlock(batch_reqs[i]->mu);
+              batch_reqs[i]->prefill_ms = p_ms;
+              batch_reqs[i]->phase = RequestState::Phase::Finished;
+              batch_reqs[i]->done = true;
+              batch_reqs[i]->ok = false;
+              if (was_c) batch_reqs[i]->stopped_by_cancel = true;
+              else batch_reqs[i]->err = msg;
+            }
+            batch_reqs[i]->cv.notify_one();
+          }
+          // Drain any existing active slots before recover() so backend invariant holds.
+          for (auto& st : active) {
+            safe_release_slot(st->slot_id);
+            return_free_slot(free_slots, st->slot_id);
+            {
+              std::lock_guard<std::mutex> plock(pool_mu_);
+              if (active_count_ > 0) --active_count_;
+            }
+            {
+              std::lock_guard<std::mutex> rlock(st->mu);
+              st->decode_ms = elapsed_ms(st->decode_start_time);
+              st->phase = RequestState::Phase::Finished;
+              st->done = true;
+              st->ok = false;
+              st->err = msg;
+            }
+            st->cv.notify_one();
+          }
+          active.clear();
+          std::string rec_err;
+          try { (void)backend_.recover(rec_err); } catch (...) {}
+          did_short_batch = true;
+        } else {
+          const double p_ms = elapsed_ms(t_bp);
+          for (size_t i = 0; i < B; ++i) {
+            auto st = std::move(batch_reqs[i]);
+            if (st->cancelled.load(std::memory_order_acquire)) {
+              safe_release_slot(st->slot_id);
+              return_free_slot(free_slots, st->slot_id);
+              {
+                std::lock_guard<std::mutex> plock(pool_mu_);
+                if (active_count_ > 0) --active_count_;
+              }
+              {
+                std::lock_guard<std::mutex> rlock(st->mu);
+                st->prefill_ms = p_ms;
+                st->phase = RequestState::Phase::Finished;
+                st->done = true;
+                st->stopped_by_cancel = true;
+                st->ok = false;
+              }
+              st->cv.notify_one();
+              continue;
+            }
+            st->prefill_offset = static_cast<int>(st->req.prompt_tokens.size());
+            st->last_token = first_tokens[i];
+            st->emitted_count = 1;
+            const bool is_stop =
+                !st->req.ignore_eos &&
+                (first_tokens[i] == st->req.eos_token_id ||
+                 first_tokens[i] == st->req.im_end_token_id);
+            if (is_stop || st->emitted_count >= st->req.max_new_tokens) {
+              safe_release_slot(st->slot_id);
+              return_free_slot(free_slots, st->slot_id);
+              {
+                std::lock_guard<std::mutex> plock(pool_mu_);
+                if (active_count_ > 0) --active_count_;
+              }
+              {
+                std::lock_guard<std::mutex> rlock(st->mu);
+                st->prefill_ms = p_ms;
+                st->pending_tokens.push_back(first_tokens[i]);
+                st->phase = RequestState::Phase::Finished;
+                st->done = true;
+                st->ok = true;
+              }
+              st->cv.notify_one();
+            } else {
+              st->decode_start_time = SteadyClock::now();
+              {
+                std::lock_guard<std::mutex> rlock(st->mu);
+                st->prefill_ms = p_ms;
+                st->pending_tokens.push_back(first_tokens[i]);
+                st->phase = RequestState::Phase::Decoding;
+              }
+              st->cv.notify_one();
+              active.push_back(std::move(st));
+            }
+          }
+          did_short_batch = true;
+        }
+      }
+    }
+
+    if (did_short_batch) {
+      // Newly prefilled slots enter decode immediately below.
+    } else if (chunked_prefill) {
       // Interleaved chunked prefill: when active slots are decoding, execute at most ONE chunk
       // per decode cycle so active decoding slots never stall on long prompts. When starting
       // from idle (active.empty()), drain simultaneous short 1-chunk prefills back-to-back up to

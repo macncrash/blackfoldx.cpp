@@ -538,7 +538,36 @@ class Dsv41BatchedBackend final : public bf::IBatchedModelBackend {
 
   int max_slots() const noexcept override { return eng_.max_batch_slots(); }
   bool supports_chunked_prefill() const noexcept override { return true; }
+  bool supports_batched_short_prefill() const noexcept override {
+    return eng_.supports_batched_short_prefill();
+  }
   int max_ctx() const noexcept override { return static_cast<int>(eng_.slot_max_ctx()); }
+
+  bool prefill_short_batch(const std::vector<int>& slot_ids,
+                           const std::vector<const std::vector<uint32_t>*>& prompts,
+                           const std::vector<bf::SamplingParams>& samplings,
+                           std::vector<uint32_t>& first_tokens,
+                           std::string& err) override {
+    const size_t B = slot_ids.size();
+    std::vector<std::vector<int32_t>> p32(B);
+    std::vector<bf::dsv41::Dsv41GenerateParams> gps(B);
+    const int32_t eos = static_cast<int32_t>(eng_.config().eos);
+    for (size_t i = 0; i < B; ++i) {
+      const auto& src = *prompts[i];
+      p32[i].resize(src.size());
+      for (size_t j = 0; j < src.size(); ++j) p32[i][j] = static_cast<int32_t>(src[j]);
+      gps[i].temperature = samplings[i].temperature;
+      gps[i].top_p = samplings[i].top_p;
+      gps[i].top_k = samplings[i].top_k;
+      gps[i].seed = samplings[i].seed != 0 ? samplings[i].seed : 42ull;
+      gps[i].stop_token_ids = {eos};
+    }
+    std::vector<int32_t> out32;
+    if (!eng_.prefill_short_batch(slot_ids, p32, gps, out32, err)) return false;
+    first_tokens.resize(out32.size());
+    for (size_t i = 0; i < out32.size(); ++i) first_tokens[i] = static_cast<uint32_t>(out32[i]);
+    return true;
+  }
 
   bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
                     const bf::SamplingParams& sampling, uint32_t& first_token,

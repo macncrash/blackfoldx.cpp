@@ -3554,6 +3554,180 @@ void test_dsv41_exact_head_cache_and_rdma_settings() {
   }
 }
 
+class ShortBatchMockBackend final : public bf::IBatchedModelBackend {
+ public:
+  explicit ShortBatchMockBackend(int slots) : inner_(slots) {}
+
+  int max_slots() const noexcept override { return inner_.max_slots(); }
+  int max_ctx() const noexcept override { return inner_.max_ctx(); }
+  bool supports_batched_short_prefill() const noexcept override { return true; }
+
+  bool prefill_slot(int slot_id, const std::vector<uint32_t>& prompt_tokens,
+                    const bf::SamplingParams& sampling, uint32_t& first_token,
+                    std::string& err) override {
+    ++single_prefill_calls_;
+    return inner_.prefill_slot(slot_id, prompt_tokens, sampling, first_token, err);
+  }
+
+  bool prefill_short_batch(const std::vector<int>& slot_ids,
+                           const std::vector<const std::vector<uint32_t>*>& prompts,
+                           const std::vector<bf::SamplingParams>& samplings,
+                           std::vector<uint32_t>& first_tokens, std::string& err) override {
+    CHECK(slot_ids.size() >= 2);
+    CHECK(slot_ids.size() == prompts.size());
+    CHECK(slot_ids.size() == samplings.size());
+    ++short_batch_attempts_;
+    first_tokens.clear();
+    if (force_fallback.load(std::memory_order_acquire)) {
+      return true;  // clean fallback to per-slot prefill
+    }
+    ++short_batch_successes_;
+    const int bs = static_cast<int>(slot_ids.size());
+    if (bs > max_short_batch_size_) max_short_batch_size_ = bs;
+    first_tokens.resize(slot_ids.size());
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      CHECK(prompts[i] != nullptr && prompts[i]->size() <= 128);
+      if (!inner_.prefill_slot(slot_ids[i], *prompts[i], samplings[i], first_tokens[i], err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool decode_batch(const std::vector<int>& slot_ids, const std::vector<uint32_t>& input_tokens,
+                    const std::vector<bf::SamplingParams>& samplings,
+                    std::vector<uint32_t>& out_tokens, std::string& err) override {
+    return inner_.decode_batch(slot_ids, input_tokens, samplings, out_tokens, err);
+  }
+
+  void release_slot(int slot_id) override { inner_.release_slot(slot_id); }
+  bool recover(std::string& err) override { return inner_.recover(err); }
+
+  std::atomic<bool> force_fallback{false};
+  int short_batch_attempts() const { return short_batch_attempts_.load(); }
+  int short_batch_successes() const { return short_batch_successes_.load(); }
+  int max_short_batch_size() const { return max_short_batch_size_.load(); }
+  int single_prefill_calls() const { return single_prefill_calls_.load(); }
+  int allocated_slots_count() const { return inner_.allocated_slots_count(); }
+  uint64_t violation_count() const { return inner_.violation_count(); }
+
+ private:
+  MockBatchedBackend inner_;
+  std::atomic<int> short_batch_attempts_{0};
+  std::atomic<int> short_batch_successes_{0};
+  std::atomic<int> max_short_batch_size_{0};
+  std::atomic<int> single_prefill_calls_{0};
+};
+
+void test_batched_short_prefill_and_fallback() {
+  std::printf("[test] batched_short_prefill_and_fallback...\n");
+  ShortBatchMockBackend backend(8);
+  bf::SessionPoolOptions opts{};
+  opts.max_active_slots = 8;
+  bf::SessionPool pool(backend, opts);
+
+  auto run_burst = [&](const std::vector<bf::BatchedPrefillRequest>& reqs) {
+    const size_t n = reqs.size();
+    std::vector<bf::SessionResult> results(n);
+    std::vector<std::thread> threads;
+    std::atomic<bool> gate_open{false};
+    std::atomic<bool> in_exclusive{false};
+
+    // Hold scheduler briefly inside run_exclusive so all caller threads queue together.
+    std::thread holder([&]() {
+      CHECK(pool.run_exclusive([&]() {
+        in_exclusive.store(true, std::memory_order_release);
+        while (!gate_open.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }));
+    });
+    while (!in_exclusive.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+      threads.emplace_back([&, i]() { results[i] = pool.run(reqs[i]); });
+    }
+    // Wait until all n requests are queued in the pool.
+    for (int wait = 0; wait < 200 && pool.stats().queued_requests < n; ++wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(pool.stats().queued_requests == n);
+    gate_open.store(true, std::memory_order_release);
+    holder.join();
+    for (auto& t : threads) t.join();
+    return results;
+  };
+
+  // 1. 6-way short-prompt burst including immediate EOS and max_new_tokens==1.
+  {
+    std::vector<bf::BatchedPrefillRequest> reqs(6);
+    for (size_t i = 0; i < 6; ++i) {
+      reqs[i].prompt_tokens = {static_cast<uint32_t>(100 + i), static_cast<uint32_t>(200 + i),
+                               static_cast<uint32_t>(300 + i)};
+      reqs[i].max_new_tokens = 12;
+      reqs[i].sampling.seed = 900 + i;
+    }
+    reqs[1].prompt_tokens = {kSentinelImmediateEos, 11, 12};
+    reqs[2].max_new_tokens = 1;
+
+    auto results = run_burst(reqs);
+    for (size_t i = 0; i < 6; ++i) {
+      CHECK(results[i].ok);
+      CHECK(!results[i].cancelled);
+      CHECK(results[i].generated_tokens == compute_serial_expected(reqs[i]));
+    }
+    CHECK(backend.short_batch_successes() == 1);
+    CHECK(backend.max_short_batch_size() == 6);
+    CHECK(backend.single_prefill_calls() == 0);
+    CHECK(backend.allocated_slots_count() == 0);
+    CHECK(backend.violation_count() == 0);
+  }
+
+  // 2. Clean fallback when prefill_short_batch returns true with empty first_tokens.
+  {
+    backend.force_fallback.store(true, std::memory_order_release);
+    std::vector<bf::BatchedPrefillRequest> reqs(4);
+    for (size_t i = 0; i < 4; ++i) {
+      reqs[i].prompt_tokens = {static_cast<uint32_t>(500 + i), 77, 88};
+      reqs[i].max_new_tokens = 8;
+      reqs[i].sampling.seed = 1200 + i;
+    }
+    auto results = run_burst(reqs);
+    for (size_t i = 0; i < 4; ++i) {
+      CHECK(results[i].ok);
+      CHECK(results[i].generated_tokens == compute_serial_expected(reqs[i]));
+    }
+    CHECK(backend.short_batch_attempts() >= 2);
+    CHECK(backend.short_batch_successes() == 1);
+    CHECK(backend.single_prefill_calls() == 4);
+    CHECK(backend.allocated_slots_count() == 0);
+    CHECK(backend.violation_count() == 0);
+    backend.force_fallback.store(false, std::memory_order_release);
+  }
+
+  // 3. Long prompt (>128 tokens) at head of queue is NOT batched via prefill_short_batch.
+  {
+    std::vector<bf::BatchedPrefillRequest> reqs(2);
+    reqs[0].prompt_tokens.assign(200, 42u);
+    reqs[0].max_new_tokens = 4;
+    reqs[0].sampling.seed = 1500;
+    reqs[1].prompt_tokens = {10, 20, 30};
+    reqs[1].max_new_tokens = 4;
+    reqs[1].sampling.seed = 1501;
+    const int before_succ = backend.short_batch_successes();
+    auto results = run_burst(reqs);
+    for (size_t i = 0; i < 2; ++i) {
+      CHECK(results[i].ok);
+      CHECK(results[i].generated_tokens == compute_serial_expected(reqs[i]));
+    }
+    CHECK(backend.short_batch_successes() == before_succ);
+    CHECK(backend.allocated_slots_count() == 0);
+    CHECK(backend.violation_count() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3583,6 +3757,7 @@ int main() {
   test_batch_spec_max_b2_and_ge3_fallback();
   test_dpool_span_state_chunk_boundaries();
   test_dsv41_exact_head_cache_and_rdma_settings();
+  test_batched_short_prefill_and_fallback();
 
   std::printf("ALL SessionPool TESTS PASSED!\n");
   return 0;

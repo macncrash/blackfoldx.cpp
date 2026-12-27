@@ -191,6 +191,7 @@ enum : uint32_t {
   kCmdEvalPromptLogprobs = 10,
   kCmdDraftBatch = 11,
   kCmdBatchSpecVerify = 12,
+  kCmdPrefillShortBatch = 13,
 };
 
 struct ByteBuf {
@@ -5627,6 +5628,577 @@ struct DeepSeekV41Engine::Impl {
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
+  bool send_prefill_short_batch_cmd(const std::vector<int>& slot_ids,
+                                    const std::vector<std::vector<int32_t>>& prompts,
+                                    bool absorb_dpool, std::string& err) {
+    ByteBuf buf;
+    const uint32_t B = static_cast<uint32_t>(slot_ids.size());
+    buf.put<uint32_t>(kCmdPrefillShortBatch);
+    buf.put<uint32_t>(B);
+    buf.put<uint32_t>(absorb_dpool ? 1u : 0u);
+    for (uint32_t i = 0; i < B; ++i) buf.put<int32_t>(slot_ids[i]);
+    for (uint32_t i = 0; i < B; ++i) buf.put<uint32_t>(static_cast<uint32_t>(prompts[i].size()));
+    for (uint32_t i = 0; i < B; ++i) {
+      if (!prompts[i].empty()) buf.put_bytes(prompts[i].data(), prompts[i].size() * sizeof(int32_t));
+    }
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool apply_prefill_short_batch_local(const std::vector<int>& slot_ids,
+                                       const std::vector<std::vector<int32_t>>& prompts,
+                                       bool absorb_dpool, std::string& err) {
+    using Clock = std::chrono::steady_clock;
+    static const bool prof_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
+    const auto t0 = Clock::now();
+    const size_t B = slot_ids.size();
+    if (B < 2 || B > slots.size() || prompts.size() != B) {
+      err = "invalid prefill_short_batch size";
+      return false;
+    }
+    drain_persistent_engram();
+
+    std::vector<size_t> offs(B, 0), lens(B, 0);
+    size_t N = 0;
+    for (size_t b = 0; b < B; ++b) {
+      const int s = slot_ids[b];
+      if (s < 0 || static_cast<size_t>(s) >= slots.size()) {
+        err = "invalid slot_id in prefill_short_batch";
+        return false;
+      }
+      const size_t m = prompts[b].size();
+      if (m == 0 || m > static_cast<size_t>(cfg.window) || N + m > ch.cap / 2) {
+        err = "prompt length out of range for prefill_short_batch";
+        return false;
+      }
+      offs[b] = N;
+      lens[b] = m;
+      N += m;
+      auto& st = slots[s];
+      st.active = false;
+      st.prefilling = true;
+      st.exact_head_hit = false;
+      st.seq = prompts[b];
+      st.prompt_len = m;
+      st.dirty_pos = m;
+      st.prefill_replay = 0;
+      st.prefill_plan = {};
+      st.sam_cooldown = 0;
+      st.sam_indexed = false;
+      st.rng_seeded = false;
+      invalidate_slot_dpool(s);
+      if (s == 0) {
+        dirty_pos = m;
+        exact_head.invalidate();
+      } else {
+        exact_head.on_other_slot_prefill(slot_cap);
+      }
+    }
+
+    const int ng = cfg.engram_ngram;
+    std::vector<int64_t> ids64(N), pos64(N), vis_both(2 * N);
+    std::vector<int32_t> tails(N * static_cast<size_t>(ng), -1);
+    std::vector<int64_t> last_rows(B);
+    for (size_t b = 0; b < B; ++b) {
+      const size_t off = offs[b], m = lens[b];
+      const auto& p = prompts[b];
+      for (size_t i = 0; i < m; ++i) {
+        ids64[off + i] = p[i];
+        pos64[off + i] = static_cast<int64_t>(i);
+        vis_both[off + i] = static_cast<int64_t>(i + 1);          // ratio=1
+        vis_both[N + off + i] = static_cast<int64_t>((i + 1) / 2); // ratio=2
+        for (int sh = 0; sh < ng; ++sh) {
+          tails[(off + i) * static_cast<size_t>(ng) + static_cast<size_t>(sh)] =
+              (i >= static_cast<size_t>(sh)) ? p[i - static_cast<size_t>(sh)] : -1;
+        }
+      }
+      last_rows[b] = static_cast<int64_t>(off + m - 1);
+    }
+
+    ch.n = N;
+    ch.start = 0;
+    ch.pending = false;
+    ch.pending_bf16 = false;
+    ch.gm_ov_pending = false;
+    ch.gm_ov_bands = 0;
+    ch.pos = ch.pos0;
+    if (!upload(ch.ids, ids64.data(), N * 8, err)) return false;
+    if (!upload(ch.pos, pos64.data(), N * 8, err)) return false;
+    if (!upload(ch.vis, vis_both.data(), 2 * N * 8, err)) return false;
+    launch_fill_iota_step_i64(ch.wlo, 0, 0, 1, cu_stream());
+    // 256B-aligned [0..window-1] position vector shared across all slots for AOT Triton kernels
+    // (which require 16B pointer alignment, whereas ch.pos + off * 8 is 8B-aligned when off is odd).
+    launch_fill_iota_step_i64(ch.vis_blk, 0, 1, static_cast<size_t>(cfg.window), cu_stream());
+    if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, N, cfg.hidden, cfg.hc, err))
+      return false;
+
+    const size_t d = cfg.hidden, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
+    const size_t hl = split.heads(cfg);
+    const size_t hl_stride = std::max<size_t>(hl, 32);
+    const size_t ring_rows = cfg.window + kRingExtra;
+    const uint64_t vis1_dev = ch.vis;
+    const uint64_t vis2_dev = ch.vis + N * 8;
+    PromptShared sh{};
+
+    for (int li = 0; li < cfg.layers; ++li) {
+      const auto& lay = w.layers[li];
+
+      // 1. Batched Engram (layers 1 & 14)
+      if (lay.engram_wkv.present()) {
+        if (!flush_pending_hc_post(err)) return false;
+        const int eslot = std::max(0, std::min(1, cfg.engram_slot(li)));
+        if (eng_upload_armed[eslot]) {
+          cudaEventSynchronize(eng_upload_ev[eslot]);
+          eng_upload_armed[eslot] = false;
+        }
+        const size_t need_elems = N * split.engram_rows(cfg);
+        const void* src_host = nullptr;
+        size_t out_elems = 0;
+        if (pin_engram[eslot] && need_elems <= pin_engram_elems) {
+          if (!engram.fetch_batch_rows_into(li, tails.data(), pos64.data(), N, pin_engram[eslot],
+                                            pin_engram_elems, out_elems, err))
+            return false;
+          src_host = pin_engram[eslot];
+        } else {
+          if (!engram.fetch_batch_rows(li, tails.data(), pos64.data(), N, engram_buf[eslot], err))
+            return false;
+          out_elems = engram_buf[eslot].size();
+          src_host = engram_buf[eslot].data();
+        }
+        if (!upload(ch.eb, src_host, out_elems * 2, err)) return false;
+        if (eng_upload_ev[eslot]) {
+          cudaEventRecord(eng_upload_ev[eslot], stream);
+          eng_upload_armed[eslot] = true;
+        }
+        const size_t en = lay.engram_wkv.n;
+        const bool eng_bf16 = can_use_prefill_bf16_ar(N * en);
+        if (eng_bf16) {
+          if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err))
+            return false;
+          if (!rdma.all_reduce_sum_bf16(ch.ek, ch.kv, N * en, cu_stream(), err)) return false;
+        } else {
+          if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, true, en, err))
+            return false;
+          if (!reduce_sum_f32(ch.ek, ch.ekg, N * en, err, true)) return false;
+          if (use_rdma_sum()) {
+            launch_f32_to_bf16(ch.ekg, ch.kv, N * en, cu_stream());
+          } else if (split.world == 2) {
+            launch_add2_bf16(ch.ekg, ch.ekg + N * en * 4, ch.kv, N * en, cu_stream());
+          } else {
+            launch_sum_world_bf16(ch.ekg, ch.kv, N * en, split.world, cu_stream());
+          }
+        }
+        if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, N, d, err))
+          return false;
+        std::swap(ch.h, ch.h_alt);
+      }
+
+      // 2. DSpark taps (for B <= batch_spec_max_b())
+      if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
+        for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
+          if (cfg.dspark_taps[j] == li) {
+            if (!flush_pending_hc_post(err)) return false;
+            launch_exact_hc_mean4(ch.h, ch.taps + j * ch.cap * d * 2, d, N, d, cu_stream());
+          }
+        }
+      }
+
+      // 3. Batched attention mix
+      bool hc_amix_h32 = false;
+      if (!prompt_attn_mixes(li, err, &hc_amix_h32)) return false;
+
+      // 4. Batched attention projections + per-slot KV store & sparse attention
+      const RopePair rope = (lay.ratio != 0) ? comp_rope : plain_rope;
+      if (N > 128) {
+        if (!mm_chunk(lay.wq_a, ch.x, d, ch.qa, false, lay.wq_a.n, err, hc_amix_h32)) return false;
+        const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
+        if (!mm_chunk(lay.wkv, ch.x, d, ch.y, false, hd, err, reuse_x)) return false;
+      } else {
+        Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
+        uint64_t xs[2] = {ch.x, ch.x};
+        size_t ldxs[2] = {d, d};
+        uint64_t outs[2] = {ch.qa, ch.y};
+        size_t ldos[2] = {lay.wq_a.n, hd};
+        Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
+        if (!grouped(N, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+      }
+      if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, N,
+                        lay.wq_a.n, err))
+        return false;
+      if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err)) return false;
+      if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, N, hl, hd, err,
+                           hl_stride))
+        return false;
+      if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos,
+                             slot_ring_ptr(li, slot_ids[0]), ring_rows, ch.neg, cfg.eps, true,
+                             rd_dim, ch.wsrc, N, hd, err))
+        return false;
+
+      // Batched compressed KV source update (when this layer is a kv_source)
+      if (lay.ratio != 0 && lay.comp_wkv.present()) {
+        const size_t r = lay.ratio;
+        if (r == 1) {
+          if (!mm_chunk(lay.comp_wkv, ch.x, d, ch.lat2, false, hd, err)) return false;
+          launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, N, hd, cfg.eps,
+                                cu_stream());
+          if (lay.idx_wk.present()) {
+            const size_t id = cfg.index_head_dim;
+            if (!mm_rows(N, lay.idx_wk, ch.lat, hd, ch.lat2, false, id, err)) return false;
+            launch_exact_rms_norm(ch.lat2, id, lay.idx_k_norm, ch.ik, id, N, id, cfg.eps,
+                                  cu_stream());
+            launch_exact_rope(ch.ik, id, id - rd_dim, comp_rope.cos, comp_rope.sin, ch.pos, N,
+                              rd_dim / 2, false, cu_stream());
+          }
+          launch_copy_rows(ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, N, cu_stream());
+          launch_exact_rope(ch.lat2, hd, hd - rd_dim, comp_rope.cos, comp_rope.sin, ch.pos, N,
+                            rd_dim / 2, false, cu_stream());
+          for (size_t b = 0; b < B; ++b) {
+            const int s = slot_ids[b];
+            const size_t off = offs[b], m = lens[b];
+            if (lay.idx_wk.present()) {
+              const size_t id = cfg.index_head_dim;
+              if (!tri::fp4_store(tctx(), ch.ik + off * id * 2, id, slot_idx_codes_ptr(li, s),
+                                  slot_idx_scales_ptr(li, s), ch.vis_blk, m, id, 32, false, err))
+                return false;
+            }
+            if (!tri::fp4_store(tctx(), ch.lat2 + off * hd * 2, hd, slot_comp_codes_ptr(li, s),
+                                slot_comp_scales_ptr(li, s), ch.vis_blk, m, hd, 16, true, err))
+              return false;
+          }
+        } else {
+          if (!mm_chunk(lay.comp_wkv, ch.x, d, ch.kvc, true, hd, err)) return false;
+          const bool reuse_x = (lay.comp_wkv.fmt == 1 && lay.comp_wgate.fmt == 1);
+          if (!mm_chunk(lay.comp_wgate, ch.x, d, ch.scc, true, hd, err, reuse_x)) return false;
+          for (size_t b = 0; b < B; ++b) {
+            const int s = slot_ids[b];
+            const size_t off = offs[b], m = lens[b], full = m / r;
+            const size_t keep = std::min(m, kRawRows);
+            launch_fill_ring_idx_i64(ch.raw_idx, static_cast<int64_t>(m - keep),
+                                     static_cast<int64_t>(kRawRows), keep, cu_stream());
+            launch_scatter_rows(ch.kvc + (off + m - keep) * hd * 4, hd * 4, ch.raw_idx,
+                                slot_raw_kv_ptr(li, s), hd * 4, hd * 4, keep, cu_stream());
+            launch_scatter_rows(ch.scc + (off + m - keep) * hd * 4, hd * 4, ch.raw_idx,
+                                slot_raw_score_ptr(li, s), hd * 4, hd * 4, keep, cu_stream());
+            if (full == 0) continue;
+            launch_exact_compress2(ch.kvc + off * hd * 4, ch.scc + off * hd * 4, ch.lat2, full, hd,
+                                   cu_stream());
+            launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, full, hd, cfg.eps,
+                                  cu_stream());
+            launch_fill_iota_step_i64(ch.groups, 0, 1, full, cu_stream());
+            launch_fill_iota_step_i64(ch.gpos, 0, static_cast<int64_t>(r), full, cu_stream());
+            if (lay.idx_wk.present()) {
+              const size_t id = cfg.index_head_dim;
+              if (!mm_rows(full, lay.idx_wk, ch.lat, hd, ch.lat2, false, id, err)) return false;
+              launch_exact_rms_norm(ch.lat2, id, lay.idx_k_norm, ch.ik, id, full, id, cfg.eps,
+                                    cu_stream());
+              launch_exact_rope(ch.ik, id, id - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full,
+                                rd_dim / 2, false, cu_stream());
+              if (!tri::fp4_store(tctx(), ch.ik, id, slot_idx_codes_ptr(li, s),
+                                  slot_idx_scales_ptr(li, s), ch.groups, full, id, 32, false, err))
+                return false;
+            }
+            launch_copy_rows(ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full, cu_stream());
+            launch_exact_rope(ch.lat2, hd, hd - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full,
+                              rd_dim / 2, false, cu_stream());
+            if (!tri::fp4_store(tctx(), ch.lat2, hd, slot_comp_codes_ptr(li, s),
+                                slot_comp_scales_ptr(li, s), ch.groups, full, hd, 16, true, err))
+              return false;
+          }
+        }
+        sh.kv_layer = li;
+      }
+
+      // Per-slot causal sparse attention + ring populate (each slot has m <= 128 <= index_topk)
+      const int src = sh.kv_layer;
+      const uint64_t vis_dev = (lay.ratio == 1) ? vis1_dev : vis2_dev;
+      for (size_t b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        const size_t off = offs[b], m = lens[b];
+        const size_t comp_end = (lay.ratio != 0) ? (m / lay.ratio) : 0;
+        const uint64_t q_b = ch.q + off * hl_stride * hd * 2;
+        const uint64_t kv_b = ch.wsrc + off * hd * 2;
+        const uint64_t o_b = ch.o + off * hl_stride * hd * 2;
+        const uint64_t pos_b = ch.vis_blk;
+
+        tri::AttnComp comp{};
+        bool padded = false;
+        if (comp_end > 0) {
+          launch_iota_vis(vis_dev + off * 8, ch.cidx, comp_end, m, cu_stream());
+          comp.kind = tri::AttnComp::Kind::Fp4;
+          comp.codes = slot_comp_codes_ptr(src, s);
+          comp.scales = slot_comp_scales_ptr(src, s);
+        }
+
+        const bool use_native_sa =
+            native_prefill_sa_enabled() && !Dsv41NativeKernels::force_exact_moe() &&
+            dsv41_ops_device_is_sm120() && (m > tri::kDecodeRowsDefault) &&
+            hl == 16 && hd == 512 && rd_dim == 64 && cfg.window == 128 &&
+            (comp_end == 0 || comp.kind == tri::AttnComp::Kind::Fp4);
+        if (comp_end > 0 && comp_end % 16 != 0 && !use_native_sa) {
+          const size_t kp = ((comp_end + 15) / 16) * 16;
+          if (!memset8(ch.cidxp, 0xff, m * kp * 8, err)) return false;
+          launch_copy_rows(ch.cidx, comp_end * 8, ch.cidxp, kp * 8, comp_end * 8, m, cu_stream());
+          padded = true;
+        }
+        if (use_native_sa) {
+          if (launch_dsv41_sparse_attn_prefill_sm120(
+                  q_b, kv_b, ch.wlo, (comp_end > 0) ? comp.codes : 0,
+                  (comp_end > 0) ? comp.scales : 0, (comp_end > 0) ? ch.cidx : 0, pos_b, lay.sink,
+                  rope.cos, rope.sin, o_b, attn_scale(hd), m, hl_stride, m, comp_end,
+                  cu_stream()) != 0) {
+            err = "launch_dsv41_sparse_attn_prefill_sm120 (short batch) failed";
+            return false;
+          }
+        } else {
+          tri::AttnParams ap{};
+          ap.q = q_b;
+          ap.out = o_b;
+          ap.rows = m;
+          ap.h = hl;
+          ap.h_stride = hl_stride;
+          ap.hd = hd;
+          ap.sink = lay.sink;
+          ap.wsrc = kv_b;
+          ap.wsrc_rows = m;
+          ap.wlo = ch.wlo;
+          ap.ring = false;
+          ap.pm = ch.pm_;
+          ap.pl = ch.pl_;
+          ap.po = ch.po_;
+          ap.comp = comp;
+          ap.idx = (comp_end > 0) ? (padded ? ch.cidxp : ch.cidx) : 0;
+          ap.n_idx = comp_end;
+          ap.pos = pos_b;
+          ap.scale = attn_scale(hd);
+          ap.window = cfg.window;
+          ap.one_split = (m <= tri::kDecodeRowsDefault);
+          if (!tri::sparse_attn(tctx(), ap, err)) return false;
+          if (!tri::rope_heads(tctx(), o_b, rope.cos, rope.sin, pos_b, rd_dim, true, m, hl, hd,
+                               err, hl_stride))
+            return false;
+        }
+        // Populate slot ring rows [0..m-1] (m <= 128 < ring_rows=144 -> zero wrap!)
+        launch_copy_rows(kv_b, hd * 2, slot_ring_ptr(li, s), hd * 2, hd * 2, m, cu_stream());
+      }
+
+      // Batched wo_a -> wo_b across ALL N rows
+      const bool attn_bf16 = (N >= 64) && can_use_prefill_bf16_ar(N * d);
+      {
+        const size_t groups = lay.groups;
+        const size_t gk = hl * hd / groups;
+        const size_t uw = groups * lay.wo_a[0].n;
+        if (N > 128) {
+          size_t col = 0;
+          for (size_t g = 0; g < groups; ++g) {
+            if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2, false,
+                          uw, err))
+              return false;
+            col += lay.wo_a[g].n;
+          }
+        } else {
+          uint64_t xs[4], outs[4];
+          size_t lds[4] = {hl_stride * hd, hl_stride * hd, hl_stride * hd, hl_stride * hd};
+          size_t oss[4] = {uw, uw, uw, uw};
+          Exl3DType dts[4] = {Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16, Exl3DType::BF16};
+          size_t col = 0;
+          for (size_t g = 0; g < groups; ++g) {
+            xs[g] = ch.o + g * gk * 2;
+            outs[g] = ch.u + col * 2;
+            col += lay.wo_a[g].n;
+          }
+          if (!grouped(N, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
+        }
+        if (!mm_chunk(lay.wo_b, ch.u, uw, ch.pa, !attn_bf16, d, err)) return false;
+      }
+
+      // 5. Batched ga RDMA + fmix
+      if (attn_bf16) {
+        if (!rdma.all_reduce_sum_bf16(ch.pa, ch.ga, N * d, cu_stream(), err)) return false;
+      } else {
+        if (!reduce_sum_f32(ch.pa, ch.ga, N * d, err, true)) return false;
+      }
+      if (use_rdma_sum() && N >= 64) {
+        const bool want_ffn_dual =
+            (N >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+            (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
+            (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
+            (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0) &&
+            can_use_prefill_bf16_ar(N * d) &&
+            Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, N);
+        if (!prompt_hc_pre_tc(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li], ch.pre_a,
+                              lay.ffn_norm, ch.pre_f, err, attn_bf16, want_ffn_dual, want_ffn_dual))
+          return false;
+      } else {
+        native.invalidate_quant_cache();
+        uint64_t src_h = 0;
+        tri::Posted ps{ch.ga, posted_world(), ch.h_alt, true};
+        if (!tri::hc_pre_pf(tctx(), ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a,
+                            lay.ffn_norm, cfg.eps, cfg.hc_eps, cfg.hc_iters, ch.x, ch.pre_f,
+                            ch.post, ch.comb, ch.part, ps, N, d, src_h, err))
+          return false;
+        std::swap(ch.h, ch.h_alt);
+      }
+
+      // 6. Batched route + lossless experts (ONE pass across all N rows!) + gm RDMA
+      const size_t sl = cfg.top_k + 1;
+      const size_t shared_id = lay.experts.count - 1;
+      {
+        uint64_t gw_bf16 = gate_w_bf16[li];
+        if (!gw_bf16) {
+          launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * d, cu_stream());
+          gw_bf16 = ch.ws_w;
+        }
+        if (!blas_bf16_xwT_f32(ch.x, gw_bf16, ch.logits, N, d, cfg.experts, cfg.experts, err))
+          return false;
+        if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling, shared_id,
+                        ch.pick, ch.wts, N, cfg.experts, sl, err))
+          return false;
+      }
+      const bool moe_bf16 = (N >= 256) && can_use_prefill_bf16_ar(N * d) &&
+                            Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, N);
+      if (lay.experts.is_native) {
+        if (!native.experts(cu_stream(), lay.experts, ch.x, d, ch.pick, ch.wts, ch.pm,
+                            native_moe_scratch, N, sl, cfg.swiglu_limit, err, ch.ws_w, moe_bf16))
+          return false;
+      } else if (N < kExactRows) {
+        if (!exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm,
+                                 N, cfg.swiglu_limit, err))
+          return false;
+      } else {
+        if (!exl3.experts_prompt(cu_stream(), lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm,
+                                 N, cfg.swiglu_limit, err))
+          return false;
+      }
+      if (moe_bf16) {
+        if (!rdma.all_reduce_sum_bf16(ch.pm, ch.gm, N * d, cu_stream(), err)) return false;
+      } else {
+        if (!reduce_sum_f32(ch.pm, ch.gm, N * d, err, true)) return false;
+      }
+      std::swap(ch.pre, ch.pre_f);
+      ch.pending = true;
+      ch.pending_bf16 = moe_bf16;
+    }
+
+    // 7. Final head on ONLY the B final rows (last_rows[0..B-1])!
+    if (!flush_pending_hc_post(err)) return false;
+    if (!upload(ch.ring_idx, last_rows.data(), B * 8, err)) return false;
+    launch_gather_rows(ch.h, cfg.hc * d * 2, ch.ring_idx, rd.h, cfg.hc * d * 2, cfg.hc * d * 2, B,
+                       cu_stream());
+    launch_gather_rows(ch.pre, cfg.hc * 4, ch.ring_idx, rd.pre, cfg.hc * 4, cfg.hc * 4, B,
+                       cu_stream());
+    if (!tri::collapse_norm(tctx(), rd.h, rd.pre, w.norm, rd.xc, cfg.eps, B, d, err)) return false;
+    {
+      const Dsv41Linear& head_lin = (B > 32 && head_bf16.present()) ? head_bf16 : w.head;
+      uint64_t x = rd.xc, out = rd.hl;
+      size_t ldx = d, ldo = head_lin.n;
+      Exl3DType dt = Exl3DType::F32;
+      if (!grouped(B, &head_lin, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+    }
+    if (!gather_f32(rd.hl, rd.hg, B * w.head.n, err)) return false;
+    const size_t hh = w.head.n;
+    for (uint32_t k = 0; k < split.world; ++k) {
+      launch_copy_rows(rd.hg + k * B * hh * 4, hh * 4, rd.logits + k * hh * 4,
+                       split.world * hh * 4, hh * 4, B, cu_stream());
+    }
+
+    // 8. Optional DSpark draft pool absorb for each slot (B <= batch_spec_max_b())
+    if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
+      for (size_t b = 0; b < B; ++b) {
+        const size_t keep = std::min(lens[b], dpool.ring);
+        const size_t skip = offs[b] + lens[b] - keep;
+        for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
+          launch_copy_rows(ch.taps + (j * ch.cap + skip) * d * 2, d * 2, dr.at + j * d * 2,
+                           dr.taps_w * 2, d * 2, keep, cu_stream());
+        }
+        if (!drafter_absorb_slot(slot_ids[b], dr.at, keep, lens[b] - keep, err)) return false;
+        dpool_owner_slot = slot_ids[b];
+      }
+    }
+
+    for (size_t b = 0; b < B; ++b) {
+      auto& st = slots[slot_ids[b]];
+      st.prefilling = false;
+      st.active = true;
+    }
+    if (prof_on && split.rank == 0) {
+      cudaStreamSynchronize(stream);
+      const double ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      std::fprintf(stderr, "DSV41_PREFILL_SHORT_BATCH(B=%zu N=%zu): total=%.1fms (%.0f tok/s)\n",
+                   B, N, ms, N * 1000.0 / std::max(ms, 0.001));
+    }
+    return true;
+  }
+
+  bool prefill_short_batch(const std::vector<int>& slot_ids,
+                           const std::vector<std::vector<int32_t>>& prompts,
+                           const std::vector<Dsv41GenerateParams>& params,
+                           std::vector<int32_t>& first_tokens, std::string& err) {
+    first_tokens.clear();
+    if (split.rank != 0) {
+      err = "prefill_short_batch must be called on rank 0";
+      return false;
+    }
+    static const bool enabled = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_SHORT_PREFILL");
+      return !e || e[0] != '0';
+    }();
+    const size_t B = slot_ids.size();
+    if (!enabled || B < 2 || B > slots.size() || prompts.size() != B || params.size() != B) {
+      return true;  // clean fallback to per-slot prefill
+    }
+    size_t total_n = 0;
+    for (size_t b = 0; b < B; ++b) {
+      const int s = slot_ids[b];
+      if (s < 0 || static_cast<size_t>(s) >= slots.size()) return true;
+      const size_t m = prompts[b].size();
+      if (m == 0 || m > static_cast<size_t>(cfg.window) || total_n + m > 1024) return true;
+      // If slot 0 would get an exact-head cache hit, fall back to the 2ms exact-head fast path!
+      if (s == 0 && opts.prefix_cache &&
+          exact_head.match_mode(prompts[b].data(), prompts[b].size()) != 0) {
+        return true;
+      }
+      total_n += m;
+    }
+    const bool absorb_dpool = opts.use_dspark && w.dspark.present() && (B <= batch_spec_max_b());
+    if (!send_prefill_short_batch_cmd(slot_ids, prompts, absorb_dpool, err)) return false;
+    if (!apply_prefill_short_batch_local(slot_ids, prompts, absorb_dpool, err)) return false;
+
+    bool all_greedy = true;
+    for (size_t b = 0; b < B; ++b) {
+      auto& st = slots[slot_ids[b]];
+      st.rng_seed = params[b].seed;
+      st.rng.seed(params[b].seed);
+      st.rng_seeded = true;
+      if (params[b].temperature > 1e-5f) all_greedy = false;
+    }
+    first_tokens.resize(B);
+    if (all_greedy) {
+      launch_argmax_rows_f32(rd.logits, cfg.vocab, cfg.vocab, B, amax_dev, cu_stream());
+      if (cudaMemcpyAsync(pin_amax, reinterpret_cast<const void*>(amax_dev), B * 4,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after prefill_short_batch failed";
+        return false;
+      }
+      for (size_t b = 0; b < B; ++b) first_tokens[b] = static_cast<int32_t>(pin_amax[b]);
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "sync after prefill_short_batch failed";
+        return false;
+      }
+      cudaMemcpy(host_logits.data(), reinterpret_cast<const void*>(rd.logits),
+                 B * cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost);
+      for (size_t b = 0; b < B; ++b) {
+        auto& st = slots[slot_ids[b]];
+        first_tokens[b] = sample_logits_host(host_logits.data() + b * cfg.vocab, params[b], st.rng);
+      }
+    }
+    return true;
+  }
+
   bool send_batch_decode_cmd(const int* rslots, const int64_t* rids, const int64_t* rpos,
                              const int32_t* tails, size_t B, bool absorb_dpool, std::string& err) {
     ByteBuf buf;
@@ -7471,6 +8043,26 @@ struct DeepSeekV41Engine::Impl {
         if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false,
                                absorb_u != 0u, err))
           return false;
+      } else if (cmd == kCmdPrefillShortBatch) {
+        uint32_t B = 0, absorb_u = 0;
+        if (!r.get(B) || !r.get(absorb_u) || B < 2 || B > slots.size()) return false;
+        std::vector<int> slot_ids(B);
+        std::vector<uint32_t> lens(B);
+        for (uint32_t i = 0; i < B; ++i) {
+          int32_t sid = 0;
+          if (!r.get(sid)) return false;
+          slot_ids[i] = sid;
+        }
+        for (uint32_t i = 0; i < B; ++i) {
+          if (!r.get(lens[i])) return false;
+        }
+        std::vector<std::vector<int32_t>> prompts(B);
+        for (uint32_t i = 0; i < B; ++i) {
+          prompts[i].resize(lens[i]);
+          if (lens[i] > 0 && !r.get_bytes(prompts[i].data(), lens[i] * sizeof(int32_t)))
+            return false;
+        }
+        if (!apply_prefill_short_batch_local(slot_ids, prompts, absorb_u != 0u, err)) return false;
       } else if (cmd == kCmdVerifySlot) {
         int32_t slot_id = 0;
         uint32_t absorb_u = 0, seq_n = 0, R = 0;
@@ -7529,6 +8121,12 @@ struct DeepSeekV41Engine::Impl {
   }
   bool step_prefill_slot(int, const std::vector<int32_t>&, const Dsv41GenerateParams&, int&, bool&,
                          int32_t&, std::string& err) {
+    err = "DeepSeekV41Engine requires CUDA build";
+    return false;
+  }
+  bool prefill_short_batch(const std::vector<int>&, const std::vector<std::vector<int32_t>>&,
+                           const std::vector<Dsv41GenerateParams>&, std::vector<int32_t>&,
+                           std::string& err) {
     err = "DeepSeekV41Engine requires CUDA build";
     return false;
   }
@@ -7606,6 +8204,13 @@ bool DeepSeekV41Engine::supports_multi_slot_spec() const {
   return false;
 #endif
 }
+bool DeepSeekV41Engine::supports_batched_short_prefill() const {
+#ifdef BLACKFOLD_HAS_CUDA
+  return impl_->loaded && impl_->max_slots >= 2;
+#else
+  return false;
+#endif
+}
 bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                  const Dsv41GenerateParams& params,
                                  std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
@@ -7621,6 +8226,12 @@ bool DeepSeekV41Engine::step_prefill_slot(int slot_id, const std::vector<int32_t
                                           const Dsv41GenerateParams& params, int& offset,
                                           bool& done, int32_t& first_token, std::string& err) {
   return impl_->step_prefill_slot(slot_id, prompt_ids, params, offset, done, first_token, err);
+}
+bool DeepSeekV41Engine::prefill_short_batch(const std::vector<int>& slot_ids,
+                                            const std::vector<std::vector<int32_t>>& prompts,
+                                            const std::vector<Dsv41GenerateParams>& params,
+                                            std::vector<int32_t>& first_tokens, std::string& err) {
+  return impl_->prefill_short_batch(slot_ids, prompts, params, first_tokens, err);
 }
 bool DeepSeekV41Engine::decode_batch_slots(const std::vector<int>& slot_ids,
                                            const std::vector<int32_t>& input_tokens,

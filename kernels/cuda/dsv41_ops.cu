@@ -3320,18 +3320,29 @@ k_dsv41_sparse_attn_prefill_sm120(
         continue;
       }
 
+      uint2 raw8_arr[4];
+      uint8_t sc_lo_b[4], sc_hi_b[4];
+      bool valid_arr[4];
 #pragma unroll
       for (int rr = 0; rr < 4; ++rr) {
         const int j = rr * 8 + c_row_base;
         const int64_t cidx = smem.s_cidx[j];
+        valid_arr[rr] = (cidx >= 0);
         if (cidx >= 0) {
-          const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
+          raw8_arr[rr] = __ldg(reinterpret_cast<const uint2*>(
               COMP_CODES + cidx * 256 + static_cast<int64_t>(c_g) * 8));
-          const float sc_lo = sa_e4m3fn_to_f32(__ldg(COMP_SCALES + cidx * 32 + (c_g >> 1)));
-          const float sc_hi = sa_e4m3fn_to_f32(__ldg(COMP_SCALES + cidx * 32 + 16 + (c_g >> 1)));
-
-          const uint32_t w0 = raw8.x;
-          const uint32_t w1 = raw8.y;
+          sc_lo_b[rr] = __ldg(COMP_SCALES + cidx * 32 + (c_g >> 1));
+          sc_hi_b[rr] = __ldg(COMP_SCALES + cidx * 32 + 16 + (c_g >> 1));
+        }
+      }
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) {
+        const int j = rr * 8 + c_row_base;
+        if (valid_arr[rr]) {
+          const float sc_lo = sa_e4m3fn_to_f32(sc_lo_b[rr]);
+          const float sc_hi = sa_e4m3fn_to_f32(sc_hi_b[rr]);
+          const uint32_t w0 = raw8_arr[rr].x;
+          const uint32_t w1 = raw8_arr[rr].y;
           const uint32_t b0 = w0 & 0xFFu;
           const uint32_t b1 = (w0 >> 8) & 0xFFu;
           const uint32_t b2 = (w0 >> 16) & 0xFFu;

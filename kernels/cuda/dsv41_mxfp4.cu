@@ -7394,6 +7394,10 @@ struct Dsv41NativeKernels::MoeWorkspace {
   static constexpr size_t kLtWsBytes = 32ull << 20;
   struct LtAlgoEntry {
     cublasLtMatmulAlgo_t algo{};
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
     bool ok = false;
   };
   std::unordered_map<uint64_t, LtAlgoEntry> lt_algos;
@@ -7454,6 +7458,12 @@ struct Dsv41NativeKernels::MoeWorkspace {
     if (nvfp4_q4) { cudaFree(nvfp4_q4); nvfp4_q4 = nullptr; nvfp4_q4_cap = 0; }
     if (nvfp4_sf) { cudaFree(nvfp4_sf); nvfp4_sf = nullptr; nvfp4_sf_cap = 0; }
     if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; }
+    for (auto& kv : lt_algos) {
+      if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+      if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+      if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+      if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+    }
     lt_algos.clear();
     if (blas_ws) { cudaFree(blas_ws); blas_ws = nullptr; }
   }
@@ -8059,35 +8069,34 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                           (static_cast<uint64_t>(l.k & 0xFFFFu) << 16) ^
                           static_cast<uint64_t>(ldy & 0xFFFFu);
     auto it = ws_->lt_algos.find(akey);
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
     const void* a_sf = reinterpret_cast<const void*>(l.nvfp4_scales);
     const void* b_sf = reinterpret_cast<const void*>(ws_->nvfp4_sf);
-    bool lt_ok =
-        cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
-                                       sizeof(a_sf)) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
-                                       sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&lA, CUDA_R_4F_E2M1, l.k, l.n, l.k) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, l.k, m, l.k) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF, l.n, m, static_cast<int64_t>(ldy)) ==
-            CUBLAS_STATUS_SUCCESS;
-    MoeWorkspace::LtAlgoEntry entry{};
-    if (lt_ok) {
-      if (it != ws_->lt_algos.end()) {
-        entry = it->second;
-      } else {
+    if (it == ws_->lt_algos.end()) {
+      MoeWorkspace::LtAlgoEntry entry{};
+      cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+      cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+      bool lt_ok =
+          cublasLtMatmulDescCreate(&entry.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
+              CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT,
+                                         sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
+                                         sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
+                                         sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
+                                         sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
+                                         sizeof(a_sf)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
+                                         sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&entry.lA, CUDA_R_4F_E2M1, l.k, l.n, l.k) ==
+              CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&entry.lB, CUDA_R_4F_E2M1, l.k, m, l.k) ==
+              CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, l.n, m, static_cast<int64_t>(ldy)) ==
+              CUBLAS_STATUS_SUCCESS;
+      if (lt_ok) {
         cublasLtMatmulPreference_t pref = nullptr;
         size_t wsb = MoeWorkspace::kLtWsBytes;
         cublasLtMatmulHeuristicResult_t heur{};
@@ -8095,7 +8104,8 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
         if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
           cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                &wsb, sizeof(wsb));
-          if (cublasLtMatmulAlgoGetHeuristic(cublas_lt_, desc, lA, lB, lC, lC, pref, 1, &heur,
+          if (cublasLtMatmulAlgoGetHeuristic(cublas_lt_, entry.desc, entry.lA, entry.lB, entry.lC,
+                                             entry.lC, pref, 1, &heur,
                                              &ret) == CUBLAS_STATUS_SUCCESS &&
               ret > 0) {
             entry.algo = heur.algo;
@@ -8103,10 +8113,17 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
           }
           cublasLtMatmulPreferenceDestroy(pref);
         }
-        ws_->lt_algos.emplace(akey, entry);
       }
+      if (!entry.ok) {
+        if (entry.lC) { cublasLtMatrixLayoutDestroy(entry.lC); entry.lC = nullptr; }
+        if (entry.lB) { cublasLtMatrixLayoutDestroy(entry.lB); entry.lB = nullptr; }
+        if (entry.lA) { cublasLtMatrixLayoutDestroy(entry.lA); entry.lA = nullptr; }
+        if (entry.desc) { cublasLtMatmulDescDestroy(entry.desc); entry.desc = nullptr; }
+      }
+      it = ws_->lt_algos.emplace(akey, entry).first;
     }
-    if (lt_ok && entry.ok) {
+    const auto& entry = it->second;
+    if (entry.ok) {
       const bool can_reuse = reuse_x_q8 &&
                              ws_->last_quant_kind == MoeWorkspace::QuantCacheKind::Nvfp4 &&
                              ws_->last_quant_x == x_bf16 && ws_->last_quant_ldx == ldx &&
@@ -8126,15 +8143,16 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
         ws_->last_quant_k = l.k;
         ws_->last_quant_stream = cu_s;
       }
+      cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
+                                     sizeof(a_sf));
+      cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
+                                     sizeof(b_sf));
       const float alpha = 1.0f, beta = 0.0f;
       cublasStatus_t st = cublasLtMatmul(
-          cublas_lt_, desc, &alpha, reinterpret_cast<const void*>(l.nvfp4_words), lA,
-          ws_->nvfp4_q4, lB, &beta, reinterpret_cast<void*>(y), lC, reinterpret_cast<void*>(y), lC,
-          &entry.algo, ws_->lt_ws, MoeWorkspace::kLtWsBytes, cu_s);
-      if (lC) cublasLtMatrixLayoutDestroy(lC);
-      if (lB) cublasLtMatrixLayoutDestroy(lB);
-      if (lA) cublasLtMatrixLayoutDestroy(lA);
-      if (desc) cublasLtMatmulDescDestroy(desc);
+          cublas_lt_, entry.desc, &alpha, reinterpret_cast<const void*>(l.nvfp4_words), entry.lA,
+          ws_->nvfp4_q4, entry.lB, &beta, reinterpret_cast<void*>(y), entry.lC,
+          reinterpret_cast<void*>(y), entry.lC, &entry.algo, ws_->lt_ws, MoeWorkspace::kLtWsBytes,
+          cu_s);
       if (st != CUBLAS_STATUS_SUCCESS) {
         err = "cublasLtMatmul(NVFP4) failed in Dsv41NativeKernels::linear";
         return false;
@@ -8156,10 +8174,6 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
       }
       return true;
     }
-    if (lC) cublasLtMatrixLayoutDestroy(lC);
-    if (lB) cublasLtMatrixLayoutDestroy(lB);
-    if (lA) cublasLtMatrixLayoutDestroy(lA);
-    if (desc) cublasLtMatmulDescDestroy(desc);
     use_nvfp4_prefill = false;
   }
   const bool use_mxfp4_prefill =

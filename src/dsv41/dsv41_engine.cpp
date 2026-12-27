@@ -3040,9 +3040,16 @@ struct DeepSeekV41Engine::Impl {
     }
     if (!mm_chunk(lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, ih * id, err, reuse_qr_q8))
       return false;
-    if (!tri::rope_heads(tctx(), ch.iq, rope.cos, rope.sin, ch.pos, cfg.rope_dim, false, n, ih, id,
-                         err))
+    if (w.is_native && cfg.rope_dim <= 512) {
+      if (launch_rope_heads_bf16(ch.iq, ih, rope.cos, rope.sin, ch.pos, n, ih, id, cfg.rope_dim,
+                                 false, cu_stream()) != 0) {
+        err = "launch_rope_heads_bf16(ch.iq) failed";
+        return false;
+      }
+    } else if (!tri::rope_heads(tctx(), ch.iq, rope.cos, rope.sin, ch.pos, cfg.rope_dim, false, n,
+                                ih, id, err)) {
       return false;
+    }
 
     const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
     const bool keyed =
@@ -3220,9 +3227,16 @@ struct DeepSeekV41Engine::Impl {
             return false;
           if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
             return false;
-          if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n, hl, hd,
-                               err, hl_stride))
+          if (w.is_native && rd_dim <= 512) {
+            if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
+                                       rd_dim, false, cu_stream()) != 0) {
+              err = "launch_rope_heads_bf16(ch.q) failed";
+              return false;
+            }
+          } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
+                                      hl, hd, err, hl_stride)) {
             return false;
+          }
 
           if (ring_mode) {
             launch_fill_ring_idx_i64(ch.rslot, static_cast<int64_t>(start),
@@ -3753,6 +3767,9 @@ struct DeepSeekV41Engine::Impl {
         const int prefill_oea_min_k =
             std::clamp(prefill_oea_min_k_raw, 1, std::max(1, cfg.top_k));
         if (!pmark(pf_route, [&]() {
+              const bool do_oea = lay.experts.is_native && li >= 2 && li <= cfg.layers - 2 &&
+                                  ch.n >= 256 && prefill_oea_thresh > 0.0f &&
+                                  prefill_oea_thresh < 1.0f && prefill_oea_min_k < cfg.top_k;
               if (ch.n <= tri::kDecodeRowsDefault) {
                 size_t kc = 0;
                 if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
@@ -3761,6 +3778,15 @@ struct DeepSeekV41Engine::Impl {
                 if (!tri::route(tctx(), ch.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
                                 shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
                   return false;
+                if (do_oea) {
+                  if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
+                                            static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
+                                            prefill_oea_thresh, prefill_oea_renorm,
+                                            cu_stream()) != 0) {
+                    err = "launch_oea_prune_pick(prefill) failed";
+                    return false;
+                  }
+                }
               } else {
                 uint64_t gw_bf16 = gate_w_bf16[li];
                 if (!gw_bf16) {
@@ -3770,19 +3796,30 @@ struct DeepSeekV41Engine::Impl {
                 if (!blas_bf16_xwT_f32(ch.x, gw_bf16, ch.logits, ch.n, cfg.hidden, cfg.experts,
                                        cfg.experts, err))
                   return false;
-                if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
-                                shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
-                  return false;
-              }
-              if (lay.experts.is_native && li >= 2 && li <= cfg.layers - 2 && ch.n >= 256 &&
-                  prefill_oea_thresh > 0.0f && prefill_oea_thresh < 1.0f &&
-                  prefill_oea_min_k < cfg.top_k) {
-                if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
-                                          static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
-                                          prefill_oea_thresh, prefill_oea_renorm,
-                                          cu_stream()) != 0) {
-                  err = "launch_oea_prune_pick(prefill) failed";
-                  return false;
+                if (cfg.experts <= 512 && cfg.top_k <= 16) {
+                  if (launch_dsv41_route_topk_oea(
+                          ch.logits, lay.gate_b, ch.pick, ch.wts, ch.n,
+                          static_cast<size_t>(cfg.experts), static_cast<size_t>(cfg.top_k), sl,
+                          static_cast<int32_t>(shared_id), cfg.routed_scaling,
+                          do_oea ? prefill_oea_min_k : cfg.top_k,
+                          do_oea ? prefill_oea_thresh : 0.0f, prefill_oea_renorm,
+                          cu_stream()) != 0) {
+                    err = "launch_dsv41_route_topk_oea(prefill) failed";
+                    return false;
+                  }
+                } else {
+                  if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                  shared_id, ch.pick, ch.wts, ch.n, cfg.experts, sl, err))
+                    return false;
+                  if (do_oea) {
+                    if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
+                                              static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
+                                              prefill_oea_thresh, prefill_oea_renorm,
+                                              cu_stream()) != 0) {
+                      err = "launch_oea_prune_pick(prefill) failed";
+                      return false;
+                    }
+                  }
                 }
               }
               return true;

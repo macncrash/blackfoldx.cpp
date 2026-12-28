@@ -5122,10 +5122,14 @@ struct DeepSeekV41Engine::Impl {
           ++ng;
         }
       }
-      uint64_t xs[4] = {rd.x, rd.x, rd.x, rd.x};
-      size_t ldxs[4] = {size_t(cfg.hidden), size_t(cfg.hidden), size_t(cfg.hidden),
-                        size_t(cfg.hidden)};
-      if (!grouped(R, ls, xs, ldxs, outs, lds, dts, ng, err)) return false;
+      if (!w.is_native ||
+          !native.linear_attn_in_batched(cu_stream(), ls, outs, lds, dts, ng, rd.x, cfg.hidden,
+                                         R)) {
+        uint64_t xs[4] = {rd.x, rd.x, rd.x, rd.x};
+        size_t ldxs[4] = {size_t(cfg.hidden), size_t(cfg.hidden), size_t(cfg.hidden),
+                          size_t(cfg.hidden)};
+        if (!grouped(R, ls, xs, ldxs, outs, lds, dts, ng, err)) return false;
+      }
     }
 
     const bool has_idx = (ratio != 0 && lay.idx_wq_b.present());
@@ -6115,12 +6119,15 @@ struct DeepSeekV41Engine::Impl {
         const size_t hl_stride = std::max<size_t>(hl, 32);
         const uint64_t pos = dr.row(1);
         Dsv41Linear ls[2] = {lay.wq_a, lay.wkv};
-        uint64_t xs[2] = {dr.x, dr.x};
-        size_t ldxs[2] = {d, d};
         uint64_t outs[2] = {dr.qa, dr.ykv};
         size_t ldos[2] = {lay.wq_a.n, hd};
         Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
-        if (!grouped(R, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+        if (!w.is_native ||
+            !native.linear_attn_in_batched(cu_stream(), ls, outs, ldos, dts, 2, dr.x, d, R)) {
+          uint64_t xs[2] = {dr.x, dr.x};
+          size_t ldxs[2] = {d, d};
+          if (!grouped(R, ls, xs, ldxs, outs, ldos, dts, 2, err)) return false;
+        }
 
         if (w.is_native) {
           if (!tri::rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, cfg.eps, R,
@@ -7152,7 +7159,7 @@ struct DeepSeekV41Engine::Impl {
       }
       if (use_rdma_sum() && N >= 64) {
         const bool want_ffn_dual =
-            (N >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+            (N >= 128) && lay.experts.is_native && lay.experts.sh_w1.present() &&
             (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
             (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
             (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0) &&
@@ -7197,7 +7204,7 @@ struct DeepSeekV41Engine::Impl {
           return false;
         }
       }
-      const bool moe_bf16 = (N >= 256) && can_use_prefill_bf16_ar(N * d) &&
+      const bool moe_bf16 = (N >= 128) && can_use_prefill_bf16_ar(N * d) &&
                             Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, N);
       if (lay.experts.is_native) {
         if (!native.experts(cu_stream(), lay.experts, ch.x, d, ch.pick, ch.wts, ch.pm,

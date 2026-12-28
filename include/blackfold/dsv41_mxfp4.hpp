@@ -45,6 +45,14 @@ class Dsv41NativeKernels {
                            size_t ldx, size_t x_group_stride, uint64_t y_bf16, size_t ldy,
                            size_t m) const;
 
+  // Fused shared-X decode-dense MXFP4 TC linear for attn_in (wq_a + wkv + comp_wkv + comp_wgate,
+  // up to 4 projections sharing identical X[m, k] with per-projection N, output ptr, ldy, dtype):
+  // Replaces 4 small launches (+ split-K reductions) with ONE full-GPU kernel launch.
+  // Returns true if executed on the fused path, false to cleanly fall back to grouped().
+  bool linear_attn_in_batched(Stream stream, const Dsv41Linear* ls, const uint64_t* ys,
+                              const size_t* ldys, const Exl3DType* dtypes, size_t ncalls,
+                              uint64_t x_bf16, size_t ldx, size_t m) const;
+
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
   // Output `out_f32` is [r, hidden] FP32 (or BF16 when `out_bf16 == true`, matching
   // `supports_bf16_experts_out(ex, r)`).

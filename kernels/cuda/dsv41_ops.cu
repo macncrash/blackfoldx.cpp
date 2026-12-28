@@ -3115,20 +3115,26 @@ __device__ __forceinline__ void sa_mma_m16n8k16_bf16(
 #endif
 }
 
-// 49,956 bytes <= 50,176 bytes -> guarantees 2 CTAs/SM on SM120a/SM121a.
+// Bank-conflict-free bijection on col in [0..31] for s_part[w][h][col]:
+// Maps all 32 lanes (gid=0..7, t4=0..3) to 32 distinct SMEM banks on both write and read!
+__device__ __forceinline__ int sa_spart_swz(int h, int col) {
+  return col ^ ((h & 3) << 3) ^ ((h >> 2) & 1);
+}
+
+// 49,664 bytes <= 50,176 bytes -> guarantees 2 CTAs/SM on SM120a/SM121a.
 struct alignas(128) SparseAttnPrefillSmem {
-  uint4 s_kv[32][64];  // 32,768 B (XOR-swizzled: c8 ^ (row & 7), zero bank conflicts)
+  uint4 s_kv[32][64];          // 32,768 B (XOR-swizzled: c8 ^ (row & 7), zero bank conflicts)
   union {
-    float s_part[8][16][32];       // 16,384 B (8 warps x 16 heads x 32 keys)
+    float s_part[8][16][32];       // 16,384 B (8 warps x 16 heads x 32 keys, XOR-swizzled)
     __nv_bfloat16 p_bf16[16][32];  //  1,024 B (Phase A BF16)
     __half p_f16[16][32];          //  1,024 B (Phase B FP16)
   } u;
-  float m[16];               //  64 B
-  float l[16];               //  64 B
-  float alpha[16];           //  64 B
-  int64_t s_cidx[2][32];     // 512 B (double-buffered for pipelined Phase B gather)
-  uint8_t s_kvalid[2][32];   //  64 B
-  int32_t s_any_valid[2];    //   8 B
+  float m[16];                 //  64 B
+  float l[16];                 //  64 B
+  float alpha[16];             //  64 B
+  int32_t s_cidx[2][32];       // 256 B (double-buffered for pipelined Phase B gather)
+  uint32_t s_kvalid_mask[2];   //   8 B (bitmask over 32 keys)
+  int32_t s_any_valid[2];      //   8 B
 };
 static_assert(sizeof(SparseAttnPrefillSmem) <= 50176,
               "SparseAttnPrefillSmem must fit 2 CTAs/SM on SM121a");
@@ -3227,24 +3233,26 @@ k_dsv41_sparse_attn_prefill_sm120(
 
 #pragma unroll
     for (int ki = 0; ki < 4; ++ki) {
-      smem.u.s_part[wid][gid][ki * 8 + 2 * t4] = s_acc[ki][0];
-      smem.u.s_part[wid][gid][ki * 8 + 2 * t4 + 1] = s_acc[ki][1];
-      smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4] = s_acc[ki][2];
-      smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4 + 1] = s_acc[ki][3];
+      const int c0 = ki * 8 + 2 * t4;
+      smem.u.s_part[wid][gid][sa_spart_swz(gid, c0)] = s_acc[ki][0];
+      smem.u.s_part[wid][gid][sa_spart_swz(gid, c0 + 1)] = s_acc[ki][1];
+      smem.u.s_part[wid][gid + 8][sa_spart_swz(gid + 8, c0)] = s_acc[ki][2];
+      smem.u.s_part[wid][gid + 8][sa_spart_swz(gid + 8, c0 + 1)] = s_acc[ki][3];
     }
     __syncthreads();
 
     // 2. Online softmax across 8 warps: warp wid reduces heads (wid*2, wid*2+1), lane = key 0..31.
-    const bool k_valid = (smem.s_kvalid[0][lane] != 0u);
+    const bool k_valid = ((smem.s_kvalid_mask[0] >> lane) & 1u) != 0u;
     __nv_bfloat16 p_reg[2];
 #pragma unroll
     for (int hi = 0; hi < 2; ++hi) {
       const int h = wid * 2 + hi;
       float sc = ninf;
       if (k_valid) {
+        const int c_swz = sa_spart_swz(h, lane);
         float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) sum += smem.u.s_part[w][h][lane];
+        for (int w = 0; w < 8; ++w) sum += smem.u.s_part[w][h][c_swz];
         sc = sum * scale_log2e;
       }
       float row_max = sc;
@@ -3323,7 +3331,8 @@ k_dsv41_sparse_attn_prefill_sm120(
       const int64_t kp = k_start + static_cast<int64_t>(wb * 32 + tid);
       const int64_t src_row = kp - wlo;
       const bool valid = (kp <= q_pos) && (src_row >= 0) && (src_row < wsrc_rows);
-      smem.s_kvalid[0][tid] = valid ? 1u : 0u;
+      const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid ? 1 : 0);
+      if (tid == 0) smem.s_kvalid_mask[0] = mask;
     }
 #pragma unroll
     for (int rr = 0; rr < 8; ++rr) {
@@ -3359,11 +3368,13 @@ k_dsv41_sparse_attn_prefill_sm120(
       if (tid < 32) {
         const int ci = cb * 32 + tid;
         const int64_t cidx = (ci < n_idx) ? __ldg(idx_row + ci) : -1;
-        smem.s_cidx[slot][tid] = cidx;
+        smem.s_cidx[slot][tid] = static_cast<int32_t>(cidx);
         const bool valid = (cidx >= 0);
-        smem.s_kvalid[slot][tid] = valid ? 1u : 0u;
-        const int any = __any_sync(0xFFFFFFFFu, valid ? 1 : 0);
-        if (tid == 0) smem.s_any_valid[slot] = any;
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid ? 1 : 0);
+        if (tid == 0) {
+          smem.s_kvalid_mask[slot] = mask;
+          smem.s_any_valid[slot] = (mask != 0u) ? 1 : 0;
+        }
       }
     };
 
@@ -3421,25 +3432,21 @@ k_dsv41_sparse_attn_prefill_sm120(
           const __half2 sc_hi_h2 = sa_e4m3_to_h2(sc_hi_cur[rr]);
           const uint32_t w0 = raw8_cur[rr].x;
           const uint32_t w1 = raw8_cur[rr].y;
-          const uint32_t b0 = w0 & 0xFFu;
-          const uint32_t b1 = (w0 >> 8) & 0xFFu;
-          const uint32_t b2 = (w0 >> 16) & 0xFFu;
-          const uint32_t b3 = (w0 >> 24) & 0xFFu;
-          const uint32_t b4 = w1 & 0xFFu;
-          const uint32_t b5 = (w1 >> 8) & 0xFFu;
-          const uint32_t b6 = (w1 >> 16) & 0xFFu;
-          const uint32_t b7 = (w1 >> 24) & 0xFFu;
+          const uint32_t w0_lo = (w0 & 0x000F000Fu) | ((w0 >> 4) & 0x00F000F0u);
+          const uint32_t w1_lo = (w1 & 0x000F000Fu) | ((w1 >> 4) & 0x00F000F0u);
+          const uint32_t w0_hi = ((w0 >> 4) & 0x000F000Fu) | ((w0 >> 8) & 0x00F000F0u);
+          const uint32_t w1_hi = ((w1 >> 4) & 0x000F000Fu) | ((w1 >> 8) & 0x00F000F0u);
 
           const uint4 v_lo = make_uint4(
-              sa_e2m1_pair_to_f16x2_u32((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4), sc_lo_h2),
-              sa_e2m1_pair_to_f16x2_u32((b2 & 0x0Fu) | ((b3 & 0x0Fu) << 4), sc_lo_h2),
-              sa_e2m1_pair_to_f16x2_u32((b4 & 0x0Fu) | ((b5 & 0x0Fu) << 4), sc_lo_h2),
-              sa_e2m1_pair_to_f16x2_u32((b6 & 0x0Fu) | ((b7 & 0x0Fu) << 4), sc_lo_h2));
+              sa_e2m1_pair_to_f16x2_u32(w0_lo, sc_lo_h2),
+              sa_e2m1_pair_to_f16x2_u32(w0_lo >> 16, sc_lo_h2),
+              sa_e2m1_pair_to_f16x2_u32(w1_lo, sc_lo_h2),
+              sa_e2m1_pair_to_f16x2_u32(w1_lo >> 16, sc_lo_h2));
           const uint4 v_hi = make_uint4(
-              sa_e2m1_pair_to_f16x2_u32((b0 >> 4) | (b1 & 0xF0u), sc_hi_h2),
-              sa_e2m1_pair_to_f16x2_u32((b2 >> 4) | (b3 & 0xF0u), sc_hi_h2),
-              sa_e2m1_pair_to_f16x2_u32((b4 >> 4) | (b5 & 0xF0u), sc_hi_h2),
-              sa_e2m1_pair_to_f16x2_u32((b6 >> 4) | (b7 & 0xF0u), sc_hi_h2));
+              sa_e2m1_pair_to_f16x2_u32(w0_hi, sc_hi_h2),
+              sa_e2m1_pair_to_f16x2_u32(w0_hi >> 16, sc_hi_h2),
+              sa_e2m1_pair_to_f16x2_u32(w1_hi, sc_hi_h2),
+              sa_e2m1_pair_to_f16x2_u32(w1_hi >> 16, sc_hi_h2));
 
           smem.s_kv[j][c_g ^ (j & 7)] = v_lo;
           smem.s_kv[j][(32 + c_g) ^ (j & 7)] = v_hi;
@@ -3488,23 +3495,25 @@ k_dsv41_sparse_attn_prefill_sm120(
       }
 #pragma unroll
       for (int ki = 0; ki < 4; ++ki) {
-        smem.u.s_part[wid][gid][ki * 8 + 2 * t4] = s_acc[ki][0];
-        smem.u.s_part[wid][gid][ki * 8 + 2 * t4 + 1] = s_acc[ki][1];
-        smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4] = s_acc[ki][2];
-        smem.u.s_part[wid][gid + 8][ki * 8 + 2 * t4 + 1] = s_acc[ki][3];
+        const int c0 = ki * 8 + 2 * t4;
+        smem.u.s_part[wid][gid][sa_spart_swz(gid, c0)] = s_acc[ki][0];
+        smem.u.s_part[wid][gid][sa_spart_swz(gid, c0 + 1)] = s_acc[ki][1];
+        smem.u.s_part[wid][gid + 8][sa_spart_swz(gid + 8, c0)] = s_acc[ki][2];
+        smem.u.s_part[wid][gid + 8][sa_spart_swz(gid + 8, c0 + 1)] = s_acc[ki][3];
       }
       __syncthreads();
 
-      const bool k_valid = (smem.s_kvalid[cur][lane] != 0u);
+      const bool k_valid = ((smem.s_kvalid_mask[cur] >> lane) & 1u) != 0u;
       __half p_reg[2];
 #pragma unroll
       for (int hi = 0; hi < 2; ++hi) {
         const int h = wid * 2 + hi;
         float sc = ninf;
         if (k_valid) {
+          const int c_swz = sa_spart_swz(h, lane);
           float sum = 0.0f;
 #pragma unroll
-          for (int w = 0; w < 8; ++w) sum += smem.u.s_part[w][h][lane];
+          for (int w = 0; w < 8; ++w) sum += smem.u.s_part[w][h][c_swz];
           sc = sum * scale_log2e;
         }
         float row_max = sc;

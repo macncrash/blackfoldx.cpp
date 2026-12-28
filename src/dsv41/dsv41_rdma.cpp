@@ -244,6 +244,10 @@ bool fd_recv_all(int fd, void* data, size_t len, std::string& err) {
     }
     off += static_cast<size_t>(n);
   }
+#ifdef TCP_QUICKACK
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
   return true;
 }
 
@@ -369,8 +373,26 @@ bool Dsv41MeshLink::broadcast(void* data, size_t len, std::string& err) {
     return false;
   }
   if (rank_ == 0) {
-    for (uint32_t p = 1; p < world_; ++p) {
-      if (!fd_send_all(follower_fds_[p], data, len, err)) return false;
+    // Non-blocking first-pass fan-out so all followers receive small control packets concurrently
+    // instead of waiting on sequential blocking send() calls.
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t sent[8]{};
+    for (uint32_t p_idx = 1; p_idx < world_; ++p_idx) {
+      if (len == 0) continue;
+      ssize_t n = ::send(follower_fds_[p_idx], p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) {
+        sent[p_idx] = static_cast<size_t>(n);
+      } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        err = std::string("mesh send failed: ") + std::strerror(errno);
+        return false;
+      }
+    }
+    for (uint32_t p_idx = 1; p_idx < world_; ++p_idx) {
+      if (sent[p_idx] < len) {
+        if (!fd_send_all(follower_fds_[p_idx], p + sent[p_idx], len - sent[p_idx], err)) {
+          return false;
+        }
+      }
     }
     return true;
   }

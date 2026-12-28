@@ -5492,28 +5492,55 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
       }
       __syncthreads();
 
-      const int c_off = n0 + col2 * 2;
-      if (c_off + 1 < hidden) {
-        for (int rb = 0; rb < count; rb += 4) {
-          const int r_loc = rb + er;
-          if (r_loc < count) {
-            const int r_tok = s_r[r_loc];
-            if (r_tok >= 0) {
-              const uint32_t val_u32 =
-                  *reinterpret_cast<const uint32_t*>(&smem.out_bf16[r_loc][col2 * 2]);
-              __nv_bfloat162* dst_ptr = reinterpret_cast<__nv_bfloat162*>(
-                  out_bf16 + static_cast<int64_t>(r_tok) * hidden + c_off);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-              asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" : : "l"(dst_ptr), "r"(val_u32)
-                           : "memory");
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-              __nv_bfloat162 v2;
-              memcpy(&v2, &val_u32, sizeof(v2));
-              atomicAdd(dst_ptr, v2);
-#else
-              (void)dst_ptr;
-              (void)val_u32;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+      if (((hidden & 7) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0)) {
+        const int er16 = tid >> 4;   // 0..15 (16 rows per step)
+        const int col8 = tid & 15;   // 0..15 (covers 128 BF16 cols = 16 x 16B)
+        const int c_off8 = n0 + col8 * 8;
+        if (c_off8 + 7 < hidden) {
+          for (int rb = 0; rb < count; rb += 16) {
+            const int r_loc = rb + er16;
+            if (r_loc < count) {
+              const int r_tok = s_r[r_loc];
+              if (r_tok >= 0) {
+                const uint4 val =
+                    *reinterpret_cast<const uint4*>(&smem.out_bf16[r_loc][col8 * 8]);
+                uint4* dst_ptr = reinterpret_cast<uint4*>(
+                    out_bf16 + static_cast<int64_t>(r_tok) * hidden + c_off8);
+                asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+                             :
+                             : "l"(dst_ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w)
+                             : "memory");
+              }
+            }
+          }
+        }
+      } else
 #endif
+      {
+        const int c_off = n0 + col2 * 2;
+        if (c_off + 1 < hidden) {
+          for (int rb = 0; rb < count; rb += 4) {
+            const int r_loc = rb + er;
+            if (r_loc < count) {
+              const int r_tok = s_r[r_loc];
+              if (r_tok >= 0) {
+                const uint32_t val_u32 =
+                    *reinterpret_cast<const uint32_t*>(&smem.out_bf16[r_loc][col2 * 2]);
+                __nv_bfloat162* dst_ptr = reinterpret_cast<__nv_bfloat162*>(
+                    out_bf16 + static_cast<int64_t>(r_tok) * hidden + c_off);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+                asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" : : "l"(dst_ptr), "r"(val_u32)
+                             : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                __nv_bfloat162 v2;
+                memcpy(&v2, &val_u32, sizeof(v2));
+                atomicAdd(dst_ptr, v2);
+#else
+                (void)dst_ptr;
+                (void)val_u32;
+#endif
+              }
             }
           }
         }

@@ -5590,7 +5590,23 @@ struct DeepSeekV41Engine::Impl {
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
-              if (R <= tri::kDecodeRowsDefault) {
+              const uint64_t gw_bf16_fast = (l < static_cast<int>(gate_w_bf16.size()))
+                                                ? gate_w_bf16[l]
+                                                : 0ull;
+              if (w.is_native && gw_bf16_fast != 0 && R <= 48 && cfg.experts <= 512 &&
+                  cfg.top_k <= 16 &&
+                  native.bf16_tc_gemm_f32(cu_stream(), rd.x, d, gw_bf16_fast, rd.gl, R,
+                                          static_cast<size_t>(cfg.experts), d)) {
+                if (launch_dsv41_route_topk_oea(
+                        rd.gl, lay.gate_b, rd.pick, rd.mw, R, static_cast<size_t>(cfg.experts),
+                        static_cast<size_t>(cfg.top_k), sl,
+                        static_cast<int32_t>(lay.experts.count - 1), cfg.routed_scaling,
+                        do_oea ? oea_min_k : cfg.top_k, do_oea ? oea_thresh : 0.0f, oea_renorm,
+                        cu_stream()) != 0) {
+                  err = "launch_dsv41_route_topk_oea(fast) failed";
+                  return false;
+                }
+              } else if (R <= tri::kDecodeRowsDefault) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
                 if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,

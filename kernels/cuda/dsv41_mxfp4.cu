@@ -2177,6 +2177,104 @@ k_fp8_1x32_tc_gemm_sm120(const uint8_t* __restrict__ X_q8, const uint8_t* __rest
   }
 }
 
+// High-occupancy split-K BF16 x BF16 -> FP32 Tensor Core GEMM for narrow-N MoE router gates
+// (M <= 48, N = 384, K = 5120): 24 N-tiles x split_k=4 = 96 CTAs saturating all 48 GB10 SMs with
+// 32B-coalesced streaming weight loads (L1::no_allocate) and 100% exact BF16->FP32 accumulation.
+template <int kBM>
+__global__ void __launch_bounds__(128, (kBM <= 24) ? 4 : 2)
+k_bf16_tc_gemm_f32_sk(const __nv_bfloat16* __restrict__ X, int64_t ldx,
+                      const __nv_bfloat16* __restrict__ W, float* __restrict__ Y,
+                      float* __restrict__ part_out, int M, int N, int K) {
+  static_assert((kBM % 8) == 0 && kBM >= 8 && kBM <= 48, "kBM must be 8..48 multiple of 8");
+  constexpr int kMi = kBM / 8;
+
+  __shared__ float s_red[3][kMi][32][4];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int row0 = static_cast<int>(blockIdx.x) * 16 + g;
+  const int row1 = row0 + 8;
+  const bool live0 = (row0 < N);
+  const bool live1 = (row1 < N);
+
+  const int nb16 = K >> 4;
+  const int split_k = static_cast<int>(gridDim.y);
+  const int sk_id = static_cast<int>(blockIdx.y);
+  const int b_per = (nb16 + split_k - 1) / split_k;
+  const int b_start = sk_id * b_per;
+  const int b_end = min(nb16, b_start + b_per);
+
+  const int64_t w_stride_u2 = K >> 2;
+  const int64_t x_stride_u2 = ldx >> 2;
+  const uint2* w_r0 = reinterpret_cast<const uint2*>(W) +
+                      static_cast<int64_t>(live0 ? row0 : 0) * w_stride_u2;
+  const uint2* w_r1 = reinterpret_cast<const uint2*>(W) +
+                      static_cast<int64_t>(live1 ? row1 : 0) * w_stride_u2;
+  const uint2* x_u2 = reinterpret_cast<const uint2*>(X);
+
+  float acc[kMi][4] = {};
+
+  for (int b = b_start + wid; b < b_end; b += 4) {
+    const int64_t kb = static_cast<int64_t>(b) * 4 + t;
+    const uint2 u0 = live0 ? ld_global_nc_na_u2(w_r0 + kb) : make_uint2(0u, 0u);
+    const uint2 u1 = live1 ? ld_global_nc_na_u2(w_r1 + kb) : make_uint2(0u, 0u);
+    uint32_t a0, a1, a2, a3;
+    shfl_u2_pair(u0, lane, a0, a2);
+    shfl_u2_pair(u1, lane, a1, a3);
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+      const int xr = mi * 8 + g;
+      const uint2 xu =
+          (xr < M) ? __ldg(x_u2 + static_cast<int64_t>(xr) * x_stride_u2 + kb)
+                   : make_uint2(0u, 0u);
+      uint32_t b0, b1;
+      shfl_u2_pair(xu, lane, b0, b1);
+      mma_bf16_16816(acc[mi], a0, a1, a2, a3, b0, b1);
+    }
+  }
+
+  if (wid > 0) {
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+      s_red[wid - 1][mi][lane][0] = acc[mi][0];
+      s_red[wid - 1][mi][lane][1] = acc[mi][1];
+      s_red[wid - 1][mi][lane][2] = acc[mi][2];
+      s_red[wid - 1][mi][lane][3] = acc[mi][3];
+    }
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    const int64_t sk_base = static_cast<int64_t>(sk_id) * M * N;
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+      const float v0 = acc[mi][0] + s_red[0][mi][lane][0] + s_red[1][mi][lane][0] +
+                       s_red[2][mi][lane][0];
+      const float v1 = acc[mi][1] + s_red[0][mi][lane][1] + s_red[1][mi][lane][1] +
+                       s_red[2][mi][lane][1];
+      const float v2 = acc[mi][2] + s_red[0][mi][lane][2] + s_red[1][mi][lane][2] +
+                       s_red[2][mi][lane][2];
+      const float v3 = acc[mi][3] + s_red[0][mi][lane][3] + s_red[1][mi][lane][3] +
+                       s_red[2][mi][lane][3];
+      const int m0 = mi * 8 + 2 * t;
+      const int m1 = m0 + 1;
+      float* dst = (split_k > 1) ? (part_out + sk_base) : Y;
+      if (m0 < M) {
+        if (live0) dst[static_cast<int64_t>(m0) * N + row0] = v0;
+        if (live1) dst[static_cast<int64_t>(m0) * N + row1] = v2;
+      }
+      if (m1 < M) {
+        if (live0) dst[static_cast<int64_t>(m1) * N + row0] = v1;
+        if (live1) dst[static_cast<int64_t>(m1) * N + row1] = v3;
+      }
+    }
+  }
+}
+
 void launch_fp8_1x32_tc_gemm_sm120(const uint8_t* X_q8, const uint8_t* X_s8, const uint8_t* W_q8,
                                    const uint8_t* W_s8, void* Y, int64_t ldy, bool y_f32, size_t m,
                                    int N, int K, cudaStream_t cu_s) {
@@ -9324,6 +9422,53 @@ bool Dsv41NativeKernels::linear_attn_in_batched(Stream stream, const Dsv41Linear
   else
     k_mxfp4_f16s_tc_gemm_attn_in<16, 1><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), desc,
                                                                 M, K);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool Dsv41NativeKernels::bf16_tc_gemm_f32(Stream stream, uint64_t x_bf16, size_t ldx,
+                                          uint64_t w_bf16, uint64_t y_f32, size_t m, size_t n,
+                                          size_t k) const {
+  if (!dsv41_device_is_sm120() || m == 0 || m > 48 || n == 0 || k < 64) return false;
+  if ((k & 15u) != 0 || (ldx & 3u) != 0 || (x_bf16 & 7u) != 0 || (w_bf16 & 7u) != 0) return false;
+  cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const int M = static_cast<int>(m);
+  const int N = static_cast<int>(n);
+  const int K = static_cast<int>(k);
+  const int n_tiles = (N + 15) / 16;
+  int split_k = 1;
+  if (ws_ != nullptr && ws_->sh_gu_f32 != nullptr && n_tiles < 96) {
+    const int want = (96 + n_tiles - 1) / n_tiles;  // target >= 96 CTAs (2 waves on 48 SMs)
+    const size_t mn = m * n;
+    const int max_by_cap = (mn > 0) ? static_cast<int>(ws_->sh_gu_cap / mn) : 1;
+    const int max_by_k = std::max(1, (K >> 4) / 16);
+    split_k = std::min({want, max_by_cap, max_by_k, 8});
+    if (split_k < 1) split_k = 1;
+  }
+  const auto* X = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+  const auto* W = reinterpret_cast<const __nv_bfloat16*>(w_bf16);
+  auto* Y = reinterpret_cast<float*>(y_f32);
+  float* part_arg = (split_k > 1) ? ws_->sh_gu_f32 : nullptr;
+  dim3 grid(static_cast<uint32_t>(n_tiles), static_cast<uint32_t>(split_k));
+  if (M <= 8)
+    k_bf16_tc_gemm_f32_sk<8><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), W, Y, part_arg,
+                                                     M, N, K);
+  else if (M <= 16)
+    k_bf16_tc_gemm_f32_sk<16><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), W, Y, part_arg,
+                                                      M, N, K);
+  else if (M <= 24)
+    k_bf16_tc_gemm_f32_sk<24><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), W, Y, part_arg,
+                                                      M, N, K);
+  else if (M <= 32)
+    k_bf16_tc_gemm_f32_sk<32><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), W, Y, part_arg,
+                                                      M, N, K);
+  else
+    k_bf16_tc_gemm_f32_sk<48><<<grid, 128, 0, cu_s>>>(X, static_cast<int64_t>(ldx), W, Y, part_arg,
+                                                      M, N, K);
+  if (split_k > 1) {
+    const uint32_t rg = static_cast<uint32_t>((M * N + 255) / 256);
+    k_mxfp4_sk_reduce<true, false><<<rg, 256, 0, cu_s>>>(part_arg, Y, static_cast<int64_t>(N), M, N,
+                                                         split_k);
+  }
   return cudaGetLastError() == cudaSuccess;
 }
 

@@ -53,6 +53,12 @@ class Dsv41NativeKernels {
                               const size_t* ldys, const Exl3DType* dtypes, size_t ncalls,
                               uint64_t x_bf16, size_t ldx, size_t m) const;
 
+  // High-occupancy split-K BF16 Tensor Core GEMM -> FP32 for narrow-N MoE routing gates
+  // (M <= 48, N = 384, K = 5120): saturates all 48 SMs (96 CTAs) with 32B-coalesced streaming
+  // loads, replacing Triton rowmm_gate (R <= 16) and low-occupancy cuBLAS (17 <= R <= 48).
+  bool bf16_tc_gemm_f32(Stream stream, uint64_t x_bf16, size_t ldx, uint64_t w_bf16,
+                        uint64_t y_f32, size_t m, size_t n, size_t k) const;
+
   // Native MoE: routed MXFP4 (E_routed experts, width inter_dim) + shared FP8 32x32 expert.
   // Output `out_f32` is [r, hidden] FP32 (or BF16 when `out_bf16 == true`, matching
   // `supports_bf16_experts_out(ex, r)`).

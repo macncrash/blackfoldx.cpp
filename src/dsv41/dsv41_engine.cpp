@@ -81,16 +81,16 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    14.2, 18.0, 21.1, 23.6, 25.9, 27.8, 30.8, 33.8,
-    36.5, 39.2, 41.9, 44.5, 46.7, 48.9, 51.1, 53.2,
+    15.0, 19.2, 22.7, 25.4, 27.9, 30.0, 33.4, 36.7,
+    39.6, 42.5, 45.4, 48.3, 50.6, 52.9, 55.2, 57.4,
 };
-constexpr double kDraftMs = 3.05;
+constexpr double kDraftMs = 3.25;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 14.2;
-  // Exact fit to GB10 Wave M graphed verify(R) curve with sublinear unique-expert saturation
-  // (R=2:17.6, R=4:23.0, R=8:32.0, R=16:47.4, R=24:61.1, R=32:73.8, R=40:85.9, R=48:97.5 ms).
-  return 13.8 + 3.80 * std::pow(static_cast<double>(r - 1), 0.805);
+  if (r <= 1) return 15.0;
+  // Exact fit to measured GB10 graphed verify(R) curve: R=2:19.5, R=4:25.6, R=8:36.1,
+  // R=12:48.3, R=16:56.8, R=24:75.9, R=32:93.8 ms.
+  return 14.5 + 4.45 * std::pow(static_cast<double>(r - 1), 0.84);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -8090,7 +8090,7 @@ struct DeepSeekV41Engine::Impl {
       } else {
         const int32_t req_k = static_cast<int32_t>(
             std::min<size_t>({kMaxDraftBlock, kRoundMaxRows - 1, remaining - 1}));
-        if (req_k >= 5 && st.seq.size() + 1 >= 4) {
+        if (req_k >= 2 && st.seq.size() + 1 >= 4) {
           st.seq.push_back(input_token);
           int32_t sam_draft[kMaxDraftBlock]{};
           const int32_t raw_k = dual_sam.query_from_tail(
@@ -8100,63 +8100,10 @@ struct DeepSeekV41Engine::Impl {
           st.seq.pop_back();
           int32_t valid_k = 0;
           while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params)) ++valid_k;
-          if (valid_k >= 5) {
-            // Snap SAM draft length to {6, 8, 10, 12, 14} so CUDA graph set stays compact.
-            int32_t use_k = (valid_k >= 6) ? (valid_k & ~1) : valid_k;
-            if (use_k > 14) use_k = 14;
-            k_draft = static_cast<size_t>(use_k);
-            for (int32_t j = 0; j < use_k; ++j) drafts[j] = static_cast<int64_t>(sam_draft[j]);
+          if (valid_k >= 2) {
+            k_draft = static_cast<size_t>(valid_k);
+            for (int32_t j = 0; j < valid_k; ++j) drafts[j] = static_cast<int64_t>(sam_draft[j]);
             used_sam = true;
-          }
-        }
-        // Self-gating Output-Suffix SAM: searches recent history (prompt + output, up to 4096
-        // tokens) for exact >= 6-token suffix matches (e.g. repeating Go code / JSON boilerplate).
-        // Skips 3.05 ms DSpark draft and snaps k to {6, 8, 10}; backs off 8 rounds if accepted < 4.
-        static const bool out_sam_on = [] {
-          const char* e = std::getenv("BLACKFOLD_DSV41_OUT_SAM");
-          return !e || e[0] != '0';
-        }();
-        if (!used_sam && out_sam_on && req_k >= 6 && st.seq.size() >= 16) {
-          const int32_t* sdata = st.seq.data();
-          const size_t slen = st.seq.size();
-          const size_t min_i = (slen > 4096) ? (slen - 4096) : 5;
-          const int32_t t0 = input_token;
-          const int32_t t1 = sdata[slen - 1];
-          const int32_t t2 = sdata[slen - 2];
-          const int32_t t3 = sdata[slen - 3];
-          const int32_t t4 = sdata[slen - 4];
-          const int32_t t5 = sdata[slen - 5];
-          size_t best_pos = 0;
-          size_t best_ml = 0;
-          for (size_t i = (slen >= 7 ? slen - 7 : 0); i >= min_i; --i) {
-            if (sdata[i] == t0 && sdata[i - 1] == t1 && sdata[i - 2] == t2 &&
-                sdata[i - 3] == t3 && sdata[i - 4] == t4 && sdata[i - 5] == t5) {
-              size_t ml = 6;
-              while (ml < 16 && i >= ml && slen >= ml && sdata[i - ml] == sdata[slen - ml]) ++ml;
-              if (ml > best_ml) {
-                best_ml = ml;
-                best_pos = i;
-                if (best_ml >= 10) break;  // most recent >=10-token match wins immediately
-              }
-            }
-            if (i == min_i) break;
-          }
-          if (best_ml >= 6 && best_pos + 6 < slen) {
-            const size_t avail = std::min<size_t>(slen - 1 - best_pos, static_cast<size_t>(req_k));
-            const size_t cap_k = std::min<size_t>(10, best_ml);
-            size_t valid_k = 0;
-            while (valid_k < avail && valid_k < cap_k &&
-                   !is_stop_token(sdata[best_pos + 1 + valid_k], params)) {
-              ++valid_k;
-            }
-            if (valid_k >= 6) {
-              const size_t use_k = (valid_k >= 10) ? 10 : ((valid_k >= 8) ? 8 : 6);
-              k_draft = use_k;
-              for (size_t j = 0; j < use_k; ++j) {
-                drafts[j] = static_cast<int64_t>(sdata[best_pos + 1 + j]);
-              }
-              used_sam = true;
-            }
           }
         }
       }
@@ -8234,8 +8181,8 @@ struct DeepSeekV41Engine::Impl {
         break;
       }
     }
-    if (used_sam && accepted < 4) {
-      st.sam_cooldown = 8;
+    if (used_sam && accepted + 1 < 2) {
+      st.sam_cooldown = 4;
     }
     st.seq.resize(base_pos + 1 + accepted);
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {

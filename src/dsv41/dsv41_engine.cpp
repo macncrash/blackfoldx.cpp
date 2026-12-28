@@ -6685,10 +6685,12 @@ struct DeepSeekV41Engine::Impl {
       head_x = dr.ay;
     }
     {
+      // Use exact FP8 w.head for B=1 (head_rows <= 8) to maximize code/structured draft acceptance,
+      // and 4.5-bpw MXFP4 head_draft for batched drafting (head_rows >= 9: C2/C4/C8 -> +5.4 tok/s).
       const Dsv41Linear& head_lin =
           (head_rows > 64 && head_bf16.present())
               ? head_bf16
-              : (head_draft.present() ? head_draft : w.head);
+              : ((head_rows >= 9 && head_draft.present()) ? head_draft : w.head);
       uint64_t x = head_x, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;

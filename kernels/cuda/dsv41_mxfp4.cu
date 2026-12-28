@@ -1651,6 +1651,7 @@ inline void dispatch_mxfp4_f16s_tc_gemm_sk(const __nv_bfloat16* X, int64_t ldx, 
                                            float* sk_buf = nullptr, size_t sk_cap = 0) {
   // For C4/C8 (17 <= M <= 32) on wide projections (N >= 1536, N % 32 == 0, e.g. wq_b/wo_b/sh_w2/head),
   // kN2=2 (BN=32) halves X L2 traffic while staying spill-free (REG <= 168, STACK=0).
+  // For M <= 16 (B=1/C2), kN2=1 keeps REG=78 (6 CTAs/SM) vs 116 (4 CTAs/SM).
   // For M > 32, kN2=1 keeps REG <= 110 (4 CTAs/SM, STACK=0) instead of blowing registers to 255.
   if (M >= 17 && M <= 32 && (N & 31) == 0 && N >= 1536) {
     const int g32 = N >> 5;
@@ -10683,7 +10684,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
+    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 4);
     const int tile_m = use_tc_prefill
                            ? kPrefillBM
                            : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));

@@ -3658,46 +3658,83 @@ __device__ __forceinline__ void decode_w13_body(
     const uint32_t w1w[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
     const uint32_t w3w[4] = {pk3.x, pk3.y, pk3.z, pk3.w};
     float w1f[8], w3f[8];
-    float bg[kC] = {};
-    float bu[kC] = {};
+    if constexpr (kC >= 6) {
+      // Pre-scale weights by sc1/sc3 once to eliminate bg[kC]+bu[kC] (saves 12-16 regs/thread!).
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      unpack_e2m1x8_unscaled(w1w[q], w1f);
-      unpack_e2m1x8_unscaled(w3w[q], w3f);
+      for (int q = 0; q < 4; ++q) {
+        unpack_e2m1x8(w1w[q], sc1, w1f);
+        unpack_e2m1x8(w3w[q], sc3, w3f);
 #pragma unroll
-      for (int m = 0; m < kC; ++m) {
-        if (m < count) {
-          if (x_vec16) {
-            const uint4 xv = reinterpret_cast<const uint4*>(xptrs[m])[b * 4 + q];
-            const float x0 = bf16_lo_to_f32(xv.x);
-            const float x1 = bf16_hi_to_f32(xv.x);
-            const float x2 = bf16_lo_to_f32(xv.y);
-            const float x3 = bf16_hi_to_f32(xv.y);
-            const float x4 = bf16_lo_to_f32(xv.z);
-            const float x5 = bf16_hi_to_f32(xv.z);
-            const float x6 = bf16_lo_to_f32(xv.w);
-            const float x7 = bf16_hi_to_f32(xv.w);
-            bg[m] = fmaf(w1f[0], x0, fmaf(w1f[1], x1, fmaf(w1f[2], x2, fmaf(w1f[3], x3,
-                    fmaf(w1f[4], x4, fmaf(w1f[5], x5, fmaf(w1f[6], x6, fmaf(w1f[7], x7, bg[m]))))))));
-            bu[m] = fmaf(w3f[0], x0, fmaf(w3f[1], x1, fmaf(w3f[2], x2, fmaf(w3f[3], x3,
-                    fmaf(w3f[4], x4, fmaf(w3f[5], x5, fmaf(w3f[6], x6, fmaf(w3f[7], x7, bu[m]))))))));
-          } else {
-            const __nv_bfloat16* xp = xptrs[m] + b * 32 + q * 8;
+        for (int m = 0; m < kC; ++m) {
+          if (m < count) {
+            if (x_vec16) {
+              const uint4 xv = __ldg(&reinterpret_cast<const uint4*>(xptrs[m])[b * 4 + q]);
+              const float x0 = bf16_lo_to_f32(xv.x);
+              const float x1 = bf16_hi_to_f32(xv.x);
+              const float x2 = bf16_lo_to_f32(xv.y);
+              const float x3 = bf16_hi_to_f32(xv.y);
+              const float x4 = bf16_lo_to_f32(xv.z);
+              const float x5 = bf16_hi_to_f32(xv.z);
+              const float x6 = bf16_lo_to_f32(xv.w);
+              const float x7 = bf16_hi_to_f32(xv.w);
+              g_acc[m] = fmaf(w1f[0], x0, fmaf(w1f[1], x1, fmaf(w1f[2], x2, fmaf(w1f[3], x3,
+                         fmaf(w1f[4], x4, fmaf(w1f[5], x5, fmaf(w1f[6], x6, fmaf(w1f[7], x7, g_acc[m]))))))));
+              u_acc[m] = fmaf(w3f[0], x0, fmaf(w3f[1], x1, fmaf(w3f[2], x2, fmaf(w3f[3], x3,
+                         fmaf(w3f[4], x4, fmaf(w3f[5], x5, fmaf(w3f[6], x6, fmaf(w3f[7], x7, u_acc[m]))))))));
+            } else {
+              const __nv_bfloat16* xp = xptrs[m] + b * 32 + q * 8;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-              const float xf = __bfloat162float(xp[k]);
-              bg[m] = fmaf(w1f[k], xf, bg[m]);
-              bu[m] = fmaf(w3f[k], xf, bu[m]);
+              for (int k = 0; k < 8; ++k) {
+                const float xf = __bfloat162float(__ldg(xp + k));
+                g_acc[m] = fmaf(w1f[k], xf, g_acc[m]);
+                u_acc[m] = fmaf(w3f[k], xf, u_acc[m]);
+              }
             }
           }
         }
       }
-    }
+    } else {
+      float bg[kC] = {};
+      float bu[kC] = {};
 #pragma unroll
-    for (int m = 0; m < kC; ++m) {
-      if (m < count) {
-        g_acc[m] = fmaf(bg[m], sc1, g_acc[m]);
-        u_acc[m] = fmaf(bu[m], sc3, u_acc[m]);
+      for (int q = 0; q < 4; ++q) {
+        unpack_e2m1x8_unscaled(w1w[q], w1f);
+        unpack_e2m1x8_unscaled(w3w[q], w3f);
+#pragma unroll
+        for (int m = 0; m < kC; ++m) {
+          if (m < count) {
+            if (x_vec16) {
+              const uint4 xv = __ldg(&reinterpret_cast<const uint4*>(xptrs[m])[b * 4 + q]);
+              const float x0 = bf16_lo_to_f32(xv.x);
+              const float x1 = bf16_hi_to_f32(xv.x);
+              const float x2 = bf16_lo_to_f32(xv.y);
+              const float x3 = bf16_hi_to_f32(xv.y);
+              const float x4 = bf16_lo_to_f32(xv.z);
+              const float x5 = bf16_hi_to_f32(xv.z);
+              const float x6 = bf16_lo_to_f32(xv.w);
+              const float x7 = bf16_hi_to_f32(xv.w);
+              bg[m] = fmaf(w1f[0], x0, fmaf(w1f[1], x1, fmaf(w1f[2], x2, fmaf(w1f[3], x3,
+                      fmaf(w1f[4], x4, fmaf(w1f[5], x5, fmaf(w1f[6], x6, fmaf(w1f[7], x7, bg[m]))))))));
+              bu[m] = fmaf(w3f[0], x0, fmaf(w3f[1], x1, fmaf(w3f[2], x2, fmaf(w3f[3], x3,
+                      fmaf(w3f[4], x4, fmaf(w3f[5], x5, fmaf(w3f[6], x6, fmaf(w3f[7], x7, bu[m]))))))));
+            } else {
+              const __nv_bfloat16* xp = xptrs[m] + b * 32 + q * 8;
+#pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                const float xf = __bfloat162float(__ldg(xp + k));
+                bg[m] = fmaf(w1f[k], xf, bg[m]);
+                bu[m] = fmaf(w3f[k], xf, bu[m]);
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < kC; ++m) {
+        if (m < count) {
+          g_acc[m] = fmaf(bg[m], sc1, g_acc[m]);
+          u_acc[m] = fmaf(bu[m], sc3, u_acc[m]);
+        }
       }
     }
   }
@@ -3744,12 +3781,12 @@ __device__ __forceinline__ void decode_w2_body(
       for (int m = 0; m < kC; ++m) {
         if (m < count) {
           if (a_vec16) {
-            ba[m] = dot_bf16x8_f32(reinterpret_cast<const uint4*>(aptrs[m])[b * 4 + q], w2f,
-                                   ba[m]);
+            ba[m] = dot_bf16x8_f32(__ldg(&reinterpret_cast<const uint4*>(aptrs[m])[b * 4 + q]),
+                                   w2f, ba[m]);
           } else {
             const __nv_bfloat16* ap = aptrs[m] + b * 32 + q * 8;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) ba[m] = fmaf(w2f[k], __bfloat162float(ap[k]), ba[m]);
+            for (int k = 0; k < 8; ++k) ba[m] = fmaf(w2f[k], __bfloat162float(__ldg(ap + k)), ba[m]);
           }
         }
       }
@@ -3828,8 +3865,14 @@ k_mxfp4_decode_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restr
   } else if (count == 2) {
     decode_w13_body<2>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
                        2, nb, width, j, swiglu_limit, lane);
-  } else if (count <= 4) {
+  } else if (count == 3) {
+    decode_w13_body<3>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
+                       3, nb, width, j, swiglu_limit, lane);
+  } else if (count == 4) {
     decode_w13_body<4>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
+                       4, nb, width, j, swiglu_limit, lane);
+  } else if (count <= 6) {
+    decode_w13_body<6>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
                        count, nb, width, j, swiglu_limit, lane);
   } else {
     decode_w13_body<kDecodeTileM>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt,
@@ -3884,8 +3927,14 @@ k_mxfp4_decode_w2_accum(const uint8_t* __restrict__ W2, const uint8_t* __restric
   } else if (count == 2) {
     decode_w2_body<2, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, 2, nb, width, hidden,
                              h, sub);
-  } else if (count <= 4) {
-    decode_w2_body<4, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb, width,
+  } else if (count == 3) {
+    decode_w2_body<3, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, 3, nb, width, hidden,
+                             h, sub);
+  } else if (count == 4) {
+    decode_w2_body<4, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, 4, nb, width, hidden,
+                             h, sub);
+  } else if (count <= 6) {
+    decode_w2_body<6, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb, width,
                              hidden, h, sub);
   } else {
     decode_w2_body<kDecodeTileM, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb,
@@ -10094,7 +10143,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
         (r <= 64) && ((hidden & 31) == 0) && ((width & 31) == 0);
     if (use_mxfp4_sh_dec) {
       const bool use_mxfp4_sh_tc =
-          dsv41_dec_dense_tc_enabled() && (r >= 6) && (r <= 64) && (width >= 256) &&
+          dsv41_dec_dense_tc_enabled() && (r >= 4) && (r <= 64) && (width >= 256) &&
           ((width & 31) == 0) && ((hidden & 31) == 0) && dsv41_device_is_sm120();
       if (use_mxfp4_sh_tc) {
         launch_mxfp4_f16s_shared_tc(ex, reinterpret_cast<const __nv_bfloat16*>(x_bf16),

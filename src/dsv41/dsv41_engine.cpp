@@ -4428,9 +4428,13 @@ struct DeepSeekV41Engine::Impl {
         const int prefill_oea_min_k =
             std::clamp(prefill_oea_min_k_raw, 1, std::max(1, cfg.top_k));
         if (!pmark(pf_route, [&]() {
-              const bool do_oea = lay.experts.is_native && li >= 2 && li <= cfg.layers - 2 &&
-                                  ch.n >= 128 && prefill_oea_thresh > 0.0f &&
-                                  prefill_oea_thresh < 1.0f && prefill_oea_min_k < cfg.top_k;
+              const bool exact_now = Dsv41NativeKernels::force_exact_moe();
+              const float eff_oea_thresh = (ch.n >= 512) ? prefill_oea_thresh : 0.85f;
+              const int eff_oea_min_k =
+                  (ch.n >= 512) ? prefill_oea_min_k : std::min(cfg.top_k, 4);
+              const bool do_oea = !exact_now && lay.experts.is_native && li >= 2 &&
+                                  li <= cfg.layers - 2 && ch.n >= 128 && eff_oea_thresh > 0.0f &&
+                                  eff_oea_thresh < 1.0f && eff_oea_min_k < cfg.top_k;
               if (ch.n <= tri::kDecodeRowsDefault) {
                 size_t kc = 0;
                 if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
@@ -4441,8 +4445,8 @@ struct DeepSeekV41Engine::Impl {
                   return false;
                 if (do_oea) {
                   if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
-                                            static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
-                                            prefill_oea_thresh, prefill_oea_renorm,
+                                            static_cast<size_t>(cfg.top_k), eff_oea_min_k,
+                                            eff_oea_thresh, prefill_oea_renorm,
                                             cu_stream()) != 0) {
                     err = "launch_oea_prune_pick(prefill) failed";
                     return false;
@@ -4466,8 +4470,8 @@ struct DeepSeekV41Engine::Impl {
                             ch.logits, lay.gate_b, pick_sh, wts_sh, ch.sp_rows,
                             static_cast<size_t>(cfg.experts), static_cast<size_t>(cfg.top_k), sl,
                             static_cast<int32_t>(shared_id), cfg.routed_scaling,
-                            do_oea ? prefill_oea_min_k : cfg.top_k,
-                            do_oea ? prefill_oea_thresh : 0.0f, prefill_oea_renorm,
+                            do_oea ? eff_oea_min_k : cfg.top_k,
+                            do_oea ? eff_oea_thresh : 0.0f, prefill_oea_renorm,
                             cu_stream()) != 0) {
                       err = "launch_dsv41_route_topk_oea(SP) failed";
                       return false;
@@ -4478,8 +4482,8 @@ struct DeepSeekV41Engine::Impl {
                       return false;
                     if (do_oea) {
                       if (launch_oea_prune_pick(pick_sh, wts_sh, ch.sp_rows, sl,
-                                                static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
-                                                prefill_oea_thresh, prefill_oea_renorm,
+                                                static_cast<size_t>(cfg.top_k), eff_oea_min_k,
+                                                eff_oea_thresh, prefill_oea_renorm,
                                                 cu_stream()) != 0) {
                         err = "launch_oea_prune_pick(SP) failed";
                         return false;
@@ -4507,8 +4511,8 @@ struct DeepSeekV41Engine::Impl {
                           ch.logits, lay.gate_b, ch.pick, ch.wts, ch.n,
                           static_cast<size_t>(cfg.experts), static_cast<size_t>(cfg.top_k), sl,
                           static_cast<int32_t>(shared_id), cfg.routed_scaling,
-                          do_oea ? prefill_oea_min_k : cfg.top_k,
-                          do_oea ? prefill_oea_thresh : 0.0f, prefill_oea_renorm,
+                          do_oea ? eff_oea_min_k : cfg.top_k,
+                          do_oea ? eff_oea_thresh : 0.0f, prefill_oea_renorm,
                           cu_stream()) != 0) {
                     err = "launch_dsv41_route_topk_oea(prefill) failed";
                     return false;
@@ -4519,8 +4523,8 @@ struct DeepSeekV41Engine::Impl {
                     return false;
                   if (do_oea) {
                     if (launch_oea_prune_pick(ch.pick, ch.wts, ch.n, sl,
-                                              static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
-                                              prefill_oea_thresh, prefill_oea_renorm,
+                                              static_cast<size_t>(cfg.top_k), eff_oea_min_k,
+                                              eff_oea_thresh, prefill_oea_renorm,
                                               cu_stream()) != 0) {
                       err = "launch_oea_prune_pick(prefill) failed";
                       return false;

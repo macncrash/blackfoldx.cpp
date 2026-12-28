@@ -926,7 +926,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   static size_t interleave_chunk_rows(size_t eff_chunk_rows) {
-    size_t v = 8192;
+    size_t v = 16384;
     if (const char* e = std::getenv("BLACKFOLD_DSV41_INTERLEAVE_CHUNK")) {
       char* end = nullptr;
       long parsed = std::strtol(e, &end, 10);
@@ -3230,13 +3230,14 @@ struct DeepSeekV41Engine::Impl {
       const size_t base_g = start / r;
       const size_t my_g = (start + ch.sp_r0) / r;
       if (r == 1) {
-        if (!mm_rows(m_sh, lay.comp_wkv, x_sh, cfg.hidden, ch.lat2, false, hd, err)) return false;
+        if (!mm_rows(ch.sp_n, lay.comp_wkv, x_sh, cfg.hidden, ch.lat2, false, hd, err))
+          return false;
         launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, m_sh, hd, cfg.eps,
                               cu_stream());
       } else {
-        if (!mm_rows(m_sh, lay.comp_wkv, x_sh, cfg.hidden, ch.kvc, true, hd, err)) return false;
+        if (!mm_rows(ch.sp_n, lay.comp_wkv, x_sh, cfg.hidden, ch.kvc, true, hd, err)) return false;
         const bool reuse_x = (lay.comp_wkv.fmt == 1 && lay.comp_wgate.fmt == 1);
-        if (!mm_rows(m_sh, lay.comp_wgate, x_sh, cfg.hidden, ch.scc, true, hd, err, reuse_x))
+        if (!mm_rows(ch.sp_n, lay.comp_wgate, x_sh, cfg.hidden, ch.scc, true, hd, err, reuse_x))
           return false;
         const size_t keep = kRawRows;
         launch_fill_ring_idx_i64(ch.raw_idx, static_cast<int64_t>(start + n - keep),
@@ -3370,7 +3371,7 @@ struct DeepSeekV41Engine::Impl {
     const size_t m_tot = can_sp_idx ? ch.sp_rows : n;
 
     if (can_sp_idx) {
-      if (!mm_rows(m_tot, lay.idx_wq_b, ch.qr + r_base * lay.wq_a.n * 2ull, lay.wq_a.n, ch.iq,
+      if (!mm_rows(ch.sp_n, lay.idx_wq_b, ch.qr + r_base * lay.wq_a.n * 2ull, lay.wq_a.n, ch.iq,
                    false, ih * id, err, /*reuse_x_q8=*/false))
         return false;
     } else {
@@ -3424,8 +3425,8 @@ struct DeepSeekV41Engine::Impl {
         launch_f32_to_bf16(lay.idx_proj, ch.ws_w, ih * cfg.hidden, cu_stream());
         ip_bf16 = ch.ws_w;
       }
-      if (!blas_bf16_xwT_f32(ch.x + r_base * cfg.hidden * 2ull, ip_bf16, ch.wl, m_tot, cfg.hidden,
-                             ih, ih, err))
+      if (!blas_bf16_xwT_f32(ch.x + r_base * cfg.hidden * 2ull, ip_bf16, ch.wl,
+                             can_sp_idx ? ch.sp_n : m_tot, cfg.hidden, ih, ih, err))
         return false;
     }
     launch_exact_bf16_scale(ch.wl, ch.iw, m_tot * ih, index_scale(id, ih), cu_stream());
@@ -3580,11 +3581,13 @@ struct DeepSeekV41Engine::Impl {
             const uint64_t x_sh = ch.x + ch.sp_r0 * cfg.hidden * 2ull;
             const uint64_t qr_sh = ch.qr + ch.sp_r0 * lay.wq_a.n * 2ull;
             const uint64_t kv_sh = kv + ch.sp_r0 * hd * 2ull;
-            if (!mm_rows(ch.sp_rows, lay.wq_a, x_sh, cfg.hidden, ch.qa, false, lay.wq_a.n, err,
+            const size_t n_gemm =
+                (((n + 15ull) & ~15ull) <= ch.cap) ? ((n + 15ull) & ~15ull) : n;
+            if (!mm_rows(ch.sp_n, lay.wq_a, x_sh, cfg.hidden, ch.qa, false, lay.wq_a.n, err,
                          reuse_hc_x))
               return false;
             const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
-            if (!mm_rows(ch.sp_rows, lay.wkv, x_sh, cfg.hidden, ch.y, false, hd, err, reuse_x))
+            if (!mm_rows(ch.sp_n, lay.wkv, x_sh, cfg.hidden, ch.y, false, hd, err, reuse_x))
               return false;
             if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, qr_sh, lay.wq_a.n, cfg.eps,
                               ch.sp_rows, lay.wq_a.n, err))
@@ -3608,7 +3611,7 @@ struct DeepSeekV41Engine::Impl {
                                       /*overlap_mode=*/false, ag_fp8, nullptr,
                                       /*nvfp4_wire=*/false))
               return false;
-            if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
+            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
               return false;
             if (w.is_native && rd_dim <= 512) {
               if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
@@ -3803,11 +3806,13 @@ struct DeepSeekV41Engine::Impl {
       const size_t groups = lay.groups;
       const size_t gk = hl * hd / groups;
       const size_t uw = groups * lay.wo_a[0].n;
+      const size_t n_gemm =
+          (ch.sp_active && (((n + 15ull) & ~15ull) <= ch.cap)) ? ((n + 15ull) & ~15ull) : n;
       if (n > 128) {
         size_t col = 0;
         for (size_t g = 0; g < groups; ++g) {
-          if (!mm_chunk(lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2, false, uw,
-                        err))
+          if (!mm_rows(n_gemm, lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2,
+                       false, uw, err))
             return false;
           col += lay.wo_a[g].n;
         }
@@ -3824,7 +3829,7 @@ struct DeepSeekV41Engine::Impl {
         }
         if (!grouped(n, lay.wo_a, xs, lds, outs, oss, dts, groups, err)) return false;
       }
-      return mm_chunk(lay.wo_b, ch.u, uw, ch.pa, !out_bf16_pa, cfg.hidden, err);
+      return mm_rows(n_gemm, lay.wo_b, ch.u, uw, ch.pa, !out_bf16_pa, cfg.hidden, err);
     });
   }
 
@@ -4038,10 +4043,15 @@ struct DeepSeekV41Engine::Impl {
     if (sp_prefill_enabled() && split.world >= 4 && use_rdma_sum() && w.is_native &&
         fused_hc_enabled() && !Dsv41NativeKernels::force_exact_moe() && !capture_hiddens &&
         n >= 512 && ((cfg.hidden & 31u) == 0) && ((cfg.hc & 3u) == 0)) {
-      const size_t sp_n =
-          ((n + static_cast<size_t>(split.world) * 8ull - 1ull) /
-           (static_cast<size_t>(split.world) * 8ull)) *
-          8ull;
+      size_t sp_n =
+          ((n + static_cast<size_t>(split.world) * 16ull - 1ull) /
+           (static_cast<size_t>(split.world) * 16ull)) *
+          16ull;
+      if (sp_n * split.world > ch.cap) {
+        sp_n = ((n + static_cast<size_t>(split.world) * 8ull - 1ull) /
+                (static_cast<size_t>(split.world) * 8ull)) *
+               8ull;
+      }
       const size_t n_pad = sp_n * split.world;
       bool all_bf16_exp = (n_pad <= ch.cap) && can_use_prefill_bf16_ar(n_pad * cfg.hidden);
       for (int li = 0; all_bf16_exp && li < cfg.layers; ++li) {
@@ -4056,7 +4066,12 @@ struct DeepSeekV41Engine::Impl {
         ch.sp_rows = (n > ch.sp_r0) ? std::min(sp_n, n - ch.sp_r0) : 0;
         if (n_pad > n) {
           const size_t pad_rows = n_pad - n;
+          const size_t hl_stride = std::max<size_t>(split.heads(cfg), 32);
           if (!memset8(ch.x + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err) ||
+              !memset8(ch.qr + n * w.layers[0].wq_a.n * 2ull, 0,
+                       pad_rows * w.layers[0].wq_a.n * 2ull, err) ||
+              !memset8(ch.o + n * hl_stride * cfg.head_dim * 2ull, 0,
+                       pad_rows * hl_stride * cfg.head_dim * 2ull, err) ||
               !memset8(ch.pa + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err) ||
               !memset8(ch.pm + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err)) {
             return false;
@@ -4357,7 +4372,7 @@ struct DeepSeekV41Engine::Impl {
                 const uint64_t pick_sh = ch.pick + ch.sp_r0 * sl * 4ull;
                 const uint64_t wts_sh = ch.wts + ch.sp_r0 * sl * 4ull;
                 if (ch.sp_rows > 0) {
-                  if (!blas_bf16_xwT_f32(x_sh, gw_bf16, ch.logits, ch.sp_rows, cfg.hidden,
+                  if (!blas_bf16_xwT_f32(x_sh, gw_bf16, ch.logits, ch.sp_n, cfg.hidden,
                                          cfg.experts, cfg.experts, err))
                     return false;
                   if (cfg.experts <= 512 && cfg.top_k <= 16) {

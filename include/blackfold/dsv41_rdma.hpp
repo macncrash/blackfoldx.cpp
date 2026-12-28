@@ -321,7 +321,7 @@ class Dsv41RdmaRing {
   // rs_wire_mode: 0 = FP8 1x32, 1 = INT6 1x32 (0.8125 B/elem, ~36 dB), 2 = NVFP4 1x16 (0.5625 B/elem).
   bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
                                Stream stream, std::string& err, bool overlap_mode = false,
-                               int rs_wire_mode = 0);
+                               int rs_wire_mode = 0, size_t peer_stride_elems = 0);
 
   // All-gather `shard_elems` BF16 elements per rank from `src_shard_bf16` -> `dst_bf16`
   // ([world, shard_elems]). Zero-copy on own shard when src_shard_bf16 == dst_bf16 + rank*shard*2.

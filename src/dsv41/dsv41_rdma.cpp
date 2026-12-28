@@ -1570,10 +1570,14 @@ struct Dsv41RdmaRing::Impl {
 
   bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
                                Stream stream, std::string& err, bool overlap_mode,
-                               int rs_wire_mode = 0) {
+                               int rs_wire_mode = 0, size_t peer_stride_elems = 0) {
     if (shard_elems == 0) return true;
     if (world < 2 || (shard_elems & 31u) != 0) {
       err = "reduce_scatter_sum_bf16 requires world >= 2 and shard_elems multiple of 32";
+      return false;
+    }
+    if (peer_stride_elems != 0 && ((peer_stride_elems & 3u) != 0 || peer_stride_elems < shard_elems)) {
+      err = "reduce_scatter_sum_bf16 invalid peer_stride_elems";
       return false;
     }
     if (failed.load(std::memory_order_acquire)) {
@@ -1587,6 +1591,8 @@ struct Dsv41RdmaRing::Impl {
         overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
                      : cfg.collect_blocks;
     const size_t total_shard_n4 = shard_elems / 4;
+    const size_t eff_peer_stride_n4 =
+        (peer_stride_elems > 0) ? (peer_stride_elems / 4) : total_shard_n4;
     const size_t env_stripe_bytes = prefill_stripe_bytes();
     const size_t eff_slot_bytes =
         (cfg.slots >= 6 && env_stripe_bytes > 0) ? std::min(cfg.max_bytes, env_stripe_bytes)
@@ -1623,7 +1629,7 @@ struct Dsv41RdmaRing::Impl {
                                            static_cast<int>(cfg.slots), cfg.max_bytes,
                                            meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
                                            static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
-                                           total_shard_n4)
+                                           eff_peer_stride_n4)
               : ((rs_wire_mode == 1)
                      ? launch_rdma_rs_stage_int6(src_p, st.n4, send_buf.dev, meta_dev(sizes()),
                                                  meta_dev(doorbell()), meta_dev(sent()), d_seq,
@@ -1632,7 +1638,7 @@ struct Dsv41RdmaRing::Impl {
                                                  meta_dev(abort_word()), d_staged,
                                                  cfg.fence ? 1 : 0,
                                                  static_cast<int>(eff_stage_blocks), cfg.pdl,
-                                                 stream, total_shard_n4)
+                                                 stream, eff_peer_stride_n4)
                      : launch_rdma_rs_stage_fp8(src_p, st.n4, send_buf.dev, meta_dev(sizes()),
                                                 meta_dev(doorbell()), meta_dev(sent()), d_seq,
                                                 static_cast<int>(rank), static_cast<int>(world),
@@ -1640,7 +1646,7 @@ struct Dsv41RdmaRing::Impl {
                                                 meta_dev(abort_word()), d_staged,
                                                 cfg.fence ? 1 : 0,
                                                 static_cast<int>(eff_stage_blocks), cfg.pdl,
-                                                stream, /*io_bf16=*/true, total_shard_n4));
+                                                stream, /*io_bf16=*/true, eff_peer_stride_n4));
       if (rc != 0) {
         err = "launch_rdma_rs_stage(RS) failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -1656,21 +1662,21 @@ struct Dsv41RdmaRing::Impl {
                                              d_seq, static_cast<int>(rank), static_cast<int>(world),
                                              static_cast<int>(cfg.slots), cfg.max_bytes,
                                              meta_dev(abort_word()), eff_collect_blocks, cfg.pdl,
-                                             stream, rs_lag, total_shard_n4)
+                                             stream, rs_lag, eff_peer_stride_n4)
               : ((rs_wire_mode == 1)
                      ? launch_rdma_rs_collect_int6(src_p, dst_p, st.n4, recv_buf.dev,
                                                    meta_dev(flags()), d_seq, static_cast<int>(rank),
                                                    static_cast<int>(world),
                                                    static_cast<int>(cfg.slots), cfg.max_bytes,
                                                    meta_dev(abort_word()), eff_collect_blocks,
-                                                   cfg.pdl, stream, rs_lag, total_shard_n4)
+                                                   cfg.pdl, stream, rs_lag, eff_peer_stride_n4)
                      : launch_rdma_rs_collect_fp8(src_p, dst_p, st.n4, recv_buf.dev,
                                                   meta_dev(flags()), d_seq, static_cast<int>(rank),
                                                   static_cast<int>(world),
                                                   static_cast<int>(cfg.slots), cfg.max_bytes,
                                                   meta_dev(abort_word()), eff_collect_blocks,
                                                   cfg.pdl, stream, rs_lag, /*io_bf16=*/true,
-                                                  total_shard_n4));
+                                                  eff_peer_stride_n4));
       if (rc != 0) {
         err = "launch_rdma_rs_collect_fp8(RS) failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -1862,7 +1868,8 @@ struct Dsv41RdmaRing::Impl {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
-  bool reduce_scatter_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, int) {
+  bool reduce_scatter_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, int,
+                               size_t) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1912,9 +1919,10 @@ bool Dsv41RdmaRing::all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, si
 }
 bool Dsv41RdmaRing::reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16,
                                             size_t shard_elems, Stream stream, std::string& err,
-                                            bool overlap_mode, int rs_wire_mode) {
+                                            bool overlap_mode, int rs_wire_mode,
+                                            size_t peer_stride_elems) {
   return impl_->reduce_scatter_sum_bf16(src_bf16, dst_shard_bf16, shard_elems, stream, err,
-                                        overlap_mode, rs_wire_mode);
+                                        overlap_mode, rs_wire_mode, peer_stride_elems);
 }
 bool Dsv41RdmaRing::all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                                     Stream stream, std::string& err, bool overlap_mode,

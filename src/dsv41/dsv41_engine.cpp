@@ -88,9 +88,9 @@ constexpr double kDraftMs = 3.25;
 
 inline double est_batch_verify_ms(size_t r) {
   if (r <= 1) return 15.0;
-  // Exact fit to measured GB10 graphed verify(R) curve: R=2:19.5, R=4:25.6, R=8:36.1,
-  // R=12:48.3, R=16:56.8, R=24:75.9, R=32:93.8 ms.
-  return 14.5 + 4.45 * std::pow(static_cast<double>(r - 1), 0.84);
+  // Exact fit to measured post-Wave-R/W/Y GB10 graphed verify(R) curve:
+  // R=2:17.6, R=4:22.0, R=8:29.2, R=16:41.6, R=24:52.6, R=32:62.8, R=40:72.5 ms.
+  return 14.5 + 3.10 * std::pow(static_cast<double>(r - 1), 0.80);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {

@@ -5192,52 +5192,66 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
   const int er = tid >> 6;    // 0..3
   const int col2 = tid & 63;  // 0..63 (covers 128 BF16 cols)
 
-  for (int m_sub = 0; m_sub < total_count; m_sub += kW4A4BM) {
-    if (m_sub > 0) __syncthreads();
-    const int sub_start = tl.start + m_sub;
-    const int count = min(kW4A4BM, total_count - m_sub);
+  // Outer loop over col-group `cg`, inner loop over `m_sub`: keeps the 36 KB W2 weight tile
+  // 100% L2-resident across all m_sub chunks of the same expert when mgroup > 128!
+  for (int cg = 0; cg < kColGroup; ++cg) {
+    const int n0 = n0_base + cg * kW4A4W2BN;
+    if (n0 >= hidden) break;
 
-    if (tid < kW4A4BM) {
-      const int rs = (tid < count) ? sorted_pair[sub_start + tid] : -1;
-      s_r[tid] = (rs >= 0) ? (rs / top_k) : -1;
-    }
-    __syncthreads();
-
-    const uint8_t* a_ptr0 =
-        (ld_r < count) ? (A_q4 + static_cast<int64_t>(sub_start + ld_r) * w_row_bytes + ld_c * 16)
-                       : nullptr;
-    const uint8_t* a_ptr1 =
-        (ld_r + 64 < count)
-            ? (A_q4 + static_cast<int64_t>(sub_start + ld_r + 64) * w_row_bytes + ld_c * 16)
+    const int g_wrow0 = n0 + ld_r;
+    const int g_wrow1 = g_wrow0 + 64;
+    const uint8_t* w_ptr0 =
+        (g_wrow0 < hidden)
+            ? (W2 + (static_cast<int64_t>(e) * hidden + g_wrow0) * w_row_bytes + ld_c * 16)
+            : nullptr;
+    const uint8_t* w_ptr1 =
+        (g_wrow1 < hidden)
+            ? (W2 + (static_cast<int64_t>(e) * hidden + g_wrow1) * w_row_bytes + ld_c * 16)
             : nullptr;
 
-    const int my_cnt = max(0, min(32, count - m_wbase));
-    const int n_mi = (my_cnt + 7) >> 3;
-
-    const uint8_t* as_row_ptr[4];
+    const uint8_t* s2_row_ptr[4];
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r_loc = m_wbase + mi * 8 + gid;
-      as_row_ptr[mi] =
-          (t4 == 0 && r_loc < count)
-              ? (A_s8 + static_cast<int64_t>(sub_start + r_loc) * s_stride)
+    for (int ni = 0; ni < 4; ++ni) {
+      const int gn = n0 + wn * 64 + ni * 16 + gid + (t4 == 1 ? 8 : 0);
+      s2_row_ptr[ni] =
+          (t4 <= 1 && gn < hidden)
+              ? (S2 + (static_cast<int64_t>(e) * hidden + gn) * s_stride)
               : nullptr;
     }
 
-    for (int cg = 0; cg < kColGroup; ++cg) {
-      const int n0 = n0_base + cg * kW4A4W2BN;
-      if (n0 >= hidden) break;
+    for (int m_sub = 0; m_sub < total_count; m_sub += kW4A4BM) {
+      if (cg > 0 || m_sub > 0) __syncthreads();
+      const int sub_start = tl.start + m_sub;
+      const int count = min(kW4A4BM, total_count - m_sub);
 
-      const int g_wrow0 = n0 + ld_r;
-      const int g_wrow1 = g_wrow0 + 64;
-      const uint8_t* w_ptr0 =
-          (g_wrow0 < hidden)
-              ? (W2 + (static_cast<int64_t>(e) * hidden + g_wrow0) * w_row_bytes + ld_c * 16)
+      if (cg == 0 || total_count > kW4A4BM) {
+        if (tid < kW4A4BM) {
+          const int rs = (tid < count) ? sorted_pair[sub_start + tid] : -1;
+          s_r[tid] = (rs >= 0) ? (rs / top_k) : -1;
+        }
+        __syncthreads();
+      }
+
+      const uint8_t* a_ptr0 =
+          (ld_r < count) ? (A_q4 + static_cast<int64_t>(sub_start + ld_r) * w_row_bytes + ld_c * 16)
+                         : nullptr;
+      const uint8_t* a_ptr1 =
+          (ld_r + 64 < count)
+              ? (A_q4 + static_cast<int64_t>(sub_start + ld_r + 64) * w_row_bytes + ld_c * 16)
               : nullptr;
-      const uint8_t* w_ptr1 =
-          (g_wrow1 < hidden)
-              ? (W2 + (static_cast<int64_t>(e) * hidden + g_wrow1) * w_row_bytes + ld_c * 16)
-              : nullptr;
+
+      const int my_cnt = max(0, min(32, count - m_wbase));
+      const int n_mi = (my_cnt + 7) >> 3;
+
+      const uint8_t* as_row_ptr[4];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int r_loc = m_wbase + mi * 8 + gid;
+        as_row_ptr[mi] =
+            (t4 == 0 && r_loc < count)
+                ? (A_s8 + static_cast<int64_t>(sub_start + r_loc) * s_stride)
+                : nullptr;
+      }
 
       auto issue_cp = [&](int b128, int st) {
         const int b_off = b128 * 64;
@@ -5266,16 +5280,6 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
         }
         cp_async_commit_grp();
       };
-
-      const uint8_t* s2_row_ptr[4];
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int gn = n0 + wn * 64 + ni * 16 + gid + (t4 == 1 ? 8 : 0);
-        s2_row_ptr[ni] =
-            (t4 <= 1 && gn < hidden)
-                ? (S2 + (static_cast<int64_t>(e) * hidden + gn) * s_stride)
-                : nullptr;
-      }
 
       float acc[4][4][4] = {};
 
@@ -5404,9 +5408,6 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
             }
           }
         }
-      }
-      if (cg + 1 < kColGroup) {
-        __syncthreads();
       }
     }
   }

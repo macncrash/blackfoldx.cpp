@@ -554,6 +554,7 @@ struct DeepSeekV41Engine::Impl {
 
   std::map<RoundGraphKey, RoundGraphEntry> round_graphs;
   std::map<DraftGraphKey, cudaGraphExec_t> draft_graphs;
+  std::map<std::pair<uint64_t, uint32_t>, cudaGraphExec_t> absorb_graphs;
 
   // Reusable host staging (pinned for zero-stall async HtoD/DtoH)
   std::vector<int64_t> host_pos;
@@ -589,6 +590,8 @@ struct DeepSeekV41Engine::Impl {
   int64_t* pin_dr_hv = nullptr;
   int64_t* pin_dr_hb = nullptr;
   int64_t* pin_dr_ho = nullptr;
+  int64_t* pin_dr_apos = nullptr;
+  int64_t* pin_dr_arows = nullptr;
   float* pin_dr_conf = nullptr;
   uint32_t* pin_amax = nullptr;
 
@@ -1359,6 +1362,10 @@ struct DeepSeekV41Engine::Impl {
       if (g) cudaGraphExecDestroy(g);
     }
     draft_graphs.clear();
+    for (auto& [k, g] : absorb_graphs) {
+      if (g) cudaGraphExecDestroy(g);
+    }
+    absorb_graphs.clear();
   }
 
   void unload() {
@@ -1404,6 +1411,8 @@ struct DeepSeekV41Engine::Impl {
     free_pin(pin_dr_hv);
     free_pin(pin_dr_hb);
     free_pin(pin_dr_ho);
+    free_pin(pin_dr_apos);
+    free_pin(pin_dr_arows);
     free_pin(pin_dr_conf);
     free_pin(pin_amax);
     if (rd.pf_join_ev) { cudaEventDestroy(rd.pf_join_ev); rd.pf_join_ev = nullptr; }
@@ -2717,6 +2726,8 @@ struct DeepSeekV41Engine::Impl {
     cudaMallocHost(&pin_dr_hv, 6 * dr.max_rows * sizeof(int64_t));
     cudaMallocHost(&pin_dr_hb, dr.max_rows * kPickPad * sizeof(int64_t));
     cudaMallocHost(&pin_dr_ho, kMaxDraftBatch * (kMaxDraftBlock + 1) * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_apos, kRoundMaxRows * sizeof(int64_t));
+    cudaMallocHost(&pin_dr_arows, kRoundMaxRows * sizeof(int64_t));
     cudaMallocHost(&pin_dr_conf, kMaxDraftBatch * kMaxDraftBlock * sizeof(float));
     cudaMallocHost(&pin_amax, kRoundMaxRows * sizeof(uint32_t));
     start_engram_worker();
@@ -3799,43 +3810,20 @@ struct DeepSeekV41Engine::Impl {
             if (!rdma.all_gather_bf16(qr_sh, ch.qr, ch.sp_n * lay.wq_a.n, cu_stream(), err,
                                       /*overlap_mode=*/false, ag_fp8, nullptr, qr_nvfp4))
               return false;
-            static const bool sp_attn_in_ov_on = [] {
-              const char* e = std::getenv("BLACKFOLD_DSV41_SP_ATTN_IN_OV");
-              return !e || e[0] != '0';
-            }();
-            const bool ov_kv_ag = sp_attn_in_ov_on && rdma_overlap_enabled() &&
-                                  comm_stream != nullptr && ov_comp_ev[0] != nullptr &&
-                                  ov_rdma_ev[0] != nullptr;
-            if (ov_kv_ag) {
-              cudaEventRecord(ov_comp_ev[0], stream);
-              cudaStreamWaitEvent(comm_stream, ov_comp_ev[0], 0);
-              if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_comm_stream(), err,
-                                        /*overlap_mode=*/true, ag_fp8, nullptr,
-                                        /*nvfp4_wire=*/false)) {
-                cudaStreamWaitEvent(stream, ov_comp_ev[0], 0);
-                return false;
-              }
-              cudaEventRecord(ov_rdma_ev[0], comm_stream);
-            } else {
-              if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_stream(), err,
-                                        /*overlap_mode=*/false, ag_fp8, nullptr,
-                                        /*nvfp4_wire=*/false))
-                return false;
-            }
-            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err)) {
-              if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
+            if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_stream(), err,
+                                      /*overlap_mode=*/false, ag_fp8, nullptr,
+                                      /*nvfp4_wire=*/false))
               return false;
-            }
+            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
+              return false;
             if (w.is_native && rd_dim <= 512) {
               if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
                                          rd_dim, false, cu_stream()) != 0) {
-                if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
                 err = "launch_rope_heads_bf16(ch.q) failed";
                 return false;
               }
             } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
                                         hl, hd, err, hl_stride)) {
-              if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
               return false;
             }
             if (start > lo) {
@@ -3845,7 +3833,6 @@ struct DeepSeekV41Engine::Impl {
                                  cu_stream());
             }
             launch_fill_iota_step_i64(ch.wlo, static_cast<int64_t>(lo), 0, 1, cu_stream());
-            if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
             return true;
           }
           if (n > 128) {
@@ -6364,7 +6351,8 @@ struct DeepSeekV41Engine::Impl {
   bool drafter_absorb_batch(uint64_t taps, const int* row_slots, const int64_t* row_pos, size_t R,
                             std::string& err) {
     if (R == 0) return true;
-    int64_t pos[kRoundMaxRows], rows[kRoundMaxRows];
+    int64_t* pos = pin_dr_apos;
+    int64_t* rows = pin_dr_arows;
     const int64_t dr_ring = static_cast<int64_t>(dpool.ring);
     for (size_t i = 0; i < R; ++i) {
       const int s = row_slots ? row_slots[i] : 0;
@@ -6380,15 +6368,57 @@ struct DeepSeekV41Engine::Impl {
     }
     if (!upload(dr.apos, pos, R * 8, err)) return false;
     if (!upload(dr.arows, rows, R * 8, err)) return false;
-    if (!drafter_main_keys(taps, R, err)) return false;
-    const size_t total_rows = dpool.ring * static_cast<size_t>(max_slots);
-    for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
-      if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
-                             plain_rope.sin, dr.apos, dpool.rings[j], total_rows, dr.arows,
-                             cfg.eps, true, cfg.rope_dim, dr.ao, R, cfg.head_dim, err))
+    auto run_body = [&]() -> bool {
+      if (!drafter_main_keys(taps, R, err)) return false;
+      const size_t total_rows = dpool.ring * static_cast<size_t>(max_slots);
+      for (size_t j = 0; j < w.dspark.blocks.size(); ++j) {
+        if (!tri::kv_norm_rope(tctx(), dr.ak[j], w.dspark.blocks[j].kv_norm, plain_rope.cos,
+                               plain_rope.sin, dr.apos, dpool.rings[j], total_rows, dr.arows,
+                               cfg.eps, true, cfg.rope_dim, dr.ao, R, cfg.head_dim, err))
+          return false;
+      }
+      return true;
+    };
+    if (opts.use_graphs) {
+      const auto key = std::make_pair(taps, static_cast<uint32_t>(R));
+      auto it = absorb_graphs.find(key);
+      if (it != absorb_graphs.end()) {
+        if (cudaGraphLaunch(it->second, stream) != cudaSuccess) {
+          err = "cudaGraphLaunch(absorb) failed";
+          return false;
+        }
+        return true;
+      }
+      if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "cudaStreamBeginCapture(absorb) failed";
         return false;
+      }
+      if (!run_body()) {
+        cudaGraph_t tmp = nullptr;
+        cudaStreamEndCapture(stream, &tmp);
+        if (tmp) cudaGraphDestroy(tmp);
+        return false;
+      }
+      cudaGraph_t graph = nullptr;
+      if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !graph) {
+        err = "cudaStreamEndCapture(absorb) failed";
+        return false;
+      }
+      cudaGraphExec_t exec = nullptr;
+      if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        err = "cudaGraphInstantiate(absorb) failed";
+        return false;
+      }
+      cudaGraphDestroy(graph);
+      absorb_graphs.emplace(key, exec);
+      if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+        err = "cudaGraphLaunch(absorb first) failed";
+        return false;
+      }
+      return true;
     }
-    return true;
+    return run_body();
   }
 
   bool drafter_body(size_t N, size_t steps, std::string& err) {

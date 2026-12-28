@@ -4935,7 +4935,7 @@ int launch_dsv41_sparse_attn_prefill_sm120(
   if (rows == 0) return 0;
   static const bool sa_mq4_on = []() {
     const char* e = std::getenv("BLACKFOLD_DSV41_SA_MQ4");
-    return !e || (e[0] != '0' && e[0] != 'f' && e[0] != 'F');
+    return e != nullptr && e[0] == '1';
   }();
   if (sa_mq4_on && rows >= 4 && n_idx <= 512) {
     static int configured_dev_mq4[64] = {};

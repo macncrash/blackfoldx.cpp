@@ -186,4 +186,44 @@ int launch_unpack_u16_to_i64(uint64_t src_u16, uint64_t dst_i64, size_t n, Strea
 int launch_pack_i64_to_i32(uint64_t src_i64, uint64_t dst_i32, size_t n, Stream stream);
 int launch_unpack_i32_to_i64(uint64_t src_i32, uint64_t dst_i64, size_t n, Stream stream);
 
+// Speculative B=1 tree helpers (lossless 2-branch verification):
+// 1. Mask/restore a single global token ID in sharded FP32 logits [n_cols] on the owning rank.
+//    tok_dev_i64 points to device int64_t token ID (100% CUDA-graph-safe!).
+int launch_mask_logit_dev_f32(uint64_t logits_f32, size_t n_cols, size_t rank, uint64_t tok_dev_i64,
+                              uint64_t saved_f32, int restore, Stream stream);
+
+// 2. Exact FP32 online-softmax 4-split sparse attention for k_alt (1..2) alt-branch rows (hd=512).
+//    Uses caller's preallocated split buffers pm/pl/po [k_alt, hl_stride, 4, (1/1/512)] for 64-CTA
+//    full-SM saturation on GB10 (~0.2ms total across 40 layers).
+//    tree_meta[0..7] (device i64): {base_pos, alt_ring_base, wbase, cbase1, cbase2,
+//                                   comp_scratch1, comp_scratch2, unused}
+int launch_dsv41_decode_tree_alt_attn(
+    uint64_t q_bf16, uint64_t out_bf16, uint64_t ring_bf16, uint64_t comp_codes_u8,
+    uint64_t comp_scales_u8, uint64_t idx_i64, uint64_t sink_f32, uint64_t tree_meta_i64,
+    uint64_t pm_f32, uint64_t pl_f32, uint64_t po_f32, float scale, size_t k_alt, size_t hl,
+    size_t h_stride, size_t hd, size_t window, size_t ring_rows, size_t n_idx, int ratio,
+    Stream stream);
+
+// 3. Single-launch 40-layer KV commit when alt branch wins (copies 1..2 accepted alt rows
+//    from ring/comp/idx/raw scratch slots to the real sequence positions).
+struct AltCommitLayer {
+  uint64_t ring = 0;
+  uint64_t comp_codes = 0;
+  uint64_t comp_scales = 0;
+  uint64_t idx_codes = 0;
+  uint64_t idx_scales = 0;
+  uint64_t raw_kv = 0;
+  uint64_t raw_score = 0;
+  int32_t ratio = 0;
+  int32_t has_comp = 0;
+  int32_t has_idx = 0;
+  int32_t pad = 0;
+};
+
+int launch_dsv41_commit_alt_kv(uint64_t layers_dev, size_t n_layers, size_t accepted_alt,
+                               int64_t base_pos, int64_t alt_ring_base, int64_t wbase,
+                               int64_t ring_rows, int64_t cbase1, int64_t cbase2,
+                               int64_t cscratch1, int64_t cscratch2, int64_t rbase,
+                               int64_t raw_rows, size_t hd, size_t id, Stream stream);
+
 }  // namespace bf::dsv41

@@ -5171,4 +5171,400 @@ int launch_unpack_i32_to_i64(uint64_t src_i32, uint64_t dst_i64, size_t n, Strea
   return static_cast<int>(cudaGetLastError());
 }
 
+// ============================================================================
+// Lossless B=1 2-Branch Speculative Tree Verification Kernels
+// ============================================================================
+namespace {
+
+__global__ void k_mask_logit_dev_f32(float* __restrict__ logits, int64_t n_cols, int64_t rank,
+                                     const int64_t* __restrict__ tok_ptr, float* __restrict__ saved,
+                                     int restore) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  const int64_t tok = *tok_ptr;
+  const int64_t lo = rank * n_cols;
+  if (tok >= lo && tok < lo + n_cols) {
+    const int64_t idx = tok - lo;
+    if (restore == 0) {
+      *saved = logits[idx];
+      logits[idx] = -1e30f;
+    } else {
+      logits[idx] = *saved;
+    }
+  }
+}
+
+__device__ __forceinline__ int64_t dev_mod_pos(int64_t a, int64_t m) {
+  const int64_t r = a % m;
+  return (r < 0) ? (r + m) : r;
+}
+
+// Exact FP32 online-softmax 4-split sparse attention for k_alt (1..2) alt-branch rows (hd=512).
+// Part grid: dim3(hl, k_alt, kTreeSplits=4) = 64 CTAs on GB10 for full SM saturation!
+constexpr int kTreeAttnSplits = 4;
+
+__global__ void __launch_bounds__(256)
+k_dsv41_decode_tree_alt_attn_part(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ RING,
+    const uint8_t* __restrict__ COMP_CODES, const uint8_t* __restrict__ COMP_SCALES,
+    const int64_t* __restrict__ IDX, const int64_t* __restrict__ TREE_META,
+    float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO,
+    float scale, int hl, int h_stride, int window, int ring_rows, int n_idx, int ratio) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int a = static_cast<int>(blockIdx.y);
+  const int sp = static_cast<int>(blockIdx.z);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float s_q[512];
+  __shared__ float s_wm[8];
+  __shared__ float s_wl[8];
+  __shared__ float s_wo[8][512];
+
+  const int64_t base_pos = TREE_META[0];
+  const int64_t alt_ring_base = TREE_META[1];
+  const int64_t wbase = TREE_META[2];
+  const int64_t cbase = (ratio == 1) ? TREE_META[3] : TREE_META[4];
+  const int64_t cscratch = (ratio == 1) ? TREE_META[5] : TREE_META[6];
+  const int64_t q_pos = base_pos + 1 + a;
+
+  const __nv_bfloat16* q_ptr =
+      Q + (static_cast<int64_t>(a) * h_stride + static_cast<int64_t>(h)) * 512;
+  for (int i = tid; i < 512; i += 256) {
+    s_q[i] = __bfloat162float(q_ptr[i]);
+  }
+  __syncthreads();
+
+  float ql[8], qh[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    ql[k] = s_q[lane * 8 + k];
+    qh[k] = s_q[256 + lane * 8 + k];
+  }
+
+  float m_w = -1e30f;
+  float l_w = 0.0f;
+  float ol[8] = {}, oh[8] = {};
+
+  auto accum_kv = [&](const float kl[8], const float kh[8]) {
+    float dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      dot = fmaf(ql[k], kl[k], dot);
+      dot = fmaf(qh[k], kh[k], dot);
+    }
+    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);
+    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+    const float sc = dot * scale;
+    const float m_new = fmaxf(m_w, sc);
+    const float alpha = (m_w > -1e29f) ? __expf(m_w - m_new) : 0.0f;
+    const float p = __expf(sc - m_new);
+    l_w = l_w * alpha + p;
+    m_w = m_new;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ol[k] = fmaf(p, kl[k], ol[k] * alpha);
+      oh[k] = fmaf(p, kh[k], oh[k] * alpha);
+    }
+  };
+
+  auto load_ring_and_accum = [&](int64_t ring_slot) {
+    const uint4* rptr = reinterpret_cast<const uint4*>(RING + ring_slot * 512);
+    const uint4 vlo = __ldg(rptr + lane);
+    const uint4 vhi = __ldg(rptr + 32 + lane);
+    float kl[8], kh[8];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vlo.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vlo.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vlo.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vlo.w));
+    kl[0] = f0.x; kl[1] = f0.y; kl[2] = f1.x; kl[3] = f1.y;
+    kl[4] = f2.x; kl[5] = f2.y; kl[6] = f3.x; kl[7] = f3.y;
+    const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vhi.x));
+    const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vhi.y));
+    const float2 g2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vhi.z));
+    const float2 g3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vhi.w));
+    kh[0] = g0.x; kh[1] = g0.y; kh[2] = g1.x; kh[3] = g1.y;
+    kh[4] = g2.x; kh[5] = g2.y; kh[6] = g3.x; kh[7] = g3.y;
+    accum_kv(kl, kh);
+  };
+
+  // 1. Sliding window past keys: striped across (sp, wid) = 32 warps total
+  const int64_t win_start = max(int64_t(0), q_pos - static_cast<int64_t>(window - 1));
+  const int n_past = (base_pos >= win_start) ? static_cast<int>(base_pos - win_start + 1) : 0;
+  const int n_alt_keys = a + 1;
+  const int n_win_total = n_past + n_alt_keys;
+  for (int i = sp * 8 + wid; i < n_win_total; i += kTreeAttnSplits * 8) {
+    int64_t slot = 0;
+    if (i < n_past) {
+      const int64_t kp = win_start + i;
+      slot = wbase + dev_mod_pos(kp, ring_rows);
+    } else {
+      const int aj = i - n_past;
+      slot = wbase + dev_mod_pos(alt_ring_base + aj, ring_rows);
+    }
+    load_ring_and_accum(slot);
+  }
+
+  // 2. Compressed FP4 KV keys: striped across (sp, wid) = 32 warps total
+  if (ratio != 0 && n_idx > 0 && COMP_CODES != nullptr && COMP_SCALES != nullptr &&
+      IDX != nullptr) {
+    const int64_t* idx_row = IDX + static_cast<int64_t>(a) * n_idx;
+    for (int ci = sp * 8 + wid; ci < n_idx; ci += kTreeAttnSplits * 8) {
+      const int64_t cidx = __ldg(idx_row + ci);
+      if (cidx < 0) continue;
+      int64_t eff_cidx = cbase + cidx;
+      if (ratio == 1) {
+        if (cidx == base_pos + 1) eff_cidx = cbase + cscratch + 0;
+        else if (cidx == base_pos + 2) eff_cidx = cbase + cscratch + 1;
+      } else if (ratio == 2) {
+        if ((base_pos & 1) == 0) {
+          if (cidx == (base_pos >> 1)) eff_cidx = cbase + cscratch + 0;
+        } else {
+          if (cidx == ((base_pos + 1) >> 1)) eff_cidx = cbase + cscratch + 1;
+        }
+      }
+      const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
+          COMP_CODES + eff_cidx * 256 + static_cast<int64_t>(lane) * 8));
+      const uint8_t sc_lo = __ldg(COMP_SCALES + eff_cidx * 32 + (lane >> 1));
+      const uint8_t sc_hi = __ldg(COMP_SCALES + eff_cidx * 32 + 16 + (lane >> 1));
+      const __half2 sc_lo_h2 = sa_e4m3_to_h2(sc_lo);
+      const __half2 sc_hi_h2 = sa_e4m3_to_h2(sc_hi);
+      const uint32_t w0 = raw8.x;
+      const uint32_t w1 = raw8.y;
+      const uint32_t w0_lo = (w0 & 0x000F000Fu) | ((w0 >> 4) & 0x00F000F0u);
+      const uint32_t w1_lo = (w1 & 0x000F000Fu) | ((w1 >> 4) & 0x00F000F0u);
+      const uint32_t w0_hi = ((w0 >> 4) & 0x000F000Fu) | ((w0 >> 8) & 0x00F000F0u);
+      const uint32_t w1_hi = ((w1 >> 4) & 0x000F000Fu) | ((w1 >> 8) & 0x00F000F0u);
+
+      const uint32_t p0 = sa_e2m1_pair_to_f16x2_u32(w0_lo, sc_lo_h2);
+      const uint32_t p1 = sa_e2m1_pair_to_f16x2_u32(w0_lo >> 16, sc_lo_h2);
+      const uint32_t p2 = sa_e2m1_pair_to_f16x2_u32(w1_lo, sc_lo_h2);
+      const uint32_t p3 = sa_e2m1_pair_to_f16x2_u32(w1_lo >> 16, sc_lo_h2);
+      const uint32_t q0 = sa_e2m1_pair_to_f16x2_u32(w0_hi, sc_hi_h2);
+      const uint32_t q1 = sa_e2m1_pair_to_f16x2_u32(w0_hi >> 16, sc_hi_h2);
+      const uint32_t q2 = sa_e2m1_pair_to_f16x2_u32(w1_hi, sc_hi_h2);
+      const uint32_t q3 = sa_e2m1_pair_to_f16x2_u32(w1_hi >> 16, sc_hi_h2);
+
+      float kl[8], kh[8];
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&p2));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&p3));
+      kl[0] = f0.x; kl[1] = f0.y; kl[2] = f1.x; kl[3] = f1.y;
+      kl[4] = f2.x; kl[5] = f2.y; kl[6] = f3.x; kl[7] = f3.y;
+      const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&q0));
+      const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&q1));
+      const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&q2));
+      const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&q3));
+      kh[0] = g0.x; kh[1] = g0.y; kh[2] = g1.x; kh[3] = g1.y;
+      kh[4] = g2.x; kh[5] = g2.y; kh[6] = g3.x; kh[7] = g3.y;
+      accum_kv(kl, kh);
+    }
+  }
+
+  // Merge 8 warps within this split -> write split partial (PM, PL, PO)
+  if (lane == 0) {
+    s_wm[wid] = m_w;
+    s_wl[wid] = l_w;
+  }
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    s_wo[wid][lane * 8 + k] = ol[k];
+    s_wo[wid][256 + lane * 8 + k] = oh[k];
+  }
+  __syncthreads();
+
+  float m_sp = -1e30f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    if (s_wl[w] > 0.0f) m_sp = fmaxf(m_sp, s_wm[w]);
+  }
+  float l_sp = 0.0f;
+  float ww[8];
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    ww[w] = (s_wl[w] > 0.0f) ? __expf(s_wm[w] - m_sp) : 0.0f;
+    l_sp += s_wl[w] * ww[w];
+  }
+
+  const int64_t sp_idx =
+      ((static_cast<int64_t>(a) * h_stride + static_cast<int64_t>(h)) * kTreeAttnSplits) + sp;
+  if (tid == 0) {
+    PM[sp_idx] = m_sp;
+    PL[sp_idx] = l_sp;
+  }
+  float* po_ptr = PO + sp_idx * 512;
+  for (int i = tid; i < 512; i += 256) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) acc = fmaf(ww[w], s_wo[w][i], acc);
+    po_ptr[i] = acc;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_dsv41_decode_tree_alt_attn_merge(const float* __restrict__ PM, const float* __restrict__ PL,
+                                   const float* __restrict__ PO, const float* __restrict__ SINK,
+                                   __nv_bfloat16* __restrict__ OUT, int h_stride) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int a = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int64_t base =
+      (static_cast<int64_t>(a) * h_stride + static_cast<int64_t>(h)) * kTreeAttnSplits;
+  const float sk = (SINK != nullptr) ? __ldg(SINK + h) : -1e30f;
+  float m_all = sk;
+  float pm[kTreeAttnSplits], pl[kTreeAttnSplits];
+#pragma unroll
+  for (int sp = 0; sp < kTreeAttnSplits; ++sp) {
+    pm[sp] = PM[base + sp];
+    pl[sp] = PL[base + sp];
+    if (pl[sp] > 0.0f) m_all = fmaxf(m_all, pm[sp]);
+  }
+  float l_all = (sk > -1e29f) ? __expf(sk - m_all) : 0.0f;
+  float ww[kTreeAttnSplits];
+#pragma unroll
+  for (int sp = 0; sp < kTreeAttnSplits; ++sp) {
+    ww[sp] = (pl[sp] > 0.0f) ? __expf(pm[sp] - m_all) : 0.0f;
+    l_all += pl[sp] * ww[sp];
+  }
+  const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+  __nv_bfloat16* out_ptr =
+      OUT + (static_cast<int64_t>(a) * h_stride + static_cast<int64_t>(h)) * 512;
+  for (int i = tid; i < 512; i += 256) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int sp = 0; sp < kTreeAttnSplits; ++sp) {
+      acc = fmaf(ww[sp], PO[(base + sp) * 512 + i], acc);
+    }
+    out_ptr[i] = __float2bfloat16_rn(acc * inv_l);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_dsv41_commit_alt_kv(const AltCommitLayer* __restrict__ layers, int n_layers, int accepted_alt,
+                      int64_t base_pos, int64_t alt_ring_base, int64_t wbase, int64_t ring_rows,
+                      int64_t cbase1, int64_t cbase2, int64_t cscratch1, int64_t cscratch2,
+                      int64_t rbase, int64_t raw_rows, int hd, int id) {
+  const int li = static_cast<int>(blockIdx.x);
+  const int aj = static_cast<int>(blockIdx.y);
+  if (li >= n_layers || aj >= accepted_alt) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const AltCommitLayer L = layers[li];
+  const int64_t dst_pos = base_pos + 1 + aj;
+
+  // 1. Copy ring row [hd bf16 = 2*hd bytes]
+  if (L.ring) {
+    const int64_t src_slot = wbase + dev_mod_pos(alt_ring_base + aj, ring_rows);
+    const int64_t dst_slot = wbase + dev_mod_pos(dst_pos, ring_rows);
+    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(L.ring) + src_slot * (hd >> 1);
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(L.ring) + dst_slot * (hd >> 1);
+    for (int i = tid; i < (hd >> 1); i += 256) dst_u32[i] = src_u32[i];
+  }
+
+  // 2. Copy raw_kv & raw_score for ratio == 2 compressor layers
+  if (L.ratio == 2 && L.has_comp && L.raw_kv && L.raw_score) {
+    const int64_t src_r = rbase + dev_mod_pos(alt_ring_base + aj, raw_rows);
+    const int64_t dst_r = rbase + dev_mod_pos(dst_pos, raw_rows);
+    const float* skv = reinterpret_cast<const float*>(L.raw_kv) + src_r * hd;
+    float* dkv = reinterpret_cast<float*>(L.raw_kv) + dst_r * hd;
+    const float* ssc = reinterpret_cast<const float*>(L.raw_score) + src_r * hd;
+    float* dsc = reinterpret_cast<float*>(L.raw_score) + dst_r * hd;
+    for (int i = tid; i < hd; i += 256) {
+      dkv[i] = skv[i];
+      dsc[i] = ssc[i];
+    }
+  }
+
+  // 3. Copy comp_codes / comp_scales / idx_codes / idx_scales when this alt row completed a group
+  if (L.has_comp && L.ratio > 0) {
+    bool do_copy = false;
+    int64_t src_c = 0, dst_c = 0;
+    if (L.ratio == 1) {
+      do_copy = true;
+      src_c = cbase1 + cscratch1 + aj;
+      dst_c = cbase1 + dst_pos;
+    } else if (L.ratio == 2 && ((dst_pos + 1) & 1) == 0) {
+      do_copy = true;
+      src_c = cbase2 + cscratch2 + aj;
+      dst_c = cbase2 + (dst_pos >> 1);
+    }
+    if (do_copy) {
+      if (L.comp_codes) {
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(L.comp_codes) + src_c * (hd >> 1);
+        uint8_t* dc = reinterpret_cast<uint8_t*>(L.comp_codes) + dst_c * (hd >> 1);
+        for (int i = tid; i < (hd >> 1); i += 256) dc[i] = sc[i];
+      }
+      if (L.comp_scales) {
+        const uint8_t* ss = reinterpret_cast<const uint8_t*>(L.comp_scales) + src_c * (hd >> 4);
+        uint8_t* ds = reinterpret_cast<uint8_t*>(L.comp_scales) + dst_c * (hd >> 4);
+        for (int i = tid; i < (hd >> 4); i += 256) ds[i] = ss[i];
+      }
+      if (L.has_idx && L.idx_codes) {
+        const uint8_t* si = reinterpret_cast<const uint8_t*>(L.idx_codes) + src_c * (id >> 1);
+        uint8_t* di = reinterpret_cast<uint8_t*>(L.idx_codes) + dst_c * (id >> 1);
+        for (int i = tid; i < (id >> 1); i += 256) di[i] = si[i];
+      }
+      if (L.has_idx && L.idx_scales) {
+        const uint8_t* sis = reinterpret_cast<const uint8_t*>(L.idx_scales) + src_c * (id >> 5);
+        uint8_t* dis = reinterpret_cast<uint8_t*>(L.idx_scales) + dst_c * (id >> 5);
+        for (int i = tid; i < (id >> 5); i += 256) dis[i] = sis[i];
+      }
+    }
+  }
+}
+
+}  // namespace
+
+int launch_mask_logit_dev_f32(uint64_t logits_f32, size_t n_cols, size_t rank, uint64_t tok_dev_i64,
+                              uint64_t saved_f32, int restore, Stream stream) {
+  k_mask_logit_dev_f32<<<1, 1, 0, stream>>>(
+      reinterpret_cast<float*>(logits_f32), static_cast<int64_t>(n_cols),
+      static_cast<int64_t>(rank), reinterpret_cast<const int64_t*>(tok_dev_i64),
+      reinterpret_cast<float*>(saved_f32), restore);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_dsv41_decode_tree_alt_attn(
+    uint64_t q_bf16, uint64_t out_bf16, uint64_t ring_bf16, uint64_t comp_codes_u8,
+    uint64_t comp_scales_u8, uint64_t idx_i64, uint64_t sink_f32, uint64_t tree_meta_i64,
+    uint64_t pm_f32, uint64_t pl_f32, uint64_t po_f32, float scale, size_t k_alt, size_t hl,
+    size_t h_stride, size_t hd, size_t window, size_t ring_rows, size_t n_idx, int ratio,
+    Stream stream) {
+  if (k_alt == 0 || hl == 0 || hd != 512) return 0;
+  dim3 part_grid(static_cast<uint32_t>(hl), static_cast<uint32_t>(k_alt),
+                 static_cast<uint32_t>(kTreeAttnSplits));
+  k_dsv41_decode_tree_alt_attn_part<<<part_grid, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(ring_bf16),
+      reinterpret_cast<const uint8_t*>(comp_codes_u8),
+      reinterpret_cast<const uint8_t*>(comp_scales_u8),
+      reinterpret_cast<const int64_t*>(idx_i64), reinterpret_cast<const int64_t*>(tree_meta_i64),
+      reinterpret_cast<float*>(pm_f32), reinterpret_cast<float*>(pl_f32),
+      reinterpret_cast<float*>(po_f32), scale, static_cast<int>(hl), static_cast<int>(h_stride),
+      static_cast<int>(window), static_cast<int>(ring_rows), static_cast<int>(n_idx), ratio);
+  dim3 merge_grid(static_cast<uint32_t>(hl), static_cast<uint32_t>(k_alt));
+  k_dsv41_decode_tree_alt_attn_merge<<<merge_grid, 256, 0, stream>>>(
+      reinterpret_cast<const float*>(pm_f32), reinterpret_cast<const float*>(pl_f32),
+      reinterpret_cast<const float*>(po_f32), reinterpret_cast<const float*>(sink_f32),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16), static_cast<int>(h_stride));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_dsv41_commit_alt_kv(uint64_t layers_dev, size_t n_layers, size_t accepted_alt,
+                               int64_t base_pos, int64_t alt_ring_base, int64_t wbase,
+                               int64_t ring_rows, int64_t cbase1, int64_t cbase2,
+                               int64_t cscratch1, int64_t cscratch2, int64_t rbase,
+                               int64_t raw_rows, size_t hd, size_t id, Stream stream) {
+  if (n_layers == 0 || accepted_alt == 0) return 0;
+  dim3 grid(static_cast<uint32_t>(n_layers), static_cast<uint32_t>(accepted_alt));
+  k_dsv41_commit_alt_kv<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const AltCommitLayer*>(layers_dev), static_cast<int>(n_layers),
+      static_cast<int>(accepted_alt), base_pos, alt_ring_base, wbase, ring_rows, cbase1, cbase2,
+      cscratch1, cscratch2, rbase, raw_rows, static_cast<int>(hd), static_cast<int>(id));
+  return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace bf::dsv41

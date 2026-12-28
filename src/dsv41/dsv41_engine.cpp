@@ -81,10 +81,10 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.55, 19.30, 22.26, 24.93, 26.75, 28.50, 29.73, 32.00,
-    34.70, 36.90, 39.10, 41.24, 43.20, 45.20, 47.20, 49.20,
+    15.90, 18.79, 22.26, 23.81, 25.91, 27.21, 28.95, 30.05,
+    33.00, 35.40, 37.80, 40.50, 42.60, 44.70, 46.80, 48.90,
 };
-constexpr double kDraftMs = 3.20;
+constexpr double kDraftMs = 3.05;
 
 inline double est_batch_verify_ms(size_t r) {
   if (r <= 1) return 15.55;
@@ -199,6 +199,8 @@ enum : uint32_t {
   kCmdDraftBatch = 11,
   kCmdBatchSpecVerify = 12,
   kCmdPrefillShortBatch = 13,
+  kCmdVerifyTreeSlot = 15,
+  kCmdCommitAltKv = 16,
 };
 
 struct ByteBuf {
@@ -359,11 +361,15 @@ struct RoundGraphKey {
   uint64_t bucket = 0;
   uint32_t stretch = 0;
   bool greedy_argmax = false;
+  uint8_t tree_k_alt = 0;
+  uint8_t tree_alt_row0 = 0;
   bool operator<(const RoundGraphKey& o) const {
     if (rows != o.rows) return rows < o.rows;
     if (bucket != o.bucket) return bucket < o.bucket;
     if (stretch != o.stretch) return stretch < o.stretch;
-    return greedy_argmax < o.greedy_argmax;
+    if (greedy_argmax != o.greedy_argmax) return greedy_argmax < o.greedy_argmax;
+    if (tree_k_alt != o.tree_k_alt) return tree_k_alt < o.tree_k_alt;
+    return tree_alt_row0 < o.tree_alt_row0;
   }
 };
 
@@ -439,6 +445,10 @@ struct RoundBufs {
   size_t kk = 0;
   bool has_cand = false;
   bool has_cblk = false;
+  uint8_t tree_k_alt = 0;
+  uint8_t tree_alt_row0 = 0;
+  uint64_t tree_meta = 0;
+  uint64_t alt_commit_layers = 0;
 
   uint64_t glue = 0, inputs = 0, ids = 0, pos = 0, zero = 0;
   uint64_t h = 0, h_alt = 0, x = 0, part = 0, part_tc = 0;
@@ -495,6 +505,7 @@ struct DrafterBufs {
   tri::Markov mk;
   tri::MarkovScratch msc;
   uint64_t mg = 0, out = 0;
+  uint64_t tree_s1 = 0, tree_s2 = 0, tree_saved_logit = 0, tree_alt_out = 0;
   uint64_t embs = 0, xcf = 0, ef = 0, conf_in = 0, confw = 0, conf = 0;
   uint64_t at = 0, ay = 0, ax = 0, ao = 0, apos = 0, arows = 0;
   uint64_t ak[kMaxDraftStages]{};
@@ -595,6 +606,8 @@ struct DeepSeekV41Engine::Impl {
   int64_t* pin_dr_apos = nullptr;
   int64_t* pin_dr_arows = nullptr;
   float* pin_dr_conf = nullptr;
+  float* pin_dr_scores = nullptr;
+  int64_t* pin_tree_meta = nullptr;
   uint32_t* pin_amax = nullptr;
 
   // Persistent background Engram prefetch worker (eliminates per-round thread spawns!)
@@ -1512,6 +1525,8 @@ struct DeepSeekV41Engine::Impl {
     free_pin(pin_dr_apos);
     free_pin(pin_dr_arows);
     free_pin(pin_dr_conf);
+    free_pin(pin_dr_scores);
+    free_pin(pin_tree_meta);
     free_pin(pin_amax);
     if (rd.pf_join_ev) { cudaEventDestroy(rd.pf_join_ev); rd.pf_join_ev = nullptr; }
     if (rd.pf_fork_ev) { cudaEventDestroy(rd.pf_fork_ev); rd.pf_fork_ev = nullptr; }
@@ -2661,6 +2676,27 @@ struct DeepSeekV41Engine::Impl {
       rd.hg = take(split.world * R * w.head.n * 4);
       rd.logits = take(R * split.world * w.head.n * 4);
       rd.taps = take(R * std::max<size_t>(cfg.dspark_taps.size(), 1) * d * 2);
+      rd.tree_meta = take(8 * 8);
+      rd.alt_commit_layers = take(static_cast<size_t>(cfg.layers) * sizeof(AltCommitLayer));
+      {
+        std::vector<AltCommitLayer> h_acl(cfg.layers);
+        for (int li = 0; li < cfg.layers; ++li) {
+          h_acl[li].ring = rings[li];
+          h_acl[li].comp_codes = caches.comp_codes[li];
+          h_acl[li].comp_scales = caches.comp_scales[li];
+          h_acl[li].idx_codes = caches.idx_codes[li];
+          h_acl[li].idx_scales = caches.idx_scales[li];
+          h_acl[li].raw_kv = caches.raw_kv[li];
+          h_acl[li].raw_score = caches.raw_score[li];
+          h_acl[li].ratio = w.layers[li].ratio;
+          h_acl[li].has_comp = w.layers[li].comp_wkv.present() ? 1 : 0;
+          h_acl[li].has_idx = w.layers[li].idx_wk.present() ? 1 : 0;
+        }
+        if (!upload(rd.alt_commit_layers, h_acl.data(),
+                    h_acl.size() * sizeof(AltCommitLayer), err)) {
+          return false;
+        }
+      }
 
       rd.wo_suh.resize(cfg.layers);
       if (!w.is_native) {
@@ -2794,6 +2830,10 @@ struct DeepSeekV41Engine::Impl {
       if (!memset8(dr.msc.send, 0, kMaxDraftBatch * 4 * 4, err)) return false;
       dr.mg = take(split.world * kMaxDraftBatch * 4 * 4);
       dr.out = take(kMaxDraftBatch * (kMaxDraftBlock + 1) * 8);
+      dr.tree_s1 = take(split.world * 4 * 4);
+      dr.tree_s2 = take(split.world * 4 * 4);
+      dr.tree_saved_logit = take(4);
+      dr.tree_alt_out = take(2 * 8);
 
       const size_t mrank = cfg.markov_rank;
       dr.embs = take(DR * mrank * 2);
@@ -2851,6 +2891,8 @@ struct DeepSeekV41Engine::Impl {
     cudaMallocHost(&pin_dr_apos, kRoundMaxRows * sizeof(int64_t));
     cudaMallocHost(&pin_dr_arows, kRoundMaxRows * sizeof(int64_t));
     cudaMallocHost(&pin_dr_conf, kMaxDraftBatch * kMaxDraftBlock * sizeof(float));
+    cudaMallocHost(&pin_dr_scores, 2 * split.world * 4 * sizeof(float));
+    cudaMallocHost(&pin_tree_meta, 8 * sizeof(int64_t));
     cudaMallocHost(&pin_amax, kRoundMaxRows * sizeof(uint32_t));
     start_engram_worker();
 
@@ -5794,10 +5836,12 @@ struct DeepSeekV41Engine::Impl {
 
     // 4. Sparse attention
     if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
+    const size_t main_rows =
+        (rd.tree_k_alt > 0) ? static_cast<size_t>(rd.tree_alt_row0) : R;
     tri::AttnParams ap{};
     ap.q = rd.q;
     ap.out = rd.o;
-    ap.rows = R;
+    ap.rows = main_rows;
     ap.h = hl;
     ap.h_stride = hl_stride;
     ap.hd = hd;
@@ -5822,7 +5866,25 @@ struct DeepSeekV41Engine::Impl {
     ap.pm = rd.pm_;
     ap.pl = rd.pl_;
     ap.po = rd.po_;
-    return tri::sparse_attn(t, ap, err);
+    if (!tri::sparse_attn(t, ap, err)) return false;
+    if (rd.tree_k_alt > 0) {
+      const size_t a0 = static_cast<size_t>(rd.tree_alt_row0);
+      const size_t k_alt = static_cast<size_t>(rd.tree_k_alt);
+      const uint64_t q_alt = rd.q + a0 * hl_stride * hd * 2;
+      const uint64_t out_alt = rd.o + a0 * hl_stride * hd * 2;
+      const uint64_t idx_alt = (ratio != 0 && rd.kk > 0) ? (rd.cidx + a0 * rd.kk * 8) : 0;
+      const uint64_t pm_alt = rd.pm_ + a0 * hl_stride * tri::kAttnSplits * 4;
+      const uint64_t pl_alt = rd.pl_ + a0 * hl_stride * tri::kAttnSplits * 4;
+      const uint64_t po_alt = rd.po_ + a0 * hl_stride * tri::kAttnSplits * hd * 4;
+      if (launch_dsv41_decode_tree_alt_attn(
+              q_alt, out_alt, ring, comp.codes, comp.scales, idx_alt, lay.sink, rd.tree_meta,
+              pm_alt, pl_alt, po_alt, attn_scale(hd), k_alt, hl, hl_stride, hd, cfg.window,
+              ring_rows, (ratio != 0) ? rd.kk : 0, ratio, cu_stream()) != 0) {
+        err = "launch_dsv41_decode_tree_alt_attn failed";
+        return false;
+      }
+    }
+    return true;
     }))
       return false;
 
@@ -6251,7 +6313,8 @@ struct DeepSeekV41Engine::Impl {
   bool verify_round_core(const int32_t* seq, size_t seq_len, const int32_t* batch_tails,
                          const int* row_slots, const int64_t* row_ids, const int64_t* row_pos,
                          size_t R, bool full_ctx_slot0, bool absorb_dpool, std::string& err,
-                         size_t seq_base_off = 0, bool greedy_argmax = false) {
+                         size_t seq_base_off = 0, bool greedy_argmax = false,
+                         size_t tree_k_alt = 0, size_t tree_alt_row0 = 0) {
     if (R == 0 || R > kRoundMaxRows) {
       err = "bad round row count";
       return false;
@@ -6290,6 +6353,8 @@ struct DeepSeekV41Engine::Impl {
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
+    rd.tree_k_alt = static_cast<uint8_t>(tree_k_alt);
+    rd.tree_alt_row0 = static_cast<uint8_t>(tree_alt_row0);
 
     // Kick off Layer 1 Engram fetch IMMEDIATELY into dedicated decode buffer pin_engram_dec[0]!
     const bool use_batch_eng = (batch_tails != nullptr);
@@ -6337,6 +6402,40 @@ struct DeepSeekV41Engine::Impl {
       hg[kRslot * kRoundMaxRows + i] = rb + mod_pos(p, raw);
       hg[kGi * kRoundMaxRows + 2 * i] = rb + mod_pos(groups * 2, raw);
       hg[kGi * kRoundMaxRows + 2 * i + 1] = rb + mod_pos(groups * 2 + 1, raw);
+      if (tree_k_alt > 0 && i >= tree_alt_row0) {
+        const int64_t base_p = row_pos[0];
+        const int64_t alt_ring_base = base_p + 10;
+        const int64_t a = static_cast<int64_t>(i - tree_alt_row0);
+        const int64_t cscratch1 = static_cast<int64_t>(slot_cap + 4);
+        const int64_t cscratch2 = static_cast<int64_t>(slot_cap / 2 + 4);
+        hg[kWslot * kRoundMaxRows + i] = wb + mod_pos(alt_ring_base + a, rs);
+        hg[kCtarget1 * kRoundMaxRows + i] = cb1 + cscratch1 + a;
+        hg[kCtarget2 * kRoundMaxRows + i] =
+            (mod_pos(p + 1, 2) == 0) ? (cb2 + cscratch2 + a) : scratch2;
+        hg[kRslot * kRoundMaxRows + i] = rb + mod_pos(alt_ring_base + a, raw);
+        if (a == 0 && (base_p & 1) == 0) {
+          hg[kGi * kRoundMaxRows + 2 * i] = rb + mod_pos(base_p, raw);
+          hg[kGi * kRoundMaxRows + 2 * i + 1] = rb + mod_pos(alt_ring_base, raw);
+        } else if (a == 1 && (base_p & 1) == 1) {
+          hg[kGi * kRoundMaxRows + 2 * i] = rb + mod_pos(alt_ring_base, raw);
+          hg[kGi * kRoundMaxRows + 2 * i + 1] = rb + mod_pos(alt_ring_base + 1, raw);
+        } else {
+          hg[kGi * kRoundMaxRows + 2 * i] = rb + mod_pos(alt_ring_base + a, raw);
+          hg[kGi * kRoundMaxRows + 2 * i + 1] = rb + mod_pos(alt_ring_base + a, raw);
+        }
+      }
+    }
+    if (tree_k_alt > 0) {
+      const int s0 = row_slots ? row_slots[0] : 0;
+      pin_tree_meta[0] = row_pos[0];
+      pin_tree_meta[1] = row_pos[0] + 10;
+      pin_tree_meta[2] = static_cast<int64_t>(slot_wbase(s0));
+      pin_tree_meta[3] = static_cast<int64_t>(slot_cbase(s0, 1));
+      pin_tree_meta[4] = static_cast<int64_t>(slot_cbase(s0, 2));
+      pin_tree_meta[5] = static_cast<int64_t>(slot_cap + 4);
+      pin_tree_meta[6] = static_cast<int64_t>(slot_cap / 2 + 4);
+      pin_tree_meta[7] = 0;
+      if (!upload(rd.tree_meta, pin_tree_meta, 8 * sizeof(int64_t), err)) return false;
     }
     struct VrEngGuard {
       Impl* self;
@@ -6421,7 +6520,7 @@ struct DeepSeekV41Engine::Impl {
       }
 
       RoundGraphKey gkey{static_cast<uint32_t>(R), static_cast<uint64_t>(rd.bucket), sn,
-                         greedy_argmax && (end == cfg.layers)};
+                         greedy_argmax && (end == cfg.layers), rd.tree_k_alt, rd.tree_alt_row0};
       if (!run_round_stretch_graphed(gkey, cy, li, end, err)) return false;
 
       // Kick off the NEXT Engram layer's NVMe read while the GPU runs this stretch!
@@ -6449,9 +6548,13 @@ struct DeepSeekV41Engine::Impl {
       job_in_flight = false;
     }
 
-    // Eager absorb of all R verify rows into each row's per-slot DSpark draft pool
+    // Eager absorb of verify rows into each row's per-slot DSpark draft pool
+    // (for B=1 tree rounds, absorb only main branch rows 0..tree_alt_row0-1;
+    // winning alt rows are absorbed by commit_alt_kv_local!)
     if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
-      if (!drafter_absorb_batch(rd.taps, row_slots, row_pos, R, err)) return false;
+      const size_t absorb_rows =
+          (rd.tree_k_alt > 0) ? static_cast<size_t>(rd.tree_alt_row0) : R;
+      if (!drafter_absorb_batch(rd.taps, row_slots, row_pos, absorb_rows, err)) return false;
     } else if (!absorb_dpool) {
       for (size_t i = 0; i < R; ++i) {
         const int s = row_slots ? row_slots[i] : 0;
@@ -6851,7 +6954,42 @@ struct DeepSeekV41Engine::Impl {
       if (!dr.mk.local_best(t, dr.local, dr.out, ts, N, head_block, i, dr.msc, err)) return false;
       if (dr.mk.split) {
         if (!gather_f32(dr.msc.send, dr.mg, N * 4, err)) return false;
+        if (N == 1 && i == 0 && dr.tree_s1) {
+          cudaMemcpyAsync(reinterpret_cast<void*>(dr.tree_s1),
+                          reinterpret_cast<const void*>(dr.mg), split.world * 4 * 4,
+                          cudaMemcpyDeviceToDevice, stream);
+        }
         if (!dr.mk.pick(t, dr.mg, dr.out, ts, N, i, err)) return false;
+      } else if (N == 1 && i == 0 && dr.tree_s1) {
+        cudaMemcpyAsync(reinterpret_cast<void*>(dr.tree_s1),
+                        reinterpret_cast<const void*>(dr.msc.send), 4 * 4,
+                        cudaMemcpyDeviceToDevice, stream);
+      }
+    }
+    // Wave AL: Fused CUDA-graphed 2nd-best alt_1 + (s1, s2) extraction for B=1 speculative tree!
+    // Zero extra RPC, zero extra GPU sync, <0.10 ms inside the existing draft_pass CUDA graph.
+    if (N == 1 && steps >= 1 && dr.tree_s1 && dr.tree_alt_out) {
+      cudaMemcpyAsync(reinterpret_cast<void*>(dr.tree_alt_out),
+                      reinterpret_cast<const void*>(dr.out), 8, cudaMemcpyDeviceToDevice, stream);
+      if (launch_mask_logit_dev_f32(dr.local, dr.mk.n_cols, split.rank, dr.out + 8,
+                                    dr.tree_saved_logit, 0, cu_stream()) != 0) {
+        err = "launch_mask_logit_dev_f32(mask) failed";
+        return false;
+      }
+      if (!dr.mk.local_best(t, dr.local, dr.tree_alt_out, 2, 1, head_block, 0, dr.msc, err))
+        return false;
+      if (dr.mk.split) {
+        if (!gather_f32(dr.msc.send, dr.tree_s2, 4, err)) return false;
+        if (!dr.mk.pick(t, dr.tree_s2, dr.tree_alt_out, 2, 1, 0, err)) return false;
+      } else {
+        cudaMemcpyAsync(reinterpret_cast<void*>(dr.tree_s2),
+                        reinterpret_cast<const void*>(dr.msc.send), 4 * 4,
+                        cudaMemcpyDeviceToDevice, stream);
+      }
+      if (launch_mask_logit_dev_f32(dr.local, dr.mk.n_cols, split.rank, dr.out + 8,
+                                    dr.tree_saved_logit, 1, cu_stream()) != 0) {
+        err = "launch_mask_logit_dev_f32(restore) failed";
+        return false;
       }
     }
 
@@ -6871,7 +7009,8 @@ struct DeepSeekV41Engine::Impl {
 
   bool draft_pass(int slot_id, int64_t token, int64_t q0, size_t steps,
                   int64_t out_drafts[kMaxDraftBlock], float out_confs[kMaxDraftBlock],
-                  bool readback_host, std::string& err) {
+                  bool readback_host, std::string& err, int64_t* out_alt1 = nullptr,
+                  float* out_s1 = nullptr, float* out_s2 = nullptr) {
     if (steps == 0 || steps > dr.n || steps > kMaxDraftBlock || steps > dr.max_rows) {
       err = "invalid draft_pass steps";
       return false;
@@ -6945,8 +7084,21 @@ struct DeepSeekV41Engine::Impl {
                                       cudaMemcpyDeviceToHost, stream);
     cudaError_t ce2 = cudaMemcpyAsync(pin_dr_conf, reinterpret_cast<const void*>(dr.conf), steps * 4,
                                       cudaMemcpyDeviceToHost, stream);
+    const bool want_alt = (out_alt1 != nullptr && out_s1 != nullptr && out_s2 != nullptr &&
+                           dr.tree_s1 != 0 && dr.tree_alt_out != 0);
+    const size_t sc_floats = split.world * 4;
+    cudaError_t ce_a = cudaSuccess, ce_s1 = cudaSuccess, ce_s2 = cudaSuccess;
+    if (want_alt) {
+      ce_a = cudaMemcpyAsync(ho + ts, reinterpret_cast<const void*>(dr.tree_alt_out + 8), 8,
+                             cudaMemcpyDeviceToHost, stream);
+      ce_s1 = cudaMemcpyAsync(pin_dr_scores, reinterpret_cast<const void*>(dr.tree_s1),
+                              sc_floats * 4, cudaMemcpyDeviceToHost, stream);
+      ce_s2 = cudaMemcpyAsync(pin_dr_scores + sc_floats, reinterpret_cast<const void*>(dr.tree_s2),
+                              sc_floats * 4, cudaMemcpyDeviceToHost, stream);
+    }
     cudaError_t ce3 = cudaStreamSynchronize(stream);
-    if (ce1 != cudaSuccess || ce2 != cudaSuccess || ce3 != cudaSuccess) {
+    if (ce1 != cudaSuccess || ce2 != cudaSuccess || ce3 != cudaSuccess || ce_a != cudaSuccess ||
+        ce_s1 != cudaSuccess || ce_s2 != cudaSuccess) {
       err = std::string("cudaMemcpyAsync(draft out) failed: ce1=") + cudaGetErrorString(ce1) +
             " ce2=" + cudaGetErrorString(ce2) + " ce3=" + cudaGetErrorString(ce3);
       return false;
@@ -6954,6 +7106,41 @@ struct DeepSeekV41Engine::Impl {
     for (size_t j = 0; j < steps; ++j) {
       out_drafts[j] = ho[1 + j];
       out_confs[j] = pin_dr_conf[j];
+    }
+    if (want_alt) {
+      *out_alt1 = ho[ts];
+      float best1 = -1e38f, best2 = -1e38f;
+      for (size_t w_i = 0; w_i < split.world; ++w_i) {
+        if (w_i == 0 || pin_dr_scores[w_i * 4] > best1) best1 = pin_dr_scores[w_i * 4];
+        if (w_i == 0 || pin_dr_scores[sc_floats + w_i * 4] > best2)
+          best2 = pin_dr_scores[sc_floats + w_i * 4];
+      }
+      *out_s1 = best1;
+      *out_s2 = best2;
+    }
+    return true;
+  }
+
+  bool commit_alt_kv_local(int slot_id, int64_t base_pos, size_t accepted_alt, size_t alt_row0,
+                           bool absorb_dpool, std::string& err) {
+    if (accepted_alt == 0 || accepted_alt > 2) return true;
+    if (launch_dsv41_commit_alt_kv(
+            rd.alt_commit_layers, static_cast<size_t>(cfg.layers), accepted_alt, base_pos,
+            base_pos + 10, static_cast<int64_t>(slot_wbase(slot_id)),
+            static_cast<int64_t>(ring_rows_per_slot()),
+            static_cast<int64_t>(slot_cbase(slot_id, 1)),
+            static_cast<int64_t>(slot_cbase(slot_id, 2)), static_cast<int64_t>(slot_cap + 4),
+            static_cast<int64_t>(slot_cap / 2 + 4), static_cast<int64_t>(slot_raw_base(slot_id)),
+            static_cast<int64_t>(kRawRows), static_cast<size_t>(cfg.head_dim),
+            static_cast<size_t>(cfg.index_head_dim), cu_stream()) != 0) {
+      err = "launch_dsv41_commit_alt_kv failed";
+      return false;
+    }
+    if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
+      int rslots[2] = {slot_id, slot_id};
+      int64_t rpos[2] = {base_pos + 1, base_pos + 2};
+      const uint64_t alt_taps = rd.taps + alt_row0 * dr.taps_w * 2;
+      if (!drafter_absorb_batch(alt_taps, rslots, rpos, accepted_alt, err)) return false;
     }
     return true;
   }
@@ -7934,6 +8121,35 @@ struct DeepSeekV41Engine::Impl {
     return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
+  bool send_verify_tree_slot_cmd(int slot_id, bool absorb_dpool, bool greedy_argmax,
+                                 size_t tree_k_alt, size_t tree_alt_row0, const int64_t* rids,
+                                 const int64_t* rpos, const int32_t* tails, size_t R,
+                                 std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdVerifyTreeSlot);
+    buf.put<int32_t>(slot_id);
+    buf.put<uint32_t>((absorb_dpool ? 1u : 0u) | (greedy_argmax ? 2u : 0u));
+    buf.put<uint32_t>(static_cast<uint32_t>(R));
+    buf.put<uint32_t>(static_cast<uint32_t>(tree_k_alt));
+    buf.put<uint32_t>(static_cast<uint32_t>(tree_alt_row0));
+    buf.put_bytes(rids, R * sizeof(int64_t));
+    buf.put_bytes(rpos, R * sizeof(int64_t));
+    buf.put_bytes(tails, R * static_cast<size_t>(cfg.engram_ngram) * sizeof(int32_t));
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
+  bool send_commit_alt_kv_cmd(int slot_id, int64_t base_pos, size_t accepted_alt, size_t alt_row0,
+                              bool absorb_dpool, std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdCommitAltKv);
+    buf.put<int32_t>(slot_id);
+    buf.put<int64_t>(base_pos);
+    buf.put<uint32_t>(static_cast<uint32_t>(accepted_alt));
+    buf.put<uint32_t>(static_cast<uint32_t>(alt_row0));
+    buf.put<uint32_t>(absorb_dpool ? 1u : 0u);
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
+  }
+
   bool apply_begin_prefill_slot_local(int slot_id, const FillPlan& plan, bool clear_dpool,
                                       uint32_t first_n, const std::vector<int32_t>& prompt_ids,
                                       std::string& err) {
@@ -8611,8 +8827,10 @@ struct DeepSeekV41Engine::Impl {
     if (remaining < 2) return true;
 
     size_t k_draft = 0;
+    size_t k_alt = 0;
     bool used_sam = false;
     int64_t drafts[kMaxDraftBlock]{};
+    int64_t alt_drafts[2]{-1, -1};
     float confs[kMaxDraftBlock]{};
 
     if (use_sam_spec && remaining >= 8) {
@@ -8684,8 +8902,11 @@ struct DeepSeekV41Engine::Impl {
       if (steps >= 1) {
         const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
         const int64_t q0 = static_cast<int64_t>(base_pos);
+        float s1 = 0.0f, s2 = 0.0f;
         if (!send_draft_cmd(slot_id, input_token, q0, steps, err)) return false;
-        if (!draft_pass(slot_id, input_token, q0, steps, drafts, confs, true, err)) return false;
+        if (!draft_pass(slot_id, input_token, q0, steps, drafts, confs, true, err, &alt_drafts[0],
+                        &s1, &s2))
+          return false;
         if (spec_log) {
           sl_draft_ms = std::chrono::duration<double, std::milli>(SpecClock::now() - td0).count();
         }
@@ -8705,6 +8926,53 @@ struct DeepSeekV41Engine::Impl {
           const double r11 = can11 ? (exp11 / (kRoundMs[11] + kDraftMs)) : -1.0;
           k_draft = (r11 > r7) ? 11 : 7;
         }
+        // Wave AL: Lossless 2-branch speculative tree (k_alt = 1) using alt_1 + (s1, s2)
+        // already extracted inside draft_pass CUDA graph (zero extra RPC/sync!).
+        static const bool spec_tree_on = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_TREE");
+          return !e || e[0] != '0';
+        }();
+        static const double spec_tree_p1_max = [] {
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_TREE_P1MAX"); e && e[0]) {
+            const double v = std::strtod(e, nullptr);
+            if (v > 0.0 && v < 1.0) return v;
+          }
+          return 0.72;
+        }();
+        const double p1 = 1.0 / (1.0 + std::exp(-static_cast<double>(confs[0])));
+        if (spec_tree_on && w.is_native && steps >= 2 && remaining >= 6 && k_draft >= 1 &&
+            k_draft <= 5 && p1 < spec_tree_p1_max && alt_drafts[0] >= 0 &&
+            alt_drafts[0] != drafts[0]) {
+          const double ratio_21 =
+              std::exp(std::max(-20.0, std::min(0.0, static_cast<double>(s2 - s1))));
+          const double p_alt1 = std::min(1.0 - p1, p1 * ratio_21);
+          double surv_m[6]{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+          double exp_m[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+          for (size_t km = 1; km <= 5 && km <= steps; ++km) {
+            surv_m[km] = surv_m[km - 1] *
+                         (1.0 / (1.0 + std::exp(-static_cast<double>(confs[km - 1]))));
+            exp_m[km] = exp_m[km - 1] + surv_m[km];
+          }
+          size_t best_km = k_draft;
+          size_t best_ka = 0;
+          double best_rate = (1.0 + exp_m[k_draft]) / (kRoundMs[k_draft] + kDraftMs);
+          // Evaluate k_alt = 1 only across km in {1..4} (only 4 tree graph keys total!)
+          for (size_t km = 1; km <= std::min<size_t>(4, steps); ++km) {
+            if (1 + km + 1 > 7) continue;
+            // Honest overhead: 4-split alt attn (~0.25ms) + amortized commit (~0.05ms) + safety
+            const double rate = (1.0 + exp_m[km] + p_alt1) /
+                                (kRoundMs[km + 1] + kDraftMs + 0.40);
+            if (rate > best_rate * 1.01) {
+              best_rate = rate;
+              best_km = km;
+              best_ka = 1;
+            }
+          }
+          if (best_ka > 0) {
+            k_draft = best_km;
+            k_alt = 1;
+          }
+        }
       }
     }
 
@@ -8712,7 +8980,8 @@ struct DeepSeekV41Engine::Impl {
       return true;  // let decode_batch_slots run 1-token step cleanly
     }
 
-    const size_t R = 1 + k_draft;
+    const size_t alt_row0 = 1 + k_draft;
+    const size_t R = alt_row0 + k_alt;
     int64_t rids[kRoundMaxRows]{};
     int64_t rpos[kRoundMaxRows]{};
     rids[0] = input_token;
@@ -8721,15 +8990,55 @@ struct DeepSeekV41Engine::Impl {
       rids[1 + j] = drafts[j];
       rpos[1 + j] = static_cast<int64_t>(base_pos + 1 + j);
     }
-    for (size_t j = 0; j < R; ++j) st.seq.push_back(static_cast<int32_t>(rids[j]));
+    for (size_t a = 0; a < k_alt; ++a) {
+      rids[alt_row0 + a] = alt_drafts[a];
+      rpos[alt_row0 + a] = static_cast<int64_t>(base_pos + 1 + a);
+    }
 
     const auto tv0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
     const bool absorb_dpool = opts.use_dspark && w.dspark.present();
-    if (!send_verify_slot_cmd(slot_id, absorb_dpool, true, st.seq, rids, rpos, R, err))
-      return false;
-    if (!verify_round(st.seq.data(), st.seq.size(), rids, rpos, R, err, 0, slot_id, false,
-                      absorb_dpool, true)) {
-      return false;
+    if (k_alt > 0) {
+      // Build exact per-row Engram n-gram tails for root + main branch + alt branch!
+      const int ng = cfg.engram_ngram;
+      std::vector<int32_t> tails(R * static_cast<size_t>(ng), -1);
+      auto fill_tail = [&](size_t row, const int64_t* branch_toks, size_t branch_len) {
+        // Virtual sequence ends with st.seq[0..base_pos-1], input_token, branch_toks[0..branch_len-1]
+        for (int sh = 0; sh < ng; ++sh) {
+          int32_t val = -1;
+          if (static_cast<size_t>(sh) < branch_len) {
+            val = static_cast<int32_t>(branch_toks[branch_len - 1 - static_cast<size_t>(sh)]);
+          } else {
+            const size_t rem_sh = static_cast<size_t>(sh) - branch_len;
+            if (rem_sh == 0) {
+              val = input_token;
+            } else if (base_pos >= rem_sh) {
+              val = st.seq[base_pos - rem_sh];
+            }
+          }
+          tails[row * static_cast<size_t>(ng) + static_cast<size_t>(sh)] = val;
+        }
+      };
+      fill_tail(0, nullptr, 0);
+      for (size_t j = 0; j < k_draft; ++j) fill_tail(1 + j, drafts, j + 1);
+      for (size_t a = 0; a < k_alt; ++a) fill_tail(alt_row0 + a, alt_drafts, a + 1);
+      int rslots[kRoundMaxRows]{};
+      for (size_t i = 0; i < R; ++i) rslots[i] = slot_id;
+      if (!send_verify_tree_slot_cmd(slot_id, absorb_dpool, true, k_alt, alt_row0, rids, rpos,
+                                     tails.data(), R, err)) {
+        return false;
+      }
+      if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false, absorb_dpool,
+                             err, 0, true, k_alt, alt_row0)) {
+        return false;
+      }
+    } else {
+      for (size_t j = 0; j < R; ++j) st.seq.push_back(static_cast<int32_t>(rids[j]));
+      if (!send_verify_slot_cmd(slot_id, absorb_dpool, true, st.seq, rids, rpos, R, err))
+        return false;
+      if (!verify_round(st.seq.data(), st.seq.size(), rids, rpos, R, err, 0, slot_id, false,
+                        absorb_dpool, true)) {
+        return false;
+      }
     }
 
     if (cudaMemcpyAsync(pin_amax, reinterpret_cast<const void*>(amax_dev), R * 4,
@@ -8742,39 +9051,77 @@ struct DeepSeekV41Engine::Impl {
         spec_log ? std::chrono::duration<double, std::milli>(SpecClock::now() - tv0).count() : 0.0;
 
     size_t accepted = 0;
+    bool alt_won = false;
     bool stop_now = false;
     int32_t next_pending = static_cast<int32_t>(pin_amax[0]);
-    for (size_t j = 0; j < k_draft; ++j) {
-      const int32_t tok = static_cast<int32_t>(pin_amax[j]);
-      if (tok == static_cast<int32_t>(drafts[j])) {
-        ++accepted;
-        out_tokens.push_back(tok);
-        if (is_stop_token(tok, params) || static_cast<int>(out_tokens.size()) >= max_steps) {
-          stop_now = true;
+    if (k_alt > 0 && next_pending != static_cast<int32_t>(drafts[0]) &&
+        next_pending == static_cast<int32_t>(alt_drafts[0])) {
+      // ALT BRANCH WON!! Exact lossless commit of 1..2 alt KV + dpool rows!
+      alt_won = true;
+      st.seq.push_back(input_token);
+      for (size_t a = 0; a < k_alt; ++a) {
+        const int32_t tok = (a == 0) ? next_pending : static_cast<int32_t>(pin_amax[alt_row0 + a - 1]);
+        if (tok == static_cast<int32_t>(alt_drafts[a])) {
+          ++accepted;
+          st.seq.push_back(tok);
+          out_tokens.push_back(tok);
+          if (is_stop_token(tok, params) || static_cast<int>(out_tokens.size()) >= max_steps) {
+            stop_now = true;
+            break;
+          }
+          next_pending = static_cast<int32_t>(pin_amax[alt_row0 + a]);
+        } else {
+          next_pending = tok;
           break;
         }
-        next_pending = static_cast<int32_t>(pin_amax[j + 1]);
-      } else {
-        next_pending = tok;
-        break;
       }
+      if (!send_commit_alt_kv_cmd(slot_id, static_cast<int64_t>(base_pos), accepted, alt_row0,
+                                  absorb_dpool, err)) {
+        return false;
+      }
+      if (!commit_alt_kv_local(slot_id, static_cast<int64_t>(base_pos), accepted, alt_row0,
+                               absorb_dpool, err)) {
+        return false;
+      }
+      st.dspark_hot = false;
+    } else {
+      if (k_alt > 0) {
+        st.seq.push_back(input_token);
+        for (size_t j = 0; j < k_draft; ++j) st.seq.push_back(static_cast<int32_t>(drafts[j]));
+      }
+      for (size_t j = 0; j < k_draft; ++j) {
+        const int32_t tok = static_cast<int32_t>(pin_amax[j]);
+        if (tok == static_cast<int32_t>(drafts[j])) {
+          ++accepted;
+          out_tokens.push_back(tok);
+          if (is_stop_token(tok, params) || static_cast<int>(out_tokens.size()) >= max_steps) {
+            stop_now = true;
+            break;
+          }
+          next_pending = static_cast<int32_t>(pin_amax[j + 1]);
+        } else {
+          next_pending = tok;
+          break;
+        }
+      }
+      if (used_sam && accepted + 1 < 3) {
+        st.sam_cooldown = 4;
+      }
+      if (!used_sam) {
+        st.dspark_hot = (k_draft >= 6 && accepted == k_draft);
+      }
+      st.seq.resize(base_pos + 1 + accepted);
     }
-    if (used_sam && accepted + 1 < 3) {
-      st.sam_cooldown = 4;
-    }
-    if (!used_sam) {
-      st.dspark_hot = (k_draft >= 6 && accepted == k_draft);
-    }
-    st.seq.resize(base_pos + 1 + accepted);
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {
       out_tokens.push_back(next_pending);
     }
     apply_think_guard(st, input_token, max_steps, params, out_tokens);
     if (spec_log) {
       std::fprintf(stderr,
-                   "DSV41_SPEC_ROUND(B=1 R=%zu sam=%d): draft=%.2fms verify=%.2fms acc=%zu/%zu emit=%zu\n",
-                   R, used_sam ? 1 : 0, sl_draft_ms, sl_verify_ms, accepted, k_draft,
-                   out_tokens.size());
+                   "DSV41_SPEC_ROUND(B=1 R=%zu sam=%d tree=%zu/%zu alt=%d): draft=%.2fms "
+                   "verify=%.2fms acc=%zu/%zu emit=%zu\n",
+                   R, used_sam ? 1 : 0, k_draft, k_alt, alt_won ? 1 : 0, sl_draft_ms, sl_verify_ms,
+                   accepted, alt_won ? k_alt : k_draft, out_tokens.size());
     }
     return true;
   }
@@ -10010,6 +10357,35 @@ struct DeepSeekV41Engine::Impl {
         if (!verify_round(seq.data(), seq.size(), rids.data(), rpos.data(), R, err,
                           static_cast<size_t>(win_off), slot_id, false, (absorb_u & 1u) != 0u,
                           (absorb_u & 2u) != 0u))
+          return false;
+      } else if (cmd == kCmdVerifyTreeSlot) {
+        int32_t slot_id = 0;
+        uint32_t absorb_u = 0, R = 0, k_alt_u = 0, alt_r0_u = 0;
+        if (!r.get(slot_id) || !r.get(absorb_u) || !r.get(R) || !r.get(k_alt_u) ||
+            !r.get(alt_r0_u) || R == 0 || R > kRoundMaxRows)
+          return false;
+        int rslots[kRoundMaxRows]{};
+        for (uint32_t i = 0; i < R; ++i) rslots[i] = slot_id;
+        int64_t rids[kRoundMaxRows]{};
+        int64_t rpos[kRoundMaxRows]{};
+        std::vector<int32_t> tails(static_cast<size_t>(R) * static_cast<size_t>(cfg.engram_ngram));
+        if (!r.get_bytes(rids, R * sizeof(int64_t)) ||
+            !r.get_bytes(rpos, R * sizeof(int64_t)) ||
+            !r.get_bytes(tails.data(), tails.size() * sizeof(int32_t)))
+          return false;
+        if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false,
+                               (absorb_u & 1u) != 0u, err, 0, (absorb_u & 2u) != 0u,
+                               static_cast<size_t>(k_alt_u), static_cast<size_t>(alt_r0_u)))
+          return false;
+      } else if (cmd == kCmdCommitAltKv) {
+        int32_t slot_id = 0;
+        int64_t base_pos = 0;
+        uint32_t acc_alt = 0, alt_r0 = 0, absorb_u = 0;
+        if (!r.get(slot_id) || !r.get(base_pos) || !r.get(acc_alt) || !r.get(alt_r0) ||
+            !r.get(absorb_u))
+          return false;
+        if (!commit_alt_kv_local(slot_id, base_pos, static_cast<size_t>(acc_alt),
+                                 static_cast<size_t>(alt_r0), absorb_u != 0u, err))
           return false;
       } else {
         err = "unknown follower cmd: " + std::to_string(cmd);

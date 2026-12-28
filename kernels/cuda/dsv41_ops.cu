@@ -3873,4 +3873,78 @@ int launch_dsv41_sparse_attn_prefill_sm120(
   return static_cast<int>(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void k_pack_i64_to_u16(const int64_t* __restrict__ src, uint16_t* __restrict__ dst,
+                                  uint64_t n) {
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const int64_t v = src[i];
+    dst[i] = (v >= 0 && v < 65535) ? static_cast<uint16_t>(v) : static_cast<uint16_t>(0xFFFFu);
+  }
+}
+
+__global__ void k_unpack_u16_to_i64(const uint16_t* __restrict__ src, int64_t* __restrict__ dst,
+                                    uint64_t n) {
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const uint16_t v = src[i];
+    dst[i] = (v == 0xFFFFu) ? static_cast<int64_t>(-1) : static_cast<int64_t>(v);
+  }
+}
+
+__global__ void k_pack_i64_to_i32(const int64_t* __restrict__ src, int32_t* __restrict__ dst,
+                                  uint64_t n) {
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    dst[i] = static_cast<int32_t>(src[i]);
+  }
+}
+
+__global__ void k_unpack_i32_to_i64(const int32_t* __restrict__ src, int64_t* __restrict__ dst,
+                                    uint64_t n) {
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    dst[i] = static_cast<int64_t>(src[i]);
+  }
+}
+
+}  // namespace
+
+int launch_pack_i64_to_u16(uint64_t src_i64, uint64_t dst_u16, size_t n, Stream stream) {
+  if (n == 0) return 0;
+  k_pack_i64_to_u16<<<blk_cap(n, 256), 256, 0, stream>>>(
+      reinterpret_cast<const int64_t*>(src_i64), reinterpret_cast<uint16_t*>(dst_u16),
+      static_cast<uint64_t>(n));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_unpack_u16_to_i64(uint64_t src_u16, uint64_t dst_i64, size_t n, Stream stream) {
+  if (n == 0) return 0;
+  k_unpack_u16_to_i64<<<blk_cap(n, 256), 256, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(src_u16), reinterpret_cast<int64_t*>(dst_i64),
+      static_cast<uint64_t>(n));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_pack_i64_to_i32(uint64_t src_i64, uint64_t dst_i32, size_t n, Stream stream) {
+  if (n == 0) return 0;
+  k_pack_i64_to_i32<<<blk_cap(n, 256), 256, 0, stream>>>(
+      reinterpret_cast<const int64_t*>(src_i64), reinterpret_cast<int32_t*>(dst_i32),
+      static_cast<uint64_t>(n));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_unpack_i32_to_i64(uint64_t src_i32, uint64_t dst_i64, size_t n, Stream stream) {
+  if (n == 0) return 0;
+  k_unpack_i32_to_i64<<<blk_cap(n, 256), 256, 0, stream>>>(
+      reinterpret_cast<const int32_t*>(src_i32), reinterpret_cast<int64_t*>(dst_i64),
+      static_cast<uint64_t>(n));
+  return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace bf::dsv41

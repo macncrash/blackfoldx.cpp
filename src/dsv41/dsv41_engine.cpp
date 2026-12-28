@@ -3242,25 +3242,47 @@ struct DeepSeekV41Engine::Impl {
       sh.kk = 0;
       return true;
     }
-    if (!mm_chunk(lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, ih * id, err, reuse_qr_q8))
-      return false;
+    const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
+    static const bool sp_idx_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SP_IDX");
+      return !e || e[0] != '0';
+    }();
+    const bool use_u16_pack = (n_comp_end < 65535ull);
+    const size_t pack_elem_bytes = use_u16_pack ? 2ull : 4ull;
+    const size_t iq_cap_bytes = ch.cap * ih * id * 2ull;
+    const size_t sp_pack_shard_bytes = ch.sp_n * kk * pack_elem_bytes;
+    const bool can_sp_idx =
+        ch.sp_active && sp_idx_on && (n > tri::kDecodeRowsDefault) &&
+        (ch.sp_n * split.world <= ch.cap) && (ch.sp_n * (split.world - 1) < n) &&
+        (ch.sp_rows > 0) && ((sp_pack_shard_bytes & 15ull) == 0ull) &&
+        (sp_pack_shard_bytes * split.world <= iq_cap_bytes);
+    const size_t r_base = can_sp_idx ? ch.sp_r0 : 0;
+    const size_t m_tot = can_sp_idx ? ch.sp_rows : n;
+
+    if (can_sp_idx) {
+      if (!mm_rows(m_tot, lay.idx_wq_b, ch.qr + r_base * lay.wq_a.n * 2ull, lay.wq_a.n, ch.iq,
+                   false, ih * id, err, /*reuse_x_q8=*/false))
+        return false;
+    } else {
+      if (!mm_chunk(lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, ih * id, err, reuse_qr_q8))
+        return false;
+    }
     if (w.is_native && cfg.rope_dim <= 512) {
-      if (launch_rope_heads_bf16(ch.iq, ih, rope.cos, rope.sin, ch.pos, n, ih, id, cfg.rope_dim,
-                                 false, cu_stream()) != 0) {
+      if (launch_rope_heads_bf16(ch.iq, ih, rope.cos, rope.sin, ch.pos + r_base * 8ull, m_tot, ih,
+                                 id, cfg.rope_dim, false, cu_stream()) != 0) {
         err = "launch_rope_heads_bf16(ch.iq) failed";
         return false;
       }
-    } else if (!tri::rope_heads(tctx(), ch.iq, rope.cos, rope.sin, ch.pos, cfg.rope_dim, false, n,
-                                ih, id, err)) {
+    } else if (!tri::rope_heads(tctx(), ch.iq, rope.cos, rope.sin, ch.pos + r_base * 8ull,
+                                cfg.rope_dim, false, m_tot, ih, id, err)) {
       return false;
     }
 
-    const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
     const bool keyed =
         (li != cfg.candidate_source) && !(cfg.candidate_source < li) &&
         (kk == static_cast<size_t>(cfg.index_topk));
-    size_t rb =
-        std::max<size_t>(16, std::min(n, (size_t(1) << 26) / (4 * std::max<size_t>(n_comp_end, 1))));
+    size_t rb = std::max<size_t>(
+        16, std::min(m_tot, (size_t(1) << 26) / (4 * std::max<size_t>(n_comp_end, 1))));
     if (keyed && rb > kPrunedRows) rb = kPrunedRows;
     const size_t cb = cfg.candidate_block;
     const size_t nbk = (n_comp_end + cb - 1) / cb;
@@ -3279,11 +3301,12 @@ struct DeepSeekV41Engine::Impl {
                                (n > tri::kDecodeRowsDefault) && (ih == 32) && (id == 128) &&
                                (q4_bytes + qs_bytes + k4_bytes <= ch.iq4_bytes);
     if (!use_mxfp4_idx) {
-      if (!tri::fp4_qd_p2(tctx(), ch.iq, ch.iq4, n * ih * id, err)) return false;
+      if (!tri::fp4_qd_p2(tctx(), ch.iq, ch.iq4, m_tot * ih * id, err)) return false;
     }
 
-    if (n <= tri::kDecodeRowsDefault) {
-      if (!tri::rowmm2(tctx(), ch.x, cfg.hidden, lay.idx_proj_h, ch.wl, n, cfg.hidden, ih, err))
+    if (m_tot <= tri::kDecodeRowsDefault) {
+      if (!tri::rowmm2(tctx(), ch.x + r_base * cfg.hidden * 2ull, cfg.hidden, lay.idx_proj_h, ch.wl,
+                       m_tot, cfg.hidden, ih, err))
         return false;
     } else {
       uint64_t ip_bf16 = idx_proj_bf16[li];
@@ -3291,9 +3314,11 @@ struct DeepSeekV41Engine::Impl {
         launch_f32_to_bf16(lay.idx_proj, ch.ws_w, ih * cfg.hidden, cu_stream());
         ip_bf16 = ch.ws_w;
       }
-      if (!blas_bf16_xwT_f32(ch.x, ip_bf16, ch.wl, n, cfg.hidden, ih, ih, err)) return false;
+      if (!blas_bf16_xwT_f32(ch.x + r_base * cfg.hidden * 2ull, ip_bf16, ch.wl, m_tot, cfg.hidden,
+                             ih, ih, err))
+        return false;
     }
-    launch_exact_bf16_scale(ch.wl, ch.iw, n * ih, index_scale(id, ih), cu_stream());
+    launch_exact_bf16_scale(ch.wl, ch.iw, m_tot * ih, index_scale(id, ih), cu_stream());
 
     const uint64_t idx_c = slot_idx_codes_ptr(src, slot_id);
     const uint64_t idx_s = slot_idx_scales_ptr(src, slot_id);
@@ -3314,17 +3339,18 @@ struct DeepSeekV41Engine::Impl {
       return launch_topk_i64(keys, ks, rows, nn, k, top, cu_stream(), v) == 0;
     };
 
-    for (size_t r0 = 0; r0 < n; r0 += rb) {
-      const size_t m = std::min(n, r0 + rb) - r0;
+    for (size_t r0 = 0; r0 < m_tot; r0 += rb) {
+      const size_t m = std::min(m_tot, r0 + rb) - r0;
+      const size_t gr0 = r_base + r0;
       const uint64_t q = (use_mxfp4_idx ? ch.iq : ch.iq4) + r0 * ih * id * 2;
       const uint64_t wb = ch.iw + r0 * ih * 2;
-      uint64_t vr = ch.vis + r0 * 8;
+      uint64_t vr = ch.vis + gr0 * 8;
       if (vr % 16 != 0) {
         launch_copy_rows(vr, m * 8, ch.vis_blk, m * 8, m * 8, 1, cu_stream());
         vr = ch.vis_blk;
       }
       cur_vis_i64 = vr;
-      const uint64_t out = ch.cidx + r0 * kk * 8;
+      const uint64_t out = ch.cidx + gr0 * kk * 8;
       if (keyed) {
         if (use_mxfp4_idx) {
           if (launch_mxfp4_index_score_sm120(q, scr_k4, idx_s, wb, vr, ch.keys, ch.tmax, scr_q4,
@@ -3352,7 +3378,7 @@ struct DeepSeekV41Engine::Impl {
                                 false, 0, false, false, m, ih, id, err))
             return false;
         }
-        const uint64_t mrows = ch.pool + r0 * ch.pool_ms;
+        const uint64_t mrows = ch.pool + gr0 * ch.pool_ms;
         if (pooled && li == cfg.candidate_source) {
           launch_block_max(ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m, cu_stream());
           launch_topk_indices(ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx, cu_stream());
@@ -3362,6 +3388,34 @@ struct DeepSeekV41Engine::Impl {
                             cu_stream());
         }
         launch_topk_indices(ch.score, n_comp_end, m, n_comp_end, kk, vr, out, cu_stream());
+      }
+    }
+    if (can_sp_idx) {
+      const uint64_t local_pack = ch.iq + static_cast<uint64_t>(split.rank) * sp_pack_shard_bytes;
+      const uint64_t local_cidx = ch.cidx + r_base * kk * 8ull;
+      if (use_u16_pack) {
+        if (launch_pack_i64_to_u16(local_cidx, local_pack, m_tot * kk, cu_stream()) != 0) {
+          err = "launch_pack_i64_to_u16 failed";
+          return false;
+        }
+      } else {
+        if (launch_pack_i64_to_i32(local_cidx, local_pack, m_tot * kk, cu_stream()) != 0) {
+          err = "launch_pack_i64_to_i32 failed";
+          return false;
+        }
+      }
+      if (!rdma.all_gather_f32(local_pack, ch.iq, sp_pack_shard_bytes / 4ull, cu_stream(), err))
+        return false;
+      if (use_u16_pack) {
+        if (launch_unpack_u16_to_i64(ch.iq, ch.cidx, n * kk, cu_stream()) != 0) {
+          err = "launch_unpack_u16_to_i64 failed";
+          return false;
+        }
+      } else {
+        if (launch_unpack_i32_to_i64(ch.iq, ch.cidx, n * kk, cu_stream()) != 0) {
+          err = "launch_unpack_i32_to_i64 failed";
+          return false;
+        }
       }
     }
     if (pooled && li == cfg.candidate_source) sh.pool = true;

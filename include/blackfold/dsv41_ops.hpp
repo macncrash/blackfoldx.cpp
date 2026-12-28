@@ -176,4 +176,10 @@ int launch_dsv41_sparse_attn_prefill_sm120(
     uint64_t cos_f32, uint64_t sin_f32, uint64_t out_bf16, float scale, size_t rows,
     size_t h_stride, size_t wsrc_rows, size_t n_idx, Stream stream);
 
+// Compact i64 <-> u16/i32 index packing for SP=4 indexer AllGather (-1 <-> 0xFFFF / -1).
+int launch_pack_i64_to_u16(uint64_t src_i64, uint64_t dst_u16, size_t n, Stream stream);
+int launch_unpack_u16_to_i64(uint64_t src_u16, uint64_t dst_i64, size_t n, Stream stream);
+int launch_pack_i64_to_i32(uint64_t src_i64, uint64_t dst_i32, size_t n, Stream stream);
+int launch_unpack_i32_to_i64(uint64_t src_i32, uint64_t dst_i64, size_t n, Stream stream);
+
 }  // namespace bf::dsv41

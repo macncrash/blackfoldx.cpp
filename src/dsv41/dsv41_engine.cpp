@@ -81,16 +81,16 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.0, 19.2, 22.7, 25.4, 27.9, 30.0, 33.4, 36.7,
-    39.6, 42.5, 45.4, 48.3, 50.6, 52.9, 55.2, 57.4,
+    15.35, 19.27, 23.19, 25.17, 27.24, 28.88, 31.24, 33.17,
+    40.46, 42.02, 43.80, 45.60, 47.40, 49.20, 51.00, 52.80,
 };
-constexpr double kDraftMs = 3.25;
+constexpr double kDraftMs = 3.35;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 15.0;
-  // Exact fit to measured post-Wave-R/W/Y GB10 graphed verify(R) curve:
-  // R=2:17.6, R=4:22.0, R=8:29.2, R=16:41.6, R=24:52.6, R=32:62.8, R=40:72.5 ms.
-  return 14.5 + 3.10 * std::pow(static_cast<double>(r - 1), 0.80);
+  if (r <= 1) return 15.35;
+  // Exact fit to measured graphed GB10 verify(R) curve:
+  // R=2:19.3, R=4:25.2, R=8:34.3, R=12:44.5, R=16:50.5, R=24:66.9, R=32:86.1 ms.
+  return 15.0 + 3.45 * std::pow(static_cast<double>(r - 1), 0.875);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -665,6 +665,10 @@ struct DeepSeekV41Engine::Impl {
     int sam_cooldown = 0;
     bool sam_indexed = false;
     bool dspark_hot = false;
+    bool in_think = false;
+    size_t think_tokens = 0;
+    size_t think_budget = 0;
+    bool think_budget_init = false;
     DpoolSpanState dpool{};
     std::mt19937_64 rng{42};
     uint64_t rng_seed = 42;
@@ -674,7 +678,97 @@ struct DeepSeekV41Engine::Impl {
   bf::KvPrefixTracker<PrefixPayload> prefix_cache{4};
   ExactHeadState exact_head;
   PrefixPayload exact_head_ckpt;
-  bf::DualSamDrafter dual_sam;  // Rank 0 only; followers execute lockstep commands
+  bf::DualSamDrafter dual_sam;  // Rank 0 only; prompt-bounded suffix drafter
+  bf::DualSamDrafter gen_sam;   // Rank 0 only; output-history repetition drafter
+
+  static constexpr int32_t kThinkOpenId = 128821;
+  static constexpr int32_t kThinkCloseId = 128822;
+
+  static void reset_slot_think(SlotState& st) {
+    st.in_think = (!st.seq.empty() && st.seq.back() == kThinkOpenId);
+    st.think_tokens = 0;
+    st.think_budget = 0;
+    st.think_budget_init = false;
+  }
+
+  static bool detect_think_loop(const std::vector<int32_t>& seq, size_t prompt_len) {
+    if (seq.size() < prompt_len + 256) return false;
+    const size_t gen_len = seq.size() - prompt_len;
+    const size_t end = seq.size();
+    // 1. Exact 3x consecutive periodic cycle check (period 4..80 tokens).
+    const size_t max_p = std::min<size_t>(80, gen_len / 3);
+    for (size_t p = 4; p <= max_p; ++p) {
+      bool match = true;
+      for (size_t i = 1; i <= p; ++i) {
+        const int32_t v = seq[end - i];
+        if (seq[end - i - p] != v || seq[end - i - 2 * p] != v) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return true;
+    }
+    // 2. Repeated 6-gram saturation in the last 320 generated tokens (>= 5 occurrences).
+    if (gen_len >= 320) {
+      const size_t w0 = end - 320;
+      const int32_t t0 = seq[end - 6], t1 = seq[end - 5], t2 = seq[end - 4];
+      const int32_t t3 = seq[end - 3], t4 = seq[end - 2], t5 = seq[end - 1];
+      int hits = 0;
+      for (size_t pos = w0; pos + 6 <= end; ++pos) {
+        if (seq[pos] == t0 && seq[pos + 1] == t1 && seq[pos + 2] == t2 &&
+            seq[pos + 3] == t3 && seq[pos + 4] == t4 && seq[pos + 5] == t5) {
+          if (++hits >= 5) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void apply_think_guard(SlotState& st, int32_t input_token, int max_steps,
+                         const Dsv41GenerateParams& params,
+                         std::vector<int32_t>& out_tokens) const {
+    static const bool think_guard_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_THINK_GUARD");
+      return !e || e[0] != '0';
+    }();
+    if (!think_guard_on || !st.in_think || out_tokens.empty()) return;
+    if (input_token == kThinkCloseId) {
+      st.in_think = false;
+      return;
+    }
+    if (!st.think_budget_init) {
+      st.think_budget_init = true;
+      const int total_budget = max_steps + 1;
+      if (total_budget >= 512 && total_budget <= 16384) {
+        static const int cap_pct = [] {
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_CAP_PCT"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 0 && v <= 100) return static_cast<int>(v);
+          }
+          return 50;
+        }();
+        st.think_budget = (cap_pct > 0) ? static_cast<size_t>((total_budget * cap_pct) / 100) : 0;
+      }
+    }
+    for (int32_t tok : out_tokens) {
+      if (tok == kThinkCloseId) {
+        st.in_think = false;
+        return;
+      }
+      ++st.think_tokens;
+    }
+    const bool over_budget = (st.think_budget > 0 && st.think_tokens >= st.think_budget);
+    const bool in_loop = (st.think_tokens >= 512 && detect_think_loop(st.seq, st.prompt_len));
+    if (over_budget || in_loop) {
+      // Replace next_pending (out_tokens.back(), not yet fed into KV cache) with </think> so the
+      // model cleanly exits thinking on the next decode step with 100% exact KV consistency.
+      const int32_t last_tok = out_tokens.back();
+      if (!is_stop_token(last_tok, params)) {
+        out_tokens.back() = kThinkCloseId;
+        st.in_think = false;
+      }
+    }
+  }
 
   void clear_prefix_caches() {
     prefix_cache.clear();
@@ -704,7 +798,8 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t dspark_base_block(int cfg_block) {
     static const size_t v = [] (int def_blk) {
-      const size_t fallback = static_cast<size_t>(std::clamp(def_blk, 1, static_cast<int>(kMaxDraftBlock)));
+      const size_t fallback = static_cast<size_t>(
+          std::clamp(std::max(def_blk, 7), 1, static_cast<int>(kMaxDraftBlock)));
       const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK", fallback, kMaxDraftBlock);
       return std::max<size_t>(1, parsed);
     }(cfg_block);
@@ -4166,20 +4261,55 @@ struct DeepSeekV41Engine::Impl {
       }
       return 2;
     }();
+    static const int eng_l1_rs_mode_cfg = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_ENG_L1_RS_MODE"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 2) return static_cast<int>(v);
+      }
+      return 2;
+    }();
     const int eng_rs_mode =
-        (!Dsv41NativeKernels::force_exact_moe() && li >= 2 && li <= cfg.layers - 2)
-            ? eng_rs_mode_cfg
-            : 0;
+        Dsv41NativeKernels::force_exact_moe()
+            ? 0
+            : ((li >= 2 && li <= cfg.layers - 2)
+                   ? eng_rs_mode_cfg
+                   : ((!ch.exact_query_chunk && li == 1) ? eng_l1_rs_mode_cfg : 0));
+    static const bool eng_prof = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
+      return e && e[0] == '1';
+    }();
     if (ch.sp_active && ((ch.sp_n * en) & 31u) == 0) {
-      if (!mm_rows(n_gemm, lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err))
+      using EClock = std::chrono::steady_clock;
+      double t_wkv = 0.0, t_rs = 0.0, t_gate = 0.0;
+      auto emark = [&](double& acc, auto&& fn) -> bool {
+        if (!eng_prof || split.rank != 0) return fn();
+        cudaStreamSynchronize(stream);
+        const auto t0 = EClock::now();
+        const bool ok = fn();
+        cudaStreamSynchronize(stream);
+        acc = std::chrono::duration<double, std::milli>(EClock::now() - t0).count();
+        return ok;
+      };
+      if (!emark(t_wkv, [&]() {
+            return mm_rows(n_gemm, lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err);
+          }))
         return false;
-      if (!rdma.reduce_scatter_sum_bf16(ch.ek, ch.kv, ch.sp_n * en, cu_stream(), err, false,
-                                        eng_rs_mode))
+      if (!emark(t_rs, [&]() {
+            return rdma.reduce_scatter_sum_bf16(ch.ek, ch.kv, ch.sp_n * en, cu_stream(), err, false,
+                                                eng_rs_mode);
+          }))
         return false;
       if (ch.sp_rows > 0) {
-        if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, ch.sp_rows,
-                              cfg.hidden, err))
+        if (!emark(t_gate, [&]() {
+              return tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps,
+                                      ch.sp_rows, cfg.hidden, err);
+            }))
           return false;
+      }
+      if (eng_prof && split.rank == 0) {
+        std::fprintf(stderr,
+                     "DSV41_ENG_SUB(L=%d n=%zu mode=%d): wkv=%.2fms rs=%.2fms gate=%.2fms\n",
+                     li, n, eng_rs_mode, t_wkv, t_rs, t_gate);
       }
       std::swap(ch.h, ch.h_alt);
       return true;
@@ -7195,6 +7325,8 @@ struct DeepSeekV41Engine::Impl {
       st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
+      reset_slot_think(st);
+      gen_sam.clear(s);
       invalidate_slot_dpool(s);
       if (s == 0) {
         dirty_pos = m;
@@ -7825,6 +7957,8 @@ struct DeepSeekV41Engine::Impl {
       st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
+      reset_slot_think(st);
+      gen_sam.clear(slot_id);
       return true;
     }
     if (slot_id == 0 && plan.mode == ExactHeadState::kModeCkptHit) {
@@ -7861,6 +7995,8 @@ struct DeepSeekV41Engine::Impl {
       st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
+      reset_slot_think(st);
+      gen_sam.clear(slot_id);
       return true;
     }
 
@@ -7917,9 +8053,11 @@ struct DeepSeekV41Engine::Impl {
         (plan.split_pos > 0 && plan.split_pos < seq_len) ? size_t(plan.split_pos) : seq_len;
     st.prefill_replay = (replay_anchor > size_t(cfg.window)) ? (replay_anchor - cfg.window) : 0;
     st.sam_cooldown = 0;
-      st.dspark_hot = false;
+    st.dspark_hot = false;
     st.sam_indexed = false;
     st.rng_seeded = false;
+    reset_slot_think(st);
+    gen_sam.clear(slot_id);
 
     // Pre-kick Chunk 0 Layer 1 Engram fetch into persistent plan so NVMe I/O overlaps with
     // clear_state_caches_slot GPU memset & rank-0 -> follower RPC round-trip!
@@ -8476,14 +8614,40 @@ struct DeepSeekV41Engine::Impl {
               slot_id, st.seq.data(), static_cast<int32_t>(st.seq.size()),
               static_cast<int32_t>(std::max(4, opts.dual_sam_min_match)), 64, req_k,
               static_cast<int32_t>(st.prompt_len), sam_draft, nullptr);
-          st.seq.pop_back();
           int32_t valid_k = 0;
           while (valid_k < raw_k && !is_stop_token(sam_draft[valid_k], params)) ++valid_k;
           if (valid_k >= 2) {
             k_draft = static_cast<size_t>(valid_k);
             for (int32_t j = 0; j < valid_k; ++j) drafts[j] = static_cast<int64_t>(sam_draft[j]);
             used_sam = true;
+          } else {
+            static const bool gen_sam_on = [] {
+              const char* e = std::getenv("BLACKFOLD_DSV41_GEN_SAM");
+              return !e || e[0] != '0';
+            }();
+            if (gen_sam_on && st.seq.size() > st.prompt_len + 32 &&
+                st.seq.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+              bf::DualSamQueryResult gres{};
+              const int32_t g_req = std::min<int32_t>(req_k, 11);
+              const int32_t g_raw = gen_sam.query_and_update(
+                  slot_id, st.seq.data(), static_cast<int32_t>(st.seq.size()),
+                  /*min_match=*/6, /*max_match=*/64, g_req, /*prompt_bound=*/0, sam_draft, &gres);
+              int32_t g_valid = 0;
+              while (g_valid < g_raw && !is_stop_token(sam_draft[g_valid], params)) ++g_valid;
+              if (gres.match_len >= 6 && g_valid >= 6) {
+                // Snap to cached graph shapes: k=11 (R=12) on strong >=8-tok matches, else k=7 (R=8,
+                // zero new graph captures since DSPARK_BLOCK=7 already caches R=8!).
+                const int32_t snap_k =
+                    (g_valid >= 11 && gres.match_len >= 8) ? 11 : std::min<int32_t>(g_valid, 7);
+                k_draft = static_cast<size_t>(snap_k);
+                for (int32_t j = 0; j < snap_k; ++j) {
+                  drafts[j] = static_cast<int64_t>(sam_draft[j]);
+                }
+                used_sam = true;
+              }
+            }
           }
+          st.seq.pop_back();
         }
       }
     }
@@ -8562,7 +8726,7 @@ struct DeepSeekV41Engine::Impl {
         break;
       }
     }
-    if (used_sam && accepted + 1 < 2) {
+    if (used_sam && accepted + 1 < 3) {
       st.sam_cooldown = 4;
     }
     if (!used_sam) {
@@ -8572,6 +8736,7 @@ struct DeepSeekV41Engine::Impl {
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {
       out_tokens.push_back(next_pending);
     }
+    apply_think_guard(st, input_token, max_steps, params, out_tokens);
     if (spec_log) {
       std::fprintf(stderr,
                    "DSV41_SPEC_ROUND(B=1 R=%zu sam=%d): draft=%.2fms verify=%.2fms acc=%zu/%zu emit=%zu\n",
@@ -8987,6 +9152,7 @@ struct DeepSeekV41Engine::Impl {
       if (!stop_now && static_cast<int>(out_b.size()) < max_steps[b]) {
         out_b.push_back(next_pending);
       }
+      apply_think_guard(st, input_tokens[b], max_steps[b], params[b], out_b);
       sl_tot_acc += accepted;
       sl_tot_emit += out_b.size();
     }
@@ -9013,7 +9179,12 @@ struct DeepSeekV41Engine::Impl {
     st.exact_head_hit = false;
     st.seq.clear();
     st.prompt_len = 0;
+    st.in_think = false;
+    st.think_tokens = 0;
+    st.think_budget = 0;
+    st.think_budget_init = false;
     st.dpool.reset();
+    gen_sam.clear(slot_id);
     if (dpool_owner_slot == slot_id && slot_id != 0) {
       dpool_owner_slot = -1;
     }

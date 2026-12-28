@@ -7624,7 +7624,7 @@ k_mxfp4_f16s_shared_w13_swiglu_mr(const uint8_t* __restrict__ W1, const __half* 
   }
 }
 
-template <int kR>
+template <int kR, bool kAccum = true>
 __global__ void __launch_bounds__(128)
 k_mxfp4_f16s_shared_w2_accum_mr(const uint8_t* __restrict__ W2, const __half* __restrict__ S2,
                                 const __nv_bfloat16* __restrict__ act_in,
@@ -7683,11 +7683,17 @@ k_mxfp4_f16s_shared_w2_accum_mr(const uint8_t* __restrict__ W2, const __half* __
 #pragma unroll
   for (int m = 0; m < kR; ++m) {
     const float v = warp_sum(acc[m]);
-    if (lane == 0) out_f32[static_cast<int64_t>(m) * hidden + h] += v;
+    if (lane == 0) {
+      if constexpr (kAccum) {
+        out_f32[static_cast<int64_t>(m) * hidden + h] += v;
+      } else {
+        out_f32[static_cast<int64_t>(m) * hidden + h] = v;
+      }
+    }
   }
 }
 
-template <int kR>
+template <int kR, bool kAccum = true>
 __global__ void __launch_bounds__(128)
 k_mxfp4_f16s_shared_w2_accum_mr_s8(const uint8_t* __restrict__ W2, const __half* __restrict__ S2,
                                    const __nv_bfloat16* __restrict__ act_in,
@@ -7724,7 +7730,13 @@ k_mxfp4_f16s_shared_w2_accum_mr_s8(const uint8_t* __restrict__ W2, const __half*
 #pragma unroll
   for (int m = 0; m < kR; ++m) {
     const float v = sub_sum_8(acc[m]);
-    if (sub == 0) out_f32[static_cast<int64_t>(m) * hidden + h] += v;
+    if (sub == 0) {
+      if constexpr (kAccum) {
+        out_f32[static_cast<int64_t>(m) * hidden + h] += v;
+      } else {
+        out_f32[static_cast<int64_t>(m) * hidden + h] = v;
+      }
+    }
   }
 }
 
@@ -8123,7 +8135,8 @@ k_mxfp4_sk_reduce_swiglu(const float* __restrict__ part_g, const float* __restri
 void launch_mxfp4_f16s_shared_tc(const Dsv41Experts& ex, const __nv_bfloat16* X, int64_t x_stride,
                                  __nv_bfloat16* shared_act, float* out_f32, size_t r, int width,
                                  int hidden, float swiglu_limit, cudaStream_t cu_s,
-                                 float* sk_buf = nullptr, size_t sk_cap = 0) {
+                                 float* sk_buf = nullptr, size_t sk_cap = 0,
+                                 bool k_accum = true) {
   const auto* w1 = reinterpret_cast<const uint8_t*>(ex.sh_w1.fp4_words);
   const auto* s1 = reinterpret_cast<const __half*>(ex.sh_w1.fp4_scales);
   const auto* w3 = reinterpret_cast<const uint8_t*>(ex.sh_w3.fp4_words);
@@ -8183,31 +8196,56 @@ void launch_mxfp4_f16s_shared_tc(const Dsv41Experts& ex, const __nv_bfloat16* X,
   }
   const uint32_t g2 = static_cast<uint32_t>((hidden + 63) / 64);
   if (use_sk && (width >= 256)) {
-    dispatch_mxfp4_f16s_tc_gemm_sk<true, true>(
-        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
-        hidden, width, cu_s, sk_buf, sk_cap);
-  } else if (M <= 16) {
-    k_mxfp4_f16s_tc_gemm<16, true, true><<<g2, 128, 0, cu_s>>>(
-        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
-        hidden, width);
-  } else if (M <= 32) {
-    k_mxfp4_f16s_tc_gemm<32, true, true><<<g2, 128, 0, cu_s>>>(
-        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
-        hidden, width);
-  } else if (M <= 48) {
-    k_mxfp4_f16s_tc_gemm<48, true, true><<<g2, 128, 0, cu_s>>>(
-        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
-        hidden, width);
+    if (k_accum) {
+      dispatch_mxfp4_f16s_tc_gemm_sk<true, true>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width, cu_s, sk_buf, sk_cap);
+    } else {
+      dispatch_mxfp4_f16s_tc_gemm_sk<true, false>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width, cu_s, sk_buf, sk_cap);
+    }
+  } else if (k_accum) {
+    if (M <= 16)
+      k_mxfp4_f16s_tc_gemm<16, true, true><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else if (M <= 32)
+      k_mxfp4_f16s_tc_gemm<32, true, true><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else if (M <= 48)
+      k_mxfp4_f16s_tc_gemm<48, true, true><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else
+      k_mxfp4_f16s_tc_gemm<64, true, true><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
   } else {
-    k_mxfp4_f16s_tc_gemm<64, true, true><<<g2, 128, 0, cu_s>>>(
-        shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
-        hidden, width);
+    if (M <= 16)
+      k_mxfp4_f16s_tc_gemm<16, true, false><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else if (M <= 32)
+      k_mxfp4_f16s_tc_gemm<32, true, false><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else if (M <= 48)
+      k_mxfp4_f16s_tc_gemm<48, true, false><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
+    else
+      k_mxfp4_f16s_tc_gemm<64, true, false><<<g2, 128, 0, cu_s>>>(
+          shared_act, static_cast<int64_t>(width), w2, s2, out_f32, static_cast<int64_t>(hidden), M,
+          hidden, width);
   }
 }
 
 void launch_mxfp4_f16s_shared_mr(const Dsv41Experts& ex, const __nv_bfloat16* X, int64_t x_stride,
                                  __nv_bfloat16* shared_act, float* out_f32, size_t r, int width,
-                                 int hidden, float swiglu_limit, cudaStream_t cu_s) {
+                                 int hidden, float swiglu_limit, cudaStream_t cu_s,
+                                 bool k_accum = true) {
   const uint32_t g1 = static_cast<uint32_t>((width + 3) / 4);
   const auto* w1 = reinterpret_cast<const uint8_t*>(ex.sh_w1.fp4_words);
   const auto* s1 = reinterpret_cast<const __half*>(ex.sh_w1.fp4_scales);
@@ -8228,8 +8266,13 @@ void launch_mxfp4_f16s_shared_mr(const Dsv41Experts& ex, const __nv_bfloat16* X,
     float* outr = out_f32 + static_cast<int64_t>(r0) * hidden;
 #define LAUNCH_MXFP4_SH_PAIR(K) \
     k_mxfp4_f16s_shared_w13_swiglu_mr<K><<<g1, 128, 0, cu_s>>>(w1, s1, w3, s3, xr, x_stride, ar, width, hidden, swiglu_limit); \
-    if (use_w2_s8) k_mxfp4_f16s_shared_w2_accum_mr_s8<K><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden); \
-    else k_mxfp4_f16s_shared_w2_accum_mr<K><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden);
+    if (k_accum) { \
+      if (use_w2_s8) k_mxfp4_f16s_shared_w2_accum_mr_s8<K, true><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden); \
+      else k_mxfp4_f16s_shared_w2_accum_mr<K, true><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden); \
+    } else { \
+      if (use_w2_s8) k_mxfp4_f16s_shared_w2_accum_mr_s8<K, false><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden); \
+      else k_mxfp4_f16s_shared_w2_accum_mr<K, false><<<g2, 128, 0, cu_s>>>(w2, s2, ar, outr, width, hidden); \
+    }
     switch (cr) {
       case 1: LAUNCH_MXFP4_SH_PAIR(1); break;
       case 2: LAUNCH_MXFP4_SH_PAIR(2); break;
@@ -10667,6 +10710,39 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
   if (out_bf16 && !out_initialized) {
     err = "Dsv41NativeKernels::experts(out_bf16=true) could not run W4A4/W4A8 pair-reduce path";
     return false;
+  }
+
+  if (!out_initialized && !out_bf16 && ex.sh_w1.present() && !shared_done) {
+    static const bool sh_first_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SH_FIRST");
+      return !e || e[0] != '0';
+    }();
+    const bool use_mxfp4_sh_first_dec =
+        sh_first_on && !g_force_exact_moe && ex.sh_w1.fp4_words != 0 && ex.sh_w1.fp4_scales != 0 &&
+        ex.sh_w3.fp4_words != 0 && ex.sh_w3.fp4_scales != 0 &&
+        ex.sh_w2.fp4_words != 0 && ex.sh_w2.fp4_scales != 0 &&
+        (r <= 64) && ((hidden & 31) == 0) && ((width & 31) == 0);
+    if (use_mxfp4_sh_first_dec) {
+      const bool use_mxfp4_sh_tc =
+          dsv41_dec_dense_tc_enabled() && (r >= 6) && (r <= 64) && (width >= 256) &&
+          ((width & 31) == 0) && ((hidden & 31) == 0) && dsv41_device_is_sm120();
+      if (use_mxfp4_sh_tc) {
+        launch_mxfp4_f16s_shared_tc(ex, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                    static_cast<int64_t>(x_stride),
+                                    reinterpret_cast<__nv_bfloat16*>(shared_act),
+                                    reinterpret_cast<float*>(out_f32), r, width, hidden,
+                                    swiglu_limit, cu_s, ws_ ? ws_->sh_gu_f32 : nullptr,
+                                    ws_ ? ws_->sh_gu_cap : 0, /*k_accum=*/false);
+      } else {
+        launch_mxfp4_f16s_shared_mr(ex, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                    static_cast<int64_t>(x_stride),
+                                    reinterpret_cast<__nv_bfloat16*>(shared_act),
+                                    reinterpret_cast<float*>(out_f32), r, width, hidden,
+                                    swiglu_limit, cu_s, /*k_accum=*/false);
+      }
+      shared_done = true;
+      out_initialized = true;
+    }
   }
 
   if (!out_initialized) {

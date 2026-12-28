@@ -62,6 +62,7 @@ def main() -> int:
     p.add_argument("--precision-detail", help="Detailed precision description override")
     p.add_argument("--precision-note", default="", help="Optional precision disclosure note")
     p.add_argument("--precision-source", default="", help="Optional https:// link to precision evidence")
+    p.add_argument("--build-revision", default="", help="Optional 40-char git commit or sha256:<64-hex> binary digest override")
     p.add_argument("--source-url", required=True, help="https:// link to reproducible engine commit/release")
     p.add_argument("--notes", required=True, help="Concise factual run summary")
     p.add_argument("--date", default=dt.date.today().isoformat(), help="YYYY-MM-DD run date")
@@ -112,6 +113,8 @@ def main() -> int:
         entry["precision_note"] = args.precision_note
     if args.precision_source:
         entry["precision_source"] = args.precision_source
+    if args.build_revision:
+        entry["build_revision"] = args.build_revision
     entry["provenance"] = "community"
     entry["source_url"] = args.source_url
     entry["card_url"] = f"https://github.com/Enntity/sparkmodelbench/blob/main/leaderboard/runs/{args.slug}/CARD.md"
@@ -131,14 +134,31 @@ def main() -> int:
 
     (dest_dir / "entry.json").write_text(json.dumps(entry, indent=2) + "\n")
     copied = ["entry.json"]
-    for fname in ("result.json", "concurrency.json", "fidelity.json", "CARD.md", "SHA256SUMS"):
-        src = run_dir / fname
+    rel_paths: list[str] = ["SHA256SUMS"]
+    for line in (run_dir / "SHA256SUMS").read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            rel_paths.append(parts[1].strip())
+    for extra in ("result.json", "concurrency.json", "fidelity.json", "CARD.md", "rigmark.json", "rigmark.card.txt"):
+        if extra not in rel_paths:
+            rel_paths.append(extra)
+    for rel in rel_paths:
+        src = run_dir / rel
         if src.is_file():
-            shutil.copy2(src, dest_dir / fname)
-            copied.append(fname)
+            dst = dest_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied.append(rel)
+
+    ok_dest, dest_errs = verify_sha256sums(dest_dir)
+    if not ok_dest:
+        raise SystemExit("Staged SHA256SUMS verification failed: " + "; ".join(dest_errs))
 
     print(f"Staged {args.slug} -> {dest_dir}")
-    print(f"  Files: {', '.join(copied)}")
+    print(f"  Files ({len(copied)}): {', '.join(copied[:10])}{' ...' if len(copied) > 10 else ''}")
 
     print("\nRunning upstream leaderboard/build.py --check...")
     r1 = subprocess.run([sys.executable, "leaderboard/build.py", "--check"], cwd=bench_repo)

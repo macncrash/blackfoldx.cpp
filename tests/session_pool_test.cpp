@@ -3391,7 +3391,7 @@ void test_dsv41_exact_head_cache_and_rdma_settings() {
   std::printf("[test] dsv41_exact_head_cache_and_rdma_settings...\n");
 
   // 1. Verify RdmaSettings defaults (16 MiB/slot x 8 slots pipelined RS+AG stripes, 48 SMs,
-  //    ps0cks multi-QP striping + overlap blocks) and multi-QP wire protocol helpers.
+  //    multi-QP striping + overlap blocks) and multi-QP wire protocol helpers.
   {
     bf::dsv41::RdmaSettings rcfg{};
     CHECK(rcfg.max_bytes == 16777216ull);

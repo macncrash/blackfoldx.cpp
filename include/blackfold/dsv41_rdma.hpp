@@ -74,7 +74,7 @@ struct RdmaSettings {
   int gid_index = -1;                // -1 = auto-detect RoCE v2 GID per HCA (prefers IPv4, else link-local v2)
   uint32_t slots = 8;
   size_t max_bytes = 16777216;  // 16 MiB/slot x 8 slots: 2MB hugepage friendly, supports 8/16 MiB pipelined RS+AG stripes
-  uint32_t qps_per_peer = 2;    // ps0cks-style multi-QP striping per peer per rail (1..4)
+  uint32_t qps_per_peer = 2;    // multi-QP striping per peer per rail (1..4)
   size_t qp_stripe_min_bytes = 65536;  // >= 64 KiB/rail stripes across QPs; small decode stays 1-QP
   uint32_t credit_window = 0;   // max in-flight send WQEs per rail before CQ drain (0 = auto 64)
   uint32_t overlap_blocks = 48; // SM block cap on comm_stream (full 48 SMs w/ nanosleep yields)

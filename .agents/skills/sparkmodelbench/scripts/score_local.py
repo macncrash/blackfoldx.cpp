@@ -149,10 +149,9 @@ def compile_with_overlay(bench_repo: Path, run_dir: Path, entry: dict) -> dict:
         cand_dir = shadow_runs / slug
         cand_dir.mkdir()
         (cand_dir / "entry.json").write_text(json.dumps(entry, indent=2) + "\n")
-        for fname in ("result.json", "concurrency.json", "fidelity.json", "quality_review.json"):
-            src = run_dir / fname
-            if src.is_file():
-                (cand_dir / fname).symlink_to(src.resolve())
+        for src in run_dir.iterdir():
+            if src.is_file() and src.name != "entry.json":
+                (cand_dir / src.name).symlink_to(src.resolve())
 
         out_json = tmp_path / "site" / "data" / "leaderboard.json"
         orig_root = build_mod.ROOT

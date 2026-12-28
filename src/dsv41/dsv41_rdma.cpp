@@ -1529,6 +1529,216 @@ struct Dsv41RdmaRing::Impl {
     return all_reduce_sum_impl(src_bf16, dst_bf16, count_elems, stream, err,
                                /*allow_bf16_wire=*/true, /*io_bf16=*/true, overlap_mode);
   }
+
+  static size_t prefill_stripe_bytes() {
+    static const size_t v = [] {
+      if (const char* kb_s = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_KB"); kb_s && kb_s[0]) {
+        const long kb = std::strtol(kb_s, nullptr, 10);
+        if (kb <= 0) return size_t(0);
+        return static_cast<size_t>(kb) << 10;
+      }
+      const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_STRIPE_MB");
+      if (!e || !e[0]) return size_t(4ull << 20);
+      const long mb = std::strtol(e, nullptr, 10);
+      if (mb <= 0) return size_t(0);
+      return static_cast<size_t>(mb) << 20;
+    }();
+    return v;
+  }
+
+  bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
+                               Stream stream, std::string& err, bool overlap_mode) {
+    if (shard_elems == 0) return true;
+    if (world < 2 || (shard_elems & 31u) != 0) {
+      err = "reduce_scatter_sum_bf16 requires world >= 2 and shard_elems multiple of 32";
+      return false;
+    }
+    if (failed.load(std::memory_order_acquire)) {
+      err = "RDMA ring failed: " + fail_msg;
+      return false;
+    }
+    const uint32_t eff_stage_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.stage_blocks, cfg.overlap_blocks))
+                     : cfg.stage_blocks;
+    const uint32_t eff_collect_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
+                     : cfg.collect_blocks;
+    const size_t total_shard_n4 = shard_elems / 4;
+    const size_t env_stripe_bytes = prefill_stripe_bytes();
+    const size_t eff_slot_bytes =
+        (cfg.slots >= 6 && env_stripe_bytes > 0) ? std::min(cfg.max_bytes, env_stripe_bytes)
+                                                 : cfg.max_bytes;
+    const size_t max_st_n4 = ((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull;
+    if (max_st_n4 < 8) {
+      err = "reduce_scatter_sum_bf16 slot too small";
+      return false;
+    }
+    struct Stripe {
+      size_t off_bytes;
+      int n4;
+    };
+    std::vector<Stripe> stripes;
+    for (size_t off4 = 0; off4 < total_shard_n4;) {
+      size_t blk4 = std::min(total_shard_n4 - off4, max_st_n4);
+      blk4 = (blk4 / 8ull) * 8ull;
+      stripes.push_back({off4 * 8ull, static_cast<int>(blk4)});
+      off4 += blk4;
+    }
+    auto* d_seq = static_cast<uint64_t*>(d_scalars);
+    auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+    auto do_stage = [&](const Stripe& st) -> bool {
+      int rc = launch_rdma_rs_stage_fp8(
+          reinterpret_cast<const void*>(src_bf16 + st.off_bytes), st.n4, send_buf.dev,
+          meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq,
+          static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
+          cfg.max_bytes, meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+          static_cast<int>(eff_stage_blocks), cfg.pdl, stream, /*io_bf16=*/true, total_shard_n4);
+      if (rc != 0) {
+        err = "launch_rdma_rs_stage_fp8(RS) failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
+    };
+    auto do_collect = [&](const Stripe& st, int rs_lag) -> bool {
+      int rc = launch_rdma_rs_collect_fp8(
+          reinterpret_cast<const void*>(src_bf16 + st.off_bytes),
+          reinterpret_cast<void*>(dst_shard_bf16 + st.off_bytes), st.n4, recv_buf.dev,
+          meta_dev(flags()), d_seq, static_cast<int>(rank), static_cast<int>(world),
+          static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()), eff_collect_blocks,
+          cfg.pdl, stream, rs_lag, /*io_bf16=*/true, total_shard_n4);
+      if (rc != 0) {
+        err = "launch_rdma_rs_collect_fp8(RS) failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
+    };
+    const size_t S = stripes.size();
+    if (S == 1 || cfg.slots < 6 || env_stripe_bytes == 0) {
+      for (size_t k = 0; k < S; ++k) {
+        if (!do_stage(stripes[k])) return false;
+        if (!do_collect(stripes[k], 0)) return false;
+      }
+    } else {
+      if (!do_stage(stripes[0])) return false;
+      for (size_t k = 1; k < S; ++k) {
+        if (!do_stage(stripes[k])) return false;
+        if (!do_collect(stripes[k - 1], 1)) return false;
+      }
+      if (!do_collect(stripes[S - 1], 0)) return false;
+    }
+    return true;
+  }
+
+  bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
+                       Stream stream, std::string& err, bool overlap_mode, bool fp8_wire) {
+    if (shard_elems == 0) return true;
+    if (world < 2) {
+      err = "all_gather_bf16 requires world >= 2";
+      return false;
+    }
+    const size_t align_elems = fp8_wire ? 32ull : 8ull;
+    if ((shard_elems % align_elems) != 0) {
+      err = fp8_wire ? "all_gather_bf16(fp8) requires shard_elems multiple of 32"
+                     : "all_gather_bf16(bf16) requires shard_elems multiple of 8";
+      return false;
+    }
+    if (failed.load(std::memory_order_acquire)) {
+      err = "RDMA ring failed: " + fail_msg;
+      return false;
+    }
+    const uint32_t eff_stage_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.stage_blocks, cfg.overlap_blocks))
+                     : cfg.stage_blocks;
+    const uint32_t eff_collect_blocks =
+        overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
+                     : cfg.collect_blocks;
+    const size_t total_shard_n4 = shard_elems / 4;
+    const size_t env_stripe_bytes = prefill_stripe_bytes();
+    const size_t eff_slot_bytes =
+        (cfg.slots >= 6 && env_stripe_bytes > 0) ? std::min(cfg.max_bytes, env_stripe_bytes)
+                                                 : cfg.max_bytes;
+    const size_t st_align = fp8_wire ? 8ull : 2ull;
+    const size_t max_st_n4 = fp8_wire ? (((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull)
+                                      : (((eff_slot_bytes / 8ull) / 2ull) * 2ull);
+    if (max_st_n4 < st_align) {
+      err = "all_gather_bf16 slot too small";
+      return false;
+    }
+    struct Stripe {
+      size_t off_bytes;
+      int n4;
+    };
+    std::vector<Stripe> stripes;
+    for (size_t off4 = 0; off4 < total_shard_n4;) {
+      size_t blk4 = std::min(total_shard_n4 - off4, max_st_n4);
+      blk4 = (blk4 / st_align) * st_align;
+      stripes.push_back({off4 * 8ull, static_cast<int>(blk4)});
+      off4 += blk4;
+    }
+    auto* d_seq = static_cast<uint64_t*>(d_scalars);
+    auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+    const size_t own_rank_off = static_cast<size_t>(rank) * total_shard_n4 * 8ull;
+    auto do_stage = [&](const Stripe& st) -> bool {
+      const void* src_p = reinterpret_cast<const void*>(src_shard_bf16 + st.off_bytes);
+      void* own_p = reinterpret_cast<void*>(dst_bf16 + own_rank_off + st.off_bytes);
+      int rc = fp8_wire
+                   ? launch_rdma_ag_stage_fp8(src_p, own_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                              meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                              static_cast<int>(rank), static_cast<int>(world),
+                                              static_cast<int>(cfg.slots), cfg.max_bytes,
+                                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                                              static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
+                                              /*io_bf16=*/true)
+                   : launch_rdma_ag_stage_bf16(src_p, own_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                               meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                               static_cast<int>(rank), static_cast<int>(world),
+                                               static_cast<int>(cfg.slots), cfg.max_bytes,
+                                               meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                                               static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
+                                               /*io_bf16=*/true);
+      if (rc != 0) {
+        err = "launch_rdma_ag_stage failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
+    };
+    auto do_collect = [&](const Stripe& st, int ag_lag) -> bool {
+      void* dst_p = reinterpret_cast<void*>(dst_bf16 + st.off_bytes);
+      int rc = fp8_wire
+                   ? launch_rdma_ag_collect_fp8(
+                         dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
+                         static_cast<int>(rank), static_cast<int>(world),
+                         static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
+                         eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
+                         /*io_bf16=*/true, total_shard_n4)
+                   : launch_rdma_ag_collect_bf16(
+                         dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
+                         static_cast<int>(rank), static_cast<int>(world),
+                         static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
+                         eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
+                         /*io_bf16=*/true, total_shard_n4);
+      if (rc != 0) {
+        err = "launch_rdma_ag_collect failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
+    };
+    const size_t S = stripes.size();
+    if (S == 1 || cfg.slots < 6 || env_stripe_bytes == 0) {
+      for (size_t k = 0; k < S; ++k) {
+        if (!do_stage(stripes[k])) return false;
+        if (!do_collect(stripes[k], 0)) return false;
+      }
+    } else {
+      if (!do_stage(stripes[0])) return false;
+      for (size_t k = 1; k < S; ++k) {
+        if (!do_stage(stripes[k])) return false;
+        if (!do_collect(stripes[k - 1], 1)) return false;
+      }
+      if (!do_collect(stripes[S - 1], 0)) return false;
+    }
+    return true;
+  }
 };
 
 #else  // Stub when built without Linux + libibverbs + CUDA (e.g. macOS CPU build)
@@ -1555,6 +1765,14 @@ struct Dsv41RdmaRing::Impl {
     return false;
   }
   bool all_reduce_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
+    err = "Dsv41RdmaRing unavailable";
+    return false;
+  }
+  bool reduce_scatter_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
+    err = "Dsv41RdmaRing unavailable";
+    return false;
+  }
+  bool all_gather_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, bool) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1596,6 +1814,18 @@ bool Dsv41RdmaRing::all_reduce_sum_f32(uint64_t src_dev, uint64_t dst_dev, size_
 bool Dsv41RdmaRing::all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems,
                                         Stream stream, std::string& err, bool overlap_mode) {
   return impl_->all_reduce_sum_bf16(src_bf16, dst_bf16, count_elems, stream, err, overlap_mode);
+}
+bool Dsv41RdmaRing::reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16,
+                                            size_t shard_elems, Stream stream, std::string& err,
+                                            bool overlap_mode) {
+  return impl_->reduce_scatter_sum_bf16(src_bf16, dst_shard_bf16, shard_elems, stream, err,
+                                        overlap_mode);
+}
+bool Dsv41RdmaRing::all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
+                                    Stream stream, std::string& err, bool overlap_mode,
+                                    bool fp8_wire) {
+  return impl_->all_gather_bf16(src_shard_bf16, dst_bf16, shard_elems, stream, err, overlap_mode,
+                                fp8_wire);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
 uint32_t Dsv41RdmaRing::qps_per_peer() const { return impl_->nqp; }

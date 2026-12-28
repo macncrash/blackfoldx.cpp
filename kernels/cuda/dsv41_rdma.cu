@@ -555,13 +555,14 @@ __global__ void __launch_bounds__(kCollectThreads)
   }
 }
 
-// Phase 2 Collect: unpack peers' reduced shards (BF16) -> dst[p * shard_n4] (FP32 or BF16).
+// Phase 2 Collect: unpack peers' reduced shards (BF16) -> dst[p * peer_stride_n4] (FP32 or BF16).
 template <bool IoBf16>
 __global__ void __launch_bounds__(kCollectThreads)
     dsv41_rdma_ag_collect_bf16_kernel(
         std::conditional_t<IoBf16, uint2, float4>* __restrict__ dst, int shard_n4,
-        const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world,
-        int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl, int ag_lag) {
+        size_t peer_stride_n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq,
+        int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl,
+        int ag_lag) {
   using IoT = std::conditional_t<IoBf16, uint2, float4>;
   pdl_enter(pdl);
   const uint64_t q2 = *seq - static_cast<uint64_t>(ag_lag);
@@ -579,7 +580,7 @@ __global__ void __launch_bounds__(kCollectThreads)
     if (p == rank) continue;
     const auto* in = reinterpret_cast<const uint2*>(
         recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes);
-    IoT* out = dst + static_cast<size_t>(p) * shard_n4;
+    IoT* out = dst + static_cast<size_t>(p) * peer_stride_n4;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const uint2 raw = __ldcv(in + i);
       if constexpr (IoBf16) {
@@ -598,9 +599,9 @@ template <bool IoBf16>
 __global__ void __launch_bounds__(kStageThreads)
     dsv41_rdma_rs_stage_fp8_kernel(
         const std::conditional_t<IoBf16, uint2, float4>* __restrict__ src, int shard_n4,
-        char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq,
-        int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
-        uint32_t* staged, int fence_mode, int pdl) {
+        size_t peer_stride_n4, char* send_ring, uint64_t* sizes, uint64_t* doorbell,
+        const uint64_t* sent, uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+        const uint64_t* abort_word, uint32_t* staged, int fence_mode, int pdl) {
   using IoT = std::conditional_t<IoBf16, uint2, float4>;
   __shared__ uint64_t s_seq;
   __shared__ int s_last;
@@ -627,7 +628,7 @@ __global__ void __launch_bounds__(kStageThreads)
   const size_t scale_off = static_cast<size_t>(shard_n4) * 4ull;
   for (int p = 0; p < world; ++p) {
     if (p == rank) continue;
-    const IoT* s_in = src + static_cast<size_t>(p) * shard_n4;
+    const IoT* s_in = src + static_cast<size_t>(p) * peer_stride_n4;
     char* s_base = send_ring + (static_cast<size_t>(slot) * world + p) * max_bytes;
     auto* out_q8 = reinterpret_cast<uint32_t*>(s_base);
     auto* out_s8 = reinterpret_cast<uint8_t*>(s_base + scale_off);
@@ -779,13 +780,14 @@ __global__ void __launch_bounds__(kCollectThreads)
 }
 
 // Phase 2 Collect (FP8 E4M3 1x32 block-scaled wire):
-// Unpacks peers' reduced shards -> dst[p * shard_n4] (FP32 or BF16). Requires (shard_n4%8)==0.
+// Unpacks peers' reduced shards -> dst[p * peer_stride_n4] (FP32 or BF16). Requires (shard_n4%8)==0.
 template <bool IoBf16>
 __global__ void __launch_bounds__(kCollectThreads)
     dsv41_rdma_ag_collect_fp8_kernel(
         std::conditional_t<IoBf16, uint2, float4>* __restrict__ dst, int shard_n4,
-        const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world,
-        int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl, int ag_lag) {
+        size_t peer_stride_n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq,
+        int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl,
+        int ag_lag) {
   using IoT = std::conditional_t<IoBf16, uint2, float4>;
   pdl_enter(pdl);
   const uint64_t q2 = *seq - static_cast<uint64_t>(ag_lag);
@@ -805,7 +807,7 @@ __global__ void __launch_bounds__(kCollectThreads)
     const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
     const auto* in_q8 = reinterpret_cast<const uint32_t*>(in_base);
     const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
-    IoT* out = dst + static_cast<size_t>(p) * shard_n4;
+    IoT* out = dst + static_cast<size_t>(p) * peer_stride_n4;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const float4 v = load_and_unpack_fp8_f4(in_q8, in_s8, i);
       if constexpr (IoBf16) {
@@ -813,6 +815,149 @@ __global__ void __launch_bounds__(kCollectThreads)
       } else {
         out[i] = v;
       }
+    }
+  }
+}
+
+// Standalone Reduce-Scatter Collect (FP8 1x32 wire) for Sequence-Parallel prefill:
+// Reduces src[rank * peer_stride_n4 + i] + sum_{p != rank} recv[slot, p, i] -> dst_shard[i].
+// Does NOT touch *seq, send_ring, or doorbell.
+template <bool IoBf16>
+__global__ void __launch_bounds__(kCollectThreads)
+    dsv41_rdma_rs_collect_fp8_kernel(
+        const std::conditional_t<IoBf16, uint2, float4>* __restrict__ src,
+        std::conditional_t<IoBf16, uint2, float4>* __restrict__ dst_shard, int shard_n4,
+        size_t peer_stride_n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq,
+        int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl,
+        int rs_lag) {
+  using IoT = std::conditional_t<IoBf16, uint2, float4>;
+  pdl_enter(pdl);
+  const uint64_t q1 = *seq - static_cast<uint64_t>(rs_lag);
+  const int slot1 = static_cast<int>(q1 % slots);
+  if (threadIdx.x < world && threadIdx.x != rank) {
+    for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot1) * world + threadIdx.x) < q1;
+         ++i) {
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
+    }
+  }
+  __syncthreads();
+  const IoT* own_in = src + static_cast<size_t>(rank) * peer_stride_n4;
+  const size_t scale_off = static_cast<size_t>(shard_n4) * 4ull;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+    float4 acc;
+    if constexpr (IoBf16) {
+      acc = unpack_bf16x4_to_f4(own_in[i]);
+    } else {
+      acc = own_in[i];
+    }
+    for (int p = 0; p < world; ++p) {
+      if (p == rank) continue;
+      const char* in_base = recv_ring + (static_cast<size_t>(slot1) * world + p) * max_bytes;
+      const float4 v = load_and_unpack_fp8_f4(
+          reinterpret_cast<const uint32_t*>(in_base),
+          reinterpret_cast<const uint8_t*>(in_base + scale_off), i);
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    if constexpr (IoBf16) {
+      dst_shard[i] = pack_f4_to_bf16x4(acc);
+    } else {
+      dst_shard[i] = acc;
+    }
+  }
+}
+
+// Standalone All-Gather Stage (FP8 1x32 wire or exact BF16 wire) for Sequence-Parallel prefill:
+// Packs src_shard[0..shard_n4) into send_ring[slot, rank] (broadcasts to all peers, no scatter
+// flag) and copies own_dst[i] = src_shard[i] when own_dst != nullptr && own_dst != src_shard.
+template <bool IoBf16, bool Fp8Wire>
+__global__ void __launch_bounds__(kStageThreads)
+    dsv41_rdma_ag_stage_kernel(
+        const std::conditional_t<IoBf16, uint2, float4>* __restrict__ src_shard,
+        std::conditional_t<IoBf16, uint2, float4>* __restrict__ own_dst, int shard_n4,
+        char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq,
+        int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+        uint32_t* staged, int fence_mode, int pdl) {
+  using IoT = std::conditional_t<IoBf16, uint2, float4>;
+  __shared__ uint64_t s_seq;
+  __shared__ int s_last;
+  pdl_enter(pdl);
+  const uint64_t wire_bytes =
+      Fp8Wire ? fp8_wire_bytes(shard_n4) : (static_cast<uint64_t>(shard_n4) * 8ull);
+  if (threadIdx.x == 0) {
+    const uint64_t q = *seq + 1;
+    const int slot = static_cast<int>(q % slots);
+    if (q > static_cast<uint64_t>(slots)) {
+      for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
+      }
+    }
+    s_seq = q;
+    if (fence_mode && blockIdx.x == 0) {
+      store_relaxed_sys(sizes + slot, wire_bytes);
+    }
+  }
+  __syncthreads();
+  const uint64_t q = s_seq;
+  const int slot = static_cast<int>(q % slots);
+  const int stride = gridDim.x * blockDim.x;
+  char* ag_base = send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes;
+  const bool copy_own = (own_dst != nullptr) && (own_dst != src_shard);
+  if constexpr (Fp8Wire) {
+    const size_t scale_off = static_cast<size_t>(shard_n4) * 4ull;
+    auto* ag_q8 = reinterpret_cast<uint32_t*>(ag_base);
+    auto* ag_s8 = reinterpret_cast<uint8_t*>(ag_base + scale_off);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+      const IoT raw = src_shard[i];
+      if (copy_own) own_dst[i] = raw;
+      float4 v;
+      if constexpr (IoBf16) {
+        v = unpack_bf16x4_to_f4(raw);
+      } else {
+        v = raw;
+      }
+      pack_and_store_fp8_block(v, i, ag_q8, ag_s8);
+    }
+  } else {
+    auto* ag_bf16 = reinterpret_cast<uint2*>(ag_base);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+      const IoT raw = src_shard[i];
+      if (copy_own) own_dst[i] = raw;
+      if constexpr (IoBf16) {
+        ag_bf16[i] = raw;
+      } else {
+        ag_bf16[i] = pack_f4_to_bf16x4(raw);
+      }
+    }
+  }
+  if (fence_mode) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence_system();
+      s_last = (atomicAdd(staged, 1u) == gridDim.x - 1u) ? 1 : 0;
+    }
+  } else {
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      s_last = (atomicAdd(staged, 1u) == gridDim.x - 1u) ? 1 : 0;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && s_last) {
+    __threadfence_system();
+    *staged = 0;
+    *seq = q;
+    if (fence_mode) {
+      store_relaxed_sys(doorbell, q);
+    } else {
+      store_sys(sizes + slot, wire_bytes);
+      store_sys(doorbell, q);
     }
   }
 }
@@ -971,7 +1116,8 @@ int launch_rdma_ag_collect_bf16(void* dst, int shard_n4, const void* recv_ring,
                                 const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                 int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                 uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                                Stream stream, int ag_lag, bool io_bf16) {
+                                Stream stream, int ag_lag, bool io_bf16, size_t peer_stride_n4) {
+  const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
   const uint64_t per = static_cast<uint64_t>(kCollectThreads) * std::max<uint32_t>(1, collect_grain);
   const uint64_t raw_b = (static_cast<uint64_t>(shard_n4) + per - 1) / per;
   const int blocks =
@@ -979,12 +1125,12 @@ int launch_rdma_ag_collect_bf16(void* dst, int shard_n4, const void* recv_ring,
   int pdl_i = pdl ? 1 : 0;
   if (io_bf16) {
     dsv41_rdma_ag_collect_bf16_kernel<true><<<blocks, kCollectThreads, 0, stream>>>(
-        static_cast<uint2*>(dst), shard_n4, static_cast<const char*>(recv_ring), flags, seq, rank,
-        world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
   } else {
     dsv41_rdma_ag_collect_bf16_kernel<false><<<blocks, kCollectThreads, 0, stream>>>(
-        static_cast<float4*>(dst), shard_n4, static_cast<const char*>(recv_ring), flags, seq, rank,
-        world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+        static_cast<float4*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
   }
   return static_cast<int>(cudaGetLastError());
 }
@@ -993,18 +1139,19 @@ int launch_rdma_rs_stage_fp8(const void* src, int shard_n4, void* send_ring, uin
                              uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
                              int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
                              uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
-                             Stream stream, bool io_bf16) {
+                             Stream stream, bool io_bf16, size_t peer_stride_n4) {
   if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
   const int blocks = std::clamp((shard_n4 + 1023) / 1024, 1, std::max(1, stage_blocks));
   int pdl_i = pdl ? 1 : 0;
   if (io_bf16) {
     dsv41_rdma_rs_stage_fp8_kernel<true><<<blocks, kStageThreads, 0, stream>>>(
-        static_cast<const uint2*>(src), shard_n4, static_cast<char*>(send_ring), sizes, doorbell,
-        sent, seq, rank, world, slots, max_bytes, abort_word, staged, fence_mode, pdl_i);
+        static_cast<const uint2*>(src), shard_n4, pstride, static_cast<char*>(send_ring), sizes,
+        doorbell, sent, seq, rank, world, slots, max_bytes, abort_word, staged, fence_mode, pdl_i);
   } else {
     dsv41_rdma_rs_stage_fp8_kernel<false><<<blocks, kStageThreads, 0, stream>>>(
-        static_cast<const float4*>(src), shard_n4, static_cast<char*>(send_ring), sizes, doorbell,
-        sent, seq, rank, world, slots, max_bytes, abort_word, staged, fence_mode, pdl_i);
+        static_cast<const float4*>(src), shard_n4, pstride, static_cast<char*>(send_ring), sizes,
+        doorbell, sent, seq, rank, world, slots, max_bytes, abort_word, staged, fence_mode, pdl_i);
   }
   return static_cast<int>(cudaGetLastError());
 }
@@ -1039,8 +1186,9 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
                                const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                               Stream stream, int ag_lag, bool io_bf16) {
+                               Stream stream, int ag_lag, bool io_bf16, size_t peer_stride_n4) {
   if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
   const uint64_t per = static_cast<uint64_t>(kCollectThreads) * std::max<uint32_t>(1, collect_grain);
   const uint64_t raw_b = (static_cast<uint64_t>(shard_n4) + per - 1) / per;
   const int blocks =
@@ -1048,12 +1196,80 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
   int pdl_i = pdl ? 1 : 0;
   if (io_bf16) {
     dsv41_rdma_ag_collect_fp8_kernel<true><<<blocks, kCollectThreads, 0, stream>>>(
-        static_cast<uint2*>(dst), shard_n4, static_cast<const char*>(recv_ring), flags, seq, rank,
-        world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
   } else {
     dsv41_rdma_ag_collect_fp8_kernel<false><<<blocks, kCollectThreads, 0, stream>>>(
-        static_cast<float4*>(dst), shard_n4, static_cast<const char*>(recv_ring), flags, seq, rank,
-        world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+        static_cast<float4*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_rs_collect_fp8(const void* src, void* dst_shard, int shard_n4,
+                               const void* recv_ring, const uint64_t* flags, const uint64_t* seq,
+                               int rank, int world, int slots, uint64_t max_bytes,
+                               const uint64_t* abort_word, uint32_t blocks_cap, bool pdl,
+                               Stream stream, int rs_lag, bool io_bf16, size_t peer_stride_n4) {
+  if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
+  const int blocks =
+      std::clamp((shard_n4 + 1023) / 1024, 1, std::max(1, static_cast<int>(blocks_cap)));
+  int pdl_i = pdl ? 1 : 0;
+  if (io_bf16) {
+    dsv41_rdma_rs_collect_fp8_kernel<true><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<const uint2*>(src), static_cast<uint2*>(dst_shard), shard_n4, pstride,
+        static_cast<const char*>(recv_ring), flags, seq, rank, world, slots, max_bytes, abort_word,
+        pdl_i, rs_lag);
+  } else {
+    dsv41_rdma_rs_collect_fp8_kernel<false><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<const float4*>(src), static_cast<float4*>(dst_shard), shard_n4, pstride,
+        static_cast<const char*>(recv_ring), flags, seq, rank, world, slots, max_bytes, abort_word,
+        pdl_i, rs_lag);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_ag_stage_fp8(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                             uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                             uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                             const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                             int stage_blocks, bool pdl, Stream stream, bool io_bf16) {
+  if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const int blocks = std::clamp((shard_n4 + 1023) / 1024, 1, std::max(1, stage_blocks));
+  int pdl_i = pdl ? 1 : 0;
+  if (io_bf16) {
+    dsv41_rdma_ag_stage_kernel<true, true><<<blocks, kStageThreads, 0, stream>>>(
+        static_cast<const uint2*>(src_shard), static_cast<uint2*>(own_dst), shard_n4,
+        static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
+        abort_word, staged, fence_mode, pdl_i);
+  } else {
+    dsv41_rdma_ag_stage_kernel<false, true><<<blocks, kStageThreads, 0, stream>>>(
+        static_cast<const float4*>(src_shard), static_cast<float4*>(own_dst), shard_n4,
+        static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
+        abort_word, staged, fence_mode, pdl_i);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_ag_stage_bf16(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                              uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                              uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                              const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                              int stage_blocks, bool pdl, Stream stream, bool io_bf16) {
+  if (shard_n4 <= 0 || (shard_n4 & 1) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const int blocks = std::clamp((shard_n4 + 1023) / 1024, 1, std::max(1, stage_blocks));
+  int pdl_i = pdl ? 1 : 0;
+  if (io_bf16) {
+    dsv41_rdma_ag_stage_kernel<true, false><<<blocks, kStageThreads, 0, stream>>>(
+        static_cast<const uint2*>(src_shard), static_cast<uint2*>(own_dst), shard_n4,
+        static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
+        abort_word, staged, fence_mode, pdl_i);
+  } else {
+    dsv41_rdma_ag_stage_kernel<false, false><<<blocks, kStageThreads, 0, stream>>>(
+        static_cast<const float4*>(src_shard), static_cast<float4*>(own_dst), shard_n4,
+        static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
+        abort_word, staged, fence_mode, pdl_i);
   }
   return static_cast<int>(cudaGetLastError());
 }

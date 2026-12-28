@@ -169,7 +169,8 @@ int launch_rdma_ag_collect_bf16(void* dst, int shard_n4, const void* recv_ring,
                                 const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                 int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                 uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                                Stream stream, int ag_lag = 0, bool io_bf16 = false);
+                                Stream stream, int ag_lag = 0, bool io_bf16 = false,
+                                size_t peer_stride_n4 = 0);
 
 // 2-phase Reduce-Scatter + All-Gather (FP8 E4M3 1x32 block-scaled wire, 1.94x less RDMA traffic
 // than BF16 on world >= 4; requires (shard_n4 % 8) == 0):
@@ -177,7 +178,7 @@ int launch_rdma_rs_stage_fp8(const void* src, int shard_n4, void* send_ring, uin
                              uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
                              int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
                              uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
-                             Stream stream, bool io_bf16 = false);
+                             Stream stream, bool io_bf16 = false, size_t peer_stride_n4 = 0);
 
 int launch_rdma_rs_collect_ag_stage_fp8(const void* src, void* dst, int shard_n4,
                                         const void* recv_ring, void* send_ring,
@@ -192,7 +193,28 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
                                const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                               Stream stream, int ag_lag = 0, bool io_bf16 = false);
+                               Stream stream, int ag_lag = 0, bool io_bf16 = false,
+                               size_t peer_stride_n4 = 0);
+
+// Standalone Reduce-Scatter collect (FP8 wire) and All-Gather stage (FP8 or exact BF16 wire)
+// for Sequence-Parallel (SP) prefill: RS -> SP-HC(n/world) -> AG with zero extra wire bytes.
+int launch_rdma_rs_collect_fp8(const void* src, void* dst_shard, int shard_n4,
+                               const void* recv_ring, const uint64_t* flags, const uint64_t* seq,
+                               int rank, int world, int slots, uint64_t max_bytes,
+                               const uint64_t* abort_word, uint32_t blocks, bool pdl, Stream stream,
+                               int rs_lag = 0, bool io_bf16 = true, size_t peer_stride_n4 = 0);
+
+int launch_rdma_ag_stage_fp8(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                             uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                             uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                             const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                             int stage_blocks, bool pdl, Stream stream, bool io_bf16 = true);
+
+int launch_rdma_ag_stage_bf16(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                              uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                              uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                              const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                              int stage_blocks, bool pdl, Stream stream, bool io_bf16 = true);
 
 // Pure libibverbs + CUDA coherent-memory single/dual-rail RoCEv2 AllGather/AllReduce ring.
 // CUDA-Graph capturable for single-slot payloads (<= max_bytes) and automatically pipelines
@@ -235,6 +257,18 @@ class Dsv41RdmaRing {
   // Requires world >= 4 and count_elems divisible by world * 8 (world * 32 for 1x32 FP8 wire).
   bool all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, size_t count_elems, Stream stream,
                            std::string& err, bool overlap_mode = false);
+
+  // Reduce-scatter SUM of `world * shard_elems` BF16 elements from `src_bf16` -> rank's own
+  // `shard_elems` BF16 slice in `dst_shard_bf16` (1x32 FP8 wire; requires shard_elems % 32 == 0).
+  bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
+                               Stream stream, std::string& err, bool overlap_mode = false);
+
+  // All-gather `shard_elems` BF16 elements per rank from `src_shard_bf16` -> `dst_bf16`
+  // ([world, shard_elems]). Zero-copy on own shard when src_shard_bf16 == dst_bf16 + rank*shard*2.
+  // Uses 1x32 FP8 wire when fp8_wire=true (shard_elems % 32 == 0) or exact BF16 wire (shard_elems % 8 == 0).
+  bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
+                       Stream stream, std::string& err, bool overlap_mode = false,
+                       bool fp8_wire = true);
 
   uint32_t num_rails() const;
   uint32_t qps_per_peer() const;

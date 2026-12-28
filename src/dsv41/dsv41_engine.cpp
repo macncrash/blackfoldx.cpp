@@ -383,6 +383,10 @@ struct ChunkBufs {
   size_t start = 0;
   bool pending = false;
   bool pending_bf16 = false;
+  bool sp_active = false;
+  size_t sp_n = 0;
+  size_t sp_r0 = 0;
+  size_t sp_rows = 0;
   bool gm_ov_pending = false;
   size_t gm_ov_bands = 0;
   size_t gm_ov_r0[kMaxOvBands]{};
@@ -973,6 +977,22 @@ struct DeepSeekV41Engine::Impl {
   static bool rdma_overlap_enabled() {
     static const bool on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_OVERLAP");
+      return !e || e[0] != '0';
+    }();
+    return on;
+  }
+
+  static bool sp_prefill_enabled() {
+    static const bool on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SP_PREFILL");
+      return !e || e[0] != '0';
+    }();
+    return on;
+  }
+
+  static bool sp_ag_fp8_enabled() {
+    static const bool on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SP_AG_FP8");
       return !e || e[0] != '0';
     }();
     return on;
@@ -2694,21 +2714,120 @@ struct DeepSeekV41Engine::Impl {
       ch.gm_ov_bands = 0;
     }
     if (!ch.pending) return true;
-    if (ch.pending_bf16) {
-      if (launch_hc_post_bf16(ch.gm, ch.h, ch.post, ch.comb, ch.h, ch.n, cfg.hidden,
-                              cu_stream()) != 0) {
-        err = "launch_hc_post_bf16 failed";
-        return false;
-      }
-    } else {
-      if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), ch.n,
-                        cfg.hidden, err)) {
-        return false;
+    const size_t hc_rows = ch.sp_active ? ch.sp_rows : ch.n;
+    if (hc_rows > 0) {
+      if (ch.pending_bf16) {
+        if (launch_hc_post_bf16(ch.gm, ch.h, ch.post, ch.comb, ch.h, hc_rows, cfg.hidden,
+                                cu_stream()) != 0) {
+          err = "launch_hc_post_bf16 failed";
+          return false;
+        }
+      } else {
+        if (!tri::hc_post(tctx(), ch.gm, ch.h, ch.post, ch.comb, ch.h, posted_world(), hc_rows,
+                          cfg.hidden, err)) {
+          return false;
+        }
       }
     }
     ch.pending = false;
     ch.pending_bf16 = false;
     return true;
+  }
+
+  // Exit Sequence-Parallel (SP=world) state and materialize rows [first .. first + n_rem)
+  // replicated at offset 0 of ch.h (BF16) and ch.pre (FP32) on every rank (lossless BF16/FP32).
+  bool sp_exit_to_replicated(size_t first, size_t n_rem, std::string& err) {
+    if (!ch.sp_active) return true;
+    if (!flush_pending_hc_post(err)) return false;
+    if (n_rem == 0) {
+      ch.sp_active = false;
+      ch.sp_n = 0;
+      ch.sp_r0 = 0;
+      ch.sp_rows = 0;
+      return true;
+    }
+    const size_t row_h_elems = static_cast<size_t>(cfg.hc) * cfg.hidden;
+    const size_t row_h_bytes = row_h_elems * 2ull;
+    const size_t row_p_elems = static_cast<size_t>(cfg.hc);
+    const size_t row_p_bytes = row_p_elems * 4ull;
+    const size_t last_rank = static_cast<size_t>(split.world - 1);
+    const size_t last_rank_r0 = last_rank * ch.sp_n;
+    if (first >= last_rank_r0 && (first + n_rem <= ch.n) && (n_rem * split.world <= ch.cap) &&
+        ((n_rem * row_h_elems) & 7u) == 0 && ((n_rem * row_p_elems) & 3u) == 0) {
+      // Fast path (e.g. decoder tail n_rem <= 128): all surviving rows live on rank (world - 1).
+      if (split.rank == last_rank) {
+        const size_t loc = first - last_rank_r0;
+        launch_copy_rows(ch.h + loc * row_h_bytes, row_h_bytes, ch.h_alt, row_h_bytes, row_h_bytes,
+                         n_rem, cu_stream());
+        launch_copy_rows(ch.pre + loc * row_p_bytes, row_p_bytes, ch.pre_f, row_p_bytes,
+                         row_p_bytes, n_rem, cu_stream());
+      }
+      if (!rdma.all_gather_bf16(ch.h_alt, ch.h, n_rem * row_h_elems, cu_stream(), err,
+                                /*overlap_mode=*/false, /*fp8_wire=*/false)) {
+        return false;
+      }
+      launch_copy_rows(ch.h + last_rank * n_rem * row_h_bytes, row_h_bytes, ch.h_alt, row_h_bytes,
+                       row_h_bytes, n_rem, cu_stream());
+      std::swap(ch.h, ch.h_alt);
+      if (!rdma.all_gather_f32(ch.pre_f, ch.pre, n_rem * row_p_elems, cu_stream(), err)) {
+        return false;
+      }
+      launch_copy_rows(ch.pre + last_rank * n_rem * row_p_bytes, row_p_bytes, ch.pre_f,
+                       row_p_bytes, row_p_bytes, n_rem, cu_stream());
+      std::swap(ch.pre, ch.pre_f);
+    } else {
+      if (!rdma.all_gather_bf16(ch.h, ch.h_alt, ch.sp_n * row_h_elems, cu_stream(), err,
+                                /*overlap_mode=*/false, /*fp8_wire=*/false)) {
+        return false;
+      }
+      std::swap(ch.h, ch.h_alt);
+      if (!rdma.all_gather_f32(ch.pre, ch.pre_f, ch.sp_n * row_p_elems, cu_stream(), err)) {
+        return false;
+      }
+      std::swap(ch.pre, ch.pre_f);
+      if (first > 0) {
+        launch_copy_rows(ch.h + first * row_h_bytes, row_h_bytes, ch.h_alt, row_h_bytes,
+                         row_h_bytes, n_rem, cu_stream());
+        std::swap(ch.h, ch.h_alt);
+        launch_copy_rows(ch.pre + first * row_p_bytes, row_p_bytes, ch.pre_f, row_p_bytes,
+                         row_p_bytes, n_rem, cu_stream());
+        std::swap(ch.pre, ch.pre_f);
+      }
+    }
+    ch.sp_active = false;
+    ch.sp_n = 0;
+    ch.sp_r0 = 0;
+    ch.sp_rows = 0;
+    return true;
+  }
+
+  // Sequence-Parallel fused HC: computes rank's own ch.sp_rows slice directly into
+  // ch.x + ch.sp_r0 * d * 2, then zero-copy All-Gathers ch.x across all ranks.
+  bool prompt_hc_pre_tc_sp(uint64_t& h_inout, uint64_t& h_alt_inout, bool has_posted,
+                           uint64_t posted, const uint64_t hc_params[3], uint64_t hc_fn_bf16,
+                           uint64_t pre_in, uint64_t norm_w, uint64_t pre_out, std::string& err) {
+    const size_t d = cfg.hidden;
+    const size_t wide = 4 * d;
+    uint64_t fn_bf16 = hc_fn_bf16;
+    if (!fn_bf16) {
+      launch_f32_to_bf16(hc_params[0], ch.ws_w, 24 * wide, cu_stream());
+      fn_bf16 = ch.ws_w;
+    }
+    native.invalidate_quant_cache();
+    const uint64_t x_shard = ch.x + ch.sp_r0 * d * 2ull;
+    if (ch.sp_rows > 0) {
+      if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
+                                 hc_params[2], pre_in, ch.post, ch.comb, norm_w, x_shard, pre_out,
+                                 ch.post, ch.comb, ch.part_tc, ch.sp_rows, d, cfg.hc_iters,
+                                 cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr, 0) != 0) {
+        err = "launch_hc_fused_pre_tc(SP) failed";
+        return false;
+      }
+    }
+    if (has_posted) std::swap(h_inout, h_alt_inout);
+    return rdma.all_gather_bf16(x_shard, ch.x, ch.sp_n * d, cu_stream(), err,
+                                /*overlap_mode=*/false, sp_ag_fp8_enabled());
   }
 
   bool prompt_hc_pre_tc_banded(uint64_t& h_inout, uint64_t& h_alt_inout, uint64_t posted,
@@ -2911,6 +3030,13 @@ struct DeepSeekV41Engine::Impl {
   bool prompt_attn_mixes(int li, std::string& err, bool* fused_x_h32 = nullptr) {
     if (fused_x_h32) *fused_x_h32 = false;
     const auto& lay = w.layers[li];
+    if (ch.sp_active) {
+      const bool had_pending = ch.pending;
+      ch.pending = false;
+      ch.pending_bf16 = false;
+      return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, had_pending, ch.gm, lay.hc_attn, hc_attn_bf16[li],
+                                 ch.pre, lay.attn_norm, ch.pre_a, err);
+    }
     if (ch.gm_ov_pending) {
       const size_t bands = ch.gm_ov_bands;
       size_t r0s[ChunkBufs::kMaxOvBands]{};
@@ -3496,6 +3622,17 @@ struct DeepSeekV41Engine::Impl {
     }
 
     const size_t en = lay.engram_wkv.n;
+    if (ch.sp_active && ((ch.sp_n * en) & 31u) == 0) {
+      if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err)) return false;
+      if (!rdma.reduce_scatter_sum_bf16(ch.ek, ch.kv, ch.sp_n * en, cu_stream(), err)) return false;
+      if (ch.sp_rows > 0) {
+        if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, ch.sp_rows,
+                              cfg.hidden, err))
+          return false;
+      }
+      std::swap(ch.h, ch.h_alt);
+      return true;
+    }
     const bool eng_bf16 = can_use_prefill_bf16_ar(n * en);
     if (eng_bf16) {
       if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err)) return false;
@@ -3524,17 +3661,25 @@ struct DeepSeekV41Engine::Impl {
     if (!prompt_kv_source_update(li, sh, slot_id, err)) return false;
     const size_t first = std::max(ch.start, replay) - ch.start;
     if (first >= ch.n) {
+      ch.sp_active = false;
+      ch.sp_n = 0;
+      ch.sp_r0 = 0;
+      ch.sp_rows = 0;
       keep_going = false;
       return true;
     }
     if (first > 0) {
       const size_t n = ch.n - first;
-      const size_t row_h = cfg.hc * cfg.hidden * 2;
-      launch_copy_rows(ch.h + first * row_h, row_h, ch.h_alt, row_h, row_h, n, cu_stream());
-      std::swap(ch.h, ch.h_alt);
-      const size_t row_p = cfg.hc * 4;
-      launch_copy_rows(ch.pre + first * row_p, row_p, ch.pre_f, row_p, row_p, n, cu_stream());
-      std::swap(ch.pre, ch.pre_f);
+      if (ch.sp_active) {
+        if (!sp_exit_to_replicated(first, n, err)) return false;
+      } else {
+        const size_t row_h = cfg.hc * cfg.hidden * 2;
+        launch_copy_rows(ch.h + first * row_h, row_h, ch.h_alt, row_h, row_h, n, cu_stream());
+        std::swap(ch.h, ch.h_alt);
+        const size_t row_p = cfg.hc * 4;
+        launch_copy_rows(ch.pre + first * row_p, row_p, ch.pre_f, row_p, row_p, n, cu_stream());
+        std::swap(ch.pre, ch.pre_f);
+      }
       ch.start += first;
       ch.n = n;
       ch.pos += first * 8;
@@ -3591,8 +3736,60 @@ struct DeepSeekV41Engine::Impl {
       cudaEventRecord(pin_chunk_ev, stream);
       pin_chunk_armed = true;
     }
-    if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, n, cfg.hidden, cfg.hc, err))
-      return false;
+    ch.sp_active = false;
+    ch.sp_n = 0;
+    ch.sp_r0 = 0;
+    ch.sp_rows = 0;
+    if (sp_prefill_enabled() && split.world >= 4 && use_rdma_sum() && w.is_native &&
+        fused_hc_enabled() && !Dsv41NativeKernels::force_exact_moe() && !capture_hiddens &&
+        n >= 512 && ((cfg.hidden & 31u) == 0) && ((cfg.hc & 3u) == 0)) {
+      const size_t sp_n =
+          ((n + static_cast<size_t>(split.world) * 8ull - 1ull) /
+           (static_cast<size_t>(split.world) * 8ull)) *
+          8ull;
+      const size_t n_pad = sp_n * split.world;
+      bool all_bf16_exp = (n_pad <= ch.cap) && can_use_prefill_bf16_ar(n_pad * cfg.hidden);
+      for (int li = 0; all_bf16_exp && li < cfg.layers; ++li) {
+        if (!Dsv41NativeKernels::supports_bf16_experts_out(w.layers[li].experts, n)) {
+          all_bf16_exp = false;
+        }
+      }
+      if (all_bf16_exp) {
+        ch.sp_active = true;
+        ch.sp_n = sp_n;
+        ch.sp_r0 = static_cast<size_t>(split.rank) * sp_n;
+        ch.sp_rows = (n > ch.sp_r0) ? std::min(sp_n, n - ch.sp_r0) : 0;
+        if (n_pad > n) {
+          const size_t pad_rows = n_pad - n;
+          if (!memset8(ch.x + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err) ||
+              !memset8(ch.pa + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err) ||
+              !memset8(ch.pm + n * cfg.hidden * 2ull, 0, pad_rows * cfg.hidden * 2ull, err)) {
+            return false;
+          }
+          if (ch.ek) {
+            for (const auto& lay : w.layers) {
+              if (lay.engram_wkv.present()) {
+                if (!memset8(ch.ek + n * lay.engram_wkv.n * 2ull, 0,
+                             pad_rows * lay.engram_wkv.n * 2ull, err)) {
+                  return false;
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (ch.sp_active) {
+      if (ch.sp_rows > 0 &&
+          !tri::embed_init(tctx(), w.embed, ch.ids + ch.sp_r0 * 8ull, ch.h, ch.pre, ch.sp_rows,
+                           cfg.hidden, cfg.hc, err)) {
+        return false;
+      }
+    } else {
+      if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, n, cfg.hidden, cfg.hc, err))
+        return false;
+    }
 
     PromptShared sh{};
     size_t floor = 0;
@@ -3629,6 +3826,7 @@ struct DeepSeekV41Engine::Impl {
       if (absorb_dpool && opts.use_dspark && w.dspark.present()) {
         for (size_t j = 0; j < cfg.dspark_taps.size(); ++j) {
           if (cfg.dspark_taps[j] == li) {
+            if (ch.sp_active && !sp_exit_to_replicated(0, ch.n, err)) return false;
             if (!flush_pending_hc_post(err)) return false;
             launch_exact_hc_mean4(ch.h, ch.taps + j * ch.cap * cfg.hidden * 2, cfg.hidden, ch.n,
                                   cfg.hidden, cu_stream());
@@ -3637,12 +3835,13 @@ struct DeepSeekV41Engine::Impl {
       }
       bool hc_amix_h32 = false;
       if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err, &hc_amix_h32); })) return false;
-      const bool attn_bf16 = (ch.n >= 64) && can_use_prefill_bf16_ar(ch.n * cfg.hidden);
+      const bool attn_bf16 =
+          ch.sp_active || ((ch.n >= 64) && can_use_prefill_bf16_ar(ch.n * cfg.hidden));
       size_t attn_ov_r0[ChunkBufs::kMaxOvBands]{};
       size_t attn_ov_br[ChunkBufs::kMaxOvBands]{};
       const size_t attn_ov_k =
-          (rdma_overlap_enabled() && comm_stream != nullptr && attn_bf16 && w.is_native &&
-           fused_hc_enabled() && use_rdma_sum() && ch.n > 128)
+          (!ch.sp_active && rdma_overlap_enabled() && comm_stream != nullptr && attn_bf16 &&
+           w.is_native && fused_hc_enabled() && use_rdma_sum() && ch.n > 128)
               ? compute_ov_bands(ch.n, rdma_overlap_attn_bands(), 256, attn_ov_r0, attn_ov_br)
               : 0;
       if (!pmark(pf_attn, [&]() {
@@ -3650,7 +3849,19 @@ struct DeepSeekV41Engine::Impl {
                                     attn_bf16, hc_amix_h32, /*skip_out_proj=*/attn_ov_k >= 2);
           }))
         return false;
-      if (attn_ov_k >= 2) {
+      if (ch.sp_active) {
+        if (!pmark(pf_ga, [&]() {
+              return rdma.reduce_scatter_sum_bf16(ch.pa, ch.ga, ch.sp_n * cfg.hidden, cu_stream(),
+                                                  err);
+            }))
+          return false;
+        if (!pmark(pf_fmix, [&]() {
+              const auto& lay = w.layers[li];
+              return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
+                                         ch.pre_a, lay.ffn_norm, ch.pre_f, err);
+            }))
+          return false;
+      } else if (attn_ov_k >= 2) {
         // Stream-overlapped pipeline: wo_a+wo_b(band b) on `stream` || ga RDMA(band b-1) on
         // high-priority `comm_stream` || FFN hc_pre_tc(band 0..K-2) behind ga(band K-1)!
         if (!pmark(pf_ga, [&]() -> bool {
@@ -3825,13 +4036,14 @@ struct DeepSeekV41Engine::Impl {
               return true;
             }))
           return false;
-        moe_bf16 = (ch.n >= 256) && can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
-                   Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
+        moe_bf16 = ch.sp_active ||
+                   ((ch.n >= 256) && can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
+                    Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n));
         size_t moe_ov_r0[ChunkBufs::kMaxOvBands]{};
         size_t moe_ov_br[ChunkBufs::kMaxOvBands]{};
         size_t moe_ov_k = 0;
-        if (rdma_overlap_enabled() && comm_stream != nullptr && moe_bf16 && lay.experts.is_native &&
-            rdma_overlap_moe_bands() >= 2) {
+        if (!ch.sp_active && rdma_overlap_enabled() && comm_stream != nullptr && moe_bf16 &&
+            lay.experts.is_native && rdma_overlap_moe_bands() >= 2) {
           moe_ov_k = compute_ov_bands(ch.n, rdma_overlap_moe_bands(), 256, moe_ov_r0, moe_ov_br);
           for (size_t b = 0; b < moe_ov_k; ++b) {
             if (!Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, moe_ov_br[b])) {
@@ -3894,7 +4106,13 @@ struct DeepSeekV41Engine::Impl {
             return false;
         }
       }
-      if (!ran_moe_ov) {
+      if (ch.sp_active) {
+        if (!pmark(pf_gm, [&]() {
+              return rdma.reduce_scatter_sum_bf16(ch.pm, ch.gm, ch.sp_n * cfg.hidden, cu_stream(),
+                                                  err);
+            }))
+          return false;
+      } else if (!ran_moe_ov) {
         size_t gm_r0[ChunkBufs::kMaxOvBands]{};
         size_t gm_br[ChunkBufs::kMaxOvBands]{};
         const size_t gm_post_k =
@@ -3957,11 +4175,17 @@ struct DeepSeekV41Engine::Impl {
     // Final head on last row
     if (!flush_pending_hc_post(err)) return false;
     if (skip_final_head) {
+      if (ch.sp_active && !sp_exit_to_replicated(0, ch.n, err)) return false;
       reached_head = true;
       return true;
     }
-    const uint64_t last_h = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
-    const uint64_t last_pre = ch.pre + (ch.n - 1) * cfg.hc * 4;
+    uint64_t last_h = ch.h + (ch.n - 1) * cfg.hc * cfg.hidden * 2;
+    uint64_t last_pre = ch.pre + (ch.n - 1) * cfg.hc * 4;
+    if (ch.sp_active) {
+      if (!sp_exit_to_replicated(ch.n - 1, 1, err)) return false;
+      last_h = ch.h;
+      last_pre = ch.pre;
+    }
     if (!tri::collapse_norm(tctx(), last_h, last_pre, w.norm, ch.head_x, cfg.eps, 1, cfg.hidden,
                             err))
       return false;

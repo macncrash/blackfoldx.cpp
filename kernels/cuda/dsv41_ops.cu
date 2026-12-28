@@ -3005,17 +3005,23 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
   }
 }
 
-__device__ __forceinline__ float sa_e4m3fn_to_f32(uint8_t b) {
-  const uint32_t u = b;
+__device__ __forceinline__ __half2 sa_e4m3_to_h2(uint8_t s) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  return __half2half2(static_cast<__half>(
+      __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(s), __NV_E4M3)));
+#else
+  const uint32_t u = s;
   const uint32_t abs_u = u & 0x7Fu;
-  if (abs_u == 0x7Fu) return 0.0f;
-  const uint32_t sign = (u & 0x80u) << 24;
-  const uint32_t exp = abs_u >> 3;
-  const uint32_t man = abs_u & 7u;
-  if (exp == 0u) {
-    return __uint_as_float(sign | __float_as_uint(static_cast<float>(man) * (1.0f / 512.0f)));
+  float f = 0.0f;
+  if (abs_u != 0x7Fu) {
+    const uint32_t sign = (u & 0x80u) << 24;
+    const uint32_t exp = abs_u >> 3;
+    const uint32_t man = abs_u & 7u;
+    f = (exp == 0u) ? __uint_as_float(sign | __float_as_uint(static_cast<float>(man) * (1.0f / 512.0f)))
+                    : __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
   }
-  return __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+  return __half2half2(__float2half_rn(f));
+#endif
 }
 
 __device__ __forceinline__ uint32_t sa_pack_bf16x2(float lo, float hi) {
@@ -3333,10 +3339,9 @@ k_dsv41_sparse_attn_prefill_sm120(
   }
 
   // Phase B: Compressed FP4 KV (split-half E2M1 nibbles [n_comp, 256] + E4M3FN scales [n_comp, 32]).
-  // Uses direct hardware FP4->FP16 (cvt+hmul2, skipping half2->f32->bf16) + m16n8k16.f16 TC +
+  // Hardware E4M3->FP16 scale decode + hardware FP4->FP16 (cvt+hmul2) + m16n8k16.f16 TC +
   // pipelined next-tile cidx/COMP_CODES gather overlapped behind QK^T/PV Tensor Core MMAs!
   if (n_idx > 0 && COMP_CODES != nullptr && COMP_SCALES != nullptr && IDX != nullptr) {
-    // Convert Q in registers BF16 -> FP16 once in-place (10-bit mantissa > BF16 7-bit).
 #pragma unroll
     for (int k16 = 0; k16 < 4; ++k16) {
       q_frag[k16][0] = sa_bf16x2_to_f16x2_u32(q_frag[k16][0]);
@@ -3408,13 +3413,12 @@ k_dsv41_sparse_attn_prefill_sm120(
         continue;
       }
 
-      // Unpack FP4 -> FP16 directly via hardware cvt+hmul2 (zero f32->bf16 overhead!) into s_kv.
 #pragma unroll
       for (int rr = 0; rr < 4; ++rr) {
         const int j = rr * 8 + c_row_base;
         if (valid_cur[rr]) {
-          const __half2 sc_lo_h2 = __half2half2(__float2half_rn(sa_e4m3fn_to_f32(sc_lo_cur[rr])));
-          const __half2 sc_hi_h2 = __half2half2(__float2half_rn(sa_e4m3fn_to_f32(sc_hi_cur[rr])));
+          const __half2 sc_lo_h2 = sa_e4m3_to_h2(sc_lo_cur[rr]);
+          const __half2 sc_hi_h2 = sa_e4m3_to_h2(sc_hi_cur[rr]);
           const uint32_t w0 = raw8_cur[rr].x;
           const uint32_t w1 = raw8_cur[rr].y;
           const uint32_t b0 = w0 & 0xFFu;
@@ -3446,7 +3450,6 @@ k_dsv41_sparse_attn_prefill_sm120(
       }
       __syncthreads();
 
-      // Overlap next tile's COMP_CODES + COMP_SCALES gather in-flight behind QK^T + Softmax + PV!
       if (has_next && smem.s_any_valid[nxt] != 0) {
 #pragma unroll
         for (int rr = 0; rr < 4; ++rr) {
@@ -3462,7 +3465,6 @@ k_dsv41_sparse_attn_prefill_sm120(
         }
       }
 
-      // 1. QK^T via m16n8k16.f16 Tensor Cores (FP32 accum).
       float s_acc[4][4];
 #pragma unroll
       for (int ki = 0; ki < 4; ++ki) {
@@ -3493,7 +3495,6 @@ k_dsv41_sparse_attn_prefill_sm120(
       }
       __syncthreads();
 
-      // 2. Online softmax -> FP16 p_reg.
       const bool k_valid = (smem.s_kvalid[cur][lane] != 0u);
       __half p_reg[2];
 #pragma unroll
@@ -3537,7 +3538,6 @@ k_dsv41_sparse_attn_prefill_sm120(
       smem.u.p_f16[wid * 2 + 1][lane] = p_reg[1];
       __syncthreads();
 
-      // 3. Rescale O and accumulate PV via m16n8k16.f16 Tensor Cores (FP32 accum).
       const float a0 = smem.alpha[gid];
       const float a1 = smem.alpha[gid + 8];
 #pragma unroll
@@ -3562,8 +3562,8 @@ k_dsv41_sparse_attn_prefill_sm120(
           const int c8 = wid * 8 + ni;
           uint32_t b0, b1;
           sa_ldmatrix_x2_trans(b0, b1, &smem.s_kv[v_row][c8 ^ v_swz_mask]);
-          sa_mma_m16n8k16_f16(o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3], pa0, pa1, pa2,
-                              pa3, b0, b1);
+          sa_mma_m16n8k16_f16(o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3], pa0, pa1,
+                              pa2, pa3, b0, b1);
         }
       }
       __syncthreads();

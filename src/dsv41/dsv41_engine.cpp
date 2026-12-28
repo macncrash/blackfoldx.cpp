@@ -1225,7 +1225,13 @@ struct DeepSeekV41Engine::Impl {
 
   bool mm_chunk(const Dsv41Linear& l, uint64_t x, size_t ldx, uint64_t out, bool out_fp32,
                 size_t os, std::string& err, bool reuse_x_q8 = false) const {
-    return mm_rows(ch.n, l, x, ldx, out, out_fp32, os, err, reuse_x_q8);
+    size_t m_eff = ch.n;
+    if (!out_fp32 && w.is_native && ch.n >= 128 && ((ch.n & 15u) != 0) &&
+        l.nvfp4_words != 0 && l.nvfp4_scales != 0 && !Dsv41NativeKernels::force_exact_moe()) {
+      const size_t m_pad16 = (ch.n + 15u) & ~15u;
+      if (m_pad16 <= ch.cap) m_eff = m_pad16;
+    }
+    return mm_rows(m_eff, l, x, ldx, out, out_fp32, os, err, reuse_x_q8);
   }
 
   bool alloc_decode_scratch(const Dsv41Experts& ex, size_t slots, Exl3DecodeScratch& sc,
@@ -4398,7 +4404,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.85f;
+          float v = 0.72f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -4581,9 +4587,10 @@ struct DeepSeekV41Engine::Impl {
         } else {
           if (!pmark(pf_exp, [&]() {
                 if (lay.experts.is_native) {
+                  const bool pad16_ok = (((ch.n + 15u) & ~15u) <= ch.cap);
                   return native.experts(cu_stream(), lay.experts, ch.x, cfg.hidden, ch.pick,
                                         ch.wts, ch.pm, native_moe_scratch, ch.n, sl,
-                                        cfg.swiglu_limit, err, ch.ws_w, moe_bf16);
+                                        cfg.swiglu_limit, err, ch.ws_w, moe_bf16, pad16_ok);
                 }
                 if (ch.n < kExactRows) {
                   return exl3.experts_decode(cu_stream(), lay.experts, ch.xsd, ch.x, cfg.hidden,
@@ -7192,7 +7199,7 @@ struct DeepSeekV41Engine::Impl {
           return false;
         if (cfg.experts <= 512 && cfg.top_k <= 16) {
           static const float pf_oea_thresh = [] {
-            float v = 0.85f;
+            float v = 0.72f;
             if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
               char* end = nullptr;
               float parsed = std::strtof(e, &end);
@@ -7201,7 +7208,7 @@ struct DeepSeekV41Engine::Impl {
             return v;
           }();
           static const int pf_oea_min_k_raw = [] {
-            int v = 4;
+            int v = 3;
             if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_MIN_K")) {
               char* end = nullptr;
               long parsed = std::strtol(e, &end, 10);

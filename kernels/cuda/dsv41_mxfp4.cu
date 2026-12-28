@@ -431,6 +431,12 @@ __device__ __forceinline__ float sub_sum_8(float v) {
   return v;
 }
 
+__device__ __forceinline__ float sub_sum_4(float v) {
+  v += __shfl_down_sync(0xFFFFFFFFu, v, 2, 4);
+  v += __shfl_down_sync(0xFFFFFFFFu, v, 1, 4);
+  return v;
+}
+
 __device__ __forceinline__ uint8_t sm120_cvt_f32x2_e2m1x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
   uint32_t out;
@@ -3663,8 +3669,18 @@ __device__ __forceinline__ void decode_w13_body(
         if (m < count) {
           if (x_vec16) {
             const uint4 xv = reinterpret_cast<const uint4*>(xptrs[m])[b * 4 + q];
-            bg[m] = dot_bf16x8_f32(xv, w1f, bg[m]);
-            bu[m] = dot_bf16x8_f32(xv, w3f, bu[m]);
+            const float x0 = bf16_lo_to_f32(xv.x);
+            const float x1 = bf16_hi_to_f32(xv.x);
+            const float x2 = bf16_lo_to_f32(xv.y);
+            const float x3 = bf16_hi_to_f32(xv.y);
+            const float x4 = bf16_lo_to_f32(xv.z);
+            const float x5 = bf16_hi_to_f32(xv.z);
+            const float x6 = bf16_lo_to_f32(xv.w);
+            const float x7 = bf16_hi_to_f32(xv.w);
+            bg[m] = fmaf(w1f[0], x0, fmaf(w1f[1], x1, fmaf(w1f[2], x2, fmaf(w1f[3], x3,
+                    fmaf(w1f[4], x4, fmaf(w1f[5], x5, fmaf(w1f[6], x6, fmaf(w1f[7], x7, bg[m]))))))));
+            bu[m] = fmaf(w3f[0], x0, fmaf(w3f[1], x1, fmaf(w3f[2], x2, fmaf(w3f[3], x3,
+                    fmaf(w3f[4], x4, fmaf(w3f[5], x5, fmaf(w3f[6], x6, fmaf(w3f[7], x7, bu[m]))))))));
           } else {
             const __nv_bfloat16* xp = xptrs[m] + b * 32 + q * 8;
 #pragma unroll
@@ -3747,7 +3763,8 @@ __device__ __forceinline__ void decode_w2_body(
 #pragma unroll
   for (int m = 0; m < kC; ++m) {
     if (m < count) {
-      const float val = (kSubW == 8) ? sub_sum_8(acc[m]) : warp_sum(acc[m]);
+      const float val = (kSubW == 4) ? sub_sum_4(acc[m])
+                                     : ((kSubW == 8) ? sub_sum_8(acc[m]) : warp_sum(acc[m]));
       if (sub == 0) {
         atomicAdd(&out_f32[static_cast<int64_t>(s_r[m]) * hidden + h], val);
       }
@@ -9084,7 +9101,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                                  size_t x_stride, uint64_t pick_i32, uint64_t wts_f32,
                                  uint64_t out_f32, uint64_t scratch_bf16, size_t r, size_t slots,
                                  float swiglu_limit, std::string& err,
-                                 uint64_t ws_w_bf16, bool out_bf16) const {
+                                 uint64_t ws_w_bf16, bool out_bf16, bool pad16_out_ok) const {
   if (!ex.is_native) {
     err = "Dsv41NativeKernels::experts called on non-native Dsv41Experts";
     return false;
@@ -9196,20 +9213,22 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
       const uint32_t* routed_x_q4_ptr = ws_->w4a4_q4;
       const uint8_t* routed_x_s8_ptr = ws_->w4a4_s8;
       if (ex.sh_w1.present()) {
-        const size_t nv_m_pad128 = ((r + 127) / 128) * 128;
+        const size_t r_lt = ((r & 15u) == 0u) ? r : ((r + 15u) & ~15u);
+        const size_t nv_m_pad128 = ((r_lt + 127) / 128) * 128;
         const size_t nv_kb_max_pad4 = (((max_hw >> 4) + 3) / 4) * 4;
         const bool dual_nv_hit =
-            prequant_dual_nv && (ws_->w4a4_q4 == pre_q4_ptr) && (ws_->w4a4_s8 == pre_s8_ptr) &&
-            (ws_->nvfp4_q4 == pre_nv_q4_ptr) && (ws_->nvfp4_sf == pre_nv_sf_ptr);
+            prequant_dual_nv && (r_lt == r) && (ws_->w4a4_q4 == pre_q4_ptr) &&
+            (ws_->w4a4_s8 == pre_s8_ptr) && (ws_->nvfp4_q4 == pre_nv_q4_ptr) &&
+            (ws_->nvfp4_sf == pre_nv_sf_ptr);
         const bool can_nvfp4_shared =
             (dual_nv_hit || !prequant_dual) && dsv41_prefill_nvfp4_enabled() &&
             dsv41_shared_nvfp4_enabled() && (cublas_lt_ != nullptr) &&
             ex.sh_w1.nvfp4_words != 0 && ex.sh_w1.nvfp4_scales != 0 &&
             ex.sh_w3.nvfp4_words != 0 && ex.sh_w3.nvfp4_scales != 0 &&
             ex.sh_w2.nvfp4_words != 0 && ex.sh_w2.nvfp4_scales != 0 &&
-            (r >= 512) && ((r & 15) == 0) && ((hidden & 63) == 0) && ((width & 31) == 0) &&
-            (top_k >= 2) &&
-            ws_->ensure_nvfp4(r * (max_hw >> 1), nv_m_pad128 * nv_kb_max_pad4, cu_s);
+            (r >= 128) && (((r & 15) == 0) || pad16_out_ok) && ((hidden & 63) == 0) &&
+            ((width & 31) == 0) && (top_k >= 2) &&
+            ws_->ensure_nvfp4(r_lt * (max_hw >> 1), nv_m_pad128 * nv_kb_max_pad4, cu_s);
         const bool can_fused_shared =
             !can_nvfp4_shared &&
             dsv41_prefill_dense_fp4_enabled() && dsv41_fused_shared_pf_enabled() &&
@@ -9236,9 +9255,13 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
                 reinterpret_cast<uint16_t*>(ws_->w4a4_q4), ws_->w4a4_s8, static_cast<int>(r),
                 hidden);
-            if ((r & 127u) != 0) {
+            if ((r_lt & 127u) != 0 || r_lt > r) {
               const size_t nv_kb_h = (((static_cast<size_t>(hidden) >> 4) + 3) / 4) * 4;
               cudaMemsetAsync(ws_->nvfp4_sf, 0, nv_m_pad128 * nv_kb_h, cu_s);
+              if (r_lt > r) {
+                cudaMemsetAsync(ws_->nvfp4_q4 + r * static_cast<size_t>(hidden >> 1), 0,
+                                (r_lt - r) * static_cast<size_t>(hidden >> 1), cu_s);
+              }
             }
             launch_quant_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                        static_cast<int64_t>(x_stride), ws_->nvfp4_q4, ws_->nvfp4_sf,
@@ -9250,10 +9273,10 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
 
           const uint64_t sh_g_bf16 = scratch_bf16;
           const uint64_t sh_u_bf16 =
-              scratch_bf16 + static_cast<uint64_t>(r) * static_cast<uint64_t>(width) * 2ull;
+              scratch_bf16 + static_cast<uint64_t>(r_lt) * static_cast<uint64_t>(width) * 2ull;
           auto run_lt_nvfp4 = [&](uint64_t w_words, uint64_t w_scales, uint32_t nn, uint32_t kk,
                                   uint64_t y_bf16, size_t ldy) -> bool {
-            const uint64_t akey = (static_cast<uint64_t>(r & 0xFFFFu) << 48) ^
+            const uint64_t akey = (static_cast<uint64_t>(r_lt & 0xFFFFu) << 48) ^
                                   (static_cast<uint64_t>(nn & 0xFFFFu) << 32) ^
                                   (static_cast<uint64_t>(kk & 0xFFFFu) << 16) ^
                                   static_cast<uint64_t>(ldy & 0xFFFFu);
@@ -9281,9 +9304,9 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                                                  &b_sf, sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS &&
                   cublasLtMatrixLayoutCreate(&entry.lA, CUDA_R_4F_E2M1, kk, nn, kk) ==
                       CUBLAS_STATUS_SUCCESS &&
-                  cublasLtMatrixLayoutCreate(&entry.lB, CUDA_R_4F_E2M1, kk, r, kk) ==
+                  cublasLtMatrixLayoutCreate(&entry.lB, CUDA_R_4F_E2M1, kk, r_lt, kk) ==
                       CUBLAS_STATUS_SUCCESS &&
-                  cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, nn, r,
+                  cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, nn, r_lt,
                                              static_cast<int64_t>(ldy)) == CUBLAS_STATUS_SUCCESS;
               if (lt_ok) {
                 cublasLtMatmulPreference_t pref = nullptr;
@@ -9337,9 +9360,13 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                            static_cast<uint32_t>(width), static_cast<uint32_t>(hidden), sh_u_bf16,
                            static_cast<size_t>(width));
           if (nv_sh_ok) {
-            if ((r & 127u) != 0) {
+            if ((r_lt & 127u) != 0 || r_lt > r) {
               const size_t nv_kb_w = (((static_cast<size_t>(width) >> 4) + 3) / 4) * 4;
               cudaMemsetAsync(ws_->nvfp4_sf, 0, nv_m_pad128 * nv_kb_w, cu_s);
+              if (r_lt > r) {
+                cudaMemsetAsync(ws_->nvfp4_q4 + r * static_cast<size_t>(width >> 1), 0,
+                                (r_lt - r) * static_cast<size_t>(width >> 1), cu_s);
+              }
             }
             launch_swiglu_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(sh_g_bf16),
                                         reinterpret_cast<const __nv_bfloat16*>(sh_u_bf16),
@@ -9991,7 +10018,15 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               reinterpret_cast<__nv_bfloat16*>(routed_act),
               static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
 
-          if ((width >> 5) <= 32) {
+          if ((width >> 5) <= 20) {
+            dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
+            k_mxfp4_decode_w2_accum<4><<<g2, 128, 0, cu_s>>>(
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+          } else if ((width >> 5) <= 32) {
             dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
             k_mxfp4_decode_w2_accum<8><<<g2, 128, 0, cu_s>>>(
                 reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),

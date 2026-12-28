@@ -62,7 +62,7 @@ class Dsv41NativeKernels {
   bool experts(Stream stream, const Dsv41Experts& ex, uint64_t x_bf16, size_t x_stride,
                uint64_t pick_i32, uint64_t wts_f32, uint64_t out_f32, uint64_t scratch_bf16,
                size_t r, size_t slots, float swiglu_limit, std::string& err,
-               uint64_t ws_w_bf16 = 0, bool out_bf16 = false) const;
+               uint64_t ws_w_bf16 = 0, bool out_bf16 = false, bool pad16_out_ok = false) const;
 
   // Returns true iff `experts(..., out_bf16=true)` is supported for `(ex, r)` on the current GPU
   // and environment settings (SM120+, !force_exact_moe(), r >= 256, W4A4/W4A8 + MXFP4/MXFP8 sh).

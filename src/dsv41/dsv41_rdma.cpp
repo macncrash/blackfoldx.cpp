@@ -1328,7 +1328,7 @@ struct Dsv41RdmaRing::Impl {
         const long v = std::strtol(e, nullptr, 10);
         if (v >= 0) return static_cast<size_t>(v);
       }
-      return size_t(16384);  // R >= 4 (covers C=1 spec R=6 & C=8 R=8 on 1-hop BF16 wire!)
+      return size_t(5120);  // R >= 1 (all decode steps use 1-hop FP8/BF16 wire!)
     }();
     const bool use_bf16 =
         io_bf16 ? ((count_elems & 7u) == 0)

@@ -81,16 +81,16 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.35, 19.27, 23.19, 25.17, 27.24, 28.88, 31.24, 33.17,
+    15.55, 19.30, 22.26, 24.93, 26.75, 28.50, 29.73, 32.00,
     40.46, 42.02, 43.80, 45.60, 47.40, 49.20, 51.00, 52.80,
 };
-constexpr double kDraftMs = 3.35;
+constexpr double kDraftMs = 3.20;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 15.35;
-  // Exact fit to measured graphed GB10 verify(R) curve:
-  // R=2:19.3, R=4:25.2, R=8:34.3, R=12:44.5, R=16:50.5, R=24:66.9, R=32:86.1 ms.
-  return 15.0 + 3.45 * std::pow(static_cast<double>(r - 1), 0.875);
+  if (r <= 1) return 15.55;
+  // Exact fit to measured graphed GB10 Wave AJ verify(R) curve:
+  // R=2:18.7, R=4:23.7, R=8:32.6, R=12:40.7, R=16:48.3, R=24:62.9, R=32:76.9 ms.
+  return 15.5 + 3.20 * std::pow(static_cast<double>(r - 1), 0.86);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -5893,7 +5893,7 @@ struct DeepSeekV41Engine::Impl {
           const long v = std::strtol(e, nullptr, 10);
           if (v >= 1) return static_cast<size_t>(v);
         }
-        return size_t(5);
+        return size_t(9);
       }();
       const uint64_t gate_pref_ptr =
           (w.is_native && R >= route_coal_min_r && gate_w_bf16[li]) ? gate_w_bf16[li] : lay.gate_w;
@@ -6032,7 +6032,7 @@ struct DeepSeekV41Engine::Impl {
                   const long v = std::strtol(e, nullptr, 10);
                   if (v >= 1) return static_cast<size_t>(v);
                 }
-                return size_t(5);
+                return size_t(9);
               }();
               const bool use_tc_route = w.is_native && (R >= route_coal_min_r) &&
                                         (R <= 48) && (gate_w_bf16[l] != 0);

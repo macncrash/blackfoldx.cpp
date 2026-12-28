@@ -11047,7 +11047,7 @@ bool Dsv41NativeKernels::linear_attn_in_batched(Stream stream, const Dsv41Linear
     if ((ls[i].fp4_words & 15u) != 0) coal_ok = false;
     if ((ls[i].n & 31u) != 0) all_n32 = false;
   }
-  const bool use_coal_bn32 = coal_ok && all_n32 && (M <= 32);
+  const bool use_coal_bn32 = coal_ok && all_n32 && (M >= 17 && M <= 32);
   const int tile_n = use_coal_bn32 ? 32 : 16;
   int total_blks = 0;
   for (size_t i = 0; i < ncalls; ++i) {

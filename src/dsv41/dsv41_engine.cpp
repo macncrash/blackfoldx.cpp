@@ -699,7 +699,7 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t dspark_base_block(int cfg_block) {
     static const size_t v = [] (int def_blk) {
-      const size_t fallback = static_cast<size_t>(std::clamp(std::max(def_blk, 7), 1, static_cast<int>(kMaxDraftBlock)));
+      const size_t fallback = static_cast<size_t>(std::clamp(def_blk, 1, static_cast<int>(kMaxDraftBlock)));
       const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK", fallback, kMaxDraftBlock);
       return std::max<size_t>(1, parsed);
     }(cfg_block);
@@ -709,8 +709,7 @@ struct DeepSeekV41Engine::Impl {
   static size_t dspark_hot_block(int cfg_block) {
     static const size_t v = [] (int def_blk) {
       const size_t base = dspark_base_block(def_blk);
-      const size_t fallback = std::max<size_t>(base, std::min<size_t>(12, kMaxDraftBlock));
-      const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK_HOT", fallback, kMaxDraftBlock);
+      const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK_HOT", base, kMaxDraftBlock);
       return std::max<size_t>(base, parsed);
     }(cfg_block);
     return v;
@@ -718,9 +717,9 @@ struct DeepSeekV41Engine::Impl {
 
   static size_t batch_spec_k_cap(size_t B) {
     static const size_t k_b2 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B2", 8, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B2", 5, kMaxDraftBlock);
     static const size_t k_b4 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 6, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
     static const size_t k_b8 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 5, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
@@ -1023,6 +1022,19 @@ struct DeepSeekV41Engine::Impl {
       return !e || e[0] != '0';
     }();
     return on;
+  }
+
+  static size_t rdma_overlap_sp_attn_bands() {
+    static const size_t v = [] {
+      size_t def = 2;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_SP_ATTN_OV_BANDS")) {
+        char* end = nullptr;
+        long p = std::strtol(e, &end, 10);
+        if (end && end != e && p >= 1) def = static_cast<size_t>(p);
+      }
+      return std::clamp<size_t>(def, 1, ChunkBufs::kMaxOvBands);
+    }();
+    return v;
   }
 
   static size_t rdma_overlap_attn_bands() {
@@ -2855,7 +2867,7 @@ struct DeepSeekV41Engine::Impl {
                            uint64_t pre_in, uint64_t norm_w, uint64_t pre_out, std::string& err,
                            bool want_dual_mxfp4 = false, bool want_nvfp4 = false,
                            bool* did_fused_quant = nullptr, bool skip_bf16_dst = false,
-                           bool skip_ag = false) {
+                           bool skip_ag = false, size_t ov_bands = 0) {
     if (did_fused_quant) *did_fused_quant = false;
     const size_t n = ch.n;
     const size_t d = cfg.hidden;
@@ -2886,6 +2898,7 @@ struct DeepSeekV41Engine::Impl {
     uint8_t* x_nv_q4 = nullptr;
     uint8_t* x_nv_sf = nullptr;
     if (skip_ag) {
+      if (ov_bands > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[ov_bands - 1], 0);
       const bool do_nv_sh = want_nvfp4 && !want_dual_mxfp4 && supports_q && (ch.sp_rows >= 512) &&
                             ((ch.sp_rows & 127u) == 0) && ((d & 63u) == 0) &&
                             native.prepare_fused_hc_nvfp4(cu_stream(), ch.sp_rows, d, &x_nv_q4,
@@ -2923,21 +2936,52 @@ struct DeepSeekV41Engine::Impl {
         !do_raw_nv && !do_nv && want_dual_mxfp4 && supports_q &&
         native.prepare_fused_hc_quant(cu_stream(), n, d, true, true, &x_h32_q4, &x_h32_s8,
                                       &x_raw_q4, &x_raw_s8);
-    if (ch.sp_rows > 0) {
-      uint32_t* own_h32_q4 = do_dual ? (x_h32_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
-      uint8_t* own_h32_s8 = do_dual ? (x_h32_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
-      uint32_t* own_raw_q4 = (do_dual || do_raw_nv) ? (x_raw_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
-      uint8_t* own_raw_s8 = (do_dual || do_raw_nv) ? (x_raw_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
+    if (ov_bands >= 2 && ch.sp_rows == ch.sp_n && (ch.sp_n % ov_bands == 0)) {
+      const size_t sub_sp_n = ch.sp_n / ov_bands;
       const bool emit_nv = do_nv || do_raw_nv;
-      if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
-                                 hc_params[2], pre_in, ch.post, ch.comb, norm_w, x_shard, pre_out,
-                                 ch.post, ch.comb, ch.part_tc, ch.sp_rows, d, cfg.hc_iters,
-                                 cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, own_h32_q4,
-                                 own_h32_s8, own_raw_q4, own_raw_s8, emit_nv ? x_nv_q4 : nullptr,
-                                 emit_nv ? x_nv_sf : nullptr, emit_nv ? ch.sp_r0 : 0) != 0) {
-        native.invalidate_quant_cache();
-        err = "launch_hc_fused_pre_tc(SP) failed";
-        return false;
+      for (size_t b = 0; b < ov_bands; ++b) {
+        cudaStreamWaitEvent(stream, ov_rdma_ev[b], 0);
+        const size_t off = b * sub_sp_n;
+        uint32_t* own_h32_q4 = do_dual ? (x_h32_q4 + (ch.sp_r0 + off) * (d >> 3)) : nullptr;
+        uint8_t* own_h32_s8 = do_dual ? (x_h32_s8 + (ch.sp_r0 + off) * (d >> 5)) : nullptr;
+        uint32_t* own_raw_q4 =
+            (do_dual || do_raw_nv) ? (x_raw_q4 + (ch.sp_r0 + off) * (d >> 3)) : nullptr;
+        uint8_t* own_raw_s8 =
+            (do_dual || do_raw_nv) ? (x_raw_s8 + (ch.sp_r0 + off) * (d >> 5)) : nullptr;
+        if (launch_hc_fused_pre_tc(
+                h_inout + off * wide * 2ull, h_alt_inout + off * wide * 2ull, has_posted,
+                posted + off * d * 2ull, fn_bf16, hc_params[1], hc_params[2],
+                pre_in + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
+                ch.comb + off * cfg.hc * cfg.hc * 4ull, norm_w, x_shard + off * d * 2ull,
+                pre_out + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
+                ch.comb + off * cfg.hc * cfg.hc * 4ull, ch.part_tc, sub_sp_n, d, cfg.hc_iters,
+                cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, own_h32_q4, own_h32_s8,
+                own_raw_q4, own_raw_s8, emit_nv ? x_nv_q4 : nullptr, emit_nv ? x_nv_sf : nullptr,
+                emit_nv ? (ch.sp_r0 + off) : 0) != 0) {
+          if (b + 1 < ov_bands) cudaStreamWaitEvent(stream, ov_rdma_ev[ov_bands - 1], 0);
+          native.invalidate_quant_cache();
+          err = "launch_hc_fused_pre_tc(SP banded) failed";
+          return false;
+        }
+      }
+    } else {
+      if (ov_bands > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[ov_bands - 1], 0);
+      if (ch.sp_rows > 0) {
+        uint32_t* own_h32_q4 = do_dual ? (x_h32_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
+        uint8_t* own_h32_s8 = do_dual ? (x_h32_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
+        uint32_t* own_raw_q4 = (do_dual || do_raw_nv) ? (x_raw_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
+        uint8_t* own_raw_s8 = (do_dual || do_raw_nv) ? (x_raw_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
+        const bool emit_nv = do_nv || do_raw_nv;
+        if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
+                                   hc_params[2], pre_in, ch.post, ch.comb, norm_w, x_shard, pre_out,
+                                   ch.post, ch.comb, ch.part_tc, ch.sp_rows, d, cfg.hc_iters,
+                                   cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, own_h32_q4,
+                                   own_h32_s8, own_raw_q4, own_raw_s8, emit_nv ? x_nv_q4 : nullptr,
+                                   emit_nv ? x_nv_sf : nullptr, emit_nv ? ch.sp_r0 : 0) != 0) {
+          native.invalidate_quant_cache();
+          err = "launch_hc_fused_pre_tc(SP) failed";
+          return false;
+        }
       }
     }
     if (has_posted) std::swap(h_inout, h_alt_inout);
@@ -4276,9 +4320,20 @@ struct DeepSeekV41Engine::Impl {
            w.is_native && fused_hc_enabled() && use_rdma_sum() && ch.n > 128)
               ? compute_ov_bands(ch.n, rdma_overlap_attn_bands(), 256, attn_ov_r0, attn_ov_br)
               : 0;
+      const size_t sp_attn_ov_want = rdma_overlap_sp_attn_bands();
+      const size_t sp_attn_ov_k =
+          (ch.sp_active && rdma_overlap_enabled() && comm_stream != nullptr && w.is_native &&
+           fused_hc_enabled() && use_rdma_sum() && sp_attn_ov_want >= 2 &&
+           ch.n == ch.sp_n * split.world && (ch.sp_n % sp_attn_ov_want == 0) &&
+           ((ch.sp_n / sp_attn_ov_want) >= 256) &&
+           (((ch.sp_n / sp_attn_ov_want) & 127u) == 0) &&
+           ((((ch.sp_n / sp_attn_ov_want) * cfg.hidden) & 31u) == 0))
+              ? sp_attn_ov_want
+              : 0;
       if (!pmark(pf_attn, [&]() {
             return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr,
-                                    attn_bf16, hc_amix_h32, /*skip_out_proj=*/attn_ov_k >= 2,
+                                    attn_bf16, hc_amix_h32,
+                                    /*skip_out_proj=*/(attn_ov_k >= 2 || sp_attn_ov_k >= 2),
                                     sp_attn_in);
           }))
         return false;
@@ -4300,7 +4355,75 @@ struct DeepSeekV41Engine::Impl {
       const int eff_rs_mode =
           (!Dsv41NativeKernels::force_exact_moe() && li >= 2 && li <= cfg.layers - 2) ? sp_rs_mode
                                                                                       : 0;
-      if (ch.sp_active) {
+      if (ch.sp_active && sp_attn_ov_k >= 2) {
+        // Stream-overlapped SP=4 pipeline: wo_a+wo_b(band b, keeping 8MB ch.u L2-hot!) on `stream`
+        // || ga Reduce-Scatter(band b-1) on `comm_stream` || SP FFN hc_pre_tc(band b) behind
+        // ga RS(band K-1), followed by SP All-Gather!
+        if (!pmark(pf_ga, [&]() -> bool {
+              const auto& lay = w.layers[li];
+              const size_t d = cfg.hidden;
+              const size_t hd = cfg.head_dim;
+              const size_t hl = split.heads(cfg);
+              const size_t hl_stride = std::max<size_t>(hl, 32);
+              const size_t groups = lay.groups;
+              const size_t gk = hl * hd / groups;
+              const size_t uw = groups * lay.wo_a[0].n;
+              const size_t sub_sp_n = ch.sp_n / sp_attn_ov_k;
+              for (size_t b = 0; b < sp_attn_ov_k; ++b) {
+                const uint64_t pa_band = ch.pa + b * split.world * sub_sp_n * d * 2ull;
+                const uint64_t ga_band = ch.ga + b * sub_sp_n * d * 2ull;
+                for (size_t r = 0; r < split.world; ++r) {
+                  const size_t r0_src = r * ch.sp_n + b * sub_sp_n;
+                  size_t col = 0;
+                  for (size_t g = 0; g < groups; ++g) {
+                    if (!mm_rows(sub_sp_n, lay.wo_a[g],
+                                 ch.o + (r0_src * hl_stride * hd + g * gk) * 2ull, hl_stride * hd,
+                                 ch.u + col * 2ull, false, uw, err)) {
+                      if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
+                      return false;
+                    }
+                    col += lay.wo_a[g].n;
+                  }
+                  if (!mm_rows(sub_sp_n, lay.wo_b, ch.u, uw, pa_band + r * sub_sp_n * d * 2ull,
+                               false, d, err)) {
+                    if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
+                    return false;
+                  }
+                }
+                cudaEventRecord(ov_comp_ev[b], stream);
+                cudaStreamWaitEvent(comm_stream, ov_comp_ev[b], 0);
+                if (!rdma.reduce_scatter_sum_bf16(pa_band, ga_band, sub_sp_n * d, cu_comm_stream(),
+                                                  err, /*overlap_mode=*/true, eff_rs_mode)) {
+                  cudaStreamWaitEvent(stream, ov_comp_ev[b], 0);
+                  return false;
+                }
+                cudaEventRecord(ov_rdma_ev[b], comm_stream);
+              }
+              const bool want_ffn_dual =
+                  (ch.n >= 128) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+                  (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
+                  (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
+                  (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0);
+              static const bool shared_nvfp4_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_SHARED_NVFP4");
+                return !e || e[0] != '0';
+              }();
+              const bool want_ffn_nv =
+                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) && ((ch.n & 127u) == 0) &&
+                  (lay.experts.sh_w1.nvfp4_words != 0) && (lay.experts.sh_w1.nvfp4_scales != 0) &&
+                  (lay.experts.sh_w3.nvfp4_words != 0) && (lay.experts.sh_w3.nvfp4_scales != 0) &&
+                  (lay.experts.sh_w2.nvfp4_words != 0) && (lay.experts.sh_w2.nvfp4_scales != 0) &&
+                  Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
+              const bool skip_x_bf16 =
+                  can_sp_route && want_ffn_dual &&
+                  Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
+              return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
+                                         ch.pre_a, lay.ffn_norm, ch.pre_f, err, want_ffn_dual,
+                                         /*want_nvfp4=*/want_ffn_nv, nullptr, skip_x_bf16,
+                                         /*skip_ag=*/false, sp_attn_ov_k);
+            }))
+          return false;
+      } else if (ch.sp_active) {
         if (!pmark(pf_ga, [&]() {
               return rdma.reduce_scatter_sum_bf16(ch.pa, ch.ga, ch.sp_n * cfg.hidden, cu_stream(),
                                                   err, false, eff_rs_mode);

@@ -82,7 +82,7 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
     15.55, 19.30, 22.26, 24.93, 26.75, 28.50, 29.73, 32.00,
-    40.46, 42.02, 43.80, 45.60, 47.40, 49.20, 51.00, 52.80,
+    34.70, 36.90, 39.10, 41.24, 43.20, 45.20, 47.20, 49.20,
 };
 constexpr double kDraftMs = 3.20;
 
@@ -809,7 +809,8 @@ struct DeepSeekV41Engine::Impl {
   static size_t dspark_hot_block(int cfg_block) {
     static const size_t v = [] (int def_blk) {
       const size_t base = dspark_base_block(def_blk);
-      const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK_HOT", base, kMaxDraftBlock);
+      const size_t parsed =
+          parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK_HOT", base, kMaxDraftBlock);
       return std::max<size_t>(base, parsed);
     }(cfg_block);
     return v;
@@ -6838,7 +6839,7 @@ struct DeepSeekV41Engine::Impl {
       const Dsv41Linear& head_lin =
           (head_rows > 64 && head_bf16.present())
               ? head_bf16
-              : ((head_rows >= 9 && head_draft.present()) ? head_draft : w.head);
+              : ((N > 1 && head_rows >= 9 && head_draft.present()) ? head_draft : w.head);
       uint64_t x = head_x, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;
@@ -8690,6 +8691,20 @@ struct DeepSeekV41Engine::Impl {
         }
         k_draft = choose_k_single(confs, steps);
         if (k_draft >= remaining) k_draft = remaining - 1;
+        // Snap hot-streak k_draft in {8, 9, 10} to cached graph shapes k=7 (R=8) or k=11 (R=12)
+        // to avoid cold graph-capture stalls on intermediate R=9..11 shapes.
+        if (k_draft >= 8 && k_draft <= 10) {
+          double surv = 1.0, exp7 = 1.0, exp11 = 1.0;
+          for (size_t kk = 1; kk <= steps && kk <= 11; ++kk) {
+            surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(confs[kk - 1])));
+            if (kk <= 7) exp7 += surv;
+            exp11 += surv;
+          }
+          const bool can11 = (steps >= 11 && remaining > 11);
+          const double r7 = exp7 / (kRoundMs[7] + kDraftMs);
+          const double r11 = can11 ? (exp11 / (kRoundMs[11] + kDraftMs)) : -1.0;
+          k_draft = (r11 > r7) ? 11 : 7;
+        }
       }
     }
 
@@ -8748,7 +8763,7 @@ struct DeepSeekV41Engine::Impl {
       st.sam_cooldown = 4;
     }
     if (!used_sam) {
-      st.dspark_hot = (k_draft >= 4 && accepted == k_draft);
+      st.dspark_hot = (k_draft >= 6 && accepted == k_draft);
     }
     st.seq.resize(base_pos + 1 + accepted);
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {
@@ -9702,6 +9717,20 @@ struct DeepSeekV41Engine::Impl {
         if (!draft_pass(0, pending_tok, q0, steps, drafts, confs, true, err)) return false;
         k_draft = choose_k_single(confs, steps);
         if (k_draft >= remaining) k_draft = remaining - 1;
+        // Snap hot-streak k_draft in {8, 9, 10} to cached graph shapes k=7 (R=8) or k=11 (R=12)
+        // to avoid cold graph-capture stalls on intermediate R=9..11 shapes.
+        if (k_draft >= 8 && k_draft <= 10) {
+          double surv = 1.0, exp7 = 1.0, exp11 = 1.0;
+          for (size_t kk = 1; kk <= steps && kk <= 11; ++kk) {
+            surv *= 1.0 / (1.0 + std::exp(-static_cast<double>(confs[kk - 1])));
+            if (kk <= 7) exp7 += surv;
+            exp11 += surv;
+          }
+          const bool can11 = (steps >= 11 && remaining > 11);
+          const double r7 = exp7 / (kRoundMs[7] + kDraftMs);
+          const double r11 = can11 ? (exp11 / (kRoundMs[11] + kDraftMs)) : -1.0;
+          k_draft = (r11 > r7) ? 11 : 7;
+        }
         if (prof_gen) {
           prof_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
           ++prof_draft_calls;

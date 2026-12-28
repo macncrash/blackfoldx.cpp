@@ -576,11 +576,37 @@ __device__ __forceinline__ void sm120_mma_mxf4f8_1x_16832(
 #endif
 }
 
+__device__ __forceinline__ uint64_t l2_evict_first_desc() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint64_t d;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(d));
+  return d;
+#else
+  return 0ull;
+#endif
+}
+
 __device__ __forceinline__ void cp_async16_cg(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr));
 #else
+  *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_cg_hint(void* smem_ptr, const void* gmem_ptr,
+                                                   uint64_t cache_hint) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  if (cache_hint != 0ull) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 ::"r"(smem_addr), "l"(gmem_ptr), "l"(cache_hint));
+  } else {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr));
+  }
+#else
+  (void)cache_hint;
   *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
 }
@@ -5536,9 +5562,10 @@ k_mxfp4_shared_w13_swiglu_h32(const uint8_t* __restrict__ W1, const uint8_t* __r
     } else {
       *reinterpret_cast<uint4*>(&smem.pipe.X[st][ld_r + 64][swz_c1 * 16]) = make_uint4(0, 0, 0, 0);
     }
+    const uint64_t w_evict_hint = l2_evict_first_desc();
     if (w1_ptr != nullptr && in_k) {
-      cp_async16_cg(&smem.pipe.W1[st][ld_r][swz_c0 * 16], w1_ptr + b_off);
-      cp_async16_cg(&smem.pipe.W3[st][ld_r][swz_c0 * 16], w3_ptr + b_off);
+      cp_async16_cg_hint(&smem.pipe.W1[st][ld_r][swz_c0 * 16], w1_ptr + b_off, w_evict_hint);
+      cp_async16_cg_hint(&smem.pipe.W3[st][ld_r][swz_c0 * 16], w3_ptr + b_off, w_evict_hint);
     } else {
       *reinterpret_cast<uint4*>(&smem.pipe.W1[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
       *reinterpret_cast<uint4*>(&smem.pipe.W3[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
@@ -5803,9 +5830,11 @@ k_mxfp4_prefill_w4a4_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* _
         *reinterpret_cast<uint4*>(&smem.pipe.X[st][ld_r + 64][swz_c1 * 16]) =
             make_uint4(0, 0, 0, 0);
       }
+      const uint64_t w_evict_hint =
+          (m_sub + kW4A4BM >= total_count) ? l2_evict_first_desc() : 0ull;
       if (w1_ptr != nullptr && in_k) {
-        cp_async16_cg(&smem.pipe.W1[st][ld_r][swz_c0 * 16], w1_ptr + b_off);
-        cp_async16_cg(&smem.pipe.W3[st][ld_r][swz_c0 * 16], w3_ptr + b_off);
+        cp_async16_cg_hint(&smem.pipe.W1[st][ld_r][swz_c0 * 16], w1_ptr + b_off, w_evict_hint);
+        cp_async16_cg_hint(&smem.pipe.W3[st][ld_r][swz_c0 * 16], w3_ptr + b_off, w_evict_hint);
       } else {
         *reinterpret_cast<uint4*>(&smem.pipe.W1[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&smem.pipe.W3[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
@@ -6409,13 +6438,16 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
           *reinterpret_cast<uint4*>(&smem.pipe.A[st][ld_r + 64][swz_c1 * 16]) =
               make_uint4(0, 0, 0, 0);
         }
+        const uint64_t w_evict_hint =
+            (m_sub + kW4A4BM >= total_count) ? l2_evict_first_desc() : 0ull;
         if (w_ptr0 != nullptr && in_k) {
-          cp_async16_cg(&smem.pipe.W2[st][ld_r][swz_c0 * 16], w_ptr0 + b_off);
+          cp_async16_cg_hint(&smem.pipe.W2[st][ld_r][swz_c0 * 16], w_ptr0 + b_off, w_evict_hint);
         } else {
           *reinterpret_cast<uint4*>(&smem.pipe.W2[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
         }
         if (w_ptr1 != nullptr && in_k) {
-          cp_async16_cg(&smem.pipe.W2[st][ld_r + 64][swz_c1 * 16], w_ptr1 + b_off);
+          cp_async16_cg_hint(&smem.pipe.W2[st][ld_r + 64][swz_c1 * 16], w_ptr1 + b_off,
+                             w_evict_hint);
         } else {
           *reinterpret_cast<uint4*>(&smem.pipe.W2[st][ld_r + 64][swz_c1 * 16]) =
               make_uint4(0, 0, 0, 0);

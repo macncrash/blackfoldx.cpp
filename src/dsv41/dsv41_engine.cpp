@@ -3492,7 +3492,37 @@ struct DeepSeekV41Engine::Impl {
       sh.kk = 0;
       return true;
     }
-    const size_t kk = std::min<size_t>(cfg.index_topk, n_comp_end);
+    static const size_t pf_idx_topk = [] {
+      size_t v = 256;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
+      }
+      return v;
+    }();
+    static const int pf_idx_min_layer = [] {
+      int v = 2;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MIN_LAYER"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 0 && p <= 40) v = static_cast<int>(p);
+      }
+      return v;
+    }();
+    static const size_t pf_idx_min_comp = [] {
+      size_t v = 1024;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MIN_COMP"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 0) v = static_cast<size_t>(p);
+      }
+      return v;
+    }();
+    const bool prune_idx = !Dsv41NativeKernels::force_exact_moe() &&
+                           (n > tri::kDecodeRowsDefault) &&
+                           (li >= pf_idx_min_layer && li <= cfg.layers - 2) &&
+                           (n_comp_end >= pf_idx_min_comp) &&
+                           (pf_idx_topk > 0 && pf_idx_topk < static_cast<size_t>(cfg.index_topk));
+    const size_t eff_topk = prune_idx ? pf_idx_topk : static_cast<size_t>(cfg.index_topk);
+    const size_t kk = std::min<size_t>(eff_topk, n_comp_end);
     static const bool sp_idx_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_SP_IDX");
       return !e || e[0] != '0';
@@ -3528,9 +3558,10 @@ struct DeepSeekV41Engine::Impl {
       return false;
     }
 
+    const bool has_pbufs = (ch.pbufs.tpos != 0 && ch.pbufs.cand != 0);
     const bool keyed =
         (li != cfg.candidate_source) && !(cfg.candidate_source < li) &&
-        (kk == static_cast<size_t>(cfg.index_topk));
+        (kk == eff_topk) && (has_pbufs || !tri::prunes(n_comp_end, kk));
     size_t rb = std::max<size_t>(
         16, std::min(m_tot, (size_t(1) << 26) / (4 * std::max<size_t>(n_comp_end, 1))));
     if (keyed && rb > kPrunedRows) rb = kPrunedRows;
@@ -3613,9 +3644,31 @@ struct DeepSeekV41Engine::Impl {
                                 true, ch.tmax, true, false, m, ih, id, err))
             return false;
         }
-        if (!tri::topk_select_pruned(tctx(), ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs,
-                                     ch.ktop, topk_cb, m, n_comp_end, err))
-          return false;
+        if (kk == static_cast<size_t>(cfg.index_topk)) {
+          if (!tri::topk_select_pruned(tctx(), ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs,
+                                       ch.ktop, topk_cb, m, n_comp_end, err))
+            return false;
+        } else if (!tri::prunes(n_comp_end, kk)) {
+          if (launch_topk_i64(ch.keys, n_comp_end, m, n_comp_end, kk, ch.ktop, cu_stream(), vr) !=
+                  0 ||
+              launch_topk_finish_i64(ch.ktop, vr, out, m, kk, cu_stream()) != 0) {
+            err = "native pruned topk(direct) failed";
+            return false;
+          }
+        } else {
+          const size_t nt = (n_comp_end + tri::kIndexTile - 1) / tri::kIndexTile;
+          if (launch_topk_i64(ch.tmax, nt, m, nt, kk, ch.ktop, cu_stream(), 0) != 0 ||
+              launch_topk_finish_i64(ch.ktop, ch.pbufs.every, ch.pbufs.tpos, m, kk, cu_stream()) !=
+                  0 ||
+              launch_gather_tiles_i64(ch.keys, n_comp_end, ch.pbufs.tpos, ch.pbufs.cand, m,
+                                      n_comp_end, kk, cu_stream()) != 0 ||
+              launch_topk_i64(ch.pbufs.cand, kk * tri::kIndexTile, m, kk * tri::kIndexTile, kk,
+                              ch.ktop, cu_stream(), 0) != 0 ||
+              launch_topk_finish_i64(ch.ktop, vr, out, m, kk, cu_stream()) != 0) {
+            err = "native pruned topk(2-stage) failed";
+            return false;
+          }
+        }
       } else {
         if (use_mxfp4_idx) {
           if (launch_mxfp4_index_score_sm120(q, scr_k4, idx_s, wb, vr, ch.score, 0, scr_q4, scr_qs,
@@ -3746,20 +3799,43 @@ struct DeepSeekV41Engine::Impl {
             if (!rdma.all_gather_bf16(qr_sh, ch.qr, ch.sp_n * lay.wq_a.n, cu_stream(), err,
                                       /*overlap_mode=*/false, ag_fp8, nullptr, qr_nvfp4))
               return false;
-            if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_stream(), err,
-                                      /*overlap_mode=*/false, ag_fp8, nullptr,
-                                      /*nvfp4_wire=*/false))
+            static const bool sp_attn_in_ov_on = [] {
+              const char* e = std::getenv("BLACKFOLD_DSV41_SP_ATTN_IN_OV");
+              return !e || e[0] != '0';
+            }();
+            const bool ov_kv_ag = sp_attn_in_ov_on && rdma_overlap_enabled() &&
+                                  comm_stream != nullptr && ov_comp_ev[0] != nullptr &&
+                                  ov_rdma_ev[0] != nullptr;
+            if (ov_kv_ag) {
+              cudaEventRecord(ov_comp_ev[0], stream);
+              cudaStreamWaitEvent(comm_stream, ov_comp_ev[0], 0);
+              if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_comm_stream(), err,
+                                        /*overlap_mode=*/true, ag_fp8, nullptr,
+                                        /*nvfp4_wire=*/false)) {
+                cudaStreamWaitEvent(stream, ov_comp_ev[0], 0);
+                return false;
+              }
+              cudaEventRecord(ov_rdma_ev[0], comm_stream);
+            } else {
+              if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_stream(), err,
+                                        /*overlap_mode=*/false, ag_fp8, nullptr,
+                                        /*nvfp4_wire=*/false))
+                return false;
+            }
+            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err)) {
+              if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
               return false;
-            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
-              return false;
+            }
             if (w.is_native && rd_dim <= 512) {
               if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
                                          rd_dim, false, cu_stream()) != 0) {
+                if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
                 err = "launch_rope_heads_bf16(ch.q) failed";
                 return false;
               }
             } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
                                         hl, hd, err, hl_stride)) {
+              if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
               return false;
             }
             if (start > lo) {
@@ -3769,6 +3845,7 @@ struct DeepSeekV41Engine::Impl {
                                  cu_stream());
             }
             launch_fill_iota_step_i64(ch.wlo, static_cast<int64_t>(lo), 0, 1, cu_stream());
+            if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
             return true;
           }
           if (n > 128) {
@@ -4578,7 +4655,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.72f;
+          float v = 0.65f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5769,7 +5846,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         static const float oea_thresh = [] {
-          float v = 0.72f;
+          float v = 0.65f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7426,7 +7503,7 @@ struct DeepSeekV41Engine::Impl {
           return false;
         if (cfg.experts <= 512 && cfg.top_k <= 16) {
           static const float pf_oea_thresh = [] {
-            float v = 0.72f;
+            float v = 0.65f;
             if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
               char* end = nullptr;
               float parsed = std::strtof(e, &end);

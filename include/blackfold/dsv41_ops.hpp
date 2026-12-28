@@ -38,6 +38,10 @@ int launch_gather_rows(uint64_t src, size_t src_ld_bytes, uint64_t idx_i64, uint
 
 int launch_topk_i64(uint64_t keys_i64, size_t ks, size_t rows, size_t n, size_t k, uint64_t top_i64,
                     Stream stream, uint64_t vis_i64 = 0);
+int launch_topk_finish_i64(uint64_t top_i64, uint64_t vis_i64, uint64_t out_i64, size_t rows,
+                           size_t k, Stream stream);
+int launch_gather_tiles_i64(uint64_t keys_i64, size_t ks, uint64_t tpos_i64, uint64_t cand_i64,
+                            size_t rows, size_t n, size_t k, Stream stream);
 int launch_topk_indices(uint64_t score_f32, size_t ss, size_t rows, size_t n, size_t k,
                         uint64_t vis_i64, uint64_t out_i64, Stream stream);
 int launch_iota_vis(uint64_t vis_i64, uint64_t out_i64, size_t nb, size_t rows, Stream stream);

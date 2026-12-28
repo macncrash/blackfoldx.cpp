@@ -541,6 +541,61 @@ __global__ void __launch_bounds__(512, 2)
   for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = (cols[i] < v) ? cols[i] : -1;
 }
 
+__global__ void __launch_bounds__(512, 2)
+    k_topk_finish_i64(const long long* __restrict__ top, const long long* __restrict__ vis,
+                      long long* __restrict__ out, int k) {
+  __shared__ long long cols[1024];
+  const int r = static_cast<int>(blockIdx.x);
+  const long long v = vis[r];
+  const long long* in_row = top + static_cast<long long>(r) * k;
+  long long* o = out + static_cast<long long>(r) * k;
+
+  int p = 1;
+  while (p < k) p <<= 1;
+  for (int i = threadIdx.x; i < k; i += blockDim.x) {
+    const unsigned int col =
+        0xFFFFFFFFu - static_cast<unsigned int>(static_cast<unsigned long long>(in_row[i]) & 0xFFFFFFFFull);
+    const long long c = static_cast<long long>(col);
+    cols[i] = (c < v) ? c : 0x7FFFFFFFFFFFFFFFll;
+  }
+  for (int i = k + threadIdx.x; i < p; i += blockDim.x) cols[i] = 0x7FFFFFFFFFFFFFFFll;
+  for (int size = 2; size <= p; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      __syncthreads();
+      for (int i = threadIdx.x; i < p; i += blockDim.x) {
+        const int j = i ^ stride;
+        if (j > i) {
+          const bool up = (i & size) == 0;
+          const long long a = cols[i], b = cols[j];
+          if ((a > b) == up) {
+            cols[i] = b;
+            cols[j] = a;
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = (cols[i] < v) ? cols[i] : -1ll;
+}
+
+__global__ void __launch_bounds__(256)
+    k_gather_tiles_i64(const long long* __restrict__ keys, long long ks,
+                       const long long* __restrict__ tpos, long long* __restrict__ cand,
+                       int n, int k) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int t = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 6);
+  const int j = static_cast<int>(threadIdx.x) & 63;
+  if (t >= k) return;
+  const long long col = tpos[static_cast<long long>(r) * k + t];
+  const long long base = (col >= 0) ? (col & ~63ll) : -1ll;
+  const long long idx = base + j;
+  const long long val = (base >= 0 && idx < static_cast<long long>(n))
+                            ? keys[static_cast<long long>(r) * ks + idx]
+                            : (-9223372036854775807ll - 1ll);
+  cand[(static_cast<long long>(r) * k + t) * 64ll + j] = val;
+}
+
 __global__ void k_iota_vis(const long long* vis, long long* out, int nb) {
   const int r = blockIdx.y;
   const long long v = vis[r];
@@ -1054,6 +1109,27 @@ int launch_topk_i64(uint64_t keys_i64, size_t ks, size_t rows, size_t n, size_t 
       reinterpret_cast<const long long*>(keys_i64), static_cast<long long>(ks), static_cast<int>(n),
       static_cast<int>(k), reinterpret_cast<const long long*>(vis_i64),
       reinterpret_cast<long long*>(top_i64));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_topk_finish_i64(uint64_t top_i64, uint64_t vis_i64, uint64_t out_i64, size_t rows,
+                           size_t k, Stream stream) {
+  if (rows == 0 || k == 0) return 0;
+  if (k > 1024) return static_cast<int>(cudaErrorInvalidValue);
+  k_topk_finish_i64<<<static_cast<uint32_t>(rows), 512, 0, stream>>>(
+      reinterpret_cast<const long long*>(top_i64), reinterpret_cast<const long long*>(vis_i64),
+      reinterpret_cast<long long*>(out_i64), static_cast<int>(k));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_gather_tiles_i64(uint64_t keys_i64, size_t ks, uint64_t tpos_i64, uint64_t cand_i64,
+                            size_t rows, size_t n, size_t k, Stream stream) {
+  if (rows == 0 || k == 0) return 0;
+  dim3 grid(static_cast<uint32_t>((k + 3) / 4), static_cast<uint32_t>(rows), 1u);
+  k_gather_tiles_i64<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const long long*>(keys_i64), static_cast<long long>(ks),
+      reinterpret_cast<const long long*>(tpos_i64), reinterpret_cast<long long*>(cand_i64),
+      static_cast<int>(n), static_cast<int>(k));
   return static_cast<int>(cudaGetLastError());
 }
 

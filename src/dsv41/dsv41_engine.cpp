@@ -2072,12 +2072,20 @@ struct DeepSeekV41Engine::Impl {
         bytes_pf4 += q4_bytes + s8_bytes;
         return true;
       };
+      static const bool prefill_comp_fp4_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_COMP_FP4");
+        return !e || e[0] != '0';
+      }();
       for (int li = 2; li <= cfg.layers - 2; ++li) {
         auto& lay = w.layers[li];
         if (!quant_pf4(lay.wq_a)) return false;
         if (!quant_pf4(lay.wkv)) return false;
         if (!quant_pf4(lay.wq_b)) return false;
         if (!quant_pf4(lay.idx_wq_b)) return false;
+        if (prefill_comp_fp4_on) {
+          if (!quant_pf4(lay.comp_wkv)) return false;
+          if (!quant_pf4(lay.comp_wgate)) return false;
+        }
         for (uint32_t g = 0; g < lay.groups && g < 4; ++g) {
           if (!quant_pf4(lay.wo_a[g])) return false;
         }
@@ -2808,7 +2816,7 @@ struct DeepSeekV41Engine::Impl {
                            uint64_t posted, const uint64_t hc_params[3], uint64_t hc_fn_bf16,
                            uint64_t pre_in, uint64_t norm_w, uint64_t pre_out, std::string& err,
                            bool want_dual_mxfp4 = false, bool want_nvfp4 = false,
-                           bool* did_fused_quant = nullptr) {
+                           bool* did_fused_quant = nullptr, bool skip_bf16_dst = false) {
     if (did_fused_quant) *did_fused_quant = false;
     const size_t n = ch.n;
     const size_t d = cfg.hidden;
@@ -2863,6 +2871,7 @@ struct DeepSeekV41Engine::Impl {
       q_out.h32_s8 = x_h32_s8;
       q_out.valid_n4 = n * (d >> 2);
       q_out.d4 = d >> 2;
+      q_out.skip_bf16_dst = skip_bf16_dst;
       q_ptr = &q_out;
     } else if (do_nv) {
       q_out.nv_q4_u16 = reinterpret_cast<uint16_t*>(x_nv_q4);
@@ -3918,6 +3927,14 @@ struct DeepSeekV41Engine::Impl {
                                     attn_bf16, hc_amix_h32, /*skip_out_proj=*/attn_ov_k >= 2);
           }))
         return false;
+      static const bool sp_route_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_SP_ROUTE");
+        return !e || e[0] != '0';
+      }();
+      const size_t sl_ffn = cfg.top_k + 1;
+      const bool can_sp_route =
+          ch.sp_active && sp_route_on && (ch.n > tri::kDecodeRowsDefault) &&
+          (ch.sp_n * split.world <= ch.cap) && ((ch.sp_n * sl_ffn) % 4u == 0u);
       if (ch.sp_active) {
         if (!pmark(pf_ga, [&]() {
               return rdma.reduce_scatter_sum_bf16(ch.pa, ch.ga, ch.sp_n * cfg.hidden, cu_stream(),
@@ -3931,9 +3948,12 @@ struct DeepSeekV41Engine::Impl {
                   (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
                   (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
                   (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0);
+              const bool skip_x_bf16 =
+                  can_sp_route && want_ffn_dual &&
+                  Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
               return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
                                          ch.pre_a, lay.ffn_norm, ch.pre_f, err, want_ffn_dual,
-                                         /*want_nvfp4=*/false);
+                                         /*want_nvfp4=*/false, nullptr, skip_x_bf16);
             }))
           return false;
       } else if (attn_ov_k >= 2) {
@@ -4073,6 +4093,51 @@ struct DeepSeekV41Engine::Impl {
                     return false;
                   }
                 }
+              } else if (can_sp_route) {
+                uint64_t gw_bf16 = gate_w_bf16[li];
+                if (!gw_bf16) {
+                  launch_f16_to_bf16(lay.gate_w, ch.ws_w, cfg.experts * cfg.hidden, cu_stream());
+                  gw_bf16 = ch.ws_w;
+                }
+                const uint64_t x_sh = ch.x + ch.sp_r0 * cfg.hidden * 2ull;
+                const uint64_t pick_sh = ch.pick + ch.sp_r0 * sl * 4ull;
+                const uint64_t wts_sh = ch.wts + ch.sp_r0 * sl * 4ull;
+                if (ch.sp_rows > 0) {
+                  if (!blas_bf16_xwT_f32(x_sh, gw_bf16, ch.logits, ch.sp_rows, cfg.hidden,
+                                         cfg.experts, cfg.experts, err))
+                    return false;
+                  if (cfg.experts <= 512 && cfg.top_k <= 16) {
+                    if (launch_dsv41_route_topk_oea(
+                            ch.logits, lay.gate_b, pick_sh, wts_sh, ch.sp_rows,
+                            static_cast<size_t>(cfg.experts), static_cast<size_t>(cfg.top_k), sl,
+                            static_cast<int32_t>(shared_id), cfg.routed_scaling,
+                            do_oea ? prefill_oea_min_k : cfg.top_k,
+                            do_oea ? prefill_oea_thresh : 0.0f, prefill_oea_renorm,
+                            cu_stream()) != 0) {
+                      err = "launch_dsv41_route_topk_oea(SP) failed";
+                      return false;
+                    }
+                  } else {
+                    if (!tri::route(tctx(), ch.logits, 0, lay.gate_b, cfg.top_k, cfg.routed_scaling,
+                                    shared_id, pick_sh, wts_sh, ch.sp_rows, cfg.experts, sl, err))
+                      return false;
+                    if (do_oea) {
+                      if (launch_oea_prune_pick(pick_sh, wts_sh, ch.sp_rows, sl,
+                                                static_cast<size_t>(cfg.top_k), prefill_oea_min_k,
+                                                prefill_oea_thresh, prefill_oea_renorm,
+                                                cu_stream()) != 0) {
+                        err = "launch_oea_prune_pick(SP) failed";
+                        return false;
+                      }
+                    }
+                  }
+                }
+                if (!rdma.all_gather_f32(ch.pick + ch.sp_r0 * sl * 4ull, ch.pick, ch.sp_n * sl,
+                                         cu_stream(), err))
+                  return false;
+                if (!rdma.all_gather_f32(ch.wts + ch.sp_r0 * sl * 4ull, ch.wts, ch.sp_n * sl,
+                                         cu_stream(), err))
+                  return false;
               } else {
                 uint64_t gw_bf16 = gate_w_bf16[li];
                 if (!gw_bf16) {

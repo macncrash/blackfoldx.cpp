@@ -867,7 +867,11 @@ __global__ void __launch_bounds__(kCollectThreads)
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const float4 v = load_and_unpack_fp8_f4(in_q8, in_s8, i);
       if constexpr (IoBf16) {
-        out[i] = pack_f4_to_bf16x4(v);
+        if constexpr (QuantMode == 1) {
+          if (!q_out.skip_bf16_dst) out[i] = pack_f4_to_bf16x4(v);
+        } else {
+          out[i] = pack_f4_to_bf16x4(v);
+        }
       } else {
         out[i] = v;
       }
@@ -1244,7 +1248,11 @@ __global__ void __launch_bounds__(kCollectThreads)
       const float sc_q = __half2float(
           __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
       const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
-      out[i] = pack_f4_to_bf16x4(v);
+      if constexpr (QuantMode == 1) {
+        if (!q_out.skip_bf16_dst) out[i] = pack_f4_to_bf16x4(v);
+      } else {
+        out[i] = pack_f4_to_bf16x4(v);
+      }
       if constexpr (QuantMode == 1) {
         const size_t g4 = p_g4_base + static_cast<size_t>(i);
         uint16_t raw_u16 = 0u, h32_u16 = 0u;

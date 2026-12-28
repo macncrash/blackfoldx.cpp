@@ -202,6 +202,7 @@ struct RdmaAgQuantOut {
   size_t d4 = 0;                   // d / 4
   int kb_pad4 = 0;                 // (((d / 16) + 3) / 4) * 4
   size_t stripe_off4 = 0;          // populated per stripe by all_gather_bf16
+  bool skip_bf16_dst = false;      // skip writing BF16 peer shards when QuantMode==1 + SP-route
 };
 
 int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,

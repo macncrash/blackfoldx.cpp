@@ -779,15 +779,65 @@ __global__ void __launch_bounds__(kCollectThreads)
   }
 }
 
+__device__ __forceinline__ uint8_t rdma_sm120_cvt_f32x2_e2m1x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t out;
+  asm("{\n\t"
+      ".reg .b8 tmp;\n\t"
+      "cvt.rn.satfinite.e2m1x2.f32 tmp, %2, %1;\n\t"
+      "cvt.u32.u8 %0, tmp;\n\t"
+      "}"
+      : "=r"(out)
+      : "f"(a), "f"(b));
+  return static_cast<uint8_t>(out);
+#else
+  (void)a;
+  (void)b;
+  return 0u;
+#endif
+}
+
+__device__ __forceinline__ size_t rdma_nvfp4_sf_offset(int row, int kb, int K_blocks_pad4) {
+  const size_t tile_r = static_cast<size_t>(row >> 7);
+  const size_t tile_k = static_cast<size_t>(kb >> 2);
+  const size_t r4 = static_cast<size_t>((row >> 5) & 3);
+  const size_t r32 = static_cast<size_t>(row & 31);
+  const size_t k4 = static_cast<size_t>(kb & 3);
+  return ((tile_r * static_cast<size_t>(K_blocks_pad4 >> 2) + tile_k) << 9) + (r32 << 4) +
+         (r4 << 2) + k4;
+}
+
+__device__ __forceinline__ void rdma_quant_e2m1_sub8(float v0, float v1, float v2, float v3,
+                                                     uint32_t sub8_mask, uint16_t& out_u16,
+                                                     uint8_t& out_sc) {
+  float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+  am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 1, 8));
+  am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 2, 8));
+  am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 4, 8));
+  uint8_t sc_u8 = 127u;
+  float inv_sc = 0.0f;
+  if (am > 0.0f && isfinite(am)) {
+    const uint32_t bits = __float_as_uint(am * (1.0f / 6.0f));
+    const int exp = max(1, min(254, static_cast<int>((bits + 0x007FFFFFu) >> 23)));
+    sc_u8 = static_cast<uint8_t>(exp);
+    inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
+  }
+  const uint8_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v0 * inv_sc, v1 * inv_sc);
+  const uint8_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v2 * inv_sc, v3 * inv_sc);
+  out_u16 = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+  out_sc = sc_u8;
+}
+
 // Phase 2 Collect (FP8 E4M3 1x32 block-scaled wire):
-// Unpacks peers' reduced shards -> dst[p * peer_stride_n4] (FP32 or BF16). Requires (shard_n4%8)==0.
-template <bool IoBf16>
+// Unpacks peers' reduced shards -> dst[p * peer_stride_n4] (FP32 or BF16), and optionally fuses
+// QuantMode=1 (Dual MXFP4 Raw+H32) or QuantMode=2 (NVFP4 VEC16_UE4M3) directly from registers.
+template <bool IoBf16, int QuantMode = 0>
 __global__ void __launch_bounds__(kCollectThreads)
     dsv41_rdma_ag_collect_fp8_kernel(
         std::conditional_t<IoBf16, uint2, float4>* __restrict__ dst, int shard_n4,
         size_t peer_stride_n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq,
         int rank, int world, int slots, uint64_t max_bytes, const uint64_t* abort_word, int pdl,
-        int ag_lag) {
+        int ag_lag, RdmaAgQuantOut q_out) {
   using IoT = std::conditional_t<IoBf16, uint2, float4>;
   pdl_enter(pdl);
   const uint64_t q2 = *seq - static_cast<uint64_t>(ag_lag);
@@ -802,18 +852,89 @@ __global__ void __launch_bounds__(kCollectThreads)
   __syncthreads();
   const int stride = gridDim.x * blockDim.x;
   const size_t scale_off = static_cast<size_t>(shard_n4) * 4ull;
+  const int t8 = static_cast<int>(threadIdx.x) & 7;
+  const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
+  const int t4 = static_cast<int>(threadIdx.x) & 3;
+  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
   for (int p = 0; p < world; ++p) {
     if (p == rank) continue;
     const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
     const auto* in_q8 = reinterpret_cast<const uint32_t*>(in_base);
     const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
     IoT* out = dst + static_cast<size_t>(p) * peer_stride_n4;
+    const size_t p_g4_base = static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const float4 v = load_and_unpack_fp8_f4(in_q8, in_s8, i);
       if constexpr (IoBf16) {
         out[i] = pack_f4_to_bf16x4(v);
       } else {
         out[i] = v;
+      }
+      if constexpr (QuantMode == 1) {
+        const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        uint16_t raw_u16 = 0u, h32_u16 = 0u;
+        uint8_t raw_sc = 127u, h32_sc = 127u;
+        rdma_quant_e2m1_sub8(v.x, v.y, v.z, v.w, sub8_mask, raw_u16, raw_sc);
+        float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+        float h0 = a0 + a2, h1 = a1 + a3, h2 = a0 - a2, h3 = a1 - a3;
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 1, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 1, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 1, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 1, 8);
+          if (t8 & 1) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 2, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 2, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 2, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 2, 8);
+          if (t8 & 2) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 4, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 4, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 4, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 4, 8);
+          if (t8 & 4) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        h0 *= 0.17677669529663688f;
+        h1 *= 0.17677669529663688f;
+        h2 *= 0.17677669529663688f;
+        h3 *= 0.17677669529663688f;
+        rdma_quant_e2m1_sub8(h0, h1, h2, h3, sub8_mask, h32_u16, h32_sc);
+        if (g4 < q_out.valid_n4) {
+          q_out.raw_q4_u16[g4] = raw_u16;
+          q_out.h32_q4_u16[g4] = h32_u16;
+          if (t8 == 0) {
+            q_out.raw_s8[g4 >> 3] = raw_sc;
+            q_out.h32_s8[g4 >> 3] = h32_sc;
+          }
+        }
+      } else if constexpr (QuantMode == 2) {
+        const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 1, 4));
+        am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 2, 4));
+        const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+        const __nv_fp8_storage_t sc_raw =
+            __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+        const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+        const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+        const uint8_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v.x * inv_sc, v.y * inv_sc);
+        const uint8_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v.z * inv_sc, v.w * inv_sc);
+        if (g4 < q_out.valid_n4) {
+          q_out.nv_q4_u16[g4] = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+          if (t4 == 0) {
+            const size_t row = g4 / q_out.d4;
+            const size_t kb = (g4 - row * q_out.d4) >> 2;
+            q_out.nv_sf[rdma_nvfp4_sf_offset(static_cast<int>(row), static_cast<int>(kb),
+                                             q_out.kb_pad4)] = static_cast<uint8_t>(sc_raw);
+          }
+        }
       }
     }
   }
@@ -1186,7 +1307,8 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
                                const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
-                               Stream stream, int ag_lag, bool io_bf16, size_t peer_stride_n4) {
+                               Stream stream, int ag_lag, bool io_bf16, size_t peer_stride_n4,
+                               const RdmaAgQuantOut* quant_out) {
   if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
   const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
   const uint64_t per = static_cast<uint64_t>(kCollectThreads) * std::max<uint32_t>(1, collect_grain);
@@ -1194,14 +1316,34 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
   const int blocks =
       static_cast<int>(std::clamp<uint64_t>(raw_b, 1, std::max<uint32_t>(1, collect_blocks)));
   int pdl_i = pdl ? 1 : 0;
+  RdmaAgQuantOut qo{};
+  int qmode = 0;
+  if (quant_out && io_bf16) {
+    qo = *quant_out;
+    if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
+      qmode = 1;
+    } else if (qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
+      qmode = 2;
+    }
+  }
   if (io_bf16) {
-    dsv41_rdma_ag_collect_fp8_kernel<true><<<blocks, kCollectThreads, 0, stream>>>(
-        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
-        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+    if (qmode == 1) {
+      dsv41_rdma_ag_collect_fp8_kernel<true, 1><<<blocks, kCollectThreads, 0, stream>>>(
+          static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+          seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+    } else if (qmode == 2) {
+      dsv41_rdma_ag_collect_fp8_kernel<true, 2><<<blocks, kCollectThreads, 0, stream>>>(
+          static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+          seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+    } else {
+      dsv41_rdma_ag_collect_fp8_kernel<true, 0><<<blocks, kCollectThreads, 0, stream>>>(
+          static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+          seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+    }
   } else {
-    dsv41_rdma_ag_collect_fp8_kernel<false><<<blocks, kCollectThreads, 0, stream>>>(
+    dsv41_rdma_ag_collect_fp8_kernel<false, 0><<<blocks, kCollectThreads, 0, stream>>>(
         static_cast<float4*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
-        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag);
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
   }
   return static_cast<int>(cudaGetLastError());
 }

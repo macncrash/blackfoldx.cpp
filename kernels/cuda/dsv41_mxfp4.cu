@@ -1624,6 +1624,182 @@ k_mxfp4_f16s_tc_gemm_batched_bf16(const __nv_bfloat16* __restrict__ X_base, int6
   }
 }
 
+// Native Blackwell SM120a/SM121a FP8 E4M3 x FP8 E4M3 (UE8M0 1x32) TC GEMM for lm_head (fmt==3,
+// M in [13, 64], N=32000, K=5120): halves lm_head bandwidth vs head_bf16 (168 MB vs 328 MB/step).
+template <int kBM, int kN2, bool kOutF32>
+__global__ void __launch_bounds__(128, (kBM <= 32) ? 4 : 2)
+k_fp8_1x32_tc_gemm_sm120(const uint8_t* __restrict__ X_q8, const uint8_t* __restrict__ X_s8,
+                         const uint8_t* __restrict__ W_q8, const uint8_t* __restrict__ W_s8,
+                         void* __restrict__ Y, int64_t ldy, int M, int N, int K) {
+  static_assert((kBM % 8) == 0 && kBM >= 16 && kBM <= 64, "kBM must be 16..64 multiple of 8");
+  constexpr int kMi = kBM / 8;
+
+  __shared__ float s_red[3][kN2][kMi][32][4];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int n0 = static_cast<int>(blockIdx.x) * (kN2 * 16);
+  const int nb = K >> 5;
+  const int64_t k_u32 = K >> 2;
+
+  int row0[kN2], row1[kN2];
+  bool live0[kN2], live1[kN2];
+  const uint32_t* w_r0[kN2];
+  const uint32_t* w_r1[kN2];
+  const uint8_t* sw_r0[kN2];
+  const uint8_t* sw_r1[kN2];
+#pragma unroll
+  for (int ni = 0; ni < kN2; ++ni) {
+    row0[ni] = n0 + ni * 16 + g;
+    row1[ni] = row0[ni] + 8;
+    live0[ni] = (row0[ni] < N);
+    live1[ni] = (row1[ni] < N);
+    w_r0[ni] = reinterpret_cast<const uint32_t*>(W_q8) +
+               static_cast<int64_t>(live0[ni] ? row0[ni] : 0) * k_u32;
+    w_r1[ni] = reinterpret_cast<const uint32_t*>(W_q8) +
+               static_cast<int64_t>(live1[ni] ? row1[ni] : 0) * k_u32;
+    sw_r0[ni] = W_s8 + static_cast<int64_t>(live0[ni] ? row0[ni] : 0) * nb;
+    sw_r1[ni] = W_s8 + static_cast<int64_t>(live1[ni] ? row1[ni] : 0) * nb;
+  }
+
+  const uint32_t* x_q32 = reinterpret_cast<const uint32_t*>(X_q8);
+  float acc[kN2][kMi][4] = {};
+
+  for (int b = wid; b < nb; b += 4) {
+    const int64_t kb0 = static_cast<int64_t>(b) * 8 + t;
+    const int64_t kb1 = kb0 + 4;
+    uint32_t b0[kMi], b1[kMi], sb[kMi];
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+      const int xr = mi * 8 + g;
+      if (xr < M) {
+        const int64_t xoff = static_cast<int64_t>(xr) * k_u32;
+        b0[mi] = __ldg(x_q32 + xoff + kb0);
+        b1[mi] = __ldg(x_q32 + xoff + kb1);
+        sb[mi] = (t == 0) ? static_cast<uint32_t>(__ldg(X_s8 + static_cast<int64_t>(xr) * nb + b))
+                          : 0u;
+      } else {
+        b0[mi] = 0u;
+        b1[mi] = 0u;
+        sb[mi] = 0u;
+      }
+    }
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+      const uint32_t a0 = live0[ni] ? ld_global_nc_na_u32(w_r0[ni] + kb0) : 0u;
+      const uint32_t a1 = live1[ni] ? ld_global_nc_na_u32(w_r1[ni] + kb0) : 0u;
+      const uint32_t a2 = live0[ni] ? ld_global_nc_na_u32(w_r0[ni] + kb1) : 0u;
+      const uint32_t a3 = live1[ni] ? ld_global_nc_na_u32(w_r1[ni] + kb1) : 0u;
+      const uint32_t sa =
+          (t == 0) ? (live0[ni] ? static_cast<uint32_t>(__ldg(sw_r0[ni] + b)) : 127u)
+                   : ((t == 1) ? (live1[ni] ? static_cast<uint32_t>(__ldg(sw_r1[ni] + b)) : 127u)
+                               : 0u);
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        sm120_mma_mxf8_1x_16832(acc[ni][mi], a0, a1, a2, a3, b0[mi], b1[mi], sa, sb[mi]);
+      }
+    }
+  }
+
+  if (wid > 0) {
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        s_red[wid - 1][ni][mi][lane][0] = acc[ni][mi][0];
+        s_red[wid - 1][ni][mi][lane][1] = acc[ni][mi][1];
+        s_red[wid - 1][ni][mi][lane][2] = acc[ni][mi][2];
+        s_red[wid - 1][ni][mi][lane][3] = acc[ni][mi][3];
+      }
+    }
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+#pragma unroll
+    for (int ni = 0; ni < kN2; ++ni) {
+#pragma unroll
+      for (int mi = 0; mi < kMi; ++mi) {
+        const float v0 = acc[ni][mi][0] + s_red[0][ni][mi][lane][0] + s_red[1][ni][mi][lane][0] +
+                         s_red[2][ni][mi][lane][0];
+        const float v1 = acc[ni][mi][1] + s_red[0][ni][mi][lane][1] + s_red[1][ni][mi][lane][1] +
+                         s_red[2][ni][mi][lane][1];
+        const float v2 = acc[ni][mi][2] + s_red[0][ni][mi][lane][2] + s_red[1][ni][mi][lane][2] +
+                         s_red[2][ni][mi][lane][2];
+        const float v3 = acc[ni][mi][3] + s_red[0][ni][mi][lane][3] + s_red[1][ni][mi][lane][3] +
+                         s_red[2][ni][mi][lane][3];
+        const int m0 = mi * 8 + 2 * t;
+        const int m1 = m0 + 1;
+        if constexpr (kOutF32) {
+          float* Yf = static_cast<float*>(Y);
+          if (m0 < M) {
+            if (live0[ni]) Yf[static_cast<int64_t>(m0) * ldy + row0[ni]] = v0;
+            if (live1[ni]) Yf[static_cast<int64_t>(m0) * ldy + row1[ni]] = v2;
+          }
+          if (m1 < M) {
+            if (live0[ni]) Yf[static_cast<int64_t>(m1) * ldy + row0[ni]] = v1;
+            if (live1[ni]) Yf[static_cast<int64_t>(m1) * ldy + row1[ni]] = v3;
+          }
+        } else {
+          __nv_bfloat16* Yb = static_cast<__nv_bfloat16*>(Y);
+          if (m0 < M) {
+            if (live0[ni]) Yb[static_cast<int64_t>(m0) * ldy + row0[ni]] = __float2bfloat16_rn(v0);
+            if (live1[ni]) Yb[static_cast<int64_t>(m0) * ldy + row1[ni]] = __float2bfloat16_rn(v2);
+          }
+          if (m1 < M) {
+            if (live0[ni]) Yb[static_cast<int64_t>(m1) * ldy + row0[ni]] = __float2bfloat16_rn(v1);
+            if (live1[ni]) Yb[static_cast<int64_t>(m1) * ldy + row1[ni]] = __float2bfloat16_rn(v3);
+          }
+        }
+      }
+    }
+  }
+}
+
+void launch_fp8_1x32_tc_gemm_sm120(const uint8_t* X_q8, const uint8_t* X_s8, const uint8_t* W_q8,
+                                   const uint8_t* W_s8, void* Y, int64_t ldy, bool y_f32, size_t m,
+                                   int N, int K, cudaStream_t cu_s) {
+  const int M = static_cast<int>(m);
+  const uint32_t g32 = static_cast<uint32_t>((N + 31) / 32);
+  if (y_f32) {
+    if (M <= 16)
+      k_fp8_1x32_tc_gemm_sm120<16, 2, true><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                   M, N, K);
+    else if (M <= 24)
+      k_fp8_1x32_tc_gemm_sm120<24, 2, true><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                   M, N, K);
+    else if (M <= 32)
+      k_fp8_1x32_tc_gemm_sm120<32, 2, true><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                   M, N, K);
+    else if (M <= 48)
+      k_fp8_1x32_tc_gemm_sm120<48, 2, true><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                   M, N, K);
+    else
+      k_fp8_1x32_tc_gemm_sm120<64, 2, true><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                   M, N, K);
+  } else {
+    if (M <= 16)
+      k_fp8_1x32_tc_gemm_sm120<16, 2, false><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                    M, N, K);
+    else if (M <= 24)
+      k_fp8_1x32_tc_gemm_sm120<24, 2, false><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                    M, N, K);
+    else if (M <= 32)
+      k_fp8_1x32_tc_gemm_sm120<32, 2, false><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                    M, N, K);
+    else if (M <= 48)
+      k_fp8_1x32_tc_gemm_sm120<48, 2, false><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                    M, N, K);
+    else
+      k_fp8_1x32_tc_gemm_sm120<64, 2, false><<<g32, 128, 0, cu_s>>>(X_q8, X_s8, W_q8, W_s8, Y, ldy,
+                                                                    M, N, K);
+  }
+}
+
 void launch_mxfp4_f16s_tc_gemm(const __nv_bfloat16* X, int64_t ldx, const uint8_t* W,
                                const __half* S, void* Y, int64_t ldy, int y_f32, size_t m, int N,
                                int K, cudaStream_t cu_s,
@@ -8330,11 +8506,26 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                         static_cast<int>(l.k), cu_s);
   } else if (l.fmt == 3) {
     if (ws_ && !reuse_x_q8) ws_->reset_quant_cache();
-    launch_fp8_1x32_gemv_mr(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                            static_cast<int64_t>(ldx), reinterpret_cast<const uint8_t*>(l.words),
-                            reinterpret_cast<const uint8_t*>(l.scales), reinterpret_cast<void*>(y),
-                            static_cast<int64_t>(ldy), y_f32 ? 1 : 0, m, static_cast<int>(l.n),
-                            static_cast<int>(l.k), cu_s);
+    if (!g_force_exact_moe && m >= 13 && m <= 64 && ((l.k & 31) == 0) && (ws_ != nullptr) &&
+        dsv41_device_is_sm120() &&
+        ws_->ensure_mxfp8(m * static_cast<size_t>(l.k), m * static_cast<size_t>(l.k >> 5), cu_s)) {
+      dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
+      k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(ldx),
+          reinterpret_cast<uint32_t*>(ws_->mxfp8_x_q8), ws_->mxfp8_x_s8, static_cast<int>(m),
+          static_cast<int>(l.k));
+      launch_fp8_1x32_tc_gemm_sm120(ws_->mxfp8_x_q8, ws_->mxfp8_x_s8,
+                                    reinterpret_cast<const uint8_t*>(l.words),
+                                    reinterpret_cast<const uint8_t*>(l.scales),
+                                    reinterpret_cast<void*>(y), static_cast<int64_t>(ldy), y_f32, m,
+                                    static_cast<int>(l.n), static_cast<int>(l.k), cu_s);
+    } else {
+      launch_fp8_1x32_gemv_mr(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                              static_cast<int64_t>(ldx), reinterpret_cast<const uint8_t*>(l.words),
+                              reinterpret_cast<const uint8_t*>(l.scales),
+                              reinterpret_cast<void*>(y), static_cast<int64_t>(ldy), y_f32 ? 1 : 0,
+                              m, static_cast<int>(l.n), static_cast<int>(l.k), cu_s);
+    }
   } else {
     err = "Dsv41NativeKernels::linear called on non-native Dsv41Linear fmt=" + std::to_string(l.fmt);
     return false;

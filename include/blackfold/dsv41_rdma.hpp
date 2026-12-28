@@ -189,12 +189,28 @@ int launch_rdma_rs_collect_ag_stage_fp8(const void* src, void* dst, int shard_n4
                                         int fence_mode, uint32_t blocks, bool pdl, Stream stream,
                                         int rs_lag = 0, bool io_bf16 = false);
 
+// Optional fused activation quantization outputs emitted directly in registers during SP=4
+// AG collect (1x32 FP8 wire -> BF16 ch.x + Dual MXFP4 or cuBLASLt NVFP4 with zero extra DRAM read).
+struct RdmaAgQuantOut {
+  uint16_t* raw_q4_u16 = nullptr;  // [n, d/4] u16 (alias of u32 [n, d/8])
+  uint8_t* raw_s8 = nullptr;       // [n, d/32] UE8M0
+  uint16_t* h32_q4_u16 = nullptr;  // [n, d/4] u16 (alias of u32 [n, d/8])
+  uint8_t* h32_s8 = nullptr;       // [n, d/32] UE8M0
+  uint16_t* nv_q4_u16 = nullptr;   // [n, d/4] u16 (alias of u8 [n, d/2])
+  uint8_t* nv_sf = nullptr;        // 128x4 swizzled VEC16_UE4M3 scales
+  size_t valid_n4 = 0;             // n * (d / 4)
+  size_t d4 = 0;                   // d / 4
+  int kb_pad4 = 0;                 // (((d / 16) + 3) / 4) * 4
+  size_t stripe_off4 = 0;          // populated per stripe by all_gather_bf16
+};
+
 int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
                                const uint64_t* flags, const uint64_t* seq, int rank, int world,
                                int slots, uint64_t max_bytes, const uint64_t* abort_word,
                                uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
                                Stream stream, int ag_lag = 0, bool io_bf16 = false,
-                               size_t peer_stride_n4 = 0);
+                               size_t peer_stride_n4 = 0,
+                               const RdmaAgQuantOut* quant_out = nullptr);
 
 // Standalone Reduce-Scatter collect (FP8 wire) and All-Gather stage (FP8 or exact BF16 wire)
 // for Sequence-Parallel (SP) prefill: RS -> SP-HC(n/world) -> AG with zero extra wire bytes.
@@ -268,7 +284,7 @@ class Dsv41RdmaRing {
   // Uses 1x32 FP8 wire when fp8_wire=true (shard_elems % 32 == 0) or exact BF16 wire (shard_elems % 8 == 0).
   bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                        Stream stream, std::string& err, bool overlap_mode = false,
-                       bool fp8_wire = true);
+                       bool fp8_wire = true, const RdmaAgQuantOut* quant_out = nullptr);
 
   uint32_t num_rails() const;
   uint32_t qps_per_peer() const;

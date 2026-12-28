@@ -1630,7 +1630,8 @@ struct Dsv41RdmaRing::Impl {
   }
 
   bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
-                       Stream stream, std::string& err, bool overlap_mode, bool fp8_wire) {
+                       Stream stream, std::string& err, bool overlap_mode, bool fp8_wire,
+                       const RdmaAgQuantOut* quant_out = nullptr) {
     if (shard_elems == 0) return true;
     if (world < 2) {
       err = "all_gather_bf16 requires world >= 2";
@@ -1704,13 +1705,20 @@ struct Dsv41RdmaRing::Impl {
     };
     auto do_collect = [&](const Stripe& st, int ag_lag) -> bool {
       void* dst_p = reinterpret_cast<void*>(dst_bf16 + st.off_bytes);
+      RdmaAgQuantOut q_st{};
+      const RdmaAgQuantOut* q_ptr = nullptr;
+      if (fp8_wire && quant_out != nullptr) {
+        q_st = *quant_out;
+        q_st.stripe_off4 = st.off_bytes / 8ull;
+        q_ptr = &q_st;
+      }
       int rc = fp8_wire
                    ? launch_rdma_ag_collect_fp8(
                          dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
                          static_cast<int>(rank), static_cast<int>(world),
                          static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
                          eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
-                         /*io_bf16=*/true, total_shard_n4)
+                         /*io_bf16=*/true, total_shard_n4, q_ptr)
                    : launch_rdma_ag_collect_bf16(
                          dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
                          static_cast<int>(rank), static_cast<int>(world),
@@ -1772,7 +1780,8 @@ struct Dsv41RdmaRing::Impl {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
-  bool all_gather_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, bool) {
+  bool all_gather_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, bool,
+                       const RdmaAgQuantOut*) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1823,9 +1832,9 @@ bool Dsv41RdmaRing::reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shar
 }
 bool Dsv41RdmaRing::all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                                     Stream stream, std::string& err, bool overlap_mode,
-                                    bool fp8_wire) {
+                                    bool fp8_wire, const RdmaAgQuantOut* quant_out) {
   return impl_->all_gather_bf16(src_shard_bf16, dst_bf16, shard_elems, stream, err, overlap_mode,
-                                fp8_wire);
+                                fp8_wire, quant_out);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
 uint32_t Dsv41RdmaRing::qps_per_peer() const { return impl_->nqp; }

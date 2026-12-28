@@ -2297,6 +2297,12 @@ int dispatch_hc_fused_b8_quant(uint64_t h_in_bf16, uint64_t h_out_bf16, uint64_t
                                bool want_h32, bool want_raw, bool want_nvfp4, uint32_t* x_h32_q4,
                                uint8_t* x_h32_s8, uint32_t* x_raw_q4, uint8_t* x_raw_s8,
                                uint8_t* x_nv_q4, uint8_t* x_nv_sf, size_t nv_row_offset) {
+  if (want_nvfp4 && want_raw) {
+    return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, true, true>(
+        h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
+        norm_w_bf16, x_out_bf16, ws_f32, rows, d, eps, stream, nullptr, nullptr, x_raw_q4,
+        x_raw_s8, x_nv_q4, x_nv_sf, nv_row_offset);
+  }
   if (want_nvfp4) {
     return launch_hc_fused_b8_impl<HasPosted, PostedBf16, false, false, true>(
         h_in_bf16, h_out_bf16, posted_ptr, w_hc_bf16, pre_in_f32, post_in_f32, comb_in_f32,
@@ -2395,7 +2401,7 @@ int launch_hc_fused_pre_tc(uint64_t h_in_bf16, uint64_t h_out_bf16, bool has_pos
     return static_cast<int>(cudaErrorInvalidValue);
   }
   if (want_nvfp4 &&
-      (want_h32 || want_raw || !can_b8 || (d & 63u) != 0u ||
+      (want_h32 || !can_b8 || (d & 63u) != 0u ||
        (reinterpret_cast<uintptr_t>(x_nv_q4) & 3u) != 0u || !dsv41_ops_device_is_sm120())) {
     return static_cast<int>(cudaErrorInvalidValue);
   }

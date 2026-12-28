@@ -867,7 +867,7 @@ __global__ void __launch_bounds__(kCollectThreads)
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const float4 v = load_and_unpack_fp8_f4(in_q8, in_s8, i);
       if constexpr (IoBf16) {
-        if constexpr (QuantMode == 1) {
+        if constexpr (QuantMode == 1 || QuantMode == 3) {
           if (!q_out.skip_bf16_dst) out[i] = pack_f4_to_bf16x4(v);
         } else {
           out[i] = pack_f4_to_bf16x4(v);
@@ -919,8 +919,17 @@ __global__ void __launch_bounds__(kCollectThreads)
             q_out.h32_s8[g4 >> 3] = h32_sc;
           }
         }
-      } else if constexpr (QuantMode == 2) {
+      } else if constexpr (QuantMode == 2 || QuantMode == 3) {
         const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        if constexpr (QuantMode == 3) {
+          uint16_t raw_u16 = 0u;
+          uint8_t raw_sc = 127u;
+          rdma_quant_e2m1_sub8(v.x, v.y, v.z, v.w, sub8_mask, raw_u16, raw_sc);
+          if (g4 < q_out.valid_n4) {
+            q_out.raw_q4_u16[g4] = raw_u16;
+            if (t8 == 0) q_out.raw_s8[g4 >> 3] = raw_sc;
+          }
+        }
         float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 1, 4));
         am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 2, 4));
@@ -1539,7 +1548,7 @@ __global__ void __launch_bounds__(kCollectThreads)
       const float sc_q = __half2float(
           __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
       const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
-      if constexpr (QuantMode == 1) {
+      if constexpr (QuantMode == 1 || QuantMode == 3) {
         if (!q_out.skip_bf16_dst) out[i] = pack_f4_to_bf16x4(v);
       } else {
         out[i] = pack_f4_to_bf16x4(v);
@@ -1588,8 +1597,17 @@ __global__ void __launch_bounds__(kCollectThreads)
             q_out.h32_s8[g4 >> 3] = h32_sc;
           }
         }
-      } else if constexpr (QuantMode == 2) {
+      } else if constexpr (QuantMode == 2 || QuantMode == 3) {
         const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        if constexpr (QuantMode == 3) {
+          uint16_t raw_u16 = 0u;
+          uint8_t raw_sc = 127u;
+          rdma_quant_e2m1_sub8(v.x, v.y, v.z, v.w, sub8_mask, raw_u16, raw_sc);
+          if (g4 < q_out.valid_n4) {
+            q_out.raw_q4_u16[g4] = raw_u16;
+            if (t8 == 0) q_out.raw_s8[g4 >> 3] = raw_sc;
+          }
+        }
         if (g4 < q_out.valid_n4) {
           q_out.nv_q4_u16[g4] = q4;
           if (t4 == 0) {
@@ -1841,14 +1859,20 @@ int launch_rdma_ag_collect_fp8(void* dst, int shard_n4, const void* recv_ring,
   int qmode = 0;
   if (quant_out && io_bf16) {
     qo = *quant_out;
-    if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
+    if (qo.raw_q4_u16 && qo.raw_s8 && qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
+      qmode = 3;
+    } else if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
       qmode = 1;
     } else if (qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
       qmode = 2;
     }
   }
   if (io_bf16) {
-    if (qmode == 1) {
+    if (qmode == 3) {
+      dsv41_rdma_ag_collect_fp8_kernel<true, 3><<<blocks, kCollectThreads, 0, stream>>>(
+          static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+          seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+    } else if (qmode == 1) {
       dsv41_rdma_ag_collect_fp8_kernel<true, 1><<<blocks, kCollectThreads, 0, stream>>>(
           static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
           seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
@@ -2033,13 +2057,19 @@ int launch_rdma_ag_collect_nvfp4(void* dst, int shard_n4, const void* recv_ring,
   int qmode = 0;
   if (quant_out) {
     qo = *quant_out;
-    if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
+    if (qo.raw_q4_u16 && qo.raw_s8 && qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
+      qmode = 3;
+    } else if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
       qmode = 1;
     } else if (qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
       qmode = 2;
     }
   }
-  if (qmode == 1) {
+  if (qmode == 3) {
+    dsv41_rdma_ag_collect_nvfp4_kernel<3><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+  } else if (qmode == 1) {
     dsv41_rdma_ag_collect_nvfp4_kernel<1><<<blocks, kCollectThreads, 0, stream>>>(
         static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
         seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);

@@ -118,6 +118,10 @@ class Dsv41NativeKernels {
   bool prepare_fused_hc_nvfp4(Stream stream, size_t rows, size_t d, uint8_t** out_nv_q4,
                               uint8_t** out_nv_sf) const;
   void mark_fused_hc_nvfp4(Stream stream, uint64_t x_bf16, size_t rows, size_t d) const;
+  bool prepare_fused_hc_raw_and_nvfp4(Stream stream, size_t rows, size_t d, uint32_t** out_raw_q4,
+                                      uint8_t** out_raw_s8, uint8_t** out_nv_q4,
+                                      uint8_t** out_nv_sf) const;
+  void mark_fused_hc_raw_and_nvfp4(Stream stream, uint64_t x_bf16, size_t rows, size_t d) const;
   void invalidate_quant_cache() const;
 
   // Thread-local override to force exact BF16 TC MoE (skipping W4A8/W4A4 activations) during

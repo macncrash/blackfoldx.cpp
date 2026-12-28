@@ -2142,6 +2142,11 @@ struct DeepSeekV41Engine::Impl {
           if (!quant_nv(lay.wo_a[g])) return false;
         }
         if (!quant_nv(lay.wo_b)) return false;
+        if (lay.experts.is_native) {
+          if (!quant_nv(lay.experts.sh_w1)) return false;
+          if (!quant_nv(lay.experts.sh_w3)) return false;
+          if (!quant_nv(lay.experts.sh_w2)) return false;
+        }
       }
       for (int li = 0; li < cfg.layers; ++li) {
         if (w.layers[li].engram_wkv.present()) {
@@ -2873,24 +2878,30 @@ struct DeepSeekV41Engine::Impl {
       }
       return true;
     }
-    const bool do_nv = want_nvfp4 && !want_dual_mxfp4 && supports_q && (n >= 512) &&
+    const bool do_raw_nv =
+        want_nvfp4 && want_dual_mxfp4 && supports_q && (n >= 512) && ((n & 127u) == 0) &&
+        ((ch.sp_n & 127u) == 0) && ((d & 63u) == 0) &&
+        native.prepare_fused_hc_raw_and_nvfp4(cu_stream(), n, d, &x_raw_q4, &x_raw_s8, &x_nv_q4,
+                                              &x_nv_sf);
+    const bool do_nv = !do_raw_nv && want_nvfp4 && !want_dual_mxfp4 && supports_q && (n >= 512) &&
                        ((n & 127u) == 0) && ((ch.sp_n & 127u) == 0) && ((d & 63u) == 0) &&
                        native.prepare_fused_hc_nvfp4(cu_stream(), n, d, &x_nv_q4, &x_nv_sf);
     const bool do_dual =
-        !do_nv && want_dual_mxfp4 && supports_q &&
+        !do_raw_nv && !do_nv && want_dual_mxfp4 && supports_q &&
         native.prepare_fused_hc_quant(cu_stream(), n, d, true, true, &x_h32_q4, &x_h32_s8,
                                       &x_raw_q4, &x_raw_s8);
     if (ch.sp_rows > 0) {
       uint32_t* own_h32_q4 = do_dual ? (x_h32_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
       uint8_t* own_h32_s8 = do_dual ? (x_h32_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
-      uint32_t* own_raw_q4 = do_dual ? (x_raw_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
-      uint8_t* own_raw_s8 = do_dual ? (x_raw_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
+      uint32_t* own_raw_q4 = (do_dual || do_raw_nv) ? (x_raw_q4 + ch.sp_r0 * (d >> 3)) : nullptr;
+      uint8_t* own_raw_s8 = (do_dual || do_raw_nv) ? (x_raw_s8 + ch.sp_r0 * (d >> 5)) : nullptr;
+      const bool emit_nv = do_nv || do_raw_nv;
       if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
                                  hc_params[2], pre_in, ch.post, ch.comb, norm_w, x_shard, pre_out,
                                  ch.post, ch.comb, ch.part_tc, ch.sp_rows, d, cfg.hc_iters,
                                  cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, own_h32_q4,
-                                 own_h32_s8, own_raw_q4, own_raw_s8, do_nv ? x_nv_q4 : nullptr,
-                                 do_nv ? x_nv_sf : nullptr, do_nv ? ch.sp_r0 : 0) != 0) {
+                                 own_h32_s8, own_raw_q4, own_raw_s8, emit_nv ? x_nv_q4 : nullptr,
+                                 emit_nv ? x_nv_sf : nullptr, emit_nv ? ch.sp_r0 : 0) != 0) {
         native.invalidate_quant_cache();
         err = "launch_hc_fused_pre_tc(SP) failed";
         return false;
@@ -2899,7 +2910,17 @@ struct DeepSeekV41Engine::Impl {
     if (has_posted) std::swap(h_inout, h_alt_inout);
     RdmaAgQuantOut q_out{};
     const RdmaAgQuantOut* q_ptr = nullptr;
-    if (do_dual) {
+    if (do_raw_nv) {
+      q_out.raw_q4_u16 = reinterpret_cast<uint16_t*>(x_raw_q4);
+      q_out.raw_s8 = x_raw_s8;
+      q_out.nv_q4_u16 = reinterpret_cast<uint16_t*>(x_nv_q4);
+      q_out.nv_sf = x_nv_sf;
+      q_out.valid_n4 = n * (d >> 2);
+      q_out.d4 = d >> 2;
+      q_out.kb_pad4 = static_cast<int>((((d >> 4) + 3) / 4) * 4);
+      q_out.skip_bf16_dst = skip_bf16_dst;
+      q_ptr = &q_out;
+    } else if (do_dual) {
       q_out.raw_q4_u16 = reinterpret_cast<uint16_t*>(x_raw_q4);
       q_out.raw_s8 = x_raw_s8;
       q_out.h32_q4_u16 = reinterpret_cast<uint16_t*>(x_h32_q4);
@@ -2920,13 +2941,16 @@ struct DeepSeekV41Engine::Impl {
       const char* e = std::getenv("BLACKFOLD_DSV41_SP_AG_NVFP4");
       return !e || e[0] != '0';
     }();
-    const bool use_nvfp4_wire = ag_fp8 && sp_ag_nvfp4_on && (do_nv || do_dual);
+    const bool use_nvfp4_wire = ag_fp8 && sp_ag_nvfp4_on && (do_raw_nv || do_nv || do_dual);
     if (!rdma.all_gather_bf16(x_shard, ch.x, ch.sp_n * d, cu_stream(), err,
                               /*overlap_mode=*/false, ag_fp8, q_ptr, use_nvfp4_wire)) {
       native.invalidate_quant_cache();
       return false;
     }
-    if (do_nv) {
+    if (do_raw_nv) {
+      native.mark_fused_hc_raw_and_nvfp4(cu_stream(), ch.x, n, d);
+      if (did_fused_quant) *did_fused_quant = true;
+    } else if (do_nv) {
       native.mark_fused_hc_nvfp4(cu_stream(), ch.x, n, d);
       if (did_fused_quant) *did_fused_quant = true;
     } else if (do_dual) {
@@ -4256,12 +4280,22 @@ struct DeepSeekV41Engine::Impl {
                   (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
                   (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
                   (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0);
+              static const bool shared_nvfp4_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_SHARED_NVFP4");
+                return !e || e[0] != '0';
+              }();
+              const bool want_ffn_nv =
+                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) && ((ch.n & 127u) == 0) &&
+                  (lay.experts.sh_w1.nvfp4_words != 0) && (lay.experts.sh_w1.nvfp4_scales != 0) &&
+                  (lay.experts.sh_w3.nvfp4_words != 0) && (lay.experts.sh_w3.nvfp4_scales != 0) &&
+                  (lay.experts.sh_w2.nvfp4_words != 0) && (lay.experts.sh_w2.nvfp4_scales != 0) &&
+                  Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
               const bool skip_x_bf16 =
                   can_sp_route && want_ffn_dual &&
                   Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n);
               return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, true, ch.ga, lay.hc_ffn, hc_ffn_bf16[li],
                                          ch.pre_a, lay.ffn_norm, ch.pre_f, err, want_ffn_dual,
-                                         /*want_nvfp4=*/false, nullptr, skip_x_bf16);
+                                         /*want_nvfp4=*/want_ffn_nv, nullptr, skip_x_bf16);
             }))
           return false;
       } else if (attn_ov_k >= 2) {

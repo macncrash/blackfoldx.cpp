@@ -8286,14 +8286,14 @@ struct DeepSeekV41Engine::Impl {
           const double v = std::strtod(e, nullptr);
           if (v > 5.0 && v < 100.0) return v;
         }
-        return 34.0;
+        return 22.0;
       }();
       static const double spec_row_ms = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_ROW_MS"); e && e[0]) {
           const double v = std::strtod(e, nullptr);
           if (v > 0.2 && v < 20.0) return v;
         }
-        return 1.45;
+        return 1.55;
       }();
 
       const size_t step = (B >= 6) ? 8u : 4u;

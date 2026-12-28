@@ -659,6 +659,7 @@ struct DeepSeekV41Engine::Impl {
     FillPlan prefill_plan{};
     int sam_cooldown = 0;
     bool sam_indexed = false;
+    bool dspark_hot = false;
     DpoolSpanState dpool{};
     std::mt19937_64 rng{42};
     uint64_t rng_seed = 42;
@@ -696,11 +697,30 @@ struct DeepSeekV41Engine::Impl {
     return v;
   }
 
+  static size_t dspark_base_block(int cfg_block) {
+    static const size_t v = [] (int def_blk) {
+      const size_t fallback = static_cast<size_t>(std::clamp(std::max(def_blk, 7), 1, static_cast<int>(kMaxDraftBlock)));
+      const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK", fallback, kMaxDraftBlock);
+      return std::max<size_t>(1, parsed);
+    }(cfg_block);
+    return v;
+  }
+
+  static size_t dspark_hot_block(int cfg_block) {
+    static const size_t v = [] (int def_blk) {
+      const size_t base = dspark_base_block(def_blk);
+      const size_t fallback = std::max<size_t>(base, std::min<size_t>(12, kMaxDraftBlock));
+      const size_t parsed = parse_env_size_clamped("BLACKFOLD_DSV41_DSPARK_BLOCK_HOT", fallback, kMaxDraftBlock);
+      return std::max<size_t>(base, parsed);
+    }(cfg_block);
+    return v;
+  }
+
   static size_t batch_spec_k_cap(size_t B) {
     static const size_t k_b2 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B2", 5, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B2", 8, kMaxDraftBlock);
     static const size_t k_b4 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 6, kMaxDraftBlock);
     static const size_t k_b8 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 5, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
@@ -2549,8 +2569,8 @@ struct DeepSeekV41Engine::Impl {
       const auto& b0 = ds.blocks[0];
       const size_t dhl = b0.wq_b.n / hd;
       const size_t dhl_stride = std::max<size_t>(dhl, 32);
-      dr.n = std::min<size_t>(static_cast<size_t>(std::max(1, cfg.dspark_block)), kMaxDraftBlock);
-      dr.max_rows = std::max<size_t>(20, kMaxDraftBatch * dr.n);
+      dr.n = kMaxDraftBlock;
+      dr.max_rows = std::max<size_t>(64, kMaxDraftBlock);
       const size_t DR = dr.max_rows;
       dr.noise = cfg.dspark_noise;
       dr.topk = cfg.draft_top_k;
@@ -6107,7 +6127,7 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool drafter_body(size_t N, size_t steps, std::string& err) {
-    const size_t n = dr.n, R = N * n, d = cfg.hidden, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
+    const size_t n = steps, R = N * n, d = cfg.hidden, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
     const tri::Ctx t = tctx();
     if (!tri::embed_init(t, w.embed, dr.row(0), dr.h, dr.pre, R, d, cfg.hc, err)) return false;
 
@@ -6190,7 +6210,7 @@ struct DeepSeekV41Engine::Impl {
         ap.comp.kind = tri::AttnComp::Kind::Bf16;
         ap.comp.codes = dr.kvb;
         ap.idx = dr.bidx;
-        ap.n_idx = dr.n;
+        ap.n_idx = n;
         ap.pos = dr.row(2);
         ap.scale = attn_scale(hd);
         ap.window = cfg.window;
@@ -6278,12 +6298,15 @@ struct DeepSeekV41Engine::Impl {
       // Drafter stage MoE
       {
         const size_t ne = lay.experts.count - 1;
-        size_t kc = 0;
-        if (R <= tri::kDecodeRowsDefault) {
-          if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
-          if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
-                          R, ne, dr.slots_moe, err))
+        if (w.is_native && R <= 48 &&
+            native.bf16_tc_gemm_f32(cu_stream(), dr.x, d, dr.gate_f[j], dr.gl, R, ne, d)) {
+          if (launch_dsv41_route_topk_oea(dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk,
+                                          dr.slots_moe, static_cast<int32_t>(ne),
+                                          cfg.routed_scaling, static_cast<int>(dr.topk), 0.0f,
+                                          false, cu_stream()) != 0) {
+            err = "launch_dsv41_route_topk_oea(drafter-tc) failed";
             return false;
+          }
         } else {
           if (!blas_bf16_xwT_f32(dr.x, dr.gate_f[j], dr.gl, R, d, ne, ne, err)) return false;
           if (ne <= 512 && dr.topk <= 16) {
@@ -6364,11 +6387,11 @@ struct DeepSeekV41Engine::Impl {
   bool draft_pass(int slot_id, int64_t token, int64_t q0, size_t steps,
                   int64_t out_drafts[kMaxDraftBlock], float out_confs[kMaxDraftBlock],
                   bool readback_host, std::string& err) {
-    if (steps == 0 || steps > dr.n || steps > kMaxDraftBlock) {
+    if (steps == 0 || steps > dr.n || steps > kMaxDraftBlock || steps > dr.max_rows) {
       err = "invalid draft_pass steps";
       return false;
     }
-    const size_t N = 1, n = dr.n, R = n;
+    const size_t N = 1, n = steps, R = n;
     int64_t* hv = pin_dr_hv;
     int64_t* hb = pin_dr_hb;
     std::memset(hv, 0, 6 * dr.max_rows * sizeof(int64_t));
@@ -6453,7 +6476,8 @@ struct DeepSeekV41Engine::Impl {
   bool draft_pass_batch(const int* slot_ids, const int64_t* tokens, const int64_t* q0s, size_t N,
                         size_t steps, int64_t* out_drafts, float* out_confs, bool readback_host,
                         std::string& err) {
-    if (N == 0 || N > kMaxDraftBatch || steps == 0 || steps > dr.n || steps > kMaxDraftBlock) {
+    if (N == 0 || N > kMaxDraftBatch || steps == 0 || steps > dr.n || steps > kMaxDraftBlock ||
+        N * steps > dr.max_rows) {
       err = "invalid draft_pass_batch arguments";
       return false;
     }
@@ -6473,7 +6497,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
 
-    const size_t n = dr.n, R = N * n;
+    const size_t n = steps, R = N * n;
     int64_t* hv = pin_dr_hv;
     int64_t* hb = pin_dr_hb;
     std::memset(hv, 0, 6 * dr.max_rows * sizeof(int64_t));
@@ -6832,6 +6856,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_replay = 0;
       st.prefill_plan = {};
       st.sam_cooldown = 0;
+      st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
       invalidate_slot_dpool(s);
@@ -7461,6 +7486,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_plan = plan;
       st.prefill_replay = 0;
       st.sam_cooldown = 0;
+      st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
       return true;
@@ -7496,6 +7522,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_plan = plan;
       st.prefill_replay = 0;
       st.sam_cooldown = 0;
+      st.dspark_hot = false;
       st.sam_indexed = false;
       st.rng_seeded = false;
       return true;
@@ -7554,6 +7581,7 @@ struct DeepSeekV41Engine::Impl {
         (plan.split_pos > 0 && plan.split_pos < seq_len) ? size_t(plan.split_pos) : seq_len;
     st.prefill_replay = (replay_anchor > size_t(cfg.window)) ? (replay_anchor - cfg.window) : 0;
     st.sam_cooldown = 0;
+      st.dspark_hot = false;
     st.sam_indexed = false;
     st.rng_seeded = false;
 
@@ -8131,7 +8159,9 @@ struct DeepSeekV41Engine::Impl {
     }();
     double sl_draft_ms = 0.0;
     if (!used_sam && use_dspark_spec) {
-      const size_t steps = std::min<size_t>({dr.n, kMaxDraftBlock, remaining - 1});
+      const size_t target_blk = st.dspark_hot ? dspark_hot_block(cfg.dspark_block)
+                                              : dspark_base_block(cfg.dspark_block);
+      const size_t steps = std::min<size_t>({target_blk, dr.n, kMaxDraftBlock, remaining - 1});
       if (steps >= 1) {
         const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
         const int64_t q0 = static_cast<int64_t>(base_pos);
@@ -8198,6 +8228,9 @@ struct DeepSeekV41Engine::Impl {
     }
     if (used_sam && accepted + 1 < 2) {
       st.sam_cooldown = 4;
+    }
+    if (!used_sam) {
+      st.dspark_hot = (k_draft >= 4 && accepted == k_draft);
     }
     st.seq.resize(base_pos + 1 + accepted);
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {
@@ -8383,6 +8416,7 @@ struct DeepSeekV41Engine::Impl {
           g_q0[j] = static_cast<int64_t>(base_pos[b]);
           g_steps = std::max(g_steps, std::min<size_t>({dr.n, kMaxDraftBlock, k_cap[b]}));
         }
+        g_steps = std::min<size_t>(g_steps, std::max<size_t>(1, dr.max_rows / N));
         int64_t g_drafts[kMaxDraftBatch * kMaxDraftBlock]{};
         float g_confs[kMaxDraftBatch * kMaxDraftBlock]{};
         const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
@@ -9135,7 +9169,9 @@ struct DeepSeekV41Engine::Impl {
       // 2b. DSpark neural drafter fallback when Dual-SAM did not match (or is on cooldown)
       if (!used_sam && use_dspark_spec && remaining > 1) {
         const auto td0 = prof_gen ? Clock::now() : Clock::time_point{};
-        const size_t steps = std::min<size_t>({dr.n, kMaxDraftBlock, remaining - 1});
+        const size_t steps =
+            std::min<size_t>({dspark_base_block(cfg.dspark_block), dr.n, kMaxDraftBlock,
+                              remaining - 1});
         const int64_t q0 = static_cast<int64_t>(seq.size());
         if (!send_draft_cmd(0, pending_tok, q0, steps, err)) return false;
         if (!draft_pass(0, pending_tok, q0, steps, drafts, confs, true, err)) return false;

@@ -1631,16 +1631,16 @@ struct Dsv41RdmaRing::Impl {
 
   bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                        Stream stream, std::string& err, bool overlap_mode, bool fp8_wire,
-                       const RdmaAgQuantOut* quant_out = nullptr) {
+                       const RdmaAgQuantOut* quant_out = nullptr, bool nvfp4_wire = false) {
     if (shard_elems == 0) return true;
     if (world < 2) {
       err = "all_gather_bf16 requires world >= 2";
       return false;
     }
-    const size_t align_elems = fp8_wire ? 32ull : 8ull;
+    const size_t align_elems = (nvfp4_wire || fp8_wire) ? 32ull : 8ull;
     if ((shard_elems % align_elems) != 0) {
-      err = fp8_wire ? "all_gather_bf16(fp8) requires shard_elems multiple of 32"
-                     : "all_gather_bf16(bf16) requires shard_elems multiple of 8";
+      err = (nvfp4_wire || fp8_wire) ? "all_gather_bf16(fp8/nvfp4) requires shard_elems multiple of 32"
+                                     : "all_gather_bf16(bf16) requires shard_elems multiple of 8";
       return false;
     }
     if (failed.load(std::memory_order_acquire)) {
@@ -1658,9 +1658,11 @@ struct Dsv41RdmaRing::Impl {
     const size_t eff_slot_bytes =
         (cfg.slots >= 6 && env_stripe_bytes > 0) ? std::min(cfg.max_bytes, env_stripe_bytes)
                                                  : cfg.max_bytes;
-    const size_t st_align = fp8_wire ? 8ull : 2ull;
-    const size_t max_st_n4 = fp8_wire ? (((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull)
-                                      : (((eff_slot_bytes / 8ull) / 2ull) * 2ull);
+    const size_t st_align = (nvfp4_wire || fp8_wire) ? 8ull : 2ull;
+    const size_t max_st_n4 =
+        nvfp4_wire ? (((eff_slot_bytes - 16ull) / 18ull) * 8ull)
+                   : (fp8_wire ? (((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull)
+                               : (((eff_slot_bytes / 8ull) / 2ull) * 2ull));
     if (max_st_n4 < st_align) {
       err = "all_gather_bf16 slot too small";
       return false;
@@ -1682,21 +1684,33 @@ struct Dsv41RdmaRing::Impl {
     auto do_stage = [&](const Stripe& st) -> bool {
       const void* src_p = reinterpret_cast<const void*>(src_shard_bf16 + st.off_bytes);
       void* own_p = reinterpret_cast<void*>(dst_bf16 + own_rank_off + st.off_bytes);
-      int rc = fp8_wire
-                   ? launch_rdma_ag_stage_fp8(src_p, own_p, st.n4, send_buf.dev, meta_dev(sizes()),
-                                              meta_dev(doorbell()), meta_dev(sent()), d_seq,
-                                              static_cast<int>(rank), static_cast<int>(world),
-                                              static_cast<int>(cfg.slots), cfg.max_bytes,
-                                              meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                                              static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
-                                              /*io_bf16=*/true)
-                   : launch_rdma_ag_stage_bf16(src_p, own_p, st.n4, send_buf.dev, meta_dev(sizes()),
-                                               meta_dev(doorbell()), meta_dev(sent()), d_seq,
-                                               static_cast<int>(rank), static_cast<int>(world),
-                                               static_cast<int>(cfg.slots), cfg.max_bytes,
-                                               meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-                                               static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
-                                               /*io_bf16=*/true);
+      int rc =
+          nvfp4_wire
+              ? launch_rdma_ag_stage_nvfp4(src_p, own_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                           meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                           static_cast<int>(rank), static_cast<int>(world),
+                                           static_cast<int>(cfg.slots), cfg.max_bytes,
+                                           meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                                           static_cast<int>(eff_stage_blocks), cfg.pdl, stream)
+              : (fp8_wire
+                     ? launch_rdma_ag_stage_fp8(src_p, own_p, st.n4, send_buf.dev,
+                                                meta_dev(sizes()), meta_dev(doorbell()),
+                                                meta_dev(sent()), d_seq, static_cast<int>(rank),
+                                                static_cast<int>(world),
+                                                static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                meta_dev(abort_word()), d_staged,
+                                                cfg.fence ? 1 : 0,
+                                                static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
+                                                /*io_bf16=*/true)
+                     : launch_rdma_ag_stage_bf16(src_p, own_p, st.n4, send_buf.dev,
+                                                 meta_dev(sizes()), meta_dev(doorbell()),
+                                                 meta_dev(sent()), d_seq, static_cast<int>(rank),
+                                                 static_cast<int>(world),
+                                                 static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                 meta_dev(abort_word()), d_staged,
+                                                 cfg.fence ? 1 : 0,
+                                                 static_cast<int>(eff_stage_blocks), cfg.pdl,
+                                                 stream, /*io_bf16=*/true));
       if (rc != 0) {
         err = "launch_rdma_ag_stage failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -1707,24 +1721,31 @@ struct Dsv41RdmaRing::Impl {
       void* dst_p = reinterpret_cast<void*>(dst_bf16 + st.off_bytes);
       RdmaAgQuantOut q_st{};
       const RdmaAgQuantOut* q_ptr = nullptr;
-      if (fp8_wire && quant_out != nullptr) {
+      if ((nvfp4_wire || fp8_wire) && quant_out != nullptr) {
         q_st = *quant_out;
         q_st.stripe_off4 = st.off_bytes / 8ull;
         q_ptr = &q_st;
       }
-      int rc = fp8_wire
-                   ? launch_rdma_ag_collect_fp8(
-                         dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
-                         static_cast<int>(rank), static_cast<int>(world),
-                         static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
-                         eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
-                         /*io_bf16=*/true, total_shard_n4, q_ptr)
-                   : launch_rdma_ag_collect_bf16(
-                         dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
-                         static_cast<int>(rank), static_cast<int>(world),
-                         static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
-                         eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
-                         /*io_bf16=*/true, total_shard_n4);
+      int rc =
+          nvfp4_wire
+              ? launch_rdma_ag_collect_nvfp4(
+                    dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq, static_cast<int>(rank),
+                    static_cast<int>(world), static_cast<int>(cfg.slots), cfg.max_bytes,
+                    meta_dev(abort_word()), eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream,
+                    ag_lag, total_shard_n4, q_ptr)
+              : (fp8_wire
+                     ? launch_rdma_ag_collect_fp8(
+                           dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
+                           static_cast<int>(rank), static_cast<int>(world),
+                           static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
+                           eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
+                           /*io_bf16=*/true, total_shard_n4, q_ptr)
+                     : launch_rdma_ag_collect_bf16(
+                           dst_p, st.n4, recv_buf.dev, meta_dev(flags()), d_seq,
+                           static_cast<int>(rank), static_cast<int>(world),
+                           static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()),
+                           eff_collect_blocks, cfg.collect_grain, cfg.pdl, stream, ag_lag,
+                           /*io_bf16=*/true, total_shard_n4));
       if (rc != 0) {
         err = "launch_rdma_ag_collect failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -1781,7 +1802,7 @@ struct Dsv41RdmaRing::Impl {
     return false;
   }
   bool all_gather_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, bool,
-                       const RdmaAgQuantOut*) {
+                       const RdmaAgQuantOut*, bool) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1832,9 +1853,10 @@ bool Dsv41RdmaRing::reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shar
 }
 bool Dsv41RdmaRing::all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                                     Stream stream, std::string& err, bool overlap_mode,
-                                    bool fp8_wire, const RdmaAgQuantOut* quant_out) {
+                                    bool fp8_wire, const RdmaAgQuantOut* quant_out,
+                                    bool nvfp4_wire) {
   return impl_->all_gather_bf16(src_shard_bf16, dst_bf16, shard_elems, stream, err, overlap_mode,
-                                fp8_wire, quant_out);
+                                fp8_wire, quant_out, nvfp4_wire);
 }
 uint32_t Dsv41RdmaRing::num_rails() const { return impl_->nd; }
 uint32_t Dsv41RdmaRing::qps_per_peer() const { return impl_->nqp; }

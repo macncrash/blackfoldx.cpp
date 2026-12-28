@@ -2872,8 +2872,13 @@ struct DeepSeekV41Engine::Impl {
       q_out.kb_pad4 = static_cast<int>((((d >> 4) + 3) / 4) * 4);
       q_ptr = &q_out;
     }
+    static const bool sp_ag_nvfp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SP_AG_NVFP4");
+      return !e || e[0] != '0';
+    }();
+    const bool use_nvfp4_wire = ag_fp8 && sp_ag_nvfp4_on && (do_nv || do_dual);
     if (!rdma.all_gather_bf16(x_shard, ch.x, ch.sp_n * d, cu_stream(), err,
-                              /*overlap_mode=*/false, ag_fp8, q_ptr)) {
+                              /*overlap_mode=*/false, ag_fp8, q_ptr, use_nvfp4_wire)) {
       native.invalidate_quant_cache();
       return false;
     }

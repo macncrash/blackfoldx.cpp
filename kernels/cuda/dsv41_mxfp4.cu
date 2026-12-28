@@ -139,7 +139,6 @@ inline int dsv41_w2_col_group(int hidden, int /*n_routed*/ = 384) {
       return 1;
     }
   }
-  if ((hidden % 512) == 0) return 4;
   if ((hidden % 256) == 0) return 2;
   return 1;
 }
@@ -4243,11 +4242,11 @@ k_mxfp4_prefill_w4a4_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* _
         }
         const uint8_t b0 = sm120_cvt_f32x2_e2m1x2(f0 * inv_sc, f1 * inv_sc);
         const uint8_t b1 = sm120_cvt_f32x2_e2m1x2(f2 * inv_sc, f3 * inv_sc);
-        const int64_t rs = static_cast<int64_t>(sorted_pair[sub_start + mg]);
-        out_a_q4_u16[rs * (width >> 2) + g_blk * 8 + q_sub] =
+        const int64_t spos = static_cast<int64_t>(sub_start + mg);
+        out_a_q4_u16[spos * (width >> 2) + g_blk * 8 + q_sub] =
             static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
         if (q_sub == 0) {
-          out_a_s8[rs * n_blk_w + g_blk] = sc_u8;
+          out_a_s8[spos * n_blk_w + g_blk] = sc_u8;
         }
       }
     }
@@ -4307,12 +4306,13 @@ k_mxfp4_prefill_w4a4_w2_pair(const uint8_t* __restrict__ W2, const uint8_t* __re
   const int ld_c = tid & 3;   // 0..3
   const int swz_c0 = ld_c ^ ((ld_r >> 1) & 3);
   const int swz_c1 = ld_c ^ (((ld_r + 64) >> 1) & 3);
-  const int my_rs0 = s_rs[ld_r];
-  const int my_rs1 = s_rs[ld_r + 64];
   const uint8_t* a_ptr0 =
-      (my_rs0 >= 0) ? (A_q4 + static_cast<int64_t>(my_rs0) * w_row_bytes + ld_c * 16) : nullptr;
+      (ld_r < count) ? (A_q4 + static_cast<int64_t>(tl.start + ld_r) * w_row_bytes + ld_c * 16)
+                     : nullptr;
   const uint8_t* a_ptr1 =
-      (my_rs1 >= 0) ? (A_q4 + static_cast<int64_t>(my_rs1) * w_row_bytes + ld_c * 16) : nullptr;
+      (ld_r + 64 < count)
+          ? (A_q4 + static_cast<int64_t>(tl.start + ld_r + 64) * w_row_bytes + ld_c * 16)
+          : nullptr;
 
   const int g_wrow0 = n0 + ld_r;
   const int g_wrow1 = g_wrow0 + 64;
@@ -4380,9 +4380,10 @@ k_mxfp4_prefill_w4a4_w2_pair(const uint8_t* __restrict__ W2, const uint8_t* __re
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
     const int r_loc = m_wbase + mi * 8 + gid;
-    const int rs_t = (r_loc < kW4A4BM) ? s_rs[r_loc] : -1;
     as_row_ptr[mi] =
-        (t4 == 0 && rs_t >= 0) ? (A_s8 + static_cast<int64_t>(rs_t) * s_stride) : nullptr;
+        (t4 == 0 && r_loc < count)
+            ? (A_s8 + static_cast<int64_t>(tl.start + r_loc) * s_stride)
+            : nullptr;
   }
 
   float acc[4][4][4] = {};
@@ -4611,8 +4612,7 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
 
   extern __shared__ __align__(128) uint8_t raw_smem[];
   auto& smem = *reinterpret_cast<W4A4W2PairSmem*>(raw_smem);
-  __shared__ int32_t s_rs[kW4A4BM];  // 512 B
-  __shared__ int32_t s_r[kW4A4BM];   // 512 B (total SMEM = 50,176 B -> 2 CTAs/SM)
+  __shared__ int32_t s_r[kW4A4BM];   // 512 B (total SMEM = 49,664 B -> 2 CTAs/SM)
 
   const MoeTile tl = tiles[tile_idx];
   const int e = tl.exp_id;
@@ -4652,17 +4652,17 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
 
     if (tid < kW4A4BM) {
       const int rs = (tid < count) ? sorted_pair[sub_start + tid] : -1;
-      s_rs[tid] = rs;
       s_r[tid] = (rs >= 0) ? (rs / top_k) : -1;
     }
     __syncthreads();
 
-    const int my_rs0 = s_rs[ld_r];
-    const int my_rs1 = s_rs[ld_r + 64];
     const uint8_t* a_ptr0 =
-        (my_rs0 >= 0) ? (A_q4 + static_cast<int64_t>(my_rs0) * w_row_bytes + ld_c * 16) : nullptr;
+        (ld_r < count) ? (A_q4 + static_cast<int64_t>(sub_start + ld_r) * w_row_bytes + ld_c * 16)
+                       : nullptr;
     const uint8_t* a_ptr1 =
-        (my_rs1 >= 0) ? (A_q4 + static_cast<int64_t>(my_rs1) * w_row_bytes + ld_c * 16) : nullptr;
+        (ld_r + 64 < count)
+            ? (A_q4 + static_cast<int64_t>(sub_start + ld_r + 64) * w_row_bytes + ld_c * 16)
+            : nullptr;
 
     const int my_cnt = max(0, min(32, count - m_wbase));
     const int n_mi = (my_cnt + 7) >> 3;
@@ -4671,9 +4671,10 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
       const int r_loc = m_wbase + mi * 8 + gid;
-      const int rs_t = (r_loc < kW4A4BM) ? s_rs[r_loc] : -1;
       as_row_ptr[mi] =
-          (t4 == 0 && rs_t >= 0) ? (A_s8 + static_cast<int64_t>(rs_t) * s_stride) : nullptr;
+          (t4 == 0 && r_loc < count)
+              ? (A_s8 + static_cast<int64_t>(sub_start + r_loc) * s_stride)
+              : nullptr;
     }
 
     for (int cg = 0; cg < kColGroup; ++cg) {

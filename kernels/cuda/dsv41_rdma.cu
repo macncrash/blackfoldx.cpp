@@ -6,6 +6,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -1083,6 +1084,227 @@ __global__ void __launch_bounds__(kStageThreads)
   }
 }
 
+__device__ __forceinline__ uint64_t nvfp4_wire_bytes(int shard_n4) {
+  return ((static_cast<uint64_t>(shard_n4) * 2ull + static_cast<uint64_t>(shard_n4 >> 2)) + 15ull) &
+         ~15ull;
+}
+
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1200)
+__device__ __forceinline__ float rdma_e2m1_nib_to_f32(uint32_t nib) {
+  const uint32_t mag = nib & 7u;
+  float v = 0.0f;
+  if (mag == 1u) v = 0.5f;
+  else if (mag == 2u) v = 1.0f;
+  else if (mag == 3u) v = 1.5f;
+  else if (mag == 4u) v = 2.0f;
+  else if (mag == 5u) v = 3.0f;
+  else if (mag == 6u) v = 4.0f;
+  else if (mag == 7u) v = 6.0f;
+  return (nib & 8u) ? -v : v;
+}
+#endif
+
+__device__ __forceinline__ float4 rdma_unpack_e2m1x4_scaled(uint16_t q4, float sc) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  const float2 f0 = __half22float2(static_cast<__half2>(
+      __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(q4 & 0xFFu), __NV_E2M1)));
+  const float2 f1 = __half22float2(static_cast<__half2>(
+      __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((q4 >> 8) & 0xFFu), __NV_E2M1)));
+  return make_float4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+#else
+  return make_float4(rdma_e2m1_nib_to_f32(q4 & 15u) * sc,
+                     rdma_e2m1_nib_to_f32((q4 >> 4) & 15u) * sc,
+                     rdma_e2m1_nib_to_f32((q4 >> 8) & 15u) * sc,
+                     rdma_e2m1_nib_to_f32((q4 >> 12) & 15u) * sc);
+#endif
+}
+
+// Standalone All-Gather Stage (1x16 NVFP4 E2M1 + UE4M3 wire, 0.5625 B/elem):
+// Quantizes src_shard BF16 [shard_n4 x 4] -> wire E2M1 [shard_n4 x 2B] + UE4M3 [shard_n4 / 4 B].
+// Requires (shard_n4 % 8) == 0.
+__global__ void __launch_bounds__(kStageThreads)
+    dsv41_rdma_ag_stage_nvfp4_kernel(const uint2* __restrict__ src_shard,
+                                     uint2* __restrict__ own_dst, int shard_n4, char* send_ring,
+                                     uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                                     uint64_t* seq, int rank, int world, int slots,
+                                     uint64_t max_bytes, const uint64_t* abort_word,
+                                     uint32_t* staged, int fence_mode, int pdl) {
+  __shared__ uint64_t s_seq;
+  __shared__ int s_last;
+  pdl_enter(pdl);
+  const uint64_t wire_bytes = nvfp4_wire_bytes(shard_n4);
+  if (threadIdx.x == 0) {
+    const uint64_t q = *seq + 1;
+    const int slot = static_cast<int>(q % slots);
+    if (q > static_cast<uint64_t>(slots)) {
+      for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        rdma_spin_pause(i);
+      }
+    }
+    s_seq = q;
+    if (fence_mode && blockIdx.x == 0) {
+      store_relaxed_sys(sizes + slot, wire_bytes);
+    }
+  }
+  __syncthreads();
+  const uint64_t q = s_seq;
+  const int slot = static_cast<int>(q % slots);
+  const int stride = gridDim.x * blockDim.x;
+  char* ag_base = send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes;
+  const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
+  auto* ag_q4 = reinterpret_cast<uint16_t*>(ag_base);
+  auto* ag_s8 = reinterpret_cast<uint8_t*>(ag_base + scale_off);
+  const bool copy_own = (own_dst != nullptr) && (own_dst != src_shard);
+  const int t4 = static_cast<int>(threadIdx.x) & 3;
+  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+    const uint2 raw = src_shard[i];
+    if (copy_own) own_dst[i] = raw;
+    const float4 v = unpack_bf16x4_to_f4(raw);
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 1, 4));
+    am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 2, 4));
+    const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+    const __nv_fp8_storage_t sc_raw =
+        __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+    const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+    const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+    const uint8_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v.x * inv_sc, v.y * inv_sc);
+    const uint8_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v.z * inv_sc, v.w * inv_sc);
+    ag_q4[i] = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+    if (t4 == 0) {
+      ag_s8[i >> 2] = static_cast<uint8_t>(sc_raw);
+    }
+  }
+  if (fence_mode) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence_system();
+      s_last = (atomicAdd(staged, 1u) == gridDim.x - 1u) ? 1 : 0;
+    }
+  } else {
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      s_last = (atomicAdd(staged, 1u) == gridDim.x - 1u) ? 1 : 0;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && s_last) {
+    __threadfence_system();
+    *staged = 0;
+    *seq = q;
+    if (fence_mode) {
+      store_relaxed_sys(doorbell, q);
+    } else {
+      store_sys(sizes + slot, wire_bytes);
+      store_sys(doorbell, q);
+    }
+  }
+}
+
+// Standalone All-Gather Collect (1x16 NVFP4 E2M1 + UE4M3 wire):
+// QuantMode == 0: unpack NVFP4 -> BF16 dst
+// QuantMode == 1: unpack NVFP4 -> BF16 dst + fused Dual-MXFP4 (Raw + H32) from registers
+// QuantMode == 2: direct zero-requant copy wire NVFP4 -> nv_q4_u16 + swizzled nv_sf, plus BF16 dst
+template <int QuantMode = 0>
+__global__ void __launch_bounds__(kCollectThreads)
+    dsv41_rdma_ag_collect_nvfp4_kernel(uint2* __restrict__ dst, int shard_n4, size_t peer_stride_n4,
+                                       const char* recv_ring, const uint64_t* flags,
+                                       const uint64_t* seq, int rank, int world, int slots,
+                                       uint64_t max_bytes, const uint64_t* abort_word, int pdl,
+                                       int ag_lag, RdmaAgQuantOut q_out) {
+  pdl_enter(pdl);
+  const uint64_t q2 = *seq - static_cast<uint64_t>(ag_lag);
+  const int slot2 = static_cast<int>(q2 % slots);
+  if (threadIdx.x < world && threadIdx.x != rank) {
+    for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot2) * world + threadIdx.x) < q2;
+         ++i) {
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      rdma_spin_pause(i);
+    }
+  }
+  __syncthreads();
+  const int stride = gridDim.x * blockDim.x;
+  const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
+  const int t8 = static_cast<int>(threadIdx.x) & 7;
+  const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
+  const int t4 = static_cast<int>(threadIdx.x) & 3;
+  for (int p = 0; p < world; ++p) {
+    if (p == rank) continue;
+    const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
+    const auto* in_q4 = reinterpret_cast<const uint16_t*>(in_base);
+    const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
+    uint2* out = dst + static_cast<size_t>(p) * peer_stride_n4;
+    const size_t p_g4_base = static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+      const uint16_t q4 = __ldcv(in_q4 + i);
+      const uint8_t sc_raw = __ldcv(in_s8 + (i >> 2));
+      const float sc_q = __half2float(
+          __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
+      const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
+      out[i] = pack_f4_to_bf16x4(v);
+      if constexpr (QuantMode == 1) {
+        const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        uint16_t raw_u16 = 0u, h32_u16 = 0u;
+        uint8_t raw_sc = 127u, h32_sc = 127u;
+        rdma_quant_e2m1_sub8(v.x, v.y, v.z, v.w, sub8_mask, raw_u16, raw_sc);
+        float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+        float h0 = a0 + a2, h1 = a1 + a3, h2 = a0 - a2, h3 = a1 - a3;
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 1, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 1, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 1, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 1, 8);
+          if (t8 & 1) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 2, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 2, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 2, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 2, 8);
+          if (t8 & 2) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        {
+          const float o0 = __shfl_xor_sync(sub8_mask, h0, 4, 8);
+          const float o1 = __shfl_xor_sync(sub8_mask, h1, 4, 8);
+          const float o2 = __shfl_xor_sync(sub8_mask, h2, 4, 8);
+          const float o3 = __shfl_xor_sync(sub8_mask, h3, 4, 8);
+          if (t8 & 4) { h0 = o0 - h0; h1 = o1 - h1; h2 = o2 - h2; h3 = o3 - h3; }
+          else { h0 += o0; h1 += o1; h2 += o2; h3 += o3; }
+        }
+        h0 *= 0.17677669529663688f;
+        h1 *= 0.17677669529663688f;
+        h2 *= 0.17677669529663688f;
+        h3 *= 0.17677669529663688f;
+        rdma_quant_e2m1_sub8(h0, h1, h2, h3, sub8_mask, h32_u16, h32_sc);
+        if (g4 < q_out.valid_n4) {
+          q_out.raw_q4_u16[g4] = raw_u16;
+          q_out.h32_q4_u16[g4] = h32_u16;
+          if (t8 == 0) {
+            q_out.raw_s8[g4 >> 3] = raw_sc;
+            q_out.h32_s8[g4 >> 3] = h32_sc;
+          }
+        }
+      } else if constexpr (QuantMode == 2) {
+        const size_t g4 = p_g4_base + static_cast<size_t>(i);
+        if (g4 < q_out.valid_n4) {
+          q_out.nv_q4_u16[g4] = q4;
+          if (t4 == 0) {
+            const size_t row = g4 / q_out.d4;
+            const size_t kb = (g4 - row * q_out.d4) >> 2;
+            q_out.nv_sf[rdma_nvfp4_sf_offset(static_cast<int>(row), static_cast<int>(kb),
+                                             q_out.kb_pad4)] = sc_raw;
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int launch_rdma_stage(const void* src, int n4, void* send_ring, uint64_t* sizes, uint64_t* doorbell,
@@ -1412,6 +1634,60 @@ int launch_rdma_ag_stage_bf16(const void* src_shard, void* own_dst, int shard_n4
         static_cast<const float4*>(src_shard), static_cast<float4*>(own_dst), shard_n4,
         static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
         abort_word, staged, fence_mode, pdl_i);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_ag_stage_nvfp4(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                               uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                               uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                               const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                               int stage_blocks, bool pdl, Stream stream) {
+  if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const int blocks = std::clamp((shard_n4 + 1023) / 1024, 1, std::max(1, stage_blocks));
+  int pdl_i = pdl ? 1 : 0;
+  dsv41_rdma_ag_stage_nvfp4_kernel<<<blocks, kStageThreads, 0, stream>>>(
+      static_cast<const uint2*>(src_shard), static_cast<uint2*>(own_dst), shard_n4,
+      static_cast<char*>(send_ring), sizes, doorbell, sent, seq, rank, world, slots, max_bytes,
+      abort_word, staged, fence_mode, pdl_i);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_ag_collect_nvfp4(void* dst, int shard_n4, const void* recv_ring,
+                                 const uint64_t* flags, const uint64_t* seq, int rank, int world,
+                                 int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                                 uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
+                                 Stream stream, int ag_lag, size_t peer_stride_n4,
+                                 const RdmaAgQuantOut* quant_out) {
+  if (shard_n4 <= 0 || (shard_n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const size_t pstride = (peer_stride_n4 > 0) ? peer_stride_n4 : static_cast<size_t>(shard_n4);
+  const uint64_t per = static_cast<uint64_t>(kCollectThreads) * std::max<uint32_t>(1, collect_grain);
+  const uint64_t raw_b = (static_cast<uint64_t>(shard_n4) + per - 1) / per;
+  const int blocks =
+      static_cast<int>(std::clamp<uint64_t>(raw_b, 1, std::max<uint32_t>(1, collect_blocks)));
+  int pdl_i = pdl ? 1 : 0;
+  RdmaAgQuantOut qo{};
+  int qmode = 0;
+  if (quant_out) {
+    qo = *quant_out;
+    if (qo.raw_q4_u16 && qo.raw_s8 && qo.h32_q4_u16 && qo.h32_s8) {
+      qmode = 1;
+    } else if (qo.nv_q4_u16 && qo.nv_sf && qo.d4 > 0 && qo.kb_pad4 > 0) {
+      qmode = 2;
+    }
+  }
+  if (qmode == 1) {
+    dsv41_rdma_ag_collect_nvfp4_kernel<1><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+  } else if (qmode == 2) {
+    dsv41_rdma_ag_collect_nvfp4_kernel<2><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
+  } else {
+    dsv41_rdma_ag_collect_nvfp4_kernel<0><<<blocks, kCollectThreads, 0, stream>>>(
+        static_cast<uint2*>(dst), shard_n4, pstride, static_cast<const char*>(recv_ring), flags,
+        seq, rank, world, slots, max_bytes, abort_word, pdl_i, ag_lag, qo);
   }
   return static_cast<int>(cudaGetLastError());
 }

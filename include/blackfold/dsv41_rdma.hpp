@@ -232,6 +232,21 @@ int launch_rdma_ag_stage_bf16(const void* src_shard, void* own_dst, int shard_n4
                               const uint64_t* abort_word, uint32_t* staged, int fence_mode,
                               int stage_blocks, bool pdl, Stream stream, bool io_bf16 = true);
 
+// Standalone All-Gather with 1x16 NVFP4 (E2M1 + UE4M3) wire compression (0.5625 B/elem = 45.5%
+// less AG wire traffic than 1x32 FP8) + direct NVFP4 or Dual-MXFP4 fused collect.
+int launch_rdma_ag_stage_nvfp4(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
+                               uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent,
+                               uint64_t* seq, int rank, int world, int slots, uint64_t max_bytes,
+                               const uint64_t* abort_word, uint32_t* staged, int fence_mode,
+                               int stage_blocks, bool pdl, Stream stream);
+
+int launch_rdma_ag_collect_nvfp4(void* dst, int shard_n4, const void* recv_ring,
+                                 const uint64_t* flags, const uint64_t* seq, int rank, int world,
+                                 int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                                 uint32_t collect_blocks, uint32_t collect_grain, bool pdl,
+                                 Stream stream, int ag_lag = 0, size_t peer_stride_n4 = 0,
+                                 const RdmaAgQuantOut* quant_out = nullptr);
+
 // Pure libibverbs + CUDA coherent-memory single/dual-rail RoCEv2 AllGather/AllReduce ring.
 // CUDA-Graph capturable for single-slot payloads (<= max_bytes) and automatically pipelines
 // larger prefill payloads over the same RDMA ring with zero host sync (zero NCCL dependency!).
@@ -284,7 +299,8 @@ class Dsv41RdmaRing {
   // Uses 1x32 FP8 wire when fp8_wire=true (shard_elems % 32 == 0) or exact BF16 wire (shard_elems % 8 == 0).
   bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                        Stream stream, std::string& err, bool overlap_mode = false,
-                       bool fp8_wire = true, const RdmaAgQuantOut* quant_out = nullptr);
+                       bool fp8_wire = true, const RdmaAgQuantOut* quant_out = nullptr,
+                       bool nvfp4_wire = false);
 
   uint32_t num_rails() const;
   uint32_t qps_per_peer() const;

@@ -2829,9 +2829,17 @@ struct DeepSeekV41Engine::Impl {
     }
     const bool ag_fp8 = sp_ag_fp8_enabled();
     const uint64_t x_shard = ch.x + ch.sp_r0 * d * 2ull;
+    // All ranks MUST agree on do_nv / do_dual / use_nvfp4_wire before rdma.all_gather_bf16;
+    // using rank-local ch.sp_rows diverges on rank world-1 whenever its tail < 128 rows
+    // (hc_fused_pre_tc_supports_quant requires rows >= 128), causing mixed NVFP4/FP8 wire!
+    const size_t min_sp_rows =
+        (n > static_cast<size_t>(split.world - 1) * ch.sp_n)
+            ? (n - static_cast<size_t>(split.world - 1) * ch.sp_n)
+            : 0;
+    const size_t q_check_rows = skip_ag ? ch.sp_rows : min_sp_rows;
     const bool supports_q =
-        (skip_ag || ag_fp8) && (ch.sp_rows > 0) && !Dsv41NativeKernels::force_exact_moe() &&
-        hc_fused_pre_tc_supports_quant(ch.sp_rows, d, h_inout, h_alt_inout, has_posted, posted,
+        (skip_ag || ag_fp8) && (q_check_rows > 0) && !Dsv41NativeKernels::force_exact_moe() &&
+        hc_fused_pre_tc_supports_quant(q_check_rows, d, h_inout, h_alt_inout, has_posted, posted,
                                        fn_bf16, norm_w, x_shard);
     uint32_t* x_h32_q4 = nullptr;
     uint8_t* x_h32_s8 = nullptr;

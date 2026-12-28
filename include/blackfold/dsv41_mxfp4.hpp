@@ -86,6 +86,11 @@ class Dsv41NativeKernels {
                                                uint64_t out_q4, uint64_t out_f16s, size_t n,
                                                size_t k, std::string& err);
 
+  // Quantize BF16 [N, K] weight matrix to runtime 4.5-bpw FP16-scale MXFP4 with 2-step MSE
+  // refinement (used for DSpark speculative draft lm_head without touching target verify logits).
+  static bool quantize_bf16_to_mxfp4_f16s(Stream stream, uint64_t w_bf16, uint64_t out_q4,
+                                          uint64_t out_f16s, size_t n, size_t k, std::string& err);
+
   // Quantize FP8 E4M3 + 32x32 UE8M0 [N, K] weight matrix to runtime 4.25-bpw H_32 Walsh-Hadamard
   // rotated MXFP4 (packed E2M1 [N, K/2] + UE8M0 1x32 scales [N, K/32]) with 2-candidate MSE
   // scale selection for fast SM121a prefill dense MXFP4xMXFP4 GEMM (original FP8 untouched).

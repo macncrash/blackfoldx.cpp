@@ -885,12 +885,14 @@ __device__ __forceinline__ __half clamp_positive_f16_scale(float s) {
   return h;
 }
 
-// Quantize FP8 E4M3 + 32x32 UE8M0 [N, K] -> packed E2M1 [N, K/2] + __half 1x32 [N, K/32].
+// Quantize FP8 E4M3 + 32x32 UE8M0 (SrcBf16=false) or BF16 (SrcBf16=true) [N, K] ->
+// packed E2M1 [N, K/2] + __half 1x32 [N, K/32].
 // 8 threads per 32-element block, 16 blocks (512 elems) per 128-thread CTA.
 // Uses 2-step MSE refinement: coarse alpha grid {0.82, 0.88, 0.94, 1.00} * (absmax/6)
 // followed by closed-form least-squares scale polish.
+template <bool SrcBf16 = false>
 __global__ void __launch_bounds__(128)
-k_quant_fp8_32x32_to_mxfp4_f16s(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+k_quant_fp8_32x32_to_mxfp4_f16s(const void* __restrict__ W_ptr, const uint8_t* __restrict__ S,
                                 uint16_t* __restrict__ out_q4_u16, __half* __restrict__ out_f16s,
                                 int N, int K) {
   const int row = static_cast<int>(blockIdx.y);
@@ -899,17 +901,35 @@ k_quant_fp8_32x32_to_mxfp4_f16s(const uint8_t* __restrict__ W, const uint8_t* __
   const int nblk = K >> 5;
   if (row >= N || blk >= nblk) return;
 
-  const uint8_t* wp = W + static_cast<int64_t>(row) * K + blk * 32 + sub * 4;
-  uint32_t w4 = 0u;
-  if ((reinterpret_cast<uintptr_t>(wp) & 3u) == 0) {
-    w4 = *reinterpret_cast<const uint32_t*>(wp);
-  } else {
-    w4 = static_cast<uint32_t>(wp[0]) | (static_cast<uint32_t>(wp[1]) << 8) |
-         (static_cast<uint32_t>(wp[2]) << 16) | (static_cast<uint32_t>(wp[3]) << 24);
-  }
-  const float sc_fp8 = ue8m0_to_f32(__ldg(S + static_cast<int64_t>(row >> 5) * nblk + blk));
   float f[4];
-  unpack_fp8x4(w4, sc_fp8, f);
+  if constexpr (SrcBf16) {
+    const __nv_bfloat16* wp =
+        static_cast<const __nv_bfloat16*>(W_ptr) + static_cast<int64_t>(row) * K + blk * 32 + sub * 4;
+    if ((reinterpret_cast<uintptr_t>(wp) & 7u) == 0) {
+      const uint2 u = *reinterpret_cast<const uint2*>(wp);
+      f[0] = bf16_lo_to_f32(u.x);
+      f[1] = bf16_hi_to_f32(u.x);
+      f[2] = bf16_lo_to_f32(u.y);
+      f[3] = bf16_hi_to_f32(u.y);
+    } else {
+      f[0] = __bfloat162float(wp[0]);
+      f[1] = __bfloat162float(wp[1]);
+      f[2] = __bfloat162float(wp[2]);
+      f[3] = __bfloat162float(wp[3]);
+    }
+  } else {
+    const uint8_t* wp =
+        static_cast<const uint8_t*>(W_ptr) + static_cast<int64_t>(row) * K + blk * 32 + sub * 4;
+    uint32_t w4 = 0u;
+    if ((reinterpret_cast<uintptr_t>(wp) & 3u) == 0) {
+      w4 = *reinterpret_cast<const uint32_t*>(wp);
+    } else {
+      w4 = static_cast<uint32_t>(wp[0]) | (static_cast<uint32_t>(wp[1]) << 8) |
+           (static_cast<uint32_t>(wp[2]) << 16) | (static_cast<uint32_t>(wp[3]) << 24);
+    }
+    const float sc_fp8 = ue8m0_to_f32(__ldg(S + static_cast<int64_t>(row >> 5) * nblk + blk));
+    unpack_fp8x4(w4, sc_fp8, f);
+  }
 
   float am = fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3])));
   const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
@@ -1629,6 +1649,27 @@ inline void dispatch_mxfp4_f16s_tc_gemm_sk(const __nv_bfloat16* X, int64_t ldx, 
                                            const __half* S, void* Y, int64_t ldy, int M, int N,
                                            int K, cudaStream_t cu_s,
                                            float* sk_buf = nullptr, size_t sk_cap = 0) {
+  // For C4/C8 (17 <= M <= 32) on wide projections (N >= 1536, N % 32 == 0, e.g. wq_b/wo_b/sh_w2/head),
+  // kN2=2 (BN=32) halves X L2 traffic while staying spill-free (REG <= 168, STACK=0).
+  // For M > 32, kN2=1 keeps REG <= 110 (4 CTAs/SM, STACK=0) instead of blowing registers to 255.
+  if (M >= 17 && M <= 32 && (N & 31) == 0 && N >= 1536) {
+    const int g32 = N >> 5;
+    const int split_k =
+        (sk_buf != nullptr) ? choose_dec_tc_cta_split_k(g32, K >> 5, M, N, sk_cap, 1) : 1;
+    float* part_arg = (split_k > 1) ? sk_buf : nullptr;
+    dim3 grid32(static_cast<uint32_t>(g32), static_cast<uint32_t>(split_k));
+    if (M <= 24)
+      k_mxfp4_f16s_tc_gemm_sk<24, 2, kOutF32, kAccum><<<grid32, 128, 0, cu_s>>>(
+          X, ldx, W, S, Y, ldy, part_arg, M, N, K);
+    else
+      k_mxfp4_f16s_tc_gemm_sk<32, 2, kOutF32, kAccum><<<grid32, 128, 0, cu_s>>>(
+          X, ldx, W, S, Y, ldy, part_arg, M, N, K);
+    if (split_k > 1) {
+      const uint32_t rg = static_cast<uint32_t>((M * N + 255) / 256);
+      k_mxfp4_sk_reduce<kOutF32, kAccum><<<rg, 256, 0, cu_s>>>(sk_buf, Y, ldy, M, N, split_k);
+    }
+    return;
+  }
   const int g16 = (N + 15) / 16;
   const int split_k =
       (sk_buf != nullptr) ? choose_dec_tc_cta_split_k(g16, K >> 5, M, N, sk_cap, 1) : 1;
@@ -4224,9 +4265,10 @@ __device__ __forceinline__ void decode_w2_body(
   }
 }
 
-// 4B. Decode / Verify Unique-Expert Grouped MXFP4 (2 <= R <= 16, kDecodeTileM = 8):
-// Streams each unique expert's weights ONCE across all tokens in the tile (zero duplicate reads
-// across W=6 DSpark verify rows!) and specializes register counts for count == 1, 2, <=4, <=8.
+// 4B. Decode / Verify Unique-Expert Grouped MXFP4 (2 <= R <= 63):
+// Streams each unique expert's weights ONCE across all tokens in the tile.
+// Specialized by kMaxC: kMaxC=4 (R<=8 -> 6/8 CTAs/SM high occupancy), kMaxC=8 (R>8 -> 4 CTAs/SM).
+template <int kMaxC>
 __global__ void __launch_bounds__(128)
 k_mxfp4_decode_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restrict__ S1,
                           const uint8_t* __restrict__ W3, const uint8_t* __restrict__ S3,
@@ -4240,9 +4282,9 @@ k_mxfp4_decode_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restr
   const int tile_idx = static_cast<int>(blockIdx.y);
   if (tile_idx >= *num_tiles) return;
 
-  __shared__ int32_t s_r[kDecodeTileM];
-  __shared__ int32_t s_rs[kDecodeTileM];
-  __shared__ float s_wt[kDecodeTileM];
+  __shared__ int32_t s_r[kMaxC];
+  __shared__ int32_t s_rs[kMaxC];
+  __shared__ float s_wt[kMaxC];
 
   const MoeTile tl = tiles[tile_idx];
   const int count = tl.count;
@@ -4280,16 +4322,21 @@ k_mxfp4_decode_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restr
   } else if (count == 2) {
     decode_w13_body<2>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
                        2, nb, width, j, swiglu_limit, lane);
-  } else if (count <= 4) {
+  } else if constexpr (kMaxC <= 4) {
     decode_w13_body<4>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
                        count, nb, width, j, swiglu_limit, lane);
   } else {
-    decode_w13_body<kDecodeTileM>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt,
-                                  act_out, count, nb, width, j, swiglu_limit, lane);
+    if (count <= 4) {
+      decode_w13_body<4>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt, act_out,
+                         count, nb, width, j, swiglu_limit, lane);
+    } else {
+      decode_w13_body<kMaxC>(w1_16, w3_16, s1_b, s3_b, X, x_stride, x_vec16, s_r, s_rs, s_wt,
+                             act_out, count, nb, width, j, swiglu_limit, lane);
+    }
   }
 }
 
-template <int kSubW>
+template <int kSubW, int kMaxC>
 __global__ void __launch_bounds__(128)
 k_mxfp4_decode_w2_accum(const uint8_t* __restrict__ W2, const uint8_t* __restrict__ S2,
                         const __nv_bfloat16* __restrict__ act_in,
@@ -4301,8 +4348,8 @@ k_mxfp4_decode_w2_accum(const uint8_t* __restrict__ W2, const uint8_t* __restric
   const int tile_idx = static_cast<int>(blockIdx.y);
   if (tile_idx >= *num_tiles) return;
 
-  __shared__ int32_t s_r[kDecodeTileM];
-  __shared__ int32_t s_rs[kDecodeTileM];
+  __shared__ int32_t s_r[kMaxC];
+  __shared__ int32_t s_rs[kMaxC];
 
   const MoeTile tl = tiles[tile_idx];
   const int count = tl.count;
@@ -4336,12 +4383,17 @@ k_mxfp4_decode_w2_accum(const uint8_t* __restrict__ W2, const uint8_t* __restric
   } else if (count == 2) {
     decode_w2_body<2, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, 2, nb, width, hidden,
                              h, sub);
-  } else if (count <= 4) {
+  } else if constexpr (kMaxC <= 4) {
     decode_w2_body<4, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb, width,
                              hidden, h, sub);
   } else {
-    decode_w2_body<kDecodeTileM, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb,
-                                        width, hidden, h, sub);
+    if (count <= 4) {
+      decode_w2_body<4, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb, width,
+                               hidden, h, sub);
+    } else {
+      decode_w2_body<kMaxC, kSubW>(w2_16, s2_b, act_in, a_vec16, s_r, s_rs, out_f32, count, nb,
+                                   width, hidden, h, sub);
+    }
   }
 }
 
@@ -8854,7 +8906,7 @@ bool Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_f16s(Stream stream, uint64_
   for (size_t n0 = 0; n0 < n; n0 += kMaxRowSlice) {
     const size_t cn = std::min(kMaxRowSlice, n - n0);
     dim3 g(gx, static_cast<uint32_t>(cn));
-    k_quant_fp8_32x32_to_mxfp4_f16s<<<g, 128, 0, cu_s>>>(
+    k_quant_fp8_32x32_to_mxfp4_f16s<false><<<g, 128, 0, cu_s>>>(
         reinterpret_cast<const uint8_t*>(w_fp8) + n0 * k,
         reinterpret_cast<const uint8_t*>(s_ue8m0) + (n0 >> 5) * k_blk,
         reinterpret_cast<uint16_t*>(out_q4) + n0 * (k >> 2),
@@ -8865,6 +8917,35 @@ bool Dsv41NativeKernels::quantize_fp8_32x32_to_mxfp4_f16s(Stream stream, uint64_
   if (ce != cudaSuccess) {
     err = std::string("CUDA error in quantize_fp8_32x32_to_mxfp4_f16s: ") +
           cudaGetErrorString(ce);
+    return false;
+  }
+  return true;
+}
+
+bool Dsv41NativeKernels::quantize_bf16_to_mxfp4_f16s(Stream stream, uint64_t w_bf16,
+                                                     uint64_t out_q4, uint64_t out_f16s, size_t n,
+                                                     size_t k, std::string& err) {
+  if (n == 0 || k == 0) return true;
+  if ((k & 31) != 0) {
+    err = "quantize_bf16_to_mxfp4_f16s requires K divisible by 32";
+    return false;
+  }
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const size_t k_blk = k >> 5;
+  const uint32_t gx = static_cast<uint32_t>((k_blk + 15) / 16);
+  constexpr size_t kMaxRowSlice = 65504;
+  for (size_t n0 = 0; n0 < n; n0 += kMaxRowSlice) {
+    const size_t cn = std::min(kMaxRowSlice, n - n0);
+    dim3 g(gx, static_cast<uint32_t>(cn));
+    k_quant_fp8_32x32_to_mxfp4_f16s<true><<<g, 128, 0, cu_s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16) + n0 * k, nullptr,
+        reinterpret_cast<uint16_t*>(out_q4) + n0 * (k >> 2),
+        reinterpret_cast<__half*>(out_f16s) + n0 * k_blk, static_cast<int>(cn),
+        static_cast<int>(k));
+  }
+  cudaError_t ce = cudaGetLastError();
+  if (ce != cudaSuccess) {
+    err = std::string("CUDA error in quantize_bf16_to_mxfp4_f16s: ") + cudaGetErrorString(ce);
     return false;
   }
   return true;
@@ -10602,8 +10683,10 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const int tile_m =
-        use_tc_prefill ? kPrefillBM : (use_batched_tc ? kBatchedTcBM : kDecodeTileM);
+    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
+    const int tile_m = use_tc_prefill
+                           ? kPrefillBM
+                           : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));
     const size_t max_u = std::min<size_t>(P, static_cast<size_t>(n_routed));
     const size_t max_tiles =
         (P + max_u * static_cast<size_t>(tile_m - 1)) / static_cast<size_t>(tile_m);
@@ -10666,41 +10749,78 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               reinterpret_cast<float*>(out_f32), top_k, width, hidden);
         } else {
           dim3 g1(static_cast<uint32_t>((width + 3) / 4), static_cast<uint32_t>(max_tiles));
-          k_mxfp4_decode_w13_swiglu<<<g1, 128, 0, cu_s>>>(
-              reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
-              reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
-              reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
-              reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
-              reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
-              reinterpret_cast<const float*>(wts_f32),
-              ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-              reinterpret_cast<__nv_bfloat16*>(routed_act),
-              static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
-
-          if ((width >> 5) <= 20) {
-            dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
-            k_mxfp4_decode_w2_accum<4><<<g2, 128, 0, cu_s>>>(
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
-                reinterpret_cast<const __nv_bfloat16*>(routed_act),
+          if (use_small_dec_tile) {
+            k_mxfp4_decode_w13_swiglu<4><<<g1, 128, 0, cu_s>>>(
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
+                reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
+                reinterpret_cast<const float*>(wts_f32),
                 ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-                reinterpret_cast<float*>(out_f32), top_k, width, hidden);
-          } else if ((width >> 5) <= 32) {
-            dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
-            k_mxfp4_decode_w2_accum<8><<<g2, 128, 0, cu_s>>>(
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
-                reinterpret_cast<const __nv_bfloat16*>(routed_act),
-                ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-                reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+                reinterpret_cast<__nv_bfloat16*>(routed_act),
+                static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+            if ((width >> 5) <= 20) {
+              dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<4, 4><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            } else if ((width >> 5) <= 32) {
+              dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<8, 4><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            } else {
+              dim3 g2(static_cast<uint32_t>((hidden + 3) / 4), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<32, 4><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            }
           } else {
-            dim3 g2(static_cast<uint32_t>((hidden + 3) / 4), static_cast<uint32_t>(max_tiles));
-            k_mxfp4_decode_w2_accum<32><<<g2, 128, 0, cu_s>>>(
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
-                reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
-                reinterpret_cast<const __nv_bfloat16*>(routed_act),
+            k_mxfp4_decode_w13_swiglu<kDecodeTileM><<<g1, 128, 0, cu_s>>>(
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_w1),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_s1),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_w3),
+                reinterpret_cast<const uint8_t*>(ex.mxfp4_s3),
+                reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(x_stride),
+                reinterpret_cast<const float*>(wts_f32),
                 ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
-                reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+                reinterpret_cast<__nv_bfloat16*>(routed_act),
+                static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
+            if ((width >> 5) <= 20) {
+              dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<4, kDecodeTileM><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            } else if ((width >> 5) <= 32) {
+              dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<8, kDecodeTileM><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            } else {
+              dim3 g2(static_cast<uint32_t>((hidden + 3) / 4), static_cast<uint32_t>(max_tiles));
+              k_mxfp4_decode_w2_accum<32, kDecodeTileM><<<g2, 128, 0, cu_s>>>(
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+                  reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+                  reinterpret_cast<const __nv_bfloat16*>(routed_act),
+                  ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+                  reinterpret_cast<float*>(out_f32), top_k, width, hidden);
+            }
           }
         }
         ran_grouped = true;

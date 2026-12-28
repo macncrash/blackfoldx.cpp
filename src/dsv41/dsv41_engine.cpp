@@ -527,6 +527,7 @@ struct DeepSeekV41Engine::Impl {
   uint64_t eval_lp_dev = 0;
   uint64_t exact_head_g = 0;
   Dsv41Linear head_bf16{};
+  Dsv41Linear head_draft{};
   bool dspark_batch_disabled = false;
 
   cudaStream_t stream = nullptr;
@@ -725,7 +726,7 @@ struct DeepSeekV41Engine::Impl {
     static const size_t k_b4 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
     static const size_t k_b8 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 5, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 4, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
     if (B == 2) return k_b2;
     if (B <= 4) return k_b4;
@@ -1453,6 +1454,7 @@ struct DeepSeekV41Engine::Impl {
     eval_lp_dev = 0;
     exact_head_g = 0;
     head_bf16 = {};
+    head_draft = {};
     dspark_batch_disabled = false;
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     loaded = false;
@@ -2016,6 +2018,29 @@ struct DeepSeekV41Engine::Impl {
       w.head.words = h_fp8;
       w.head.scales = h_s8;
       w.head.fmt = 3;
+    }
+    // Optional runtime 4.5-bpw FP16-scale MXFP4 lm_head shadow copy for DSpark drafter_body ONLY
+    // (halves draft lm_head BW across B=1..8 with zero impact on target verify logits or NLL).
+    static const bool draft_head_fp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_HEAD_FP4");
+      return !e || e[0] != '0';
+    }();
+    if (draft_head_fp4_on && w.is_native && head_bf16.present() && head_bf16.fmt == 2 &&
+        (head_bf16.k & 31) == 0 && (head_bf16.n & 31) == 0) {
+      const size_t q4_bytes =
+          static_cast<size_t>(head_bf16.n) * static_cast<size_t>(head_bf16.k >> 1);
+      const size_t s16_bytes = static_cast<size_t>(head_bf16.n) *
+                               static_cast<size_t>(head_bf16.k >> 5) * sizeof(uint16_t);
+      const uint64_t q4 = take(q4_bytes);
+      const uint64_t s16 = take(s16_bytes);
+      if (!q4 || !s16) return false;
+      if (!Dsv41NativeKernels::quantize_bf16_to_mxfp4_f16s(cu_stream(), head_bf16.words, q4, s16,
+                                                           head_bf16.n, head_bf16.k, err)) {
+        return false;
+      }
+      head_draft = w.head;
+      head_draft.fp4_words = q4;
+      head_draft.fp4_scales = s16;
     }
     // Optional runtime 4.5-bpw FP16-scale MXFP4 shadow weights for L2..L38 decode dense
     // (wo_a[0..groups-1], wo_b, sh_w1, sh_w3, sh_w2). Original FP8 weights remain untouched
@@ -6660,7 +6685,10 @@ struct DeepSeekV41Engine::Impl {
       head_x = dr.ay;
     }
     {
-      const Dsv41Linear& head_lin = (head_rows > 64 && head_bf16.present()) ? head_bf16 : w.head;
+      const Dsv41Linear& head_lin =
+          (head_rows > 64 && head_bf16.present())
+              ? head_bf16
+              : (head_draft.present() ? head_draft : w.head);
       uint64_t x = head_x, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;
@@ -8760,7 +8788,7 @@ struct DeepSeekV41Engine::Impl {
           const float v = std::strtof(e, nullptr);
           if (v >= 0.0f && v <= 2.0f) return v;
         }
-        return 0.75f;
+        return 1.5f;
       }();
       size_t min_rem = remaining[0], max_rem = remaining[0];
       for (size_t b = 1; b < B; ++b) {

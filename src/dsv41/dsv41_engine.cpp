@@ -4138,20 +4138,20 @@ struct DeepSeekV41Engine::Impl {
       }();
       const auto& lay_a = w.layers[li];
       const size_t r_a = lay_a.ratio;
+      // Must be 100% rank-identical across all TP ranks (never depend on rank-local slot state
+      // like active_slot_count(), since release_slot() only runs on rank 0).
       const size_t comp_lim_a =
-          (r_a > 0)
-              ? (((slot_id == 0 && active_slot_count() <= 1) ? caches.cap : slot_cap) / r_a)
-              : 0;
+          (r_a > 0) ? (((slot_id == 0 && seq_len > slot_cap) ? caches.cap : slot_cap) / r_a) : 0;
       const bool sp_attn_in =
           ch.sp_active && sp_attn_in_on && sp_idx_env_on && (ch.n >= 512) && (kv_done != li) &&
-          (ch.sp_n * split.world <= ch.cap) && (ch.sp_n * (split.world - 1) + kRawRows <= ch.n) &&
-          (ch.sp_rows >= kRawRows) && ((ch.sp_n * cfg.head_dim) % 32u == 0u) &&
-          ((ch.sp_n * lay_a.wq_a.n) % 32u == 0u) &&
+          (ch.sp_n * split.world <= ch.cap) && (ch.sp_n >= kRawRows) &&
+          (ch.sp_n * (split.world - 1) + kRawRows <= ch.n) &&
+          ((ch.sp_n * cfg.head_dim) % 32u == 0u) && ((ch.sp_n * lay_a.wq_a.n) % 32u == 0u) &&
           (r_a == 0 ||
            ((ch.start % r_a == 0) && (ch.sp_n % r_a == 0) &&
             (ch.start / r_a + (ch.sp_n / r_a) * split.world <= comp_lim_a) &&
             (!lay_a.idx_wk.present() ||
-             (((slot_idx_scales_ptr(li, slot_id) + (ch.start / r_a) * (cfg.index_head_dim / 32)) &
+             ((((slot_cbase(slot_id, r_a) + ch.start / r_a) * (cfg.index_head_dim / 32)) &
                15ull) == 0ull))));
       bool hc_amix_h32 = false;
       if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err, &hc_amix_h32, sp_attn_in); }))
@@ -4695,6 +4695,12 @@ struct DeepSeekV41Engine::Impl {
     }
 
     exact_head.invalidate();
+    // fill_prompt is exclusive single-request slot-0 mode; clear any stale follower slot flags
+    // (release_slot() only runs on rank 0) so cache clear/tail bounds stay rank-identical.
+    for (size_t s = 1; s < slots.size(); ++s) {
+      slots[s].active = false;
+      slots[s].prefilling = false;
+    }
     const size_t start_off = plan.resume_pos;
     if (plan.mode == 2u) {
       if (!restore_prefix_checkpoint(plan.ckpt_slot, err)) {

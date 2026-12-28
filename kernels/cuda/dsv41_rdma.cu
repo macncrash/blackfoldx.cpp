@@ -1404,15 +1404,21 @@ __global__ void __launch_bounds__(kCollectThreads)
   const uint2* own_in = src + static_cast<size_t>(rank) * peer_stride_n4;
   const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
   const int stride = gridDim.x * blockDim.x;
+  const int t4 = static_cast<int>(threadIdx.x) & 3;
+  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
     float4 acc = unpack_bf16x4_to_f4(own_in[i]);
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
       const char* in_base = recv_ring + (static_cast<size_t>(slot1) * world + p) * max_bytes;
       const uint16_t q4 = __ldcv(reinterpret_cast<const uint16_t*>(in_base) + i);
-      const uint8_t sc_raw = __ldcv(reinterpret_cast<const uint8_t*>(in_base + scale_off) + (i >> 2));
+      uint32_t sc_u32 =
+          (t4 == 0) ? static_cast<uint32_t>(
+                          __ldcv(reinterpret_cast<const uint8_t*>(in_base + scale_off) + (i >> 2)))
+                    : 0u;
+      sc_u32 = __shfl_sync(sub4_mask, sc_u32, 0, 4);
       const float sc_q = __half2float(
-          __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
+          __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_u32), __NV_E4M3));
       const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
       acc.x += v.x;
       acc.y += v.y;
@@ -1535,6 +1541,8 @@ __global__ void __launch_bounds__(kCollectThreads)
   const int t8 = static_cast<int>(threadIdx.x) & 7;
   const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
   const int t4 = static_cast<int>(threadIdx.x) & 3;
+  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
+  const uint32_t d4_u32 = static_cast<uint32_t>(q_out.d4);
   for (int p = 0; p < world; ++p) {
     if (p == rank) continue;
     const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
@@ -1544,7 +1552,9 @@ __global__ void __launch_bounds__(kCollectThreads)
     const size_t p_g4_base = static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
       const uint16_t q4 = __ldcv(in_q4 + i);
-      const uint8_t sc_raw = __ldcv(in_s8 + (i >> 2));
+      uint32_t sc_u32 = (t4 == 0) ? static_cast<uint32_t>(__ldcv(in_s8 + (i >> 2))) : 0u;
+      sc_u32 = __shfl_sync(sub4_mask, sc_u32, 0, 4);
+      const uint8_t sc_raw = static_cast<uint8_t>(sc_u32);
       const float sc_q = __half2float(
           __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
       const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
@@ -1611,8 +1621,9 @@ __global__ void __launch_bounds__(kCollectThreads)
         if (g4 < q_out.valid_n4) {
           q_out.nv_q4_u16[g4] = q4;
           if (t4 == 0) {
-            const size_t row = g4 / q_out.d4;
-            const size_t kb = (g4 - row * q_out.d4) >> 2;
+            const uint32_t g4_u32 = static_cast<uint32_t>(g4);
+            const uint32_t row = g4_u32 / d4_u32;
+            const uint32_t kb = (g4_u32 - row * d4_u32) >> 2;
             q_out.nv_sf[rdma_nvfp4_sf_offset(static_cast<int>(row), static_cast<int>(kb),
                                              q_out.kb_pad4)] = sc_raw;
           }

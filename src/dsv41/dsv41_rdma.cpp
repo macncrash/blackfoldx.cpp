@@ -663,9 +663,21 @@ struct Dsv41RdmaRing::Impl {
       err = "ibv_alloc_pd/ibv_create_cq failed for " + dev_name;
       return false;
     }
-    const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+#ifdef IBV_ACCESS_RELAXED_ORDERING
+    access |= IBV_ACCESS_RELAXED_ORDERING;
+#endif
     nic.mr_send = ibv_reg_mr(nic.pd, send_buf.host, send_buf.len, access);
     nic.mr_recv = ibv_reg_mr(nic.pd, recv_buf.host, recv_buf.len, access);
+#ifdef IBV_ACCESS_RELAXED_ORDERING
+    if (!nic.mr_send || !nic.mr_recv) {
+      if (nic.mr_send) { ibv_dereg_mr(nic.mr_send); nic.mr_send = nullptr; }
+      if (nic.mr_recv) { ibv_dereg_mr(nic.mr_recv); nic.mr_recv = nullptr; }
+      const int fallback_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+      nic.mr_send = ibv_reg_mr(nic.pd, send_buf.host, send_buf.len, fallback_access);
+      nic.mr_recv = ibv_reg_mr(nic.pd, recv_buf.host, recv_buf.len, fallback_access);
+    }
+#endif
     if (!nic.mr_send || !nic.mr_recv) {
       err = "ibv_reg_mr failed for " + dev_name + " (check LimitMEMLOCK=infinity)";
       return false;
@@ -1568,6 +1580,22 @@ struct Dsv41RdmaRing::Impl {
     return v;
   }
 
+  static size_t prefill_pipeline_lag(size_t num_stripes, uint32_t slots) {
+    if (num_stripes <= 1 || slots < 4) return 0;
+    // Proven race-free upper bound: while we collect(j), peers can have received at most j + L
+    // and therefore advance up to stage(j + 2*L + 1). Requiring 2*L + 1 < slots guarantees
+    // recv_ring[slot(j)] can never be overwritten even across consecutive collectives.
+    const size_t safe_max = static_cast<size_t>((slots - 2u) / 2u);
+    static const size_t env_lag = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_LAG"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0) return static_cast<size_t>(v);
+      }
+      return size_t(3);  // default deep pipeline (4 stripes in flight on 8-slot ring)
+    }();
+    return std::min({num_stripes - 1, safe_max, env_lag});
+  }
+
   bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
                                Stream stream, std::string& err, bool overlap_mode,
                                int rs_wire_mode = 0, size_t peer_stride_elems = 0) {
@@ -1684,18 +1712,23 @@ struct Dsv41RdmaRing::Impl {
       return true;
     };
     const size_t S = stripes.size();
-    if (S == 1 || cfg.slots < 6 || env_stripe_bytes == 0) {
+    const size_t L = (env_stripe_bytes == 0) ? 0 : prefill_pipeline_lag(S, cfg.slots);
+    if (S == 1 || L == 0) {
       for (size_t k = 0; k < S; ++k) {
         if (!do_stage(stripes[k])) return false;
         if (!do_collect(stripes[k], 0)) return false;
       }
     } else {
-      if (!do_stage(stripes[0])) return false;
-      for (size_t k = 1; k < S; ++k) {
+      for (size_t k = 0; k <= L; ++k) {
         if (!do_stage(stripes[k])) return false;
-        if (!do_collect(stripes[k - 1], 1)) return false;
       }
-      if (!do_collect(stripes[S - 1], 0)) return false;
+      for (size_t k = L + 1; k < S; ++k) {
+        if (!do_collect(stripes[k - L - 1], static_cast<int>(L))) return false;
+        if (!do_stage(stripes[k])) return false;
+      }
+      for (size_t r = L + 1; r-- > 0;) {
+        if (!do_collect(stripes[S - 1 - r], static_cast<int>(r))) return false;
+      }
     }
     return true;
   }
@@ -1824,18 +1857,23 @@ struct Dsv41RdmaRing::Impl {
       return true;
     };
     const size_t S = stripes.size();
-    if (S == 1 || cfg.slots < 6 || env_stripe_bytes == 0) {
+    const size_t L = (env_stripe_bytes == 0) ? 0 : prefill_pipeline_lag(S, cfg.slots);
+    if (S == 1 || L == 0) {
       for (size_t k = 0; k < S; ++k) {
         if (!do_stage(stripes[k])) return false;
         if (!do_collect(stripes[k], 0)) return false;
       }
     } else {
-      if (!do_stage(stripes[0])) return false;
-      for (size_t k = 1; k < S; ++k) {
+      for (size_t k = 0; k <= L; ++k) {
         if (!do_stage(stripes[k])) return false;
-        if (!do_collect(stripes[k - 1], 1)) return false;
       }
-      if (!do_collect(stripes[S - 1], 0)) return false;
+      for (size_t k = L + 1; k < S; ++k) {
+        if (!do_collect(stripes[k - L - 1], static_cast<int>(L))) return false;
+        if (!do_stage(stripes[k])) return false;
+      }
+      for (size_t r = L + 1; r-- > 0;) {
+        if (!do_collect(stripes[S - 1 - r], static_cast<int>(r))) return false;
+      }
     }
     return true;
   }

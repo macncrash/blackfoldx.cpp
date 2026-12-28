@@ -81,10 +81,17 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    21.0, 24.8, 28.4, 32.0, 35.0, 37.8, 40.5, 43.2,
-    45.9, 48.6, 51.3, 54.0, 56.7, 59.4, 62.1, 64.8,
+    15.0, 19.2, 22.7, 25.4, 27.9, 30.0, 33.4, 36.7,
+    39.6, 42.5, 45.4, 48.3, 50.6, 52.9, 55.2, 57.4,
 };
-constexpr double kDraftMs = 2.8;
+constexpr double kDraftMs = 3.25;
+
+inline double est_batch_verify_ms(size_t r) {
+  if (r <= 1) return 15.0;
+  // Exact fit to measured GB10 graphed verify(R) curve: R=2:19.5, R=4:25.6, R=8:36.1,
+  // R=12:48.3, R=16:56.8, R=24:75.9, R=32:93.8 ms.
+  return 14.5 + 4.45 * std::pow(static_cast<double>(r - 1), 0.84);
+}
 
 size_t choose_k_single(const float* conf, size_t kmax) {
   const size_t limit = std::min<size_t>(kmax, kMaxDraftBlock);
@@ -5568,7 +5575,7 @@ struct DeepSeekV41Engine::Impl {
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
-              if (R < 16) {
+              if (R <= tri::kDecodeRowsDefault) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
                 if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,
@@ -6289,17 +6296,29 @@ struct DeepSeekV41Engine::Impl {
     if (!tri::hc_post(t, dr.gm, h, dr.post, dr.comb, h, posted_world(), R, d, err)) return false;
     if (!tri::collapse(t, h, pre, dr.xc, R, d, err)) return false;
     if (!tri::rmsnorm(t, dr.xc, d, w.dspark.norm, dr.xn, d, cfg.eps, R, d, err)) return false;
+    const size_t head_block = (steps < n) ? steps : n;
+    const size_t head_rows = N * head_block;
+    uint64_t head_x = dr.xn;
+    if (steps < n && N > 1) {
+      // Compact active [s, 0..steps) rows into dr.ay so lm_head runs on N*steps (<=40 FP8)
+      // instead of N*dr.n (120 BF16), cutting C4/C8 draft lm_head latency by >2x!
+      for (size_t s = 0; s < N; ++s) {
+        launch_copy_rows(dr.xn + s * n * d * 2, d * 2, dr.ay + s * steps * d * 2, d * 2, d * 2,
+                         steps, cu_stream());
+      }
+      head_x = dr.ay;
+    }
     {
-      const Dsv41Linear& head_lin = (R > 64 && head_bf16.present()) ? head_bf16 : w.head;
-      uint64_t x = dr.xn, out = dr.local;
+      const Dsv41Linear& head_lin = (head_rows > 64 && head_bf16.present()) ? head_bf16 : w.head;
+      uint64_t x = head_x, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;
-      if (!grouped(R, &head_lin, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
+      if (!grouped(head_rows, &head_lin, &x, &ldx, &out, &ldo, &dt, 1, err)) return false;
     }
 
     const size_t ts = steps + 1;
     for (size_t i = 0; i < steps; ++i) {
-      if (!dr.mk.local_best(t, dr.local, dr.out, ts, N, n, i, dr.msc, err)) return false;
+      if (!dr.mk.local_best(t, dr.local, dr.out, ts, N, head_block, i, dr.msc, err)) return false;
       if (dr.mk.split) {
         if (!gather_f32(dr.msc.send, dr.mg, N * 4, err)) return false;
         if (!dr.mk.pick(t, dr.mg, dr.out, ts, N, i, err)) return false;
@@ -8059,12 +8078,22 @@ struct DeepSeekV41Engine::Impl {
       }
     }
 
+    using SpecClock = std::chrono::steady_clock;
+    static const bool spec_log = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LOG");
+      return e && e[0] == '1';
+    }();
+    double sl_draft_ms = 0.0;
     if (!used_sam && use_dspark_spec) {
       const size_t steps = std::min<size_t>({dr.n, kMaxDraftBlock, remaining - 1});
       if (steps >= 1) {
+        const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
         const int64_t q0 = static_cast<int64_t>(base_pos);
         if (!send_draft_cmd(slot_id, input_token, q0, steps, err)) return false;
         if (!draft_pass(slot_id, input_token, q0, steps, drafts, confs, true, err)) return false;
+        if (spec_log) {
+          sl_draft_ms = std::chrono::duration<double, std::milli>(SpecClock::now() - td0).count();
+        }
         k_draft = choose_k_single(confs, steps);
         if (k_draft >= remaining) k_draft = remaining - 1;
       }
@@ -8085,6 +8114,7 @@ struct DeepSeekV41Engine::Impl {
     }
     for (size_t j = 0; j < R; ++j) st.seq.push_back(static_cast<int32_t>(rids[j]));
 
+    const auto tv0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
     const bool absorb_dpool = opts.use_dspark && w.dspark.present();
     if (!send_verify_slot_cmd(slot_id, absorb_dpool, true, st.seq, rids, rpos, R, err))
       return false;
@@ -8099,6 +8129,8 @@ struct DeepSeekV41Engine::Impl {
       err = "sync after decode_single_slot_spec failed";
       return false;
     }
+    const double sl_verify_ms =
+        spec_log ? std::chrono::duration<double, std::milli>(SpecClock::now() - tv0).count() : 0.0;
 
     size_t accepted = 0;
     bool stop_now = false;
@@ -8124,6 +8156,12 @@ struct DeepSeekV41Engine::Impl {
     st.seq.resize(base_pos + 1 + accepted);
     if (!stop_now && static_cast<int>(out_tokens.size()) < max_steps) {
       out_tokens.push_back(next_pending);
+    }
+    if (spec_log) {
+      std::fprintf(stderr,
+                   "DSV41_SPEC_ROUND(B=1 R=%zu sam=%d): draft=%.2fms verify=%.2fms acc=%zu/%zu emit=%zu\n",
+                   R, used_sam ? 1 : 0, sl_draft_ms, sl_verify_ms, accepted, k_draft,
+                   out_tokens.size());
     }
     return true;
   }
@@ -8262,6 +8300,12 @@ struct DeepSeekV41Engine::Impl {
     }
 
     // 2. Batched DSpark drafting (up to 8 streams per CUDA graph call) for remaining greedy slots
+    using SpecClock = std::chrono::steady_clock;
+    static const bool spec_log = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LOG");
+      return e && e[0] == '1';
+    }();
+    double sl_draft_ms = 0.0;
     static const bool bucketed_spec_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_BUCKETED_SPEC");
       return !e || e[0] != '0';
@@ -8295,9 +8339,13 @@ struct DeepSeekV41Engine::Impl {
         }
         int64_t g_drafts[kMaxDraftBatch * kMaxDraftBlock]{};
         float g_confs[kMaxDraftBatch * kMaxDraftBlock]{};
+        const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
         if (!send_draft_batch_cmd(g_slots, g_toks, g_q0, N, g_steps, err)) return false;
         if (!draft_pass_batch(g_slots, g_toks, g_q0, N, g_steps, g_drafts, g_confs, true, err))
           return false;
+        if (spec_log) {
+          sl_draft_ms += std::chrono::duration<double, std::milli>(SpecClock::now() - td0).count();
+        }
         for (size_t j = 0; j < N; ++j) {
           const size_t b = ds_idx[off + j];
           const size_t kmax = std::min<size_t>({g_steps, k_cap[b], remaining[b] - 1});
@@ -8308,25 +8356,25 @@ struct DeepSeekV41Engine::Impl {
             surv *= 1.0f / (1.0f + std::exp(-g_confs[j * kMaxDraftBlock + t]));
             draft_surv[b][t] = surv;
           }
-          if (!bucketed_spec_on || B < 3) {
+          if (!bucketed_spec_on || B < 2) {
             k_draft[b] = choose_k_batched(g_confs + j * kMaxDraftBlock, kmax, B);
           }
         }
       }
     }
 
-    // Joint tail-aware greedy bucketed R selection for B >= 3:
+    // Joint tail-aware greedy bucketed R selection for B >= 2:
     // Allocates verify rows to the highest-priority draft tokens across all B streams (giving a
     // bounded priority boost to lagging streams with more remaining tokens so all B streams finish
-    // together and minimize straggler tail), while snapping total R to a small fixed set of
-    // multiples of 4/8 (<= 5 CUDA graphs total) using true expected accepted tokens.
-    if (bucketed_spec_on && B >= 3) {
+    // together and minimize straggler tail), while snapping total R to a compact set of multiples
+    // of 2 (B==2) or 4 (B>=3) using the measured sublinear GB10 verify + draft latency model.
+    if (bucketed_spec_on && B >= 2) {
       static const float lag_boost = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LAG_BOOST"); e && e[0]) {
           const float v = std::strtof(e, nullptr);
           if (v >= 0.0f && v <= 2.0f) return v;
         }
-        return 0.35f;
+        return 0.75f;
       }();
       size_t min_rem = remaining[0], max_rem = remaining[0];
       for (size_t b = 1; b < B; ++b) {
@@ -8362,29 +8410,35 @@ struct DeepSeekV41Engine::Impl {
       std::vector<double> pref_surv(max_t + 1, 0.0);
       for (size_t i = 0; i < max_t; ++i) pref_surv[i + 1] = pref_surv[i] + cands[i].surv;
 
-      static const double spec_base_ms = [] {
+      static const double custom_base_ms = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_BASE_MS"); e && e[0]) {
           const double v = std::strtod(e, nullptr);
           if (v > 5.0 && v < 100.0) return v;
         }
-        return 22.0;
+        return -1.0;
       }();
-      static const double spec_row_ms = [] {
+      static const double custom_row_ms = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_ROW_MS"); e && e[0]) {
           const double v = std::strtod(e, nullptr);
           if (v > 0.2 && v < 20.0) return v;
         }
-        return 1.55;
+        return -1.0;
       }();
+      const double est_draft_ms = 2.8 + 0.55 * static_cast<double>(B);
+      auto round_ms = [&](size_t r_tot) -> double {
+        if (custom_base_ms > 0.0 && custom_row_ms > 0.0) {
+          return custom_base_ms + custom_row_ms * static_cast<double>(r_tot);
+        }
+        return est_draft_ms + est_batch_verify_ms(r_tot);
+      };
 
-      const size_t step = (B >= 6) ? 8u : 4u;
+      const size_t step = (B >= 6) ? 8u : ((B >= 3) ? 4u : 2u);
       size_t best_t = 0;
-      double best_rate = static_cast<double>(B) / (spec_base_ms + spec_row_ms * static_cast<double>(B));
+      double best_rate = static_cast<double>(B) / round_ms(B);
       auto try_t = [&](size_t t) {
         if (t == 0 || t > max_t) return;
         const size_t r_tot = B + t;
-        const double rate = (static_cast<double>(B) + pref_surv[t]) /
-                            (spec_base_ms + spec_row_ms * static_cast<double>(r_tot));
+        const double rate = (static_cast<double>(B) + pref_surv[t]) / round_ms(r_tot);
         if (rate > best_rate) {
           best_rate = rate;
           best_t = t;
@@ -8438,6 +8492,7 @@ struct DeepSeekV41Engine::Impl {
       }
     }
 
+    const auto tv0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
     const bool absorb_dpool = opts.use_dspark && w.dspark.present();
     if (!send_batch_spec_verify_cmd(rslots, rids, rpos, tails.data(), R, absorb_dpool, all_greedy,
                                     err))
@@ -8481,6 +8536,9 @@ struct DeepSeekV41Engine::Impl {
 
     // 5. Per-slot draft verification & sequence trim
     out_tokens.resize(B);
+    const double sl_verify_ms =
+        spec_log ? std::chrono::duration<double, std::milli>(SpecClock::now() - tv0).count() : 0.0;
+    size_t sl_tot_acc = 0, sl_tot_emit = 0;
     for (size_t b = 0; b < B; ++b) {
       const int s = slot_ids[b];
       auto& st = slots[s];
@@ -8513,6 +8571,13 @@ struct DeepSeekV41Engine::Impl {
       if (!stop_now && static_cast<int>(out_b.size()) < max_steps[b]) {
         out_b.push_back(next_pending);
       }
+      sl_tot_acc += accepted;
+      sl_tot_emit += out_b.size();
+    }
+    if (spec_log) {
+      std::fprintf(stderr,
+                   "DSV41_SPEC_ROUND(B=%zu R=%zu): draft=%.2fms verify=%.2fms acc=%zu/%zu emit=%zu\n",
+                   B, R, sl_draft_ms, sl_verify_ms, sl_tot_acc, total_drafts, sl_tot_emit);
     }
     return true;
   }

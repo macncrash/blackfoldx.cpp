@@ -249,13 +249,9 @@ __device__ __forceinline__ uint4 ld_global_nc_na_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ uint32_t ld_global_nc_na_u32(const uint32_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-  uint32_t r;
-  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p));
-  return r;
-#else
+  // All callers read 16B per warp (4 lanes x 4B) while adjacent warps read the companion 16B
+  // half of the same 32B sector; L1::no_allocate forces a 2x DRAM sector over-fetch!
   return __ldg(p);
-#endif
 }
 
 __device__ __forceinline__ uint8_t ld_global_cs_u8(const uint8_t* p) {
@@ -8590,7 +8586,7 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                         static_cast<int>(l.k), cu_s);
   } else if (l.fmt == 3) {
     if (ws_ && !reuse_x_q8) ws_->reset_quant_cache();
-    if (!g_force_exact_moe && m >= 13 && m <= 64 && ((l.k & 31) == 0) && (ws_ != nullptr) &&
+    if (!g_force_exact_moe && m >= 9 && m <= 64 && ((l.k & 31) == 0) && (ws_ != nullptr) &&
         dsv41_device_is_sm120() &&
         ws_->ensure_mxfp8(m * static_cast<size_t>(l.k), m * static_cast<size_t>(l.k >> 5), cu_s)) {
       dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));

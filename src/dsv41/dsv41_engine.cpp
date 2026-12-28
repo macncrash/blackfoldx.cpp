@@ -5888,9 +5888,18 @@ struct DeepSeekV41Engine::Impl {
     {
       const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
       const uint64_t gate_bytes = uint64_t(cfg.experts) * cfg.hidden * 2ull;
+      static const size_t route_coal_min_r = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_ROUTE_COAL_MIN_R"); e && e[0]) {
+          const long v = std::strtol(e, nullptr, 10);
+          if (v >= 1) return static_cast<size_t>(v);
+        }
+        return size_t(5);
+      }();
+      const uint64_t gate_pref_ptr =
+          (w.is_native && R >= route_coal_min_r && gate_w_bf16[li]) ? gate_w_bf16[li] : lay.gate_w;
       std::pair<uint64_t, uint64_t> r[5] = {
           {lay.hc_ffn[0], hc_bytes},
-          {lay.gate_w, gate_bytes},
+          {gate_pref_ptr, gate_bytes},
           lay.experts.is_native ? linear_range(lay.experts.sh_w1)
                                 : std::pair<uint64_t, uint64_t>{lay.experts.shared_gate[0],
                                                                 lay.experts.shared_gate[1]},
@@ -6018,7 +6027,16 @@ struct DeepSeekV41Engine::Impl {
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
-              if (R <= tri::kDecodeRowsDefault) {
+              static const size_t route_coal_min_r = [] {
+                if (const char* e = std::getenv("BLACKFOLD_DSV41_ROUTE_COAL_MIN_R"); e && e[0]) {
+                  const long v = std::strtol(e, nullptr, 10);
+                  if (v >= 1) return static_cast<size_t>(v);
+                }
+                return size_t(5);
+              }();
+              const bool use_tc_route = w.is_native && (R >= route_coal_min_r) &&
+                                        (R <= 48) && (gate_w_bf16[l] != 0);
+              if (R <= tri::kDecodeRowsDefault && !use_tc_route) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
                 if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,

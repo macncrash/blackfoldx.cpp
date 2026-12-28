@@ -3505,7 +3505,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 192;
+      size_t v = 256;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4644,7 +4644,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.60f;
+          float v = 0.65f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -4653,7 +4653,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int prefill_oea_min_k_raw = [] {
-          int v = 2;
+          int v = 3;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_MIN_K")) {
             char* end = nullptr;
             long p = std::strtol(e, &end, 10);

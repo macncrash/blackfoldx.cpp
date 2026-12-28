@@ -130,7 +130,7 @@ inline int dsv41_dec_dense_tc_min_m() {
       if (v >= 1) return static_cast<int>(v);
     }
   }
-  return 4;
+  return 2;
 }
 
 inline size_t dsv41_w4a4_min_r() {

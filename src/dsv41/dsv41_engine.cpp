@@ -81,7 +81,7 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.90, 18.79, 22.26, 23.81, 25.91, 27.21, 28.95, 30.05,
+    15.90, 18.60, 21.30, 23.81, 25.91, 27.21, 28.95, 30.05,
     33.00, 35.40, 37.80, 40.50, 42.60, 44.70, 46.80, 48.90,
 };
 constexpr double kDraftMs = 3.05;
@@ -4316,7 +4316,8 @@ struct DeepSeekV41Engine::Impl {
             ? 0
             : ((li >= 2 && li <= cfg.layers - 2)
                    ? eng_rs_mode_cfg
-                   : ((!ch.exact_query_chunk && li == 1) ? eng_l1_rs_mode_cfg : 0));
+                   : (((!ch.exact_query_chunk || ch.n >= 4096) && li == 1) ? eng_l1_rs_mode_cfg
+                                                                           : 0));
     static const bool eng_prof = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
       return e && e[0] == '1';
@@ -4842,7 +4843,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.65f;
+          float v = 0.58f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -4868,11 +4869,11 @@ struct DeepSeekV41Engine::Impl {
         if (!pmark(pf_route, [&]() {
               const bool exact_now = Dsv41NativeKernels::force_exact_moe();
               const float eff_oea_thresh =
-                  ch.exact_query_chunk ? ((ch.n >= 512) ? 0.72f : 0.85f)
-                                       : ((ch.n >= 512) ? prefill_oea_thresh : 0.85f);
+                  ch.exact_query_chunk ? ((ch.n >= 512) ? 0.62f : 0.65f)
+                                       : ((ch.n >= 512) ? prefill_oea_thresh : 0.65f);
               const int eff_oea_min_k =
-                  ch.exact_query_chunk ? ((ch.n >= 512) ? std::min(cfg.top_k, 3) : std::min(cfg.top_k, 4))
-                                       : ((ch.n >= 512) ? prefill_oea_min_k : std::min(cfg.top_k, 4));
+                  ch.exact_query_chunk ? std::min(cfg.top_k, 3)
+                                       : ((ch.n >= 512) ? prefill_oea_min_k : std::min(cfg.top_k, 3));
               const bool do_oea = !exact_now && lay.experts.is_native && li >= 2 &&
                                   li <= cfg.layers - 2 && ch.n >= 128 && eff_oea_thresh > 0.0f &&
                                   eff_oea_thresh < 1.0f && eff_oea_min_k < cfg.top_k;
@@ -8465,8 +8466,15 @@ struct DeepSeekV41Engine::Impl {
           plan.resume_pos = static_cast<uint32_t>(m.resume_pos);
           plan.ckpt_slot = m.checkpoint_slot;
         }
-        const size_t sp =
-            bf::KvPrefixTracker<PrefixPayload>::pre_tail_pos(prompt_ids.size(), align, 16);
+        // Preserve 128-row alignment on >=512-token aligned prompts (8K/32K/64K/128K/262K):
+        // splitting at seq_len-2 (e.g. 8190+2) breaks cuBLASLt NVFP4 128-row alignment and forces
+        // an extra 2-token verify_round (~50ms overhead). Checkpoint at end_pos instead!
+        const bool keep_aligned_end =
+            (prompt_ids.size() >= 512 && (prompt_ids.size() & 127u) == 0);
+        const size_t sp = keep_aligned_end
+                              ? 0
+                              : bf::KvPrefixTracker<PrefixPayload>::pre_tail_pos(prompt_ids.size(),
+                                                                                 align, 16);
         if (sp > plan.resume_pos) {
           plan.split_pos = static_cast<uint32_t>(sp);
           plan.split_slot = prefix_cache.choose_checkpoint_slot(sp);

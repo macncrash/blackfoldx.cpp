@@ -2816,7 +2816,8 @@ struct DeepSeekV41Engine::Impl {
                            uint64_t posted, const uint64_t hc_params[3], uint64_t hc_fn_bf16,
                            uint64_t pre_in, uint64_t norm_w, uint64_t pre_out, std::string& err,
                            bool want_dual_mxfp4 = false, bool want_nvfp4 = false,
-                           bool* did_fused_quant = nullptr, bool skip_bf16_dst = false) {
+                           bool* did_fused_quant = nullptr, bool skip_bf16_dst = false,
+                           bool skip_ag = false) {
     if (did_fused_quant) *did_fused_quant = false;
     const size_t n = ch.n;
     const size_t d = cfg.hidden;
@@ -2829,7 +2830,7 @@ struct DeepSeekV41Engine::Impl {
     const bool ag_fp8 = sp_ag_fp8_enabled();
     const uint64_t x_shard = ch.x + ch.sp_r0 * d * 2ull;
     const bool supports_q =
-        ag_fp8 && (ch.sp_rows > 0) && !Dsv41NativeKernels::force_exact_moe() &&
+        (skip_ag || ag_fp8) && (ch.sp_rows > 0) && !Dsv41NativeKernels::force_exact_moe() &&
         hc_fused_pre_tc_supports_quant(ch.sp_rows, d, h_inout, h_alt_inout, has_posted, posted,
                                        fn_bf16, norm_w, x_shard);
     uint32_t* x_h32_q4 = nullptr;
@@ -2838,6 +2839,32 @@ struct DeepSeekV41Engine::Impl {
     uint8_t* x_raw_s8 = nullptr;
     uint8_t* x_nv_q4 = nullptr;
     uint8_t* x_nv_sf = nullptr;
+    if (skip_ag) {
+      const bool do_nv_sh = want_nvfp4 && !want_dual_mxfp4 && supports_q && (ch.sp_rows >= 512) &&
+                            ((ch.sp_rows & 127u) == 0) && ((d & 63u) == 0) &&
+                            native.prepare_fused_hc_nvfp4(cu_stream(), ch.sp_rows, d, &x_nv_q4,
+                                                          &x_nv_sf);
+      if (ch.sp_rows > 0) {
+        if (launch_hc_fused_pre_tc(h_inout, h_alt_inout, has_posted, posted, fn_bf16, hc_params[1],
+                                   hc_params[2], pre_in, ch.post, ch.comb, norm_w, x_shard, pre_out,
+                                   ch.post, ch.comb, ch.part_tc, ch.sp_rows, d, cfg.hc_iters,
+                                   cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, nullptr,
+                                   nullptr, nullptr, nullptr, do_nv_sh ? x_nv_q4 : nullptr,
+                                   do_nv_sh ? x_nv_sf : nullptr, /*nv_row_off=*/0) != 0) {
+          native.invalidate_quant_cache();
+          err = "launch_hc_fused_pre_tc(SP skip_ag) failed";
+          return false;
+        }
+      }
+      if (has_posted) std::swap(h_inout, h_alt_inout);
+      if (do_nv_sh) {
+        native.mark_fused_hc_nvfp4(cu_stream(), x_shard, ch.sp_rows, d);
+        if (did_fused_quant) *did_fused_quant = true;
+      } else {
+        native.invalidate_quant_cache();
+      }
+      return true;
+    }
     const bool do_nv = want_nvfp4 && !want_dual_mxfp4 && supports_q && (n >= 512) &&
                        ((n & 127u) == 0) && ((ch.sp_n & 127u) == 0) && ((d & 63u) == 0) &&
                        native.prepare_fused_hc_nvfp4(cu_stream(), n, d, &x_nv_q4, &x_nv_sf);
@@ -3100,7 +3127,8 @@ struct DeepSeekV41Engine::Impl {
     return tctx().run("_hc_finish", tri::u32(n), 1, 1, af, 12, cf, 4, err);
   }
 
-  bool prompt_attn_mixes(int li, std::string& err, bool* fused_x_h32 = nullptr) {
+  bool prompt_attn_mixes(int li, std::string& err, bool* fused_x_h32 = nullptr,
+                         bool skip_sp_ag = false) {
     if (fused_x_h32) *fused_x_h32 = false;
     const auto& lay = w.layers[li];
     if (ch.sp_active) {
@@ -3108,12 +3136,14 @@ struct DeepSeekV41Engine::Impl {
       ch.pending = false;
       ch.pending_bf16 = false;
       const bool want_nvfp4 = (fused_x_h32 != nullptr) && (lay.wq_a.nvfp4_words != 0) &&
-                              (lay.wq_a.nvfp4_scales != 0) && (ch.n >= 512) &&
-                              ((ch.n & 127u) == 0) && ((ch.sp_n & 127u) == 0) &&
+                              (lay.wq_a.nvfp4_scales != 0) &&
+                              (skip_sp_ag ? ((ch.sp_rows >= 512) && ((ch.sp_rows & 127u) == 0))
+                                          : ((ch.n >= 512) && ((ch.n & 127u) == 0) &&
+                                             ((ch.sp_n & 127u) == 0))) &&
                               ((cfg.hidden & 63u) == 0);
       return prompt_hc_pre_tc_sp(ch.h, ch.h_alt, had_pending, ch.gm, lay.hc_attn, hc_attn_bf16[li],
                                  ch.pre, lay.attn_norm, ch.pre_a, err, /*want_dual_mxfp4=*/false,
-                                 want_nvfp4, fused_x_h32);
+                                 want_nvfp4, fused_x_h32, /*skip_bf16_dst=*/false, skip_sp_ag);
     }
     if (ch.gm_ov_pending) {
       const size_t bands = ch.gm_ov_bands;
@@ -3183,13 +3213,93 @@ struct DeepSeekV41Engine::Impl {
     return true;
   }
 
-  bool prompt_kv_source_update(int li, PromptShared& sh, int slot_id, std::string& err) {
+  bool prompt_kv_source_update(int li, PromptShared& sh, int slot_id, std::string& err,
+                               bool sp_shard = false) {
     const auto& lay = w.layers[li];
     const size_t n = ch.n, start = ch.start, hd = cfg.head_dim, rd_dim = cfg.rope_dim;
     const size_t r = lay.ratio;
     if (start % r != 0) {
       err = "prompt chunk start not divisible by compress ratio";
       return false;
+    }
+    if (sp_shard) {
+      const size_t m_sh = ch.sp_rows;
+      const uint64_t x_sh = ch.x + ch.sp_r0 * cfg.hidden * 2ull;
+      const size_t full_sh = m_sh / r;
+      const size_t full_sp = ch.sp_n / r;
+      const size_t base_g = start / r;
+      const size_t my_g = (start + ch.sp_r0) / r;
+      if (r == 1) {
+        if (!mm_rows(m_sh, lay.comp_wkv, x_sh, cfg.hidden, ch.lat2, false, hd, err)) return false;
+        launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, m_sh, hd, cfg.eps,
+                              cu_stream());
+      } else {
+        if (!mm_rows(m_sh, lay.comp_wkv, x_sh, cfg.hidden, ch.kvc, true, hd, err)) return false;
+        const bool reuse_x = (lay.comp_wkv.fmt == 1 && lay.comp_wgate.fmt == 1);
+        if (!mm_rows(m_sh, lay.comp_wgate, x_sh, cfg.hidden, ch.scc, true, hd, err, reuse_x))
+          return false;
+        const size_t keep = kRawRows;
+        launch_fill_ring_idx_i64(ch.raw_idx, static_cast<int64_t>(start + n - keep),
+                                 static_cast<int64_t>(kRawRows), keep, cu_stream());
+        if (!rdma.all_gather_f32(ch.kvc + (m_sh - keep) * hd * 4ull, ch.lat2, keep * hd,
+                                 cu_stream(), err))
+          return false;
+        launch_scatter_rows(ch.lat2 + static_cast<uint64_t>(split.world - 1) * keep * hd * 4ull,
+                            hd * 4, ch.raw_idx, slot_raw_kv_ptr(li, slot_id), hd * 4, hd * 4, keep,
+                            cu_stream());
+        if (!rdma.all_gather_f32(ch.scc + (m_sh - keep) * hd * 4ull, ch.lat2, keep * hd,
+                                 cu_stream(), err))
+          return false;
+        launch_scatter_rows(ch.lat2 + static_cast<uint64_t>(split.world - 1) * keep * hd * 4ull,
+                            hd * 4, ch.raw_idx, slot_raw_score_ptr(li, slot_id), hd * 4, hd * 4,
+                            keep, cu_stream());
+        launch_exact_compress2(ch.kvc, ch.scc, ch.lat2, full_sh, hd, cu_stream());
+        launch_exact_rms_norm(ch.lat2, hd, lay.comp_norm, ch.lat, hd, full_sh, hd, cfg.eps,
+                              cu_stream());
+      }
+      sh.kv_layer = li;
+      launch_fill_iota_step_i64(ch.groups, static_cast<int64_t>(my_g), 1, full_sh, cu_stream());
+      launch_fill_iota_step_i64(ch.gpos, static_cast<int64_t>(my_g * r), static_cast<int64_t>(r),
+                                full_sh, cu_stream());
+      if (lay.idx_wk.present()) {
+        const size_t id = cfg.index_head_dim;
+        if (!mm_rows(full_sh, lay.idx_wk, ch.lat, hd, ch.lat2, false, id, err)) return false;
+        launch_exact_rms_norm(ch.lat2, id, lay.idx_k_norm, ch.ik, id, full_sh, id, cfg.eps,
+                              cu_stream());
+        launch_exact_rope(ch.ik, id, id - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full_sh,
+                          rd_dim / 2, false, cu_stream());
+        if (!tri::fp4_store(tctx(), ch.ik, id, slot_idx_codes_ptr(li, slot_id),
+                            slot_idx_scales_ptr(li, slot_id), ch.groups, full_sh, id, 32, false,
+                            err))
+          return false;
+        const size_t ic_row = id / 2;
+        const size_t is_row = id / 32;
+        if (!rdma.all_gather_f32(slot_idx_codes_ptr(li, slot_id) + my_g * ic_row,
+                                 slot_idx_codes_ptr(li, slot_id) + base_g * ic_row,
+                                 full_sp * ic_row / 4ull, cu_stream(), err))
+          return false;
+        if (!rdma.all_gather_f32(slot_idx_scales_ptr(li, slot_id) + my_g * is_row,
+                                 slot_idx_scales_ptr(li, slot_id) + base_g * is_row,
+                                 full_sp * is_row / 4ull, cu_stream(), err))
+          return false;
+      }
+      launch_copy_rows(ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full_sh, cu_stream());
+      launch_exact_rope(ch.lat2, hd, hd - rd_dim, comp_rope.cos, comp_rope.sin, ch.gpos, full_sh,
+                        rd_dim / 2, false, cu_stream());
+      if (!tri::fp4_store(tctx(), ch.lat2, hd, slot_comp_codes_ptr(li, slot_id),
+                          slot_comp_scales_ptr(li, slot_id), ch.groups, full_sh, hd, 16, true, err))
+        return false;
+      const size_t cc_row = hd / 2;
+      const size_t cs_row = hd / 16;
+      if (!rdma.all_gather_f32(slot_comp_codes_ptr(li, slot_id) + my_g * cc_row,
+                               slot_comp_codes_ptr(li, slot_id) + base_g * cc_row,
+                               full_sp * cc_row / 4ull, cu_stream(), err))
+        return false;
+      if (!rdma.all_gather_f32(slot_comp_scales_ptr(li, slot_id) + my_g * cs_row,
+                               slot_comp_scales_ptr(li, slot_id) + base_g * cs_row,
+                               full_sp * cs_row / 4ull, cu_stream(), err))
+        return false;
+      return true;
     }
     const size_t full = n / r;
     if (r == 1) {
@@ -3433,7 +3543,7 @@ struct DeepSeekV41Engine::Impl {
   bool prompt_attention(int li, size_t floor, bool kv_done, PromptShared& sh, int slot_id,
                         std::string& err, AttnProfAccum* attn_prof = nullptr,
                         bool out_bf16_pa = false, bool reuse_hc_x = false,
-                        bool skip_out_proj = false) {
+                        bool skip_out_proj = false, bool sp_attn_in = false) {
     using Clock = std::chrono::steady_clock;
     auto amark = [&](double& acc, auto&& fn) -> bool {
       if (!attn_prof) return fn();
@@ -3466,6 +3576,59 @@ struct DeepSeekV41Engine::Impl {
     const size_t wsrc_rows = ring_mode ? ring_rows : (start - lo + n);
     const uint64_t kv = ch.wsrc + (start - lo) * hd * 2;
     if (!amark(attn_prof ? attn_prof->in_ms : dummy_prof_, [&]() -> bool {
+          if (sp_attn_in) {
+            const uint64_t x_sh = ch.x + ch.sp_r0 * cfg.hidden * 2ull;
+            const uint64_t qr_sh = ch.qr + ch.sp_r0 * lay.wq_a.n * 2ull;
+            const uint64_t kv_sh = kv + ch.sp_r0 * hd * 2ull;
+            if (!mm_rows(ch.sp_rows, lay.wq_a, x_sh, cfg.hidden, ch.qa, false, lay.wq_a.n, err,
+                         reuse_hc_x))
+              return false;
+            const bool reuse_x = (lay.wq_a.fmt == 1 && lay.wkv.fmt == 1);
+            if (!mm_rows(ch.sp_rows, lay.wkv, x_sh, cfg.hidden, ch.y, false, hd, err, reuse_x))
+              return false;
+            if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, qr_sh, lay.wq_a.n, cfg.eps,
+                              ch.sp_rows, lay.wq_a.n, err))
+              return false;
+            if (!tri::kv_norm_rope(tctx(), ch.y, lay.kv_norm, rope.cos, rope.sin,
+                                   ch.pos + ch.sp_r0 * 8ull, ring, ring_rows, ch.neg, cfg.eps, true,
+                                   rd_dim, kv_sh, ch.sp_rows, hd, err))
+              return false;
+            static const bool sp_qr_nvfp4_on = [] {
+              const char* e = std::getenv("BLACKFOLD_DSV41_SP_QR_NVFP4");
+              return !e || e[0] != '0';
+            }();
+            const bool ag_fp8 = sp_ag_fp8_enabled();
+            const bool qr_nvfp4 = ag_fp8 && sp_qr_nvfp4_on &&
+                                  !Dsv41NativeKernels::force_exact_moe() &&
+                                  (li >= 2 && li <= cfg.layers - 2);
+            if (!rdma.all_gather_bf16(qr_sh, ch.qr, ch.sp_n * lay.wq_a.n, cu_stream(), err,
+                                      /*overlap_mode=*/false, ag_fp8, nullptr, qr_nvfp4))
+              return false;
+            if (!rdma.all_gather_bf16(kv_sh, kv, ch.sp_n * hd, cu_stream(), err,
+                                      /*overlap_mode=*/false, ag_fp8, nullptr,
+                                      /*nvfp4_wire=*/false))
+              return false;
+            if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
+              return false;
+            if (w.is_native && rd_dim <= 512) {
+              if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
+                                         rd_dim, false, cu_stream()) != 0) {
+                err = "launch_rope_heads_bf16(ch.q) failed";
+                return false;
+              }
+            } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
+                                        hl, hd, err, hl_stride)) {
+              return false;
+            }
+            if (start > lo) {
+              launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(lo),
+                                       static_cast<int64_t>(ring_rows), start - lo, cu_stream());
+              launch_gather_rows(ring, hd * 2, ch.ring_idx, ch.wsrc, hd * 2, hd * 2, start - lo,
+                                 cu_stream());
+            }
+            launch_fill_iota_step_i64(ch.wlo, static_cast<int64_t>(lo), 0, 1, cu_stream());
+            return true;
+          }
           if (n > 128) {
             if (!mm_chunk(lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, err, reuse_hc_x))
               return false;
@@ -3527,7 +3690,7 @@ struct DeepSeekV41Engine::Impl {
             const size_t r = lay.ratio;
             bool kv_ran = false;
             if (lay.comp_wkv.present() && !kv_done) {
-              if (!prompt_kv_source_update(li, sh, slot_id, err)) return false;
+              if (!prompt_kv_source_update(li, sh, slot_id, err, sp_attn_in)) return false;
               kv_ran = true;
             }
             const int src = sh.kv_layer;
@@ -3965,8 +4128,34 @@ struct DeepSeekV41Engine::Impl {
           }
         }
       }
+      static const bool sp_attn_in_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_SP_ATTN_IN");
+        return !e || e[0] != '0';
+      }();
+      static const bool sp_idx_env_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_SP_IDX");
+        return !e || e[0] != '0';
+      }();
+      const auto& lay_a = w.layers[li];
+      const size_t r_a = lay_a.ratio;
+      const size_t comp_lim_a =
+          (r_a > 0)
+              ? (((slot_id == 0 && active_slot_count() <= 1) ? caches.cap : slot_cap) / r_a)
+              : 0;
+      const bool sp_attn_in =
+          ch.sp_active && sp_attn_in_on && sp_idx_env_on && (ch.n >= 512) && (kv_done != li) &&
+          (ch.sp_n * split.world <= ch.cap) && (ch.sp_n * (split.world - 1) + kRawRows <= ch.n) &&
+          (ch.sp_rows >= kRawRows) && ((ch.sp_n * cfg.head_dim) % 32u == 0u) &&
+          ((ch.sp_n * lay_a.wq_a.n) % 32u == 0u) &&
+          (r_a == 0 ||
+           ((ch.start % r_a == 0) && (ch.sp_n % r_a == 0) &&
+            (ch.start / r_a + (ch.sp_n / r_a) * split.world <= comp_lim_a) &&
+            (!lay_a.idx_wk.present() ||
+             (((slot_idx_scales_ptr(li, slot_id) + (ch.start / r_a) * (cfg.index_head_dim / 32)) &
+               15ull) == 0ull))));
       bool hc_amix_h32 = false;
-      if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err, &hc_amix_h32); })) return false;
+      if (!pmark(pf_amix, [&]() { return prompt_attn_mixes(li, err, &hc_amix_h32, sp_attn_in); }))
+        return false;
       const bool attn_bf16 =
           ch.sp_active || ((ch.n >= 64) && can_use_prefill_bf16_ar(ch.n * cfg.hidden));
       size_t attn_ov_r0[ChunkBufs::kMaxOvBands]{};
@@ -3978,7 +4167,8 @@ struct DeepSeekV41Engine::Impl {
               : 0;
       if (!pmark(pf_attn, [&]() {
             return prompt_attention(li, floor, kv_done == li, sh, slot_id, err, attn_prof_ptr,
-                                    attn_bf16, hc_amix_h32, /*skip_out_proj=*/attn_ov_k >= 2);
+                                    attn_bf16, hc_amix_h32, /*skip_out_proj=*/attn_ov_k >= 2,
+                                    sp_attn_in);
           }))
         return false;
       static const bool sp_route_on = [] {

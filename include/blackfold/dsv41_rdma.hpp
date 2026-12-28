@@ -88,6 +88,7 @@ struct RdmaSettings {
 };
 
 constexpr uint64_t kRdmaScatterFlag = 1ull << 63;
+constexpr uint64_t kRdmaSingleRailFlag = 1ull << 62;
 
 namespace rdma_detail {
 
@@ -148,6 +149,14 @@ int launch_rdma_collect_sum(const void* own, void* dst, int n4, const void* recv
                             const uint64_t* abort_word, int unroll, uint32_t collect_blocks,
                             uint32_t collect_grain, bool pdl, Stream stream,
                             int wire_mode = 0);
+
+// 1-CTA fused stage+wait+gather for tiny decode AllGathers (Markov picks, sharded argmax <= 16 KiB).
+int launch_rdma_gather_fused(const void* src, void* dst, int n4, void* send_ring,
+                             const void* recv_ring, uint64_t* sizes, uint64_t* doorbell,
+                             const uint64_t* sent, const uint64_t* flags, uint64_t* seq,
+                             int rank, int world, int slots, uint64_t max_bytes,
+                             const uint64_t* abort_word, bool pdl, Stream stream,
+                             bool single_rail = false);
 
 // 2-phase Reduce-Scatter + All-Gather (BF16 wire, 2x less RDMA traffic on world >= 4):
 int launch_rdma_rs_stage_bf16(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,

@@ -376,6 +376,66 @@ __global__ void __launch_bounds__(kCollectThreads)
   }
 }
 
+// 1-CTA fused small AllGather (Markov draft picks, sharded argmax gathers <= 16 KB).
+__global__ void __launch_bounds__(kCollectThreads)
+    dsv41_rdma_gather_fused_kernel(const float4* __restrict__ src, float4* __restrict__ dst, int n4,
+                                   char* send_ring, const char* recv_ring, uint64_t* sizes,
+                                   uint64_t* doorbell, const uint64_t* sent, const uint64_t* flags,
+                                   uint64_t* seq, int rank, int world, int slots,
+                                   uint64_t max_bytes, const uint64_t* abort_word, int pdl,
+                                   int single_rail) {
+  __shared__ uint64_t s_seq;
+  pdl_enter(pdl);
+  const uint64_t wire_bytes = static_cast<uint64_t>(n4) * 16ull;
+  const uint64_t meta_sz = wire_bytes | (single_rail ? kRdmaSingleRailFlag : 0ull);
+  if (threadIdx.x == 0) {
+    const uint64_t q = *seq + 1;
+    const int slot = static_cast<int>(q % slots);
+    if (q > static_cast<uint64_t>(slots)) {
+      for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        if (i > 16u) rdma_spin_pause(i);
+      }
+    }
+    s_seq = q;
+    store_relaxed_sys(sizes + slot, meta_sz);
+  }
+  __syncthreads();
+  const uint64_t q = s_seq;
+  const int slot = static_cast<int>(q % slots);
+  auto* slot_dst = reinterpret_cast<float4*>(
+      send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes);
+  float4* own_out = dst + static_cast<size_t>(rank) * n4;
+  for (int i = threadIdx.x; i < n4; i += kCollectThreads) {
+    const float4 v = src[i];
+    slot_dst[i] = v;
+    own_out[i] = v;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    *seq = q;
+    store_relaxed_sys(doorbell, q);
+  }
+  if (threadIdx.x < world && threadIdx.x != rank) {
+    for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot) * world + threadIdx.x) < q;
+         ++i) {
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      if (i > 16u) rdma_spin_pause(i);
+    }
+  }
+  __syncthreads();
+  for (int p = 0; p < world; ++p) {
+    if (p == rank) continue;
+    const auto* in = reinterpret_cast<const float4*>(
+        recv_ring + (static_cast<size_t>(slot) * world + p) * max_bytes);
+    float4* out = dst + static_cast<size_t>(p) * n4;
+    for (int i = threadIdx.x; i < n4; i += kCollectThreads) {
+      out[i] = __ldcv(in + i);
+    }
+  }
+}
+
 // Phase 1 of 2-phase RS+AG: pack each peer p's shard (src + p * shard_n4) as BF16 into
 // send_ring[(slot * world + p) * max_bytes], set kRdmaScatterFlag in sizes[slot], ring doorbell.
 // When IoBf16 == true, src is BF16 (uint2 = 4 BF16s = 8B) instead of FP32 (float4 = 16B).
@@ -1736,6 +1796,19 @@ int launch_rdma_collect_sum(const void* own, void* dst, int n4, const void* recv
       static_cast<const float4*>(own), static_cast<float4*>(dst), n4,
       static_cast<const char*>(recv_ring), flags, seq, rank, world, slots, max_bytes, probe,
       abort_word, pdl_i, wire_mode);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_gather_fused(const void* src, void* dst, int n4, void* send_ring,
+                             const void* recv_ring, uint64_t* sizes, uint64_t* doorbell,
+                             const uint64_t* sent, const uint64_t* flags, uint64_t* seq, int rank,
+                             int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                             bool pdl, Stream stream, bool single_rail) {
+  int pdl_i = pdl ? 1 : 0;
+  dsv41_rdma_gather_fused_kernel<<<1, kCollectThreads, 0, stream>>>(
+      static_cast<const float4*>(src), static_cast<float4*>(dst), n4, static_cast<char*>(send_ring),
+      static_cast<const char*>(recv_ring), sizes, doorbell, sent, flags, seq, rank, world, slots,
+      max_bytes, abort_word, pdl_i, single_rail ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

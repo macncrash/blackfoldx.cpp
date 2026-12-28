@@ -537,6 +537,7 @@ struct NicRail {
   ibv_gid gid{};
   int gid_index = 1;
   ibv_mtu active_mtu = IBV_MTU_4096;
+  uint32_t max_inline = 256;
   ibv_qp* qps[kMaxRanks][kMaxQpsPerPeer]{};
   uint32_t psns[kMaxRanks][kMaxQpsPerPeer]{};
 };
@@ -598,7 +599,7 @@ struct Dsv41RdmaRing::Impl {
 
   static bool post_write_imm(ibv_qp* qp, void* local_addr, uint32_t len, uint32_t lkey,
                              uint64_t remote_addr, uint32_t rkey, uint64_t wr_id,
-                             uint32_t imm_be) {
+                             uint32_t imm_be, uint32_t max_inline = 0) {
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uintptr_t>(local_addr);
     sge.length = len;
@@ -608,7 +609,7 @@ struct Dsv41RdmaRing::Impl {
     wr.sg_list = &sge;
     wr.num_sge = (len > 0) ? 1 : 0;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.send_flags = IBV_SEND_SIGNALED | ((len > 0 && len <= max_inline) ? IBV_SEND_INLINE : 0u);
     wr.imm_data = imm_be;
     wr.wr.rdma.remote_addr = remote_addr;
     wr.wr.rdma.rkey = rkey;
@@ -693,11 +694,17 @@ struct Dsv41RdmaRing::Impl {
         qia.cap.max_recv_wr = kRecvDepth;
         qia.cap.max_send_sge = 1;
         qia.cap.max_recv_sge = 1;
+        qia.cap.max_inline_data = 256;
         ibv_qp* qp = ibv_create_qp(nic.pd, &qia);
+        if (!qp) {
+          qia.cap.max_inline_data = 0;
+          qp = ibv_create_qp(nic.pd, &qia);
+        }
         if (!qp) {
           err = "ibv_create_qp failed on " + dev_name;
           return false;
         }
+        nic.max_inline = std::min(nic.max_inline, qia.cap.max_inline_data);
         nic.qps[p][qi] = qp;
         ibv_qp_attr qa{};
         qa.qp_state = IBV_QPS_INIT;
@@ -791,18 +798,28 @@ struct Dsv41RdmaRing::Impl {
         const size_t slot = static_cast<size_t>(q % cfg.slots);
         const uint64_t raw_sz = __atomic_load_n(sizes() + slot, __ATOMIC_ACQUIRE);
         const bool is_scatter = (raw_sz & kRdmaScatterFlag) != 0;
-        const uint64_t nbytes = raw_sz & ~kRdmaScatterFlag;
-        auto [rail_off, rail_len] = rdma_detail::split_part_16(nbytes, nd, d);
+        const bool is_single_rail = (raw_sz & kRdmaSingleRailFlag) != 0;
+        const uint64_t nbytes = raw_sz & ~(kRdmaScatterFlag | kRdmaSingleRailFlag);
+        if (is_single_rail && d > 0) {
+          posted = q;
+          continue;
+        }
+        auto [rail_off, rail_len] = is_single_rail
+                                        ? std::pair<uint64_t, uint64_t>{0ull, nbytes}
+                                        : rdma_detail::split_part_16(nbytes, nd, d);
         const uint32_t k_qps =
-            rdma_detail::select_active_qps(rail_len, nqp, cfg.qp_stripe_min_bytes);
+            is_single_rail ? 1u
+                           : rdma_detail::select_active_qps(rail_len, nqp, cfg.qp_stripe_min_bytes);
         const uint32_t need_wrs = (world - 1u) * k_qps;
         // Credit-windowed pacing: drain CQ before exceeding bounded in-flight WQEs per rail.
         if (in_flight_sends > 0 && in_flight_sends + need_wrs > eff_credits) {
           break;
         }
         did_work = true;
-        const uint64_t send_wr_id = (q << 4) | static_cast<uint64_t>(k_qps);
-        const uint32_t imm_be = htonl(rdma_detail::encode_imm_host(q, k_qps));
+        const uint64_t send_wr_id =
+            (q << 5) | (is_single_rail ? 0x10ull : 0ull) | static_cast<uint64_t>(k_qps);
+        const uint32_t imm_k = (k_qps & 0x7u) | (is_single_rail ? 0x8u : 0u);
+        const uint32_t imm_be = htonl(rdma_detail::encode_imm_host(q, imm_k));
         // Interleave QP outer loop x circulant peer inner loop to spread ECMP flows and prevent
         // 3-to-1 switch incast bursts on 4-rank RoCEv2 meshes.
         for (uint32_t qi = 0; qi < k_qps; ++qi) {
@@ -817,7 +834,7 @@ struct Dsv41RdmaRing::Impl {
                 peers[p].recv_addr + (slot * world + rank) * cfg.max_bytes + off;
             if (!post_write_imm(nics[d].qps[p][qi], local, static_cast<uint32_t>(sub_len),
                                 nics[d].mr_send->lkey, rem, peers[p].rkey[d], send_wr_id,
-                                imm_be)) {
+                                imm_be, nics[d].max_inline)) {
               set_fail("ibv_post_send failed on " + nics[d].name);
               return;
             }
@@ -846,7 +863,9 @@ struct Dsv41RdmaRing::Impl {
             set_fail("received RDMA imm with invalid recv wr_id");
             return;
           }
-          auto [q, k_qps] = rdma_detail::decode_imm_host(recv_ref_q[p], ntohl(wc[i].imm_data));
+          auto [q, raw_k_qps] = rdma_detail::decode_imm_host(recv_ref_q[p], ntohl(wc[i].imm_data));
+          const bool sr_flag = (raw_k_qps & 0x8u) != 0u;
+          const uint32_t k_qps = raw_k_qps & 0x7u;
           if (k_qps == 0 || k_qps > nqp || qi >= k_qps) {
             set_fail("received RDMA imm with invalid k_qps");
             return;
@@ -860,9 +879,9 @@ struct Dsv41RdmaRing::Impl {
           slot_recv_mask[p][sl] |= static_cast<uint8_t>(1u << qi);
           const uint8_t need_mask = static_cast<uint8_t>((1u << k_qps) - 1u);
           if (slot_recv_mask[p][sl] == need_mask) {
-            rail_slot_recv[p][sl][d].store(q, std::memory_order_seq_cst);
             uint64_t min_q = q;
-            if (nd > 1) {
+            if (!sr_flag && nd > 1) {
+              rail_slot_recv[p][sl][d].store(q, std::memory_order_seq_cst);
               for (uint32_t j = 0; j < nd; ++j) {
                 if (j != d) {
                   min_q = std::min(min_q, rail_slot_recv[p][sl][j].load(std::memory_order_seq_cst));
@@ -886,7 +905,8 @@ struct Dsv41RdmaRing::Impl {
           }
         } else {
           if (in_flight_sends > 0) --in_flight_sends;
-          const uint64_t q = wc[i].wr_id >> 4;
+          const uint64_t q = wc[i].wr_id >> 5;
+          const bool sr_flag = ((wc[i].wr_id >> 4) & 1ull) != 0ull;
           const uint32_t k_qps = static_cast<uint32_t>(wc[i].wr_id & 0xFu);
           const uint32_t need_rail = (world - 1u) * (k_qps > 0 ? k_qps : 1u);
           const size_t sl = static_cast<size_t>(q % cfg.slots);
@@ -895,9 +915,9 @@ struct Dsv41RdmaRing::Impl {
             send_done[sl] = 0;
           }
           if (++send_done[sl] == need_rail) {
-            rail_send_done[sl][d].store(q, std::memory_order_seq_cst);
             uint64_t min_s = q;
-            if (nd > 1) {
+            if (!sr_flag && nd > 1) {
+              rail_send_done[sl][d].store(q, std::memory_order_seq_cst);
               for (uint32_t j = 0; j < nd; ++j) {
                 if (j != d) {
                   min_s = std::min(min_s, rail_send_done[sl][j].load(std::memory_order_seq_cst));
@@ -1207,11 +1227,49 @@ struct Dsv41RdmaRing::Impl {
     send_buf.free_buf();
   }
 
+  static size_t fused_gather_max_n4() {
+    static const size_t v = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FUSED_GATHER_MAX_N4"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 0) return static_cast<size_t>(p);
+      }
+      return size_t(1024);  // <= 16 KiB tiny AllGathers (Markov picks, sharded argmax)
+    }();
+    return v;
+  }
+
+  static size_t single_rail_max_bytes() {
+    static const size_t v = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_1RAIL_MAX"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 0) return static_cast<size_t>(p);
+      }
+      return size_t(256);  // <= 256 B inline-sized gathers use rail 0 only (zero cross-rail sync)
+    }();
+    return v;
+  }
+
   bool gather_one_slot(uint64_t src_dev, uint64_t dst_dev, uint32_t n4, int64_t dst_stride4,
                        Stream stream, std::string& err) {
     if (failed.load(std::memory_order_acquire)) {
       err = "RDMA ring failed: " + fail_msg;
       return false;
+    }
+    auto* d_seq = static_cast<uint64_t*>(d_scalars);
+    if (dst_stride4 == 0 && n4 <= fused_gather_max_n4()) {
+      const uint64_t wbytes = static_cast<uint64_t>(n4) * 16ull;
+      const bool sr = (wbytes <= single_rail_max_bytes());
+      int rc = launch_rdma_gather_fused(
+          reinterpret_cast<const void*>(src_dev), reinterpret_cast<void*>(dst_dev),
+          static_cast<int>(n4), send_buf.dev, recv_buf.dev, meta_dev(sizes()),
+          meta_dev(doorbell()), meta_dev(sent()), meta_dev(flags()), d_seq,
+          static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
+          cfg.max_bytes, meta_dev(abort_word()), cfg.pdl, stream, sr);
+      if (rc != 0) {
+        err = "launch_rdma_gather_fused failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
     }
     const int64_t p_stride4 = (dst_stride4 > 0) ? dst_stride4 : static_cast<int64_t>(n4);
     void* own_dst = cfg.own_early
@@ -1219,7 +1277,6 @@ struct Dsv41RdmaRing::Impl {
                                                                 static_cast<uint64_t>(p_stride4) *
                                                                 16ull)
                         : nullptr;
-    auto* d_seq = static_cast<uint64_t*>(d_scalars);
     auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
     int rc = launch_rdma_stage(
         reinterpret_cast<const void*>(src_dev), static_cast<int>(n4), send_buf.dev,

@@ -424,7 +424,7 @@ struct Dsv41Engram::Impl {
   };
 
   struct Job {
-    enum Kind { kReadFallback = 0, kDecode = 1 } kind = kReadFallback;
+    enum Kind { kReadFallback = 0, kDecode = 1, kPrepSeq = 2 } kind = kReadFallback;
     TableDesc* tab = nullptr;
     const ReadSpan* spans = nullptr;
     const UniqueMiss* umiss = nullptr;
@@ -434,6 +434,11 @@ struct Dsv41Engram::Impl {
     uint8_t* out_s = nullptr;
     uint16_t* out_bf16 = nullptr;
     const int64_t* req_ids = nullptr;
+    int64_t* req_ids_out = nullptr;
+    const int32_t* seq_ids = nullptr;
+    size_t seq_len = 0;
+    size_t seq_start = 0;
+    int lslot = 0;
     std::atomic<size_t> next{0};
     std::atomic<size_t> finished{0};
     std::atomic<bool> failed{false};
@@ -467,6 +472,57 @@ struct Dsv41Engram::Impl {
   }
 
   void worker_run_job(Job* j) {
+    if (j->kind == Job::kPrepSeq) {
+      const int lslot = j->lslot;
+      const int ng = cfg.engram_ngram;
+      const int nh = cfg.engram_heads;
+      const int clo = col_lo;
+      const int ccnt = col_count;
+      const size_t tmap_sz = token_map.size();
+      const int32_t* tmap = token_map.data();
+      const int32_t* sids = j->seq_ids;
+      const size_t slen = j->seq_len;
+      const size_t sstart = j->seq_start;
+      int64_t* out_ids = j->req_ids_out;
+      constexpr size_t kChunk = 256;
+      while (true) {
+        const size_t r0 = j->next.fetch_add(kChunk, std::memory_order_relaxed);
+        if (r0 >= j->count) return;
+        const size_t r1 = std::min(j->count, r0 + kChunk);
+        for (size_t r = r0; r < r1; ++r) {
+          const size_t pos = sstart + r;
+          int64_t toks[kMaxNgram]{};
+          bool blocked = false;
+          for (int shift = 0; shift < ng; ++shift) {
+            const int32_t raw_id = (pos >= static_cast<size_t>(shift))
+                                       ? sids[pos - shift]
+                                       : (slen > 0 ? sids[0] : -1);
+            const int64_t comp =
+                (raw_id < 0 || static_cast<size_t>(raw_id) >= tmap_sz) ? -1 : tmap[raw_id];
+            blocked = blocked || (pos < static_cast<size_t>(shift)) || (comp < 0);
+            toks[shift] = blocked ? pad_id : comp;
+          }
+          uint64_t rolling =
+              static_cast<uint64_t>(toks[0]) * static_cast<uint64_t>(mult[lslot][0]);
+          for (int i = 1; i < ng; ++i) {
+            rolling ^= static_cast<uint64_t>(toks[i]) * static_cast<uint64_t>(mult[lslot][i]);
+            for (int h = 0; h < nh; ++h) {
+              const int c = (i - 1) * nh + h;
+              if (c < clo || c >= clo + ccnt) continue;
+              const int64_t sroll = static_cast<int64_t>(rolling);
+              const int64_t p = primes[lslot][c];
+              int64_t mod = sroll % p;
+              if (mod < 0) mod += p;
+              out_ids[r * ccnt + (c - clo)] = mod + offsets[lslot][c];
+            }
+          }
+        }
+        if (j->finished.fetch_add(r1 - r0, std::memory_order_acq_rel) + (r1 - r0) >= j->count) {
+          std::lock_guard<std::mutex> lk(mu);
+          cv_done.notify_all();
+        }
+      }
+    }
     if (j->kind == Job::kDecode) {
       const size_t row_w = j->tab->row_w;
       const size_t row_s = j->tab->row_s;
@@ -1185,6 +1241,19 @@ struct Dsv41Engram::Impl {
     }
     const size_t total_reads = n * static_cast<size_t>(col_count);
     req_ids.resize(total_reads);
+
+    if (n >= 1024 && !workers.empty()) {
+      Job pjob{};
+      pjob.kind = Job::kPrepSeq;
+      pjob.count = n;
+      pjob.req_ids_out = req_ids.data();
+      pjob.seq_ids = seq_ids;
+      pjob.seq_len = seq_len;
+      pjob.seq_start = start;
+      pjob.lslot = lslot;
+      run_pool_job(pjob);
+      return true;
+    }
 
     for (size_t r = 0; r < n; ++r) {
       const size_t pos = start + r;

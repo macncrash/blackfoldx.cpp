@@ -120,6 +120,19 @@ inline int dsv41_dec_dense_tc_min_m() {
   return 4;
 }
 
+inline size_t dsv41_w4a4_min_r() {
+  static const size_t v = [] {
+    if (const char* e = std::getenv("BLACKFOLD_DSV41_W4A4_MIN_R")) {
+      if (e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 64) return static_cast<size_t>(p);
+      }
+    }
+    return size_t(128);
+  }();
+  return v;
+}
+
 inline int dsv41_tc_moe_min_r() {
   if (const char* e = std::getenv("BLACKFOLD_DSV41_TC_MOE_MIN_R")) {
     if (e[0]) {
@@ -8550,7 +8563,8 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
 }
 
 bool Dsv41NativeKernels::supports_bf16_experts_out(const Dsv41Experts& ex, size_t r) noexcept {
-  if (!ex.is_native || g_force_exact_moe || r < 256 || !dsv41_device_is_sm120()) return false;
+  if (!ex.is_native || g_force_exact_moe || r < dsv41_w4a4_min_r() || !dsv41_device_is_sm120())
+    return false;
   const int n_routed = static_cast<int>(ex.count - 1u);
   if (n_routed <= 0 || n_routed > kMaxGroupedExperts) return false;
   if ((ex.dims & 63u) != 0 || (ex.width & 63u) != 0) return false;
@@ -8783,8 +8797,9 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     return !e || e[0] != '0';
   }();
   const bool prefill_w4a4_on = dsv41_prefill_w4a4_enabled();
-  const bool want_w4a4 = can_group && !g_force_exact_moe && prefill_w4a4_on && (r >= 256) &&
-                         ((hidden & 63) == 0) && ((width & 63) == 0) && dsv41_device_is_sm120();
+  const bool want_w4a4 = can_group && !g_force_exact_moe && prefill_w4a4_on &&
+                         (r >= dsv41_w4a4_min_r()) && ((hidden & 63) == 0) &&
+                         ((width & 63) == 0) && dsv41_device_is_sm120();
   const bool want_w4a8 = can_group && !g_force_exact_moe && w4a8_env_on && (r >= 256) &&
                          ((hidden & 63) == 0) && ((width & 63) == 0) && dsv41_device_is_sm120();
 

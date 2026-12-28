@@ -3930,9 +3930,31 @@ struct DeepSeekV41Engine::Impl {
     }
 
     const size_t en = lay.engram_wkv.n;
+    const size_t n_gemm =
+        (ch.sp_active && (((n + 15ull) & ~15ull) <= ch.cap)) ? ((n + 15ull) & ~15ull) : n;
+    if (n_gemm > n) {
+      if (!memset8(ch.eb + n * lay.engram_wkv.k * 2ull, 0,
+                   (n_gemm - n) * lay.engram_wkv.k * 2ull, err)) {
+        return false;
+      }
+    }
+    static const int eng_rs_mode_cfg = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_SP_RS_MODE"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 2) return static_cast<int>(v);
+      }
+      return 2;
+    }();
+    const int eng_rs_mode =
+        (!Dsv41NativeKernels::force_exact_moe() && li >= 2 && li <= cfg.layers - 2)
+            ? eng_rs_mode_cfg
+            : 0;
     if (ch.sp_active && ((ch.sp_n * en) & 31u) == 0) {
-      if (!mm_chunk(lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err)) return false;
-      if (!rdma.reduce_scatter_sum_bf16(ch.ek, ch.kv, ch.sp_n * en, cu_stream(), err)) return false;
+      if (!mm_rows(n_gemm, lay.engram_wkv, ch.eb, lay.engram_wkv.k, ch.ek, false, en, err))
+        return false;
+      if (!rdma.reduce_scatter_sum_bf16(ch.ek, ch.kv, ch.sp_n * en, cu_stream(), err, false,
+                                        eng_rs_mode))
+        return false;
       if (ch.sp_rows > 0) {
         if (!tri::engram_gate(tctx(), ch.h, ch.kv, lay.engram_qk, ch.h_alt, cfg.eps, ch.sp_rows,
                               cfg.hidden, err))
@@ -4007,6 +4029,7 @@ struct DeepSeekV41Engine::Impl {
     }();
     double pf_eng = 0, pf_amix = 0, pf_attn = 0, pf_ga = 0, pf_fmix = 0, pf_route = 0, pf_exp = 0,
            pf_gm = 0, pf_tail = 0;
+    if (prof_on && split.rank == 0) Dsv41NativeKernels::reset_moe_subprof();
     AttnProfAccum attn_prof{};
     AttnProfAccum* attn_prof_ptr = (prof_on && split.rank == 0) ? &attn_prof : nullptr;
     auto pmark = [&](double& acc, auto&& fn) -> bool {
@@ -4120,6 +4143,7 @@ struct DeepSeekV41Engine::Impl {
         if (!keep) {
           if (prof_on && split.rank == 0) {
             double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+            const auto ms = Dsv41NativeKernels::get_moe_subprof();
             std::fprintf(stderr,
                          "DSV41_PREFILL_CHUNK(enc-only start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
                          "engram=%.1f amix=%.1f attn=%.1f(in=%.1f idx=%.1f sa=%.1f out=%.1f) "
@@ -4128,6 +4152,13 @@ struct DeepSeekV41Engine::Impl {
                          pf_eng, pf_amix, pf_attn, attn_prof.in_ms, attn_prof.idx_ms,
                          attn_prof.sa_ms, attn_prof.out_ms, pf_ga, pf_fmix, pf_route, pf_exp,
                          pf_gm);
+            if (ms.calls > 0) {
+              std::fprintf(stderr,
+                           "DSV41_MOE_SUBPROF(enc-only calls=%zu): shared=%.1f group=%.1f quant=%.1f "
+                           "w13=%.1f w2=%.1f\n",
+                           ms.calls, ms.shared_ms, ms.group_ms, ms.quant_x_ms, ms.w13_swiglu_ms,
+                           ms.w2_direct_ms);
+            }
           }
           return true;  // encoder-only chunk done
         }
@@ -4221,7 +4252,7 @@ struct DeepSeekV41Engine::Impl {
         if (!pmark(pf_fmix, [&]() {
               const auto& lay = w.layers[li];
               const bool want_ffn_dual =
-                  (ch.n >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+                  (ch.n >= 128) && lay.experts.is_native && lay.experts.sh_w1.present() &&
                   (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
                   (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
                   (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0);
@@ -4272,7 +4303,7 @@ struct DeepSeekV41Engine::Impl {
                 cudaEventRecord(ov_rdma_ev[b], comm_stream);
               }
               const bool want_ffn_dual =
-                  (ch.n >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+                  (ch.n >= 128) && lay.experts.is_native && lay.experts.sh_w1.present() &&
                   (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
                   (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
                   (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0) &&
@@ -4296,7 +4327,7 @@ struct DeepSeekV41Engine::Impl {
               const auto& lay = w.layers[li];
               if (use_rdma_sum() && ch.n >= 64) {
                 const bool want_ffn_dual =
-                    (ch.n >= 256) && lay.experts.is_native && lay.experts.sh_w1.present() &&
+                    (ch.n >= 128) && lay.experts.is_native && lay.experts.sh_w1.present() &&
                     (lay.experts.sh_w1.pf4_words != 0) && (lay.experts.sh_w1.pf4_scales != 0) &&
                     (lay.experts.sh_w3.pf4_words != 0) && (lay.experts.sh_w3.pf4_scales != 0) &&
                     (lay.experts.sh_w2.pf4_words != 0) && (lay.experts.sh_w2.pf4_scales != 0) &&
@@ -4351,7 +4382,7 @@ struct DeepSeekV41Engine::Impl {
             std::clamp(prefill_oea_min_k_raw, 1, std::max(1, cfg.top_k));
         if (!pmark(pf_route, [&]() {
               const bool do_oea = lay.experts.is_native && li >= 2 && li <= cfg.layers - 2 &&
-                                  ch.n >= 256 && prefill_oea_thresh > 0.0f &&
+                                  ch.n >= 128 && prefill_oea_thresh > 0.0f &&
                                   prefill_oea_thresh < 1.0f && prefill_oea_min_k < cfg.top_k;
               if (ch.n <= tri::kDecodeRowsDefault) {
                 size_t kc = 0;
@@ -4454,7 +4485,7 @@ struct DeepSeekV41Engine::Impl {
             }))
           return false;
         moe_bf16 = ch.sp_active ||
-                   ((ch.n >= 256) && can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
+                   ((ch.n >= 128) && can_use_prefill_bf16_ar(ch.n * cfg.hidden) &&
                     Dsv41NativeKernels::supports_bf16_experts_out(lay.experts, ch.n));
         size_t moe_ov_r0[ChunkBufs::kMaxOvBands]{};
         size_t moe_ov_br[ChunkBufs::kMaxOvBands]{};
@@ -4633,6 +4664,7 @@ struct DeepSeekV41Engine::Impl {
     if (prof_on && split.rank == 0) {
       cudaStreamSynchronize(stream);
       double tot = std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+      const auto ms = Dsv41NativeKernels::get_moe_subprof();
       std::fprintf(stderr,
                    "DSV41_PREFILL_CHUNK(full start=%zu n=%zu L=%d): total=%.1fms (%.0f tok/s) | "
                    "engram=%.1f amix=%.1f attn=%.1f(in=%.1f idx=%.1f sa=%.1f out=%.1f) "
@@ -4640,6 +4672,13 @@ struct DeepSeekV41Engine::Impl {
                    start, n, ran_layers, tot, n * 1000.0 / std::max(tot, 0.001),
                    pf_eng, pf_amix, pf_attn, attn_prof.in_ms, attn_prof.idx_ms, attn_prof.sa_ms,
                    attn_prof.out_ms, pf_ga, pf_fmix, pf_route, pf_exp, pf_gm, pf_tail);
+      if (ms.calls > 0) {
+        std::fprintf(stderr,
+                     "DSV41_MOE_SUBPROF(full calls=%zu): shared=%.1f group=%.1f quant=%.1f "
+                     "w13=%.1f w2=%.1f\n",
+                     ms.calls, ms.shared_ms, ms.group_ms, ms.quant_x_ms, ms.w13_swiglu_ms,
+                     ms.w2_direct_ms);
+      }
     }
     reached_head = true;
     return true;

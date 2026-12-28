@@ -1547,7 +1547,8 @@ struct Dsv41RdmaRing::Impl {
   }
 
   bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
-                               Stream stream, std::string& err, bool overlap_mode) {
+                               Stream stream, std::string& err, bool overlap_mode,
+                               int rs_wire_mode = 0) {
     if (shard_elems == 0) return true;
     if (world < 2 || (shard_elems & 31u) != 0) {
       err = "reduce_scatter_sum_bf16 requires world >= 2 and shard_elems multiple of 32";
@@ -1568,7 +1569,11 @@ struct Dsv41RdmaRing::Impl {
     const size_t eff_slot_bytes =
         (cfg.slots >= 6 && env_stripe_bytes > 0) ? std::min(cfg.max_bytes, env_stripe_bytes)
                                                  : cfg.max_bytes;
-    const size_t max_st_n4 = ((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull;
+    const size_t max_st_n4 =
+        (rs_wire_mode == 2)
+            ? (((eff_slot_bytes - 16ull) / 18ull) * 8ull)
+            : ((rs_wire_mode == 1) ? (((eff_slot_bytes - 32ull) / 26ull) * 8ull)
+                                   : (((eff_slot_bytes & ~size_t(15)) / 33ull) * 8ull));
     if (max_st_n4 < 8) {
       err = "reduce_scatter_sum_bf16 slot too small";
       return false;
@@ -1587,25 +1592,63 @@ struct Dsv41RdmaRing::Impl {
     auto* d_seq = static_cast<uint64_t*>(d_scalars);
     auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
     auto do_stage = [&](const Stripe& st) -> bool {
-      int rc = launch_rdma_rs_stage_fp8(
-          reinterpret_cast<const void*>(src_bf16 + st.off_bytes), st.n4, send_buf.dev,
-          meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq,
-          static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
-          cfg.max_bytes, meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
-          static_cast<int>(eff_stage_blocks), cfg.pdl, stream, /*io_bf16=*/true, total_shard_n4);
+      const void* src_p = reinterpret_cast<const void*>(src_bf16 + st.off_bytes);
+      int rc =
+          (rs_wire_mode == 2)
+              ? launch_rdma_rs_stage_nvfp4(src_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                           meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                           static_cast<int>(rank), static_cast<int>(world),
+                                           static_cast<int>(cfg.slots), cfg.max_bytes,
+                                           meta_dev(abort_word()), d_staged, cfg.fence ? 1 : 0,
+                                           static_cast<int>(eff_stage_blocks), cfg.pdl, stream,
+                                           total_shard_n4)
+              : ((rs_wire_mode == 1)
+                     ? launch_rdma_rs_stage_int6(src_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                                 meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                                 static_cast<int>(rank), static_cast<int>(world),
+                                                 static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                 meta_dev(abort_word()), d_staged,
+                                                 cfg.fence ? 1 : 0,
+                                                 static_cast<int>(eff_stage_blocks), cfg.pdl,
+                                                 stream, total_shard_n4)
+                     : launch_rdma_rs_stage_fp8(src_p, st.n4, send_buf.dev, meta_dev(sizes()),
+                                                meta_dev(doorbell()), meta_dev(sent()), d_seq,
+                                                static_cast<int>(rank), static_cast<int>(world),
+                                                static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                meta_dev(abort_word()), d_staged,
+                                                cfg.fence ? 1 : 0,
+                                                static_cast<int>(eff_stage_blocks), cfg.pdl,
+                                                stream, /*io_bf16=*/true, total_shard_n4));
       if (rc != 0) {
-        err = "launch_rdma_rs_stage_fp8(RS) failed (rc=" + std::to_string(rc) + ")";
+        err = "launch_rdma_rs_stage(RS) failed (rc=" + std::to_string(rc) + ")";
         return false;
       }
       return true;
     };
     auto do_collect = [&](const Stripe& st, int rs_lag) -> bool {
-      int rc = launch_rdma_rs_collect_fp8(
-          reinterpret_cast<const void*>(src_bf16 + st.off_bytes),
-          reinterpret_cast<void*>(dst_shard_bf16 + st.off_bytes), st.n4, recv_buf.dev,
-          meta_dev(flags()), d_seq, static_cast<int>(rank), static_cast<int>(world),
-          static_cast<int>(cfg.slots), cfg.max_bytes, meta_dev(abort_word()), eff_collect_blocks,
-          cfg.pdl, stream, rs_lag, /*io_bf16=*/true, total_shard_n4);
+      const void* src_p = reinterpret_cast<const void*>(src_bf16 + st.off_bytes);
+      void* dst_p = reinterpret_cast<void*>(dst_shard_bf16 + st.off_bytes);
+      int rc =
+          (rs_wire_mode == 2)
+              ? launch_rdma_rs_collect_nvfp4(src_p, dst_p, st.n4, recv_buf.dev, meta_dev(flags()),
+                                             d_seq, static_cast<int>(rank), static_cast<int>(world),
+                                             static_cast<int>(cfg.slots), cfg.max_bytes,
+                                             meta_dev(abort_word()), eff_collect_blocks, cfg.pdl,
+                                             stream, rs_lag, total_shard_n4)
+              : ((rs_wire_mode == 1)
+                     ? launch_rdma_rs_collect_int6(src_p, dst_p, st.n4, recv_buf.dev,
+                                                   meta_dev(flags()), d_seq, static_cast<int>(rank),
+                                                   static_cast<int>(world),
+                                                   static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                   meta_dev(abort_word()), eff_collect_blocks,
+                                                   cfg.pdl, stream, rs_lag, total_shard_n4)
+                     : launch_rdma_rs_collect_fp8(src_p, dst_p, st.n4, recv_buf.dev,
+                                                  meta_dev(flags()), d_seq, static_cast<int>(rank),
+                                                  static_cast<int>(world),
+                                                  static_cast<int>(cfg.slots), cfg.max_bytes,
+                                                  meta_dev(abort_word()), eff_collect_blocks,
+                                                  cfg.pdl, stream, rs_lag, /*io_bf16=*/true,
+                                                  total_shard_n4));
       if (rc != 0) {
         err = "launch_rdma_rs_collect_fp8(RS) failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -1797,7 +1840,7 @@ struct Dsv41RdmaRing::Impl {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
-  bool reduce_scatter_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool) {
+  bool reduce_scatter_sum_bf16(uint64_t, uint64_t, size_t, Stream, std::string& err, bool, int) {
     err = "Dsv41RdmaRing unavailable";
     return false;
   }
@@ -1847,9 +1890,9 @@ bool Dsv41RdmaRing::all_reduce_sum_bf16(uint64_t src_bf16, uint64_t dst_bf16, si
 }
 bool Dsv41RdmaRing::reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16,
                                             size_t shard_elems, Stream stream, std::string& err,
-                                            bool overlap_mode) {
+                                            bool overlap_mode, int rs_wire_mode) {
   return impl_->reduce_scatter_sum_bf16(src_bf16, dst_shard_bf16, shard_elems, stream, err,
-                                        overlap_mode);
+                                        overlap_mode, rs_wire_mode);
 }
 bool Dsv41RdmaRing::all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                                     Stream stream, std::string& err, bool overlap_mode,

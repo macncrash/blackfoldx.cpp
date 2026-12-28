@@ -233,6 +233,32 @@ int launch_rdma_ag_stage_bf16(const void* src_shard, void* own_dst, int shard_n4
                               const uint64_t* abort_word, uint32_t* staged, int fence_mode,
                               int stage_blocks, bool pdl, Stream stream, bool io_bf16 = true);
 
+// Standalone Reduce-Scatter with INT6 1x32 (0.8125 B/elem, ~36 dB SNR) or NVFP4 1x16
+// (0.5625 B/elem) wire compression for Sequence-Parallel prefill.
+int launch_rdma_rs_stage_int6(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,
+                              uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
+                              int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                              uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
+                              Stream stream, size_t peer_stride_n4 = 0);
+
+int launch_rdma_rs_collect_int6(const void* src, void* dst_shard, int shard_n4,
+                                const void* recv_ring, const uint64_t* flags, const uint64_t* seq,
+                                int rank, int world, int slots, uint64_t max_bytes,
+                                const uint64_t* abort_word, uint32_t blocks, bool pdl,
+                                Stream stream, int rs_lag = 0, size_t peer_stride_n4 = 0);
+
+int launch_rdma_rs_stage_nvfp4(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,
+                               uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,
+                               int world, int slots, uint64_t max_bytes, const uint64_t* abort_word,
+                               uint32_t* staged, int fence_mode, int stage_blocks, bool pdl,
+                               Stream stream, size_t peer_stride_n4 = 0);
+
+int launch_rdma_rs_collect_nvfp4(const void* src, void* dst_shard, int shard_n4,
+                                 const void* recv_ring, const uint64_t* flags, const uint64_t* seq,
+                                 int rank, int world, int slots, uint64_t max_bytes,
+                                 const uint64_t* abort_word, uint32_t blocks, bool pdl,
+                                 Stream stream, int rs_lag = 0, size_t peer_stride_n4 = 0);
+
 // Standalone All-Gather with 1x16 NVFP4 (E2M1 + UE4M3) wire compression (0.5625 B/elem = 45.5%
 // less AG wire traffic than 1x32 FP8) + direct NVFP4 or Dual-MXFP4 fused collect.
 int launch_rdma_ag_stage_nvfp4(const void* src_shard, void* own_dst, int shard_n4, void* send_ring,
@@ -291,9 +317,11 @@ class Dsv41RdmaRing {
                            std::string& err, bool overlap_mode = false);
 
   // Reduce-scatter SUM of `world * shard_elems` BF16 elements from `src_bf16` -> rank's own
-  // `shard_elems` BF16 slice in `dst_shard_bf16` (1x32 FP8 wire; requires shard_elems % 32 == 0).
+  // `shard_elems` BF16 slice in `dst_shard_bf16` (requires shard_elems % 32 == 0).
+  // rs_wire_mode: 0 = FP8 1x32, 1 = INT6 1x32 (0.8125 B/elem, ~36 dB), 2 = NVFP4 1x16 (0.5625 B/elem).
   bool reduce_scatter_sum_bf16(uint64_t src_bf16, uint64_t dst_shard_bf16, size_t shard_elems,
-                               Stream stream, std::string& err, bool overlap_mode = false);
+                               Stream stream, std::string& err, bool overlap_mode = false,
+                               int rs_wire_mode = 0);
 
   // All-gather `shard_elems` BF16 elements per rank from `src_shard_bf16` -> `dst_bf16`
   // ([world, shard_elems]). Zero-copy on own shard when src_shard_bf16 == dst_bf16 + rank*shard*2.

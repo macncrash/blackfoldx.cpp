@@ -3989,10 +3989,20 @@ struct DeepSeekV41Engine::Impl {
       const bool can_sp_route =
           ch.sp_active && sp_route_on && (ch.n > tri::kDecodeRowsDefault) &&
           (ch.sp_n * split.world <= ch.cap) && ((ch.sp_n * sl_ffn) % 4u == 0u);
+      static const int sp_rs_mode = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_SP_RS_MODE"); e && e[0]) {
+          const long v = std::strtol(e, nullptr, 10);
+          if (v >= 0 && v <= 2) return static_cast<int>(v);
+        }
+        return 2;  // default NVFP4 1x16 RS (45.5% smaller wire, zero NLL drift) on L2..L38
+      }();
+      const int eff_rs_mode =
+          (!Dsv41NativeKernels::force_exact_moe() && li >= 2 && li <= cfg.layers - 2) ? sp_rs_mode
+                                                                                      : 0;
       if (ch.sp_active) {
         if (!pmark(pf_ga, [&]() {
               return rdma.reduce_scatter_sum_bf16(ch.pa, ch.ga, ch.sp_n * cfg.hidden, cu_stream(),
-                                                  err);
+                                                  err, false, eff_rs_mode);
             }))
           return false;
         if (!pmark(pf_fmix, [&]() {
@@ -4303,7 +4313,7 @@ struct DeepSeekV41Engine::Impl {
       if (ch.sp_active) {
         if (!pmark(pf_gm, [&]() {
               return rdma.reduce_scatter_sum_bf16(ch.pm, ch.gm, ch.sp_n * cfg.hidden, cu_stream(),
-                                                  err);
+                                                  err, false, eff_rs_mode);
             }))
           return false;
       } else if (!ran_moe_ov) {
@@ -5988,7 +5998,7 @@ struct DeepSeekV41Engine::Impl {
     if (!tri::collapse(t, h, pre, dr.xc, R, d, err)) return false;
     if (!tri::rmsnorm(t, dr.xc, d, w.dspark.norm, dr.xn, d, cfg.eps, R, d, err)) return false;
     {
-      const Dsv41Linear& head_lin = (R > 12 && head_bf16.present()) ? head_bf16 : w.head;
+      const Dsv41Linear& head_lin = (R > 64 && head_bf16.present()) ? head_bf16 : w.head;
       uint64_t x = dr.xn, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;

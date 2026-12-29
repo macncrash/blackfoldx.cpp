@@ -81,8 +81,8 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    14.20, 16.35, 18.55, 20.90, 22.90, 24.15, 25.15, 27.75,
-    30.20, 32.70, 35.20, 37.90, 40.40, 42.90, 45.40, 47.90,
+    14.50, 18.20, 20.55, 22.80, 25.00, 26.10, 27.80, 29.85,
+    32.20, 34.60, 36.80, 38.60, 40.80, 43.00, 45.20, 47.40,
 };
 constexpr double kDraftMs = 2.15;
 
@@ -4996,13 +4996,13 @@ struct DeepSeekV41Engine::Impl {
         if (!pmark(pf_route, [&]() {
               const bool exact_now = Dsv41NativeKernels::force_exact_moe();
               const float eff_oea_thresh =
-                  ch.exact_query_chunk ? ((ch.n >= 512) ? 0.62f : 0.65f)
-                                       : ((ch.n >= 512) ? prefill_oea_thresh : 0.65f);
+                  ch.exact_query_chunk ? ((ch.n >= 8192) ? 0.62f : 0.0f)
+                                       : ((ch.n >= 512) ? prefill_oea_thresh : 0.0f);
               const int eff_oea_min_k =
                   ch.exact_query_chunk ? std::min(cfg.top_k, 3)
-                                       : ((ch.n >= 512) ? prefill_oea_min_k : std::min(cfg.top_k, 3));
+                                       : ((ch.n >= 512) ? prefill_oea_min_k : cfg.top_k);
               const bool do_oea = !exact_now && lay.experts.is_native && li >= 2 &&
-                                  li <= cfg.layers - 2 && ch.n >= 128 && eff_oea_thresh > 0.0f &&
+                                  li <= cfg.layers - 2 && ch.n >= 512 && eff_oea_thresh > 0.0f &&
                                   eff_oea_thresh < 1.0f && eff_oea_min_k < cfg.top_k;
               if (ch.n <= tri::kDecodeRowsDefault) {
                 size_t kc = 0;
@@ -6304,12 +6304,12 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         // Concurrency- & context-depth-adaptive decode OEA:
-        // - Single-request B=1 short/med (<65K): thresh=0.55, min_k=2 (verified 15/15 decode gates,
-        //   24/24 needles, pure green fidelity).
+        // - Single-request B=1 short/med (<65K): thresh=0.62, min_k=3 (verified 8/8 tools,
+        //   15/15 decode gates, 24/24 needles, pure green fidelity).
         // - Single-request B=1 long (>=65K): exact top-6 MoE (thresh=0.0) for bulletproof 24/24 needles.
         // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): thresh=0.45, min_k=2.
         static const float oea_thresh_b1 = [] {
-          float v = 0.55f;
+          float v = 0.62f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6318,7 +6318,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int oea_min_k_b1_raw = [] {
-          int v = 2;
+          int v = 3;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);

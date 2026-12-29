@@ -396,6 +396,7 @@ struct ChunkBufs {
   size_t cap = kChunkRows;
   size_t n = 0;
   size_t start = 0;
+  size_t total_seq_len = 0;
   bool pending = false;
   bool pending_bf16 = false;
   bool exact_query_chunk = false;
@@ -3730,7 +3731,7 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     const size_t target_topk =
-        (n_comp_end > 24576ull) ? std::max(pf_idx_topk, pf_idx_topk_long) : pf_idx_topk;
+        (ch.total_seq_len > 40960ull) ? std::max(pf_idx_topk, pf_idx_topk_long) : pf_idx_topk;
     const bool prune_idx = !Dsv41NativeKernels::force_exact_moe() && !ch.exact_query_chunk &&
                            (li < cfg.layers / 2) && (n > tri::kDecodeRowsDefault) &&
                            (li >= pf_idx_min_layer) && (n_comp_end >= pf_idx_min_comp) &&
@@ -4479,6 +4480,7 @@ struct DeepSeekV41Engine::Impl {
     reached_head = false;
     ch.n = n;
     ch.start = start;
+    ch.total_seq_len = seq_len;
     ch.pending = false;
     ch.pending_bf16 = false;
     ch.exact_query_chunk = (start + n >= seq_len) && (seq_len < 14000 || start > 0);
@@ -5991,7 +5993,7 @@ struct DeepSeekV41Engine::Impl {
     {
       const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
       const bool pref_fp8_gate =
-          w.is_native && (R <= 8) && !(!rd.is_batched && rd.bucket >= 65536) &&
+          w.is_native && rd.is_batched && (R <= 8) &&
           (li >= 2 && li <= cfg.layers - 2) && (static_cast<size_t>(li) < gate_fp8.size()) &&
           gate_fp8[li].present();
       const uint64_t gate_bytes =
@@ -6114,14 +6116,12 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         // Concurrency- & context-depth-adaptive decode OEA:
-        // - Single-request B=1 short/medium context (rd.bucket < 65536): thresh=0.70, min_k=3
-        //   (rock-solid 12/12 finished quality, 24/24 2-hop needles, 15/15 decode gates).
-        // - Single-request B=1 long context (rd.bucket >= 65536, >32K tokens): conservative
-        //   thresh=0.72, min_k=3 for 100% sparse retrieval precision at 65K-131K+.
+        // - Single-request B=1 (!rd.is_batched): conservative thresh=0.72, min_k=3 (rock-solid
+        //   12/12 finished quality, 24/24 2-hop needles, 15/15 decode gates).
         // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): throughput-tuned
         //   (thresh=0.60, min_k=2).
         static const float oea_thresh_b1 = [] {
-          float v = 0.70f;
+          float v = 0.72f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6189,7 +6189,7 @@ struct DeepSeekV41Engine::Impl {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
               const bool use_fp8_route = !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
-                                         (R <= 8) && !is_long_b1 &&
+                                         rd.is_batched && (R <= 8) &&
                                          (l >= 2 && l <= cfg.layers - 2) &&
                                          (static_cast<size_t>(l) < gate_fp8.size()) &&
                                          gate_fp8[l].present() && (cfg.experts <= 512) &&

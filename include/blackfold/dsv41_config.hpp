@@ -62,6 +62,7 @@ struct Dsv41Config {
   int max_position = 1048576;
   uint32_t bos = 0;
   uint32_t eos = 1;
+  int32_t image_token_id = 129264;
 
   bool has_kv_source(int layer) const {
     for (int v : kv_sources)

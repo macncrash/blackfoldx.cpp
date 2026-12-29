@@ -111,6 +111,7 @@ if(BLACKFOLD_ENABLE_CUDA)
             src/dsv41/dsv41_rank_cache.cpp
             src/dsv41/dsv41_aot.cpp
             src/dsv41/dsv41_exl3.cpp
+            src/dsv41/dsv41_vision.cu
             src/dsv41/dsv41_engine.cpp
             src/inkling2/inkling2_vision.cu
             src/inkling2/inkling2_engine.cpp

@@ -31,6 +31,7 @@
 #include "blackfold/dual_sam.hpp"
 #include "blackfold/host_resources.hpp"
 #include "blackfold/kv_prefix_cache.hpp"
+#include "blackfold/safetensors.hpp"
 
 #ifdef BLACKFOLD_HAS_CUDA
 #include <cublas_v2.h>
@@ -201,6 +202,7 @@ enum : uint32_t {
   kCmdPrefillShortBatch = 13,
   kCmdVerifyTreeSlot = 15,
   kCmdCommitAltKv = 16,
+  kCmdFillPromptMm = 17,
 };
 
 struct ByteBuf {
@@ -569,6 +571,15 @@ struct DeepSeekV41Engine::Impl {
   std::vector<uint64_t> gate_w_bf16;
   std::vector<Dsv41Linear> gate_fp8;
   std::vector<uint64_t> idx_proj_bf16;
+
+  // Native DeepSeek-V4.1-Flash vision tower (rank 0) + per-layer F32 gate.bias_vl (all ranks).
+  Dsv41VisionEncoder vision;
+  void* gate_b_vl_arena = nullptr;
+  std::vector<uint64_t> gate_b_vl;
+  void* mm_embed_dev = nullptr;
+  size_t mm_embed_cap = 0;
+  void* mm_mask_dev = nullptr;
+  size_t mm_mask_cap = 0;
 
   std::map<RoundGraphKey, RoundGraphEntry> round_graphs;
   std::map<DraftGraphKey, cudaGraphExec_t> draft_graphs;
@@ -1505,6 +1516,13 @@ struct DeepSeekV41Engine::Impl {
     drain_persistent_engram();
     stop_engram_worker();
     if (stream) cudaStreamSynchronize(stream);
+    vision.unload();
+    if (gate_b_vl_arena) { cudaFree(gate_b_vl_arena); gate_b_vl_arena = nullptr; }
+    gate_b_vl.clear();
+    if (mm_embed_dev) { cudaFree(mm_embed_dev); mm_embed_dev = nullptr; }
+    mm_embed_cap = 0;
+    if (mm_mask_dev) { cudaFree(mm_mask_dev); mm_mask_dev = nullptr; }
+    mm_mask_cap = 0;
     clear_prefix_caches();
     exact_head_ckpt = {};
     dual_sam.clear_all();
@@ -2989,6 +3007,47 @@ struct DeepSeekV41Engine::Impl {
       cudaStreamSynchronize(stream);
     }
     prefix_cache.set_max_checkpoints(bf::auto_kv_checkpoint_slots(bf::detect_host_ram_bytes()));
+    if (!opts.model_dir.empty()) {
+      bf::SafetensorsStore vis_store;
+      std::string vis_err;
+      if (vis_store.open(opts.model_dir, vis_err)) {
+        if (split.rank == 0) {
+          std::string ve;
+          if (!vision.load(vis_store, cfg.hidden, ve)) {
+            std::fprintf(stderr, "blackfold-dsv41: warning: vision load failed (%s)\n", ve.c_str());
+          }
+        }
+        bool all_vl = (cfg.layers > 0);
+        for (int li = 0; li < cfg.layers; ++li) {
+          const bf::TensorView* tv =
+              vis_store.find("layers." + std::to_string(li) + ".ffn.gate.bias_vl");
+          if (!tv || tv->dtype != bf::DType::F32 ||
+              tv->nbytes != static_cast<size_t>(cfg.experts) * sizeof(float)) {
+            all_vl = false;
+            break;
+          }
+        }
+        if (all_vl) {
+          const size_t stride = static_cast<size_t>(cfg.experts) * sizeof(float);
+          const size_t total = static_cast<size_t>(cfg.layers) * stride;
+          if (cudaMalloc(&gate_b_vl_arena, total) == cudaSuccess) {
+            gate_b_vl.resize(cfg.layers, 0ull);
+            for (int li = 0; li < cfg.layers; ++li) {
+              const bf::TensorView* tv =
+                  vis_store.find("layers." + std::to_string(li) + ".ffn.gate.bias_vl");
+              auto* dst =
+                  static_cast<uint8_t*>(gate_b_vl_arena) + static_cast<size_t>(li) * stride;
+              cudaMemcpy(dst, tv->data, stride, cudaMemcpyHostToDevice);
+              gate_b_vl[li] = reinterpret_cast<uint64_t>(dst);
+            }
+            if (split.rank == 0) {
+              std::fprintf(stderr, "blackfold-dsv41: loaded %d layers gate.bias_vl (%.1f KiB)\n",
+                           cfg.layers, double(total) / 1024.0);
+            }
+          }
+        }
+      }
+    }
     loaded = true;
     std::fprintf(stderr,
                  "blackfold-dsv41: rank %u/%u READY | weights %.2f GiB | arena %.2f GiB | "
@@ -4547,7 +4606,8 @@ struct DeepSeekV41Engine::Impl {
   bool prompt_fill_chunk(const int32_t* seq, size_t seq_len, size_t start, size_t n, size_t replay,
                          bool& reached_head, std::string& err, bool capture_hiddens = false,
                          PrefillEngramPlan* pf_engram = nullptr, int slot_id = 0,
-                         bool absorb_dpool = true, bool skip_final_head = false) {
+                         bool absorb_dpool = true, bool skip_final_head = false,
+                         const std::vector<Dsv41ImageSpan>* mm_spans = nullptr) {
     using Clock = std::chrono::steady_clock;
     static const bool prof_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_PROFILE");
@@ -4596,13 +4656,15 @@ struct DeepSeekV41Engine::Impl {
       cudaEventRecord(pin_chunk_ev, stream);
       pin_chunk_armed = true;
     }
+    const bool has_mm_spans = (mm_spans != nullptr && !mm_spans->empty());
+    bool has_mm_mask = false;
     ch.sp_active = false;
     ch.sp_n = 0;
     ch.sp_r0 = 0;
     ch.sp_rows = 0;
-    if (sp_prefill_enabled() && split.world >= 4 && use_rdma_sum() && w.is_native &&
-        fused_hc_enabled() && !Dsv41NativeKernels::force_exact_moe() && !capture_hiddens &&
-        n >= 512 && ((cfg.hidden & 31u) == 0) && ((cfg.hc & 3u) == 0)) {
+    if (!has_mm_spans && sp_prefill_enabled() && split.world >= 4 && use_rdma_sum() &&
+        w.is_native && fused_hc_enabled() && !Dsv41NativeKernels::force_exact_moe() &&
+        !capture_hiddens && n >= 512 && ((cfg.hidden & 31u) == 0) && ((cfg.hc & 3u) == 0)) {
       // Wave BC-1: Align sp_n to 256 (or 128) when padding <= 12.5% and every rank keeps >= 128
       // valid rows, enabling BOTH 2-band wo_b+ga_RS+fmix overlap AND fused cuBLASLt NVFP4 shared
       // expert on non-128-aligned real prompts (e.g. C4 n=15,463 -> sp_n=4096, needles n=9,595).
@@ -4670,6 +4732,65 @@ struct DeepSeekV41Engine::Impl {
     } else {
       if (!tri::embed_init(tctx(), w.embed, ch.ids, ch.h, ch.pre, n, cfg.hidden, cfg.hc, err))
         return false;
+      if (has_mm_spans) {
+        std::vector<uint8_t> mm_mask_h(n, 0u);
+        for (const auto& sp : *mm_spans) {
+          const size_t sp_lo = static_cast<size_t>(sp.start);
+          const size_t sp_hi = sp_lo + static_cast<size_t>(sp.num_tokens);
+          const size_t ov_lo = std::max(start, sp_lo);
+          const size_t ov_hi = std::min(start + n, sp_hi);
+          if (ov_lo >= ov_hi) continue;
+          has_mm_mask = true;
+          const size_t copy_rows = ov_hi - ov_lo;
+          const size_t src_row0 = ov_lo - sp_lo;
+          const size_t dst_row0 = ov_lo - start;
+          for (size_t r = dst_row0; r < dst_row0 + copy_rows; ++r) mm_mask_h[r] = 1u;
+          const size_t bytes = copy_rows * static_cast<size_t>(cfg.hidden) * 2u;
+          if (bytes > mm_embed_cap) {
+            if (mm_embed_dev) {
+              cudaFree(mm_embed_dev);
+              mm_embed_dev = nullptr;
+              mm_embed_cap = 0;
+            }
+            if (cudaMalloc(&mm_embed_dev, bytes) != cudaSuccess) {
+              err = "cudaMalloc(mm_embed_dev) failed";
+              return false;
+            }
+            mm_embed_cap = bytes;
+          }
+          if (cudaMemcpyAsync(mm_embed_dev,
+                              sp.embeds_bf16.data() + src_row0 * static_cast<size_t>(cfg.hidden),
+                              bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "cudaMemcpyAsync(mm_embed_dev) failed";
+            return false;
+          }
+          if (launch_dsv41_inject_image_embeds(ch.h, reinterpret_cast<uint64_t>(mm_embed_dev),
+                                               dst_row0, copy_rows, cfg.hidden, cfg.hc,
+                                               cu_stream()) != 0) {
+            err = "launch_dsv41_inject_image_embeds failed";
+            return false;
+          }
+        }
+        if (has_mm_mask) {
+          if (n > mm_mask_cap) {
+            if (mm_mask_dev) {
+              cudaFree(mm_mask_dev);
+              mm_mask_dev = nullptr;
+              mm_mask_cap = 0;
+            }
+            if (cudaMalloc(&mm_mask_dev, n) != cudaSuccess) {
+              err = "cudaMalloc(mm_mask_dev) failed";
+              return false;
+            }
+            mm_mask_cap = n;
+          }
+          if (cudaMemcpyAsync(mm_mask_dev, mm_mask_h.data(), n, cudaMemcpyHostToDevice, stream) !=
+              cudaSuccess) {
+            err = "cudaMemcpyAsync(mm_mask_dev) failed";
+            return false;
+          }
+        }
+      }
     }
 
     PromptShared sh{};
@@ -5041,10 +5162,10 @@ struct DeepSeekV41Engine::Impl {
               const int eff_oea_min_k =
                   ch.exact_query_chunk ? std::min(cfg.top_k, 3)
                                        : ((ch.n >= 512) ? prefill_oea_min_k : cfg.top_k);
-              const bool do_oea = !exact_now && lay.experts.is_native && li >= 2 &&
+              const bool do_oea = !exact_now && !has_mm_mask && lay.experts.is_native && li >= 2 &&
                                   li <= cfg.layers - 2 && ch.n >= 512 && eff_oea_thresh > 0.0f &&
                                   eff_oea_thresh < 1.0f && eff_oea_min_k < cfg.top_k;
-              if (ch.n <= tri::kDecodeRowsDefault) {
+              if (!has_mm_mask && ch.n <= tri::kDecodeRowsDefault) {
                 size_t kc = 0;
                 if (!tri::rowmm_gate(tctx(), ch.x, cfg.hidden, lay.gate_w, ch.gl, ch.n, cfg.hidden,
                                      cfg.experts, kc, err))
@@ -5146,13 +5267,17 @@ struct DeepSeekV41Engine::Impl {
                                        cfg.experts, err))
                   return false;
                 if (cfg.experts <= 512 && cfg.top_k <= 16) {
+                  const uint64_t bvl =
+                      (has_mm_mask && li < static_cast<int>(gate_b_vl.size())) ? gate_b_vl[li] : 0ull;
+                  const uint64_t imask =
+                      has_mm_mask ? reinterpret_cast<uint64_t>(mm_mask_dev) : 0ull;
                   if (launch_dsv41_route_topk_oea(
                           ch.logits, lay.gate_b, ch.pick, ch.wts, ch.n,
                           static_cast<size_t>(cfg.experts), static_cast<size_t>(cfg.top_k), sl,
                           static_cast<int32_t>(shared_id), cfg.routed_scaling,
                           do_oea ? eff_oea_min_k : cfg.top_k,
                           do_oea ? eff_oea_thresh : 0.0f, prefill_oea_renorm,
-                          cu_stream()) != 0) {
+                          cu_stream(), bvl, imask) != 0) {
                     err = "launch_dsv41_route_topk_oea(prefill) failed";
                     return false;
                   }
@@ -5418,7 +5543,8 @@ struct DeepSeekV41Engine::Impl {
   }
 
   bool fill_prompt(const int32_t* seq, size_t seq_len, const FillPlan& plan, std::string& err,
-                   const TickCallback& on_tick = nullptr, bool* cancelled_out = nullptr) {
+                   const TickCallback& on_tick = nullptr, bool* cancelled_out = nullptr,
+                   const std::vector<Dsv41ImageSpan>* mm_spans = nullptr) {
     drain_persistent_engram();
     if (seq_len == 0 || seq_len > opts.pool_cap) {
       err = "prompt length out of bounds";
@@ -5581,8 +5707,10 @@ struct DeepSeekV41Engine::Impl {
       const bool rings_ready =
           (start > 0) &&
           (start == start_off || replay == 0 || start >= replay + static_cast<size_t>(cfg.window));
+      const bool has_mm = (mm_spans != nullptr && !mm_spans->empty());
       const bool use_fast_tail =
-          rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) && ((start % p_align) == 0);
+          !has_mm && rings_ready && (n <= kRingExtra) && (n <= kRoundMaxRows) &&
+          ((start % p_align) == 0);
       if (use_fast_tail) {
         if (pf_eng.in_flight) {
           if (!wait_engram_job(err)) {
@@ -5618,7 +5746,8 @@ struct DeepSeekV41Engine::Impl {
         pf_eng.next_start = start + n;
         pf_eng.next_n = next_chunk_len(start + n);
         bool reached = false;
-        if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err, false, &pf_eng)) {
+        if (!prompt_fill_chunk(seq, seq_len, start, n, replay, reached, err, false, &pf_eng, 0,
+                               true, false, mm_spans)) {
           clear_prefix_caches();
           return false;
         }
@@ -5673,7 +5802,7 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
     }
-    if (opts.prefix_cache) {
+    if (opts.prefix_cache && (mm_spans == nullptr || mm_spans->empty())) {
       if (split.rank == 0) {
         if (cudaMemcpyAsync(reinterpret_cast<void*>(exact_head_g),
                             reinterpret_cast<const void*>(ch.head_g),
@@ -7792,6 +7921,34 @@ struct DeepSeekV41Engine::Impl {
     for (int32_t s : p.stop_token_ids)
       if (tok == s) return true;
     return false;
+  }
+
+  bool send_fill_mm_cmd(const std::vector<int32_t>& seq,
+                        const std::vector<Dsv41ImageSpan>& spans, const FillPlan& plan,
+                        std::string& err) {
+    ByteBuf buf;
+    buf.put<uint32_t>(kCmdFillPromptMm);
+    buf.put<uint32_t>(plan.mode);
+    buf.put<uint32_t>(plan.resume_pos);
+    buf.put<uint32_t>(plan.ckpt_slot);
+    buf.put<uint32_t>(plan.split_pos);
+    buf.put<uint32_t>(plan.split_slot);
+    buf.put<uint32_t>(plan.end_pos);
+    buf.put<uint32_t>(plan.end_slot);
+    buf.put<uint32_t>(static_cast<uint32_t>(seq.size()));
+    buf.put_bytes(seq.data(), seq.size() * sizeof(int32_t));
+    buf.put<uint32_t>(static_cast<uint32_t>(spans.size()));
+    for (const auto& sp : spans) {
+      buf.put<uint32_t>(sp.start);
+      buf.put<uint32_t>(sp.num_tokens);
+      const size_t need = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(cfg.hidden);
+      if (sp.embeds_bf16.size() != need) {
+        err = "dsv41 multimodal span embedding size mismatch";
+        return false;
+      }
+      buf.put_bytes(sp.embeds_bf16.data(), need * sizeof(uint16_t));
+    }
+    return send_ctrl_msg(buf.data.data(), buf.data.size(), err);
   }
 
   bool send_fill_cmd(const std::vector<int32_t>& seq, const FillPlan& plan, std::string& err) {
@@ -10346,7 +10503,8 @@ struct DeepSeekV41Engine::Impl {
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
-                const TickCallback& on_tick = nullptr) {
+                const TickCallback& on_tick = nullptr,
+                const std::vector<Dsv41ImageSpan>* mm_spans = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto t_start = Clock::now();
     out_tokens.clear();
@@ -10371,11 +10529,12 @@ struct DeepSeekV41Engine::Impl {
     std::mt19937_64 rng(params.seed);
     std::vector<int32_t> seq = prompt_ids;
 
+    const bool has_mm = (mm_spans != nullptr && !mm_spans->empty());
     // Build deterministic TP-lockstep KV prefix plan on rank 0
     const size_t align = prefix_align();
     const bool want_dpool = opts.use_dspark && w.dspark.present();
     FillPlan plan{};
-    if (opts.prefix_cache) {
+    if (opts.prefix_cache && !has_mm) {
       const uint32_t exact_mode = exact_head.match_mode(seq.data(), seq.size());
       if (exact_mode != 0u) {
         plan.mode = exact_mode;
@@ -10412,10 +10571,15 @@ struct DeepSeekV41Engine::Impl {
     }
     stats.prefix_cache_hit_tokens = plan.resume_pos;
 
-    // 1. Prefill prompt on both ranks in lockstep
-    if (!send_fill_cmd(seq, plan, err)) return false;
+    // 1. Prefill prompt on all ranks in lockstep
+    if (has_mm) {
+      if (!send_fill_mm_cmd(seq, *mm_spans, plan, err)) return false;
+    } else {
+      if (!send_fill_cmd(seq, plan, err)) return false;
+    }
     bool prefill_cancelled = false;
-    if (!fill_prompt(seq.data(), seq.size(), plan, err, on_tick, &prefill_cancelled)) return false;
+    if (!fill_prompt(seq.data(), seq.size(), plan, err, on_tick, &prefill_cancelled, mm_spans))
+      return false;
     if (prefill_cancelled) {
       stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
       stats.total_ms = stats.prefill_ms;
@@ -10458,10 +10622,12 @@ struct DeepSeekV41Engine::Impl {
     };
 
     if (!emit(next_tok)) {
-      if (opts.prefix_cache) {
+      if (opts.prefix_cache && !has_mm) {
         const size_t committed_aligned = (seq.size() / align) * align;
         const bool dp_ok = want_dpool && (slots.empty() || slots[0].dpool.valid);
         prefix_cache.set_live(seq.data(), committed_aligned, dp_ok, 0);
+      } else if (has_mm) {
+        clear_prefix_caches();
       }
       stats.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
       return true;
@@ -10635,11 +10801,13 @@ struct DeepSeekV41Engine::Impl {
       pending_tok = next_pending;
     }
 
-    if (opts.prefix_cache) {
+    if (opts.prefix_cache && !has_mm) {
       // Truncate live state to an `align`-multiple (`<= seq.size()`) so any rejected speculative
       // tail rows (`<= kMaxDraftBlock < kRingExtra`) are guaranteed disjoint from the active window.
       const size_t committed_aligned = (seq.size() / align) * align;
       prefix_cache.set_live(seq.data(), committed_aligned, want_dpool, 0);
+    } else if (has_mm) {
+      clear_prefix_caches();
     }
 
     const auto t_end = Clock::now();
@@ -10689,6 +10857,27 @@ struct DeepSeekV41Engine::Impl {
         std::vector<int32_t> seq(n);
         if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
         if (!fill_prompt(seq.data(), seq.size(), plan, err)) return false;
+      } else if (cmd == kCmdFillPromptMm) {
+        FillPlan plan{};
+        uint32_t n = 0;
+        if (!r.get(plan.mode) || !r.get(plan.resume_pos) || !r.get(plan.ckpt_slot) ||
+            !r.get(plan.split_pos) || !r.get(plan.split_slot) || !r.get(plan.end_pos) ||
+            !r.get(plan.end_slot) || !r.get(n))
+          return false;
+        std::vector<int32_t> seq(n);
+        if (!r.get_bytes(seq.data(), n * sizeof(int32_t))) return false;
+        uint32_t n_spans = 0;
+        if (!r.get(n_spans)) return false;
+        std::vector<Dsv41ImageSpan> spans(n_spans);
+        for (uint32_t i = 0; i < n_spans; ++i) {
+          if (!r.get(spans[i].start) || !r.get(spans[i].num_tokens)) return false;
+          const size_t need =
+              static_cast<size_t>(spans[i].num_tokens) * static_cast<size_t>(cfg.hidden);
+          spans[i].embeds_bf16.resize(need);
+          if (!r.get_bytes(spans[i].embeds_bf16.data(), need * sizeof(uint16_t))) return false;
+        }
+        if (!fill_prompt(seq.data(), seq.size(), plan, err, nullptr, nullptr, &spans)) return false;
+        clear_prefix_caches();
       } else if (cmd == kCmdVerifyRound) {
         uint32_t seq_n = 0, R = 0;
         uint64_t win_off = 0;
@@ -10893,7 +11082,8 @@ struct DeepSeekV41Engine::Impl {
   void unload() {}
   bool generate(const std::vector<int32_t>&, const Dsv41GenerateParams&, std::vector<int32_t>&,
                 Dsv41GenerateStats&, const TokenCallback&, std::string& err,
-                const TickCallback& = nullptr) {
+                const TickCallback& = nullptr,
+                const std::vector<Dsv41ImageSpan>* = nullptr) {
     err = "DeepSeekV41Engine requires CUDA build";
     return false;
   }
@@ -10993,12 +11183,41 @@ bool DeepSeekV41Engine::supports_batched_short_prefill() const {
   return false;
 #endif
 }
+bool DeepSeekV41Engine::has_vision() const {
+#ifdef BLACKFOLD_HAS_CUDA
+  return impl_->loaded && impl_->vision.is_loaded();
+#else
+  return false;
+#endif
+}
+bool DeepSeekV41Engine::encode_image(const uint8_t* data, size_t len, EncodedDsv41Image& out,
+                                     std::string& err) {
+#ifdef BLACKFOLD_HAS_CUDA
+  return impl_->vision.encode_image_bytes(data, len, out, err);
+#else
+  (void)data;
+  (void)len;
+  (void)out;
+  err = "DeepSeekV41Engine vision requires CUDA build";
+  return false;
+#endif
+}
 bool DeepSeekV41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                  const Dsv41GenerateParams& params,
                                  std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
                                  const TokenCallback& on_token, std::string& err,
                                  const TickCallback& on_tick) {
-  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err, on_tick);
+  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err, on_tick, nullptr);
+}
+bool DeepSeekV41Engine::generate_multimodal(const std::vector<int32_t>& prompt_ids,
+                                            const std::vector<Dsv41ImageSpan>& image_spans,
+                                            const Dsv41GenerateParams& params,
+                                            std::vector<int32_t>& out_tokens,
+                                            Dsv41GenerateStats& stats,
+                                            const TokenCallback& on_token, std::string& err,
+                                            const TickCallback& on_tick) {
+  return impl_->generate(prompt_ids, params, out_tokens, stats, on_token, err, on_tick,
+                         &image_spans);
 }
 bool DeepSeekV41Engine::begin_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids,
                                            int& start_offset, std::string& err) {

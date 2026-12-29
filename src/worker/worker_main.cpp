@@ -1145,11 +1145,22 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     return conn.is_open();
   }
   std::vector<uint32_t> u_ids;
+  std::string mm_text;
+  std::vector<std::vector<uint8_t>> mm_raw_images;
   int max_tokens = 4096;
   if (is_text) {
     TextReq text = decode_text_request(req, slice.data, slice.size, gpu().cli_thinking);
     max_tokens = text.max_tokens;
-    u_ids = gpu().tok.encode(text.text, true);
+    if (!text.images.empty()) {
+      if (!gpu().dsv41_engine.has_vision()) {
+        send_err(conn, req, "DeepSeek-V4.1 vision tower is not loaded on worker");
+        return conn.is_open();
+      }
+      mm_text = std::move(text.text);
+      mm_raw_images = std::move(text.images);
+    } else {
+      u_ids = gpu().tok.encode(text.text, true);
+    }
   } else {
     max_tokens = clamp_max_tokens(req.header.seq);
     if (slice.size % 4 != 0) {
@@ -1161,7 +1172,8 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
       u_ids[i] = bf::read_u32_le(slice.data + i * 4);
     }
   }
-  if (u_ids.empty()) {
+  const bool is_multimodal = !mm_raw_images.empty();
+  if (!is_multimodal && u_ids.empty()) {
     send_err(conn, req, "empty prompt");
     return conn.is_open();
   }
@@ -1175,7 +1187,7 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     }
     p_ids.push_back(static_cast<int32_t>(id));
   }
-  const uint32_t prompt_tok_count = static_cast<uint32_t>(p_ids.size());
+  uint32_t prompt_tok_count = static_cast<uint32_t>(p_ids.size());
 
   bool dropped = false;
   if (want_prompt_logprobs) {
@@ -1292,7 +1304,7 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
 
   const uint32_t eos_tid = gpu().dsv41_engine.config().eos;
   const size_t slot_lim = gpu().dsv41_engine.slot_max_ctx();
-  if (gpu().session_pool && slot_lim > 0 &&
+  if (!is_multimodal && gpu().session_pool && slot_lim > 0 &&
       p_ids.size() + static_cast<size_t>(std::max(1, max_tokens)) <= slot_lim) {
     SlotGuard slot(g_active_slots);
     bf::BatchedPrefillRequest breq;
@@ -1465,7 +1477,89 @@ bool serve_dsv41(bf::TcpTransport& conn, const bf::Frame& req) {
     } else {
       gp.stop_token_ids = {static_cast<int32_t>(eos_tid)};
     }
-    gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
+    if (is_multimodal) {
+      std::vector<bf::dsv41::Dsv41ImageSpan> mm_spans;
+      const std::string marker = "<|blackfold_image|>";
+      const std::string user_tag = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
+      const std::string spec_prefix = "<\xEF\xBD\x9C";
+      auto ends_with = [](const std::string& s, const std::string& suf) {
+        return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+      };
+      auto starts_with = [](const std::string& s, const std::string& pre) {
+        return s.size() >= pre.size() && s.compare(0, pre.size(), pre) == 0;
+      };
+
+      std::vector<std::string> segs;
+      size_t pos = 0;
+      while (true) {
+        const size_t hit = mm_text.find(marker, pos);
+        if (hit == std::string::npos) {
+          segs.push_back(mm_text.substr(pos));
+          break;
+        }
+        segs.push_back(mm_text.substr(pos, hit - pos));
+        pos = hit + marker.size();
+      }
+
+      const int32_t img_tid = gpu().dsv41_engine.config().image_token_id;
+      size_t img_idx = 0;
+      p_ids.clear();
+      for (size_t si = 0; si < segs.size(); ++si) {
+        std::string piece = segs[si];
+        if (si > 0 && !piece.empty() && !starts_with(piece, "\n\n") &&
+            !starts_with(piece, spec_prefix) && !starts_with(piece, "</tool_result>")) {
+          piece = "\n\n" + piece;
+        }
+        if (si + 1 < segs.size() && !piece.empty() && !ends_with(piece, "\n\n") &&
+            !ends_with(piece, user_tag) && !ends_with(piece, "<tool_result>")) {
+          piece += "\n\n";
+        }
+        if (!piece.empty()) {
+          auto toks = gpu().tok.encode(piece, p_ids.empty());
+          for (uint32_t t : toks) p_ids.push_back(static_cast<int32_t>(t));
+        }
+        if (si + 1 < segs.size() && img_idx < mm_raw_images.size()) {
+          bf::dsv41::EncodedDsv41Image enc;
+          if (!gpu().dsv41_engine.encode_image(mm_raw_images[img_idx].data(),
+                                               mm_raw_images[img_idx].size(), enc, err)) {
+            gen_ok = false;
+            return;
+          }
+          bf::dsv41::Dsv41ImageSpan sp;
+          sp.start = static_cast<uint32_t>(p_ids.size());
+          sp.num_tokens = static_cast<uint32_t>(enc.num_tokens);
+          sp.embeds_bf16 = std::move(enc.embeds_bf16);
+          mm_spans.push_back(std::move(sp));
+          p_ids.insert(p_ids.end(), static_cast<size_t>(enc.num_tokens), img_tid);
+          ++img_idx;
+        }
+      }
+      while (img_idx < mm_raw_images.size()) {
+        bf::dsv41::EncodedDsv41Image enc;
+        if (!gpu().dsv41_engine.encode_image(mm_raw_images[img_idx].data(),
+                                             mm_raw_images[img_idx].size(), enc, err)) {
+          gen_ok = false;
+          return;
+        }
+        bf::dsv41::Dsv41ImageSpan sp;
+        sp.start = static_cast<uint32_t>(p_ids.size());
+        sp.num_tokens = static_cast<uint32_t>(enc.num_tokens);
+        sp.embeds_bf16 = std::move(enc.embeds_bf16);
+        mm_spans.push_back(std::move(sp));
+        p_ids.insert(p_ids.end(), static_cast<size_t>(enc.num_tokens), img_tid);
+        ++img_idx;
+      }
+      if (p_ids.empty()) {
+        err = "empty multimodal prompt";
+        gen_ok = false;
+        return;
+      }
+      prompt_tok_count = static_cast<uint32_t>(p_ids.size());
+      gen_ok = gpu().dsv41_engine.generate_multimodal(p_ids, mm_spans, gp, generated, st, on_token,
+                                                      err, on_tick);
+    } else {
+      gen_ok = gpu().dsv41_engine.generate(p_ids, gp, generated, st, on_token, err, on_tick);
+    }
     direct_seq = seq;
     if (gen_ok && st.generated_tokens > 1 && st.decode_ms > 0.0) {
       note_ewma_tps((static_cast<double>(st.generated_tokens) - 1.0) * 1000.0 / st.decode_ms);

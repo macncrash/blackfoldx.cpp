@@ -3093,6 +3093,7 @@ k_oea_prune_pick(int32_t* __restrict__ pick, float* __restrict__ wts, int rows, 
 // One 128-thread CTA per row (handles up to 512 experts, 4 experts/thread in registers).
 __global__ void __launch_bounds__(128)
 k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict__ bias,
+                       const float* __restrict__ bias_vl, const uint8_t* __restrict__ image_mask,
                        int32_t* __restrict__ pick, float* __restrict__ wts,
                        int rows, int n_experts, int top_k, int slots, int32_t shared_id,
                        float routed_scaling, int oea_min_k, float oea_thresh, int oea_renorm) {
@@ -3104,6 +3105,8 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
   const int lane = tid & 31;
   const float ninf = -__int_as_float(0x7f800000);
 
+  const float* row_bias =
+      (image_mask != nullptr && bias_vl != nullptr && image_mask[r] != 0) ? bias_vl : bias;
   const float* lrow = logits + static_cast<int64_t>(r) * n_experts;
   float my_score[4];
   float my_biased[4];
@@ -3117,7 +3120,7 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
       const float sp = (x > 20.0f) ? x : log1pf(expf(x));
       const float s = sqrtf(fmaxf(sp, 0.0f));
       my_score[c] = s;
-      my_biased[c] = s + bias[e];
+      my_biased[c] = s + row_bias[e];
       my_eid[c] = e;
       ++my_cnt;
     } else {
@@ -5172,18 +5175,45 @@ int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size
   return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(256)
+k_dsv41_inject_image_embeds(__nv_bfloat16* __restrict__ h,
+                            const __nv_bfloat16* __restrict__ span_embeds, size_t dst_row0,
+                            size_t span_rows, size_t hidden, size_t hc) {
+  const size_t r = static_cast<size_t>(blockIdx.x);
+  if (r >= span_rows) return;
+  const __nv_bfloat16* src = span_embeds + r * hidden;
+  __nv_bfloat16* dst_base = h + (dst_row0 + r) * hc * hidden;
+  for (size_t d = threadIdx.x; d < hidden; d += 256) {
+    const __nv_bfloat16 v = src[d];
+    for (size_t s = 0; s < hc; ++s) {
+      dst_base[s * hidden + d] = v;
+    }
+  }
+}
+
 int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
                                 uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
                                 size_t slots, int32_t shared_id, float routed_scaling,
-                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream) {
+                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream,
+                                uint64_t bias_vl_f32, uint64_t image_mask_u8) {
   if (rows == 0 || n_experts == 0 || n_experts > 512 || top_k == 0 || top_k > 16 || top_k > slots)
     return 0;
   k_dsv41_route_topk_oea<<<static_cast<uint32_t>(rows), 128, 0, stream>>>(
       reinterpret_cast<const float*>(logits_f32), reinterpret_cast<const float*>(bias_f32),
+      reinterpret_cast<const float*>(bias_vl_f32), reinterpret_cast<const uint8_t*>(image_mask_u8),
       reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
       static_cast<int>(rows), static_cast<int>(n_experts), static_cast<int>(top_k),
       static_cast<int>(slots), shared_id, routed_scaling, oea_min_k, oea_thresh,
       oea_renorm ? 1 : 0);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_dsv41_inject_image_embeds(uint64_t h_bf16, uint64_t span_embeds_bf16, size_t dst_row0,
+                                     size_t span_rows, size_t hidden, size_t hc, Stream stream) {
+  if (span_rows == 0 || hidden == 0 || hc == 0) return 0;
+  k_dsv41_inject_image_embeds<<<static_cast<uint32_t>(span_rows), 256, 0, stream>>>(
+      reinterpret_cast<__nv_bfloat16*>(h_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(span_embeds_bf16), dst_row0, span_rows, hidden, hc);
   return static_cast<int>(cudaGetLastError());
 }
 

@@ -178,10 +178,17 @@ int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size
 
 // Fused DSV4.1 gate sqrt(softplus(logits)) + bias-steered top-k + norm/scale + shared slot
 // + optional in-register OEA pruning (set oea_thresh <= 0.0f || oea_thresh >= 1.0f to disable).
+// Optional bias_vl_f32 + image_mask_u8 (1 per image-span row) switches router bias to bias_vl.
 int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
                                 uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
                                 size_t slots, int32_t shared_id, float routed_scaling,
-                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream);
+                                int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream,
+                                uint64_t bias_vl_f32 = 0, uint64_t image_mask_u8 = 0);
+
+// Overwrites rows [dst_row0 .. dst_row0 + span_rows) of h_bf16 ([N, hc, hidden]) across all hc
+// streams with span_embeds_bf16 ([span_rows, hidden]).
+int launch_dsv41_inject_image_embeds(uint64_t h_bf16, uint64_t span_embeds_bf16, size_t dst_row0,
+                                     size_t span_rows, size_t hidden, size_t hc, Stream stream);
 
 // Native Blackwell SM120a/SM121a 8-warp Split-D Tensor-Core Sparse Attention Prefill
 // with fused inverse RoPE on the trailing 64 rope dims (hl=16, hd=512, rd_dim=64, window=128).

@@ -498,7 +498,10 @@ struct Dsv41Engram::Impl {
                                        ? sids[pos - shift]
                                        : (slen > 0 ? sids[0] : -1);
             const int64_t comp =
-                (raw_id < 0 || static_cast<size_t>(raw_id) >= tmap_sz) ? -1 : tmap[raw_id];
+                (raw_id < 0 || raw_id == cfg.image_token_id ||
+                 static_cast<size_t>(raw_id) >= tmap_sz)
+                    ? -1
+                    : tmap[raw_id];
             blocked = blocked || (pos < static_cast<size_t>(shift)) || (comp < 0);
             toks[shift] = blocked ? pad_id : comp;
           }
@@ -1265,7 +1268,10 @@ struct Dsv41Engram::Impl {
                                    ? seq_ids[pos - shift]
                                    : (seq_len > 0 ? seq_ids[0] : -1);
         const int64_t comp =
-            (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) ? -1 : token_map[raw_id];
+            (raw_id < 0 || raw_id == cfg.image_token_id ||
+             static_cast<size_t>(raw_id) >= token_map.size())
+                ? -1
+                : token_map[raw_id];
         blocked = blocked || (pos < static_cast<size_t>(shift)) || (comp < 0);
         toks[shift] = blocked ? pad_id : comp;
       }
@@ -1309,7 +1315,10 @@ struct Dsv41Engram::Impl {
       for (int shift = 0; shift < ng; ++shift) {
         const int32_t raw_id = tails[r * static_cast<size_t>(ng) + static_cast<size_t>(shift)];
         const int64_t comp =
-            (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) ? -1 : token_map[raw_id];
+            (raw_id < 0 || raw_id == cfg.image_token_id ||
+             static_cast<size_t>(raw_id) >= token_map.size())
+                ? -1
+                : token_map[raw_id];
         blocked = blocked || (pos < static_cast<int64_t>(shift)) || (comp < 0);
         toks[shift] = blocked ? pad_id : comp;
       }
@@ -1335,7 +1344,15 @@ struct Dsv41Engram::Impl {
                        size_t n, uint16_t* dst_bf16, size_t dst_cap, size_t& out_elems,
                        std::string& err) {
     if (!prepare_seq_req_ids(layer_idx, seq_ids, seq_len, start, n, err)) return false;
-    return fetch_req_ids_into(layer_idx, n, dst_bf16, dst_cap, out_elems, err);
+    if (!fetch_req_ids_into(layer_idx, n, dst_bf16, dst_cap, out_elems, err)) return false;
+    // Image tokens receive zero Engram contribution (matches stock engram_mask = ~image_mask).
+    const size_t row_elems = static_cast<size_t>(col_count) * tables.at(layer_idx).row_w;
+    for (size_t r = 0; r < n; ++r) {
+      if (seq_ids[start + r] == cfg.image_token_id) {
+        std::memset(dst_bf16 + r * row_elems, 0, row_elems * sizeof(uint16_t));
+      }
+    }
+    return true;
   }
 
   bool fetch_rows(int layer_idx, const int32_t* seq_ids, size_t seq_len, size_t start, size_t n,
@@ -1345,7 +1362,15 @@ struct Dsv41Engram::Impl {
     const size_t need = n * static_cast<size_t>(col_count) * tab.row_w;
     out_bf16.resize(need);
     size_t out_elems = 0;
-    return fetch_req_ids_into(layer_idx, n, out_bf16.data(), out_bf16.size(), out_elems, err);
+    if (!fetch_req_ids_into(layer_idx, n, out_bf16.data(), out_bf16.size(), out_elems, err))
+      return false;
+    const size_t row_elems = static_cast<size_t>(col_count) * tab.row_w;
+    for (size_t r = 0; r < n; ++r) {
+      if (seq_ids[start + r] == cfg.image_token_id) {
+        std::memset(out_bf16.data() + r * row_elems, 0, row_elems * sizeof(uint16_t));
+      }
+    }
+    return true;
   }
 
   bool fetch_batch_rows_into(int layer_idx, const int32_t* tails, const int64_t* positions,

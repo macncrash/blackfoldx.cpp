@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "blackfold/dsv41_config.hpp"
+#include "blackfold/dsv41_vision.hpp"
 
 namespace bf::dsv41 {
 
@@ -82,12 +83,23 @@ class DeepSeekV41Engine {
   bool supports_single_slot_spec() const;
   bool supports_multi_slot_spec() const;
   bool supports_batched_short_prefill() const;
+  bool has_vision() const;
+
+  // Rank 0 only: encodes raw PNG/JPEG/BMP/GIF/TGA bytes into [num_tokens, hidden] BF16 span.
+  bool encode_image(const uint8_t* data, size_t len, EncodedDsv41Image& out, std::string& err);
 
   // Rank 0 only: runs full prefill + speculative DSpark decode loop in lockstep with followers.
   bool generate(const std::vector<int32_t>& prompt_ids, const Dsv41GenerateParams& params,
                 std::vector<int32_t>& out_tokens, Dsv41GenerateStats& stats,
                 const TokenCallback& on_token, std::string& err,
                 const TickCallback& on_tick = nullptr);
+
+  // Rank 0 only: multimodal prefill (broadcasts image span embeddings to TP followers) + decode.
+  bool generate_multimodal(const std::vector<int32_t>& prompt_ids,
+                           const std::vector<Dsv41ImageSpan>& image_spans,
+                           const Dsv41GenerateParams& params, std::vector<int32_t>& out_tokens,
+                           Dsv41GenerateStats& stats, const TokenCallback& on_token,
+                           std::string& err, const TickCallback& on_tick = nullptr);
 
   // Rank 0 only: continuous-batching multi-slot interface (lockstep across all TP ranks).
   bool begin_prefill_slot(int slot_id, const std::vector<int32_t>& prompt_ids, int& start_offset,

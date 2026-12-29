@@ -5977,7 +5977,9 @@ struct DeepSeekV41Engine::Impl {
     {
       const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
       const bool pref_fp8_gate =
-          w.is_native && (static_cast<size_t>(li) < gate_fp8.size()) && gate_fp8[li].present();
+          w.is_native && (R <= 8) && !(!rd.is_batched && rd.bucket >= 65536) &&
+          (li >= 2 && li <= cfg.layers - 2) && (static_cast<size_t>(li) < gate_fp8.size()) &&
+          gate_fp8[li].present();
       const uint64_t gate_bytes =
           pref_fp8_gate ? (uint64_t(cfg.experts) * cfg.hidden)
                         : (uint64_t(cfg.experts) * cfg.hidden * 2ull);
@@ -6173,7 +6175,8 @@ struct DeepSeekV41Engine::Impl {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
               const bool use_fp8_route = !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
-                                         (R <= 48) &&
+                                         (R <= 8) && !is_long_b1 &&
+                                         (l >= 2 && l <= cfg.layers - 2) &&
                                          (static_cast<size_t>(l) < gate_fp8.size()) &&
                                          gate_fp8[l].present() && (cfg.experts <= 512) &&
                                          (cfg.top_k <= 16);

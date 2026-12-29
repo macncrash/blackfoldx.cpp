@@ -87,10 +87,10 @@ constexpr double kRoundMs[kMaxDraftBlock + 1] = {
 constexpr double kDraftMs = 2.40;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 15.55;
-  // Exact fit to measured graphed GB10 Wave AJ verify(R) curve:
-  // R=2:18.7, R=4:23.7, R=8:32.6, R=12:40.7, R=16:48.3, R=24:62.9, R=32:76.9 ms.
-  return 15.5 + 3.20 * std::pow(static_cast<double>(r - 1), 0.86);
+  if (r <= 1) return 14.50;
+  // Calibrated to measured graphed GB10 Wave AQ/AS verify(R) curve:
+  // R=2:17.5, R=4:22.1, R=8:30.2, R=12:37.6, R=16:44.7, R=24:58.2, R=32:71.1, R=40:83.4 ms.
+  return 14.5 + 2.95 * std::pow(static_cast<double>(r - 1), 0.86);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -844,7 +844,7 @@ struct DeepSeekV41Engine::Impl {
     static const size_t k_b4 =
         parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B4", 5, kMaxDraftBlock);
     static const size_t k_b8 =
-        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 4, kMaxDraftBlock);
+        parse_env_size_clamped("BLACKFOLD_DSV41_BATCH_SPEC_K_B8", 5, kMaxDraftBlock);
     if (B <= 1) return kMaxDraftBlock;
     if (B == 2) return k_b2;
     if (B <= 4) return k_b4;
@@ -3731,7 +3731,8 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     const size_t target_topk =
-        (ch.total_seq_len > 40960ull) ? std::max(pf_idx_topk, pf_idx_topk_long) : pf_idx_topk;
+        (ch.total_seq_len > 40960ull && li >= 14) ? std::max(pf_idx_topk, pf_idx_topk_long)
+                                                  : pf_idx_topk;
     const bool prune_idx = !Dsv41NativeKernels::force_exact_moe() && !ch.exact_query_chunk &&
                            (li < cfg.layers / 2) && (n > tri::kDecodeRowsDefault) &&
                            (li >= pf_idx_min_layer) && (n_comp_end >= pf_idx_min_comp) &&
@@ -4483,7 +4484,8 @@ struct DeepSeekV41Engine::Impl {
     ch.total_seq_len = seq_len;
     ch.pending = false;
     ch.pending_bf16 = false;
-    ch.exact_query_chunk = (start + n >= seq_len) && (seq_len < 14000 || start > 0);
+    ch.exact_query_chunk =
+        (start + n >= seq_len) && ((n <= 4096) || (start > 0 && n <= 8192));
     ch.gm_ov_pending = false;
     ch.gm_ov_bands = 0;
     const bool use_pin_ip = (pin_ids && pin_pos && n <= pin_chunk_cap);
@@ -6006,11 +6008,17 @@ struct DeepSeekV41Engine::Impl {
         }
         return size_t(9);
       }();
+      static const bool bf16_gemv_router_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_BF16_GEMV_ROUTER");
+        return !e || e[0] != '0';
+      }();
       const uint64_t gate_pref_ptr =
           pref_fp8_gate
               ? gate_fp8[li].words
-              : ((w.is_native && R >= route_coal_min_r && gate_w_bf16[li]) ? gate_w_bf16[li]
-                                                                           : lay.gate_w);
+              : ((w.is_native && (R >= route_coal_min_r || (bf16_gemv_router_on && R <= 8)) &&
+                  gate_w_bf16[li])
+                     ? gate_w_bf16[li]
+                     : lay.gate_w);
       std::pair<uint64_t, uint64_t> r[5] = {
           {lay.hc_ffn[0], hc_bytes},
           {gate_pref_ptr, gate_bytes},
@@ -6203,6 +6211,14 @@ struct DeepSeekV41Engine::Impl {
               }();
               const bool use_tc_route = w.is_native && (R >= route_coal_min_r) &&
                                         (R <= 48) && (gate_w_bf16[l] != 0);
+              static const bool bf16_gemv_router_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_BF16_GEMV_ROUTER");
+                return !e || e[0] != '0';
+              }();
+              const bool use_bf16_gemv_route = !use_fp8_route && bf16_gemv_router_on &&
+                                               w.is_native && (R <= 8) &&
+                                               (gate_w_bf16[l] != 0) && (cfg.experts <= 512) &&
+                                               (cfg.top_k <= 16);
               if (use_fp8_route) {
                 if (!native.linear(cu_stream(), gate_fp8[l], rd.x, d, rd.gl, cfg.experts,
                                    Exl3DType::F32, R, ch.ws_w, nullptr, err))
@@ -6214,6 +6230,24 @@ struct DeepSeekV41Engine::Impl {
                         do_oea ? oea_min_k : cfg.top_k, do_oea ? oea_thresh : 0.0f, oea_renorm,
                         cu_stream()) != 0) {
                   err = "launch_dsv41_route_topk_oea(fp8) failed";
+                  return false;
+                }
+              } else if (use_bf16_gemv_route) {
+                Dsv41Linear gbf16{};
+                gbf16.words = gate_w_bf16[l];
+                gbf16.k = static_cast<uint32_t>(d);
+                gbf16.n = static_cast<uint32_t>(cfg.experts);
+                gbf16.fmt = 2;
+                if (!native.linear(cu_stream(), gbf16, rd.x, d, rd.gl, cfg.experts,
+                                   Exl3DType::F32, R, ch.ws_w, nullptr, err))
+                  return false;
+                if (launch_dsv41_route_topk_oea(
+                        rd.gl, lay.gate_b, rd.pick, rd.mw, R, static_cast<size_t>(cfg.experts),
+                        static_cast<size_t>(cfg.top_k), sl,
+                        static_cast<int32_t>(lay.experts.count - 1), cfg.routed_scaling,
+                        do_oea ? oea_min_k : cfg.top_k, do_oea ? oea_thresh : 0.0f, oea_renorm,
+                        cu_stream()) != 0) {
+                  err = "launch_dsv41_route_topk_oea(bf16-gemv) failed";
                   return false;
                 }
               } else if (R <= tri::kDecodeRowsDefault && !use_tc_route) {
@@ -9037,10 +9071,10 @@ struct DeepSeekV41Engine::Impl {
               int32_t g_valid = 0;
               while (g_valid < g_raw && !is_stop_token(sam_draft[g_valid], params)) ++g_valid;
               if (gres.match_len >= 6 && g_valid >= 6) {
-                // Snap to cached graph shapes: k=11 (R=12) on strong >=8-tok matches, else k=7 (R=8,
-                // zero new graph captures since DSPARK_BLOCK=7 already caches R=8!).
+                // Snap to cached graph shapes: k=11 (R=12) only on strong >=12-tok verbatim matches
+                // to avoid 47ms R=12 miss penalties; otherwise k=7 (R=8, zero new graph captures).
                 const int32_t snap_k =
-                    (g_valid >= 11 && gres.match_len >= 8) ? 11 : std::min<int32_t>(g_valid, 7);
+                    (g_valid >= 11 && gres.match_len >= 12) ? 11 : std::min<int32_t>(g_valid, 7);
                 k_draft = static_cast<size_t>(snap_k);
                 for (int32_t j = 0; j < snap_k; ++j) {
                   drafts[j] = static_cast<int64_t>(sam_draft[j]);
@@ -9498,9 +9532,16 @@ struct DeepSeekV41Engine::Impl {
       static const float lag_boost = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LAG_BOOST"); e && e[0]) {
           const float v = std::strtof(e, nullptr);
-          if (v >= 0.0f && v <= 2.0f) return v;
+          if (v >= 0.0f && v <= 8.0f) return v;
         }
-        return 1.5f;
+        return 4.0f;
+      }();
+      static const size_t lag_throttle = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_LAG_THROTTLE"); e && e[0]) {
+          const long v = std::strtol(e, nullptr, 10);
+          if (v >= 0 && v <= 256) return static_cast<size_t>(v);
+        }
+        return size_t(20);
       }();
       size_t min_rem = remaining[0], max_rem = remaining[0];
       for (size_t b = 1; b < B; ++b) {
@@ -9516,12 +9557,20 @@ struct DeepSeekV41Engine::Impl {
       std::vector<CandDraft> cands;
       cands.reserve(kRoundMaxRows);
       for (size_t b = 0; b < B; ++b) {
+        const size_t lead = max_rem - remaining[b];
         const float lag = (max_rem > min_rem)
                               ? static_cast<float>(remaining[b] - min_rem) /
                                     static_cast<float>(max_rem - min_rem)
                               : 0.0f;
         const float mult = 1.0f + lag_boost * lag;
-        for (size_t j = 0; j < cand_kmax[b]; ++j) {
+        size_t eff_kmax = cand_kmax[b];
+        const size_t tail_win = (B >= 6) ? 128u : 48u;
+        if (B >= 4 && lag_throttle > 0 && remaining[b] <= tail_win && lead >= lag_throttle) {
+          // Equalize stream completion near finish to avoid B=7->5->4->1 straggler tail without
+          // throttling staggered arrivals (e.g. C4 early/mid phase where remaining > 48).
+          eff_kmax = (lead >= lag_throttle + 12) ? 0u : std::min<size_t>(eff_kmax, 1u);
+        }
+        for (size_t j = 0; j < eff_kmax; ++j) {
           const float s = draft_surv[b][j];
           cands.push_back({s * mult, s, static_cast<uint16_t>(b), static_cast<uint16_t>(j)});
         }
@@ -9550,7 +9599,7 @@ struct DeepSeekV41Engine::Impl {
         }
         return -1.0;
       }();
-      const double est_draft_ms = 2.8 + 0.55 * static_cast<double>(B);
+      const double est_draft_ms = 2.0 + 0.33 * static_cast<double>(B);
       auto round_ms = [&](size_t r_tot) -> double {
         if (custom_base_ms > 0.0 && custom_row_ms > 0.0) {
           return custom_base_ms + custom_row_ms * static_cast<double>(r_tot);

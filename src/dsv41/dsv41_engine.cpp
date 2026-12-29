@@ -87,10 +87,10 @@ constexpr double kRoundMs[kMaxDraftBlock + 1] = {
 constexpr double kDraftMs = 2.15;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 15.5;
-  // Calibrated to measured 15.5K-context GB10 Wave BC/BD verify(R) curve:
-  // R=4:23.3, R=8:31.8, R=12:39.5, R=16:46.8, R=20:53.9, R=24:60.7 ms.
-  return 15.5 + 3.05 * std::pow(static_cast<double>(r - 1), 0.86);
+  if (r <= 1) return 15.0;
+  // Calibrated to measured SPEC_LOG GB10 Wave BF verify(R) curve:
+  // R=4:23.1, R=8:30.9, R=12:37.8, R=16:44.3, R=24:56.2, R=32:67.2 ms.
+  return 15.0 + 3.35 * std::pow(static_cast<double>(r - 1), 0.80);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -4970,7 +4970,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.55f;
+          float v = 0.60f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -6175,9 +6175,13 @@ struct DeepSeekV41Engine::Impl {
         }
         return size_t(48);
       }();
+      static const bool pref_b1_fp8_route_on = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_B1_FP8_ROUTE");
+        return e && e[0] == '1';
+      }();
       const bool pref_long_b1 = (!rd.is_batched) && (rd.bucket >= 65536);
       const bool pref_fp8_gate =
-          w.is_native && (rd.is_batched || (!pref_long_b1 && R >= 2)) &&
+          w.is_native && (rd.is_batched || (pref_b1_fp8_route_on && !pref_long_b1 && R >= 2)) &&
           (R <= batch_fp8_route_max_r) && (li >= 2 && li <= cfg.layers - 2) &&
           (static_cast<size_t>(li) < gate_fp8.size()) && gate_fp8[li].present();
       const uint64_t gate_bytes =
@@ -6381,7 +6385,7 @@ struct DeepSeekV41Engine::Impl {
               }();
               static const bool b1_fp8_route_on = [] {
                 const char* e = std::getenv("BLACKFOLD_DSV41_B1_FP8_ROUTE");
-                return !e || e[0] != '0';
+                return e && e[0] == '1';
               }();
               const bool use_fp8_route =
                   !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
@@ -9255,12 +9259,12 @@ struct DeepSeekV41Engine::Impl {
               int32_t g_valid = 0;
               while (g_valid < g_raw && !is_stop_token(sam_draft[g_valid], params)) ++g_valid;
               if (gres.match_len >= 6 && g_valid >= 6) {
-                // Snap to cached graph shapes: k=15 (R=16) on >=16-tok verbatim matches,
-                // k=11 (R=12) on >=12-tok matches, else <=7 (R<=8, zero new graph captures).
+                // Snap to cached graph shapes: k=15 (R=16) on >=24-tok verbatim matches,
+                // k=11 (R=12) on >=18-tok matches, else <=7 (R<=8, zero new graph captures).
                 const int32_t snap_k =
-                    (g_valid >= 15 && gres.match_len >= 16)
+                    (g_valid >= 15 && gres.match_len >= 24)
                         ? 15
-                        : ((g_valid >= 11 && gres.match_len >= 12) ? 11
+                        : ((g_valid >= 11 && gres.match_len >= 18) ? 11
                                                                    : std::min<int32_t>(g_valid, 7));
                 k_draft = static_cast<size_t>(snap_k);
                 for (int32_t j = 0; j < snap_k; ++j) {
@@ -9323,7 +9327,7 @@ struct DeepSeekV41Engine::Impl {
             const double v = std::strtod(e, nullptr);
             if (v > 0.0 && v < 1.0) return v;
           }
-          return 0.78;
+          return 0.88;
         }();
         const double p1 = 1.0 / (1.0 + std::exp(-static_cast<double>(confs[0])));
         if (spec_tree_on && w.is_native && steps >= 2 && remaining >= 6 && k_draft >= 1 &&
@@ -9349,8 +9353,8 @@ struct DeepSeekV41Engine::Impl {
             }
             return 0.05;
           }();
-          // Evaluate k_alt = 1 only across km in {1..4} (only 4 tree graph keys total!)
-          for (size_t km = 1; km <= std::min<size_t>(4, steps); ++km) {
+          // Evaluate k_alt = 1 across km in {1..5} (only 5 tree graph keys total!)
+          for (size_t km = 1; km <= std::min<size_t>(5, steps); ++km) {
             if (1 + km + 1 > 7) continue;
             // Honest overhead: 4-split alt attn (~0.20ms) + amortized commit (~0.05ms)
             const double rate = (1.0 + exp_m[km] + p_alt1) /
@@ -9778,7 +9782,7 @@ struct DeepSeekV41Engine::Impl {
         }
         return -1.0;
       }();
-      const double est_draft_ms = 2.8 + 0.55 * static_cast<double>(B);
+      const double est_draft_ms = 1.90 + 0.38 * static_cast<double>(B);
       auto round_ms = [&](size_t r_tot) -> double {
         if (custom_base_ms > 0.0 && custom_row_ms > 0.0) {
           return custom_base_ms + custom_row_ms * static_cast<double>(r_tot);
@@ -9786,7 +9790,7 @@ struct DeepSeekV41Engine::Impl {
         return est_draft_ms + est_batch_verify_ms(r_tot);
       };
 
-      const size_t step = (B >= 6) ? 8u : ((B >= 3) ? 4u : 2u);
+      const size_t step = (B >= 6) ? 8u : ((B == 5) ? 4u : 2u);
       size_t best_t = 0;
       double best_rate = static_cast<double>(B) / round_ms(B);
       auto try_t = [&](size_t t) {
@@ -9798,8 +9802,10 @@ struct DeepSeekV41Engine::Impl {
           best_t = t;
         }
       };
-      for (size_t r_cand = ((B / step) + 1) * step; r_cand <= B + max_t; r_cand += step) {
+      for (size_t r_cand = ((B / step) + 1) * step; r_cand <= B + max_t;) {
         try_t(r_cand - B);
+        const size_t inc = (B >= 3 && B <= 4 && r_cand >= 16) ? 4u : step;
+        r_cand += inc;
       }
       if (max_t > 0 && (B + max_t) < ((B / step) + 1) * step) {
         try_t(max_t);

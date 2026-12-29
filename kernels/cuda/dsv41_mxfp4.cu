@@ -2748,7 +2748,7 @@ __global__ void __launch_bounds__(128, (kBM <= 32) ? 4 : 2)
 k_mxfp4_f16s_tc_gemm_batched_bf16_coal128(const __nv_bfloat16* __restrict__ X_base, int64_t ldx,
                                           int64_t x_group_stride, WoAGroupPtrs ptrs,
                                           __nv_bfloat16* __restrict__ Y_base, int64_t ldy,
-                                          int M, int N, int K) {
+                                          float* __restrict__ part_out, int M, int N, int K) {
   static_assert((kBM % 8) == 0 && kBM >= 8 && kBM <= 64, "kBM must be 8..64 multiple of 8");
   constexpr int kMi = kBM / 8;
 
@@ -2787,6 +2787,11 @@ k_mxfp4_f16s_tc_gemm_batched_bf16_coal128(const __nv_bfloat16* __restrict__ X_ba
   const int n0 = static_cast<int>(blockIdx.x) * 16;
   const int nb = K >> 5;
   const int nb256 = K >> 8;
+  const int split_k = static_cast<int>(gridDim.y);
+  const int sk_id = static_cast<int>(blockIdx.y);
+  const int bk_per = (nb256 + split_k - 1) / split_k;
+  const int bk_start = sk_id * bk_per;
+  const int bk_end = min(nb256, bk_start + bk_per);
   const int64_t w_stride_u4 = K >> 5;
   const uint4* w_base = reinterpret_cast<const uint4*>(W);
   const bool x_vec16 = ((ldx & 7) == 0) && ((reinterpret_cast<uintptr_t>(X) & 15u) == 0);
@@ -2794,7 +2799,7 @@ k_mxfp4_f16s_tc_gemm_batched_bf16_coal128(const __nv_bfloat16* __restrict__ X_ba
 
   float acc[kMi][4] = {};
 
-  for (int bk = 0; bk < nb256; ++bk) {
+  for (int bk = bk_start; bk < bk_end; ++bk) {
     const int gr = n0 + lr;
     const bool live = (gr < N);
     const uint4 wv = live ? ld_global_nc_na_u4(w_base + static_cast<int64_t>(gr) * w_stride_u4 +
@@ -2871,6 +2876,9 @@ k_mxfp4_f16s_tc_gemm_batched_bf16_coal128(const __nv_bfloat16* __restrict__ X_ba
     const int row1 = row0 + 8;
     const bool live0 = (row0 < N);
     const bool live1 = (row1 < N);
+    const bool use_sk = (split_k > 1 && part_out != nullptr);
+    const int total_n = static_cast<int>(gridDim.z) * N;
+    float* P = use_sk ? (part_out + static_cast<int64_t>(sk_id) * M * total_n + grp * N) : nullptr;
 #pragma unroll
     for (int mi = 0; mi < kMi; ++mi) {
       const float v0 = acc[mi][0] + smem.red[0][mi][lane][0] + smem.red[1][mi][lane][0] +
@@ -2883,13 +2891,24 @@ k_mxfp4_f16s_tc_gemm_batched_bf16_coal128(const __nv_bfloat16* __restrict__ X_ba
                        smem.red[2][mi][lane][3];
       const int m0 = mi * 8 + 2 * t;
       const int m1 = m0 + 1;
-      if (m0 < M) {
-        if (live0) Y[static_cast<int64_t>(m0) * ldy + row0] = __float2bfloat16_rn(v0);
-        if (live1) Y[static_cast<int64_t>(m0) * ldy + row1] = __float2bfloat16_rn(v2);
-      }
-      if (m1 < M) {
-        if (live0) Y[static_cast<int64_t>(m1) * ldy + row0] = __float2bfloat16_rn(v1);
-        if (live1) Y[static_cast<int64_t>(m1) * ldy + row1] = __float2bfloat16_rn(v3);
+      if (use_sk) {
+        if (m0 < M) {
+          if (live0) P[static_cast<int64_t>(m0) * total_n + row0] = v0;
+          if (live1) P[static_cast<int64_t>(m0) * total_n + row1] = v2;
+        }
+        if (m1 < M) {
+          if (live0) P[static_cast<int64_t>(m1) * total_n + row0] = v1;
+          if (live1) P[static_cast<int64_t>(m1) * total_n + row1] = v3;
+        }
+      } else {
+        if (m0 < M) {
+          if (live0) Y[static_cast<int64_t>(m0) * ldy + row0] = __float2bfloat16_rn(v0);
+          if (live1) Y[static_cast<int64_t>(m0) * ldy + row1] = __float2bfloat16_rn(v2);
+        }
+        if (m1 < M) {
+          if (live0) Y[static_cast<int64_t>(m1) * ldy + row0] = __float2bfloat16_rn(v1);
+          if (live1) Y[static_cast<int64_t>(m1) * ldy + row1] = __float2bfloat16_rn(v3);
+        }
       }
     }
   }
@@ -11046,30 +11065,54 @@ bool Dsv41NativeKernels::linear_wo_a_batched(Stream stream, const Dsv41Linear* l
     if ((ls[g].fp4_words & 15u) != 0) all_w_aligned16 = false;
   }
   if (dsv41_dec_coal128_enabled() && all_w_aligned16) {
+    static const int woa_sk_want = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_WOA_SPLIT_K"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 1 && v <= 8) return static_cast<int>(v);
+      }
+      return 3;  // 16 N-tiles * 4 groups * 3 = 192 CTAs (exact 4 CTAs/SM on 48 GB10 SMs)
+    }();
+    int split_k = 1;
+    const size_t total_n = groups * static_cast<size_t>(N);
+    if (woa_sk_want > 1 && ws_ != nullptr && ws_->sh_gu_f32 != nullptr && (K >> 8) >= 4) {
+      const size_t mn = m * total_n;
+      const int max_by_cap = (mn > 0) ? static_cast<int>(ws_->sh_gu_cap / mn) : 1;
+      const int max_by_k = std::max(1, (K >> 8) / 2);
+      split_k = std::min({woa_sk_want, max_by_cap, max_by_k});
+      if (split_k < 1) split_k = 1;
+    }
+    dim3 gsk(static_cast<uint32_t>((N + 15) / 16), static_cast<uint32_t>(split_k),
+             static_cast<uint32_t>(groups));
+    float* part_arg = (split_k > 1) ? ws_->sh_gu_f32 : nullptr;
     if (M <= 8)
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<8><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<8><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
     else if (M <= 16)
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<16><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<16><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
     else if (M <= 24)
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<24><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<24><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
     else if (M <= 32)
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<32><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<32><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
     else if (M <= 48)
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<48><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<48><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
     else
-      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<64><<<grid, 128, 0, cu_s>>>(
+      k_mxfp4_f16s_tc_gemm_batched_bf16_coal128<64><<<gsk, 128, 0, cu_s>>>(
           X, static_cast<int64_t>(ldx), static_cast<int64_t>(x_group_stride), ptrs, Y,
-          static_cast<int64_t>(ldy), M, N, K);
+          static_cast<int64_t>(ldy), part_arg, M, N, K);
+    if (split_k > 1) {
+      const uint32_t rg = static_cast<uint32_t>((M * static_cast<int>(total_n) + 255) / 256);
+      k_mxfp4_sk_reduce<false, false><<<rg, 256, 0, cu_s>>>(
+          part_arg, Y, static_cast<int64_t>(ldy), M, static_cast<int>(total_n), split_k);
+    }
     return cudaGetLastError() == cudaSuccess;
   }
   if (M <= 8)
@@ -11115,6 +11158,7 @@ bool Dsv41NativeKernels::linear_attn_in_batched(Stream stream, const Dsv41Linear
   desc.ncalls = static_cast<int>(ncalls);
   bool coal_ok = dsv41_dec_coal128_enabled() && ((k & 255u) == 0);
   bool all_n32 = true;
+  uint32_t total_n = 0;
   for (size_t i = 0; i < ncalls; ++i) {
     if (!ls[i].present() || ls[i].fp4_words == 0 || ls[i].fp4_scales == 0 || ls[i].k != k ||
         ls[i].n == 0 || (ls[i].n & 15u) != 0) {
@@ -11122,8 +11166,11 @@ bool Dsv41NativeKernels::linear_attn_in_batched(Stream stream, const Dsv41Linear
     }
     if ((ls[i].fp4_words & 15u) != 0) coal_ok = false;
     if ((ls[i].n & 31u) != 0) all_n32 = false;
+    total_n += ls[i].n;
   }
-  const bool use_coal_bn32 = coal_ok && all_n32 && (M >= 17 && M <= 32);
+  // Only use BN=32 when total_n >= 3072 (>= 96 CTAs -> >= 2 CTAs/SM on 48 GB10 SMs) so narrow
+  // wq_a+wkv (total_n=1792) doesn't drop to 56 CTAs (83%-idle Wave 2 tail on C4/C8!).
+  const bool use_coal_bn32 = coal_ok && all_n32 && (M >= 25 && M <= 32) && (total_n >= 3072u);
   const int tile_n = use_coal_bn32 ? 32 : 16;
   int total_blks = 0;
   for (size_t i = 0; i < ncalls; ++i) {

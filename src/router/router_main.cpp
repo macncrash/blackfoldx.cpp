@@ -930,19 +930,51 @@ bool parse_messages(Cursor& c, std::vector<ChatMessage>& out,
   }
 }
 
+bool parse_reasoning_effort_value(Cursor& c, std::string& out) {
+  const char p = c.peek();
+  if (p == 'n') return c.skip_value();
+  if (p == '"') return c.parse_string(out);
+  if (p == '-' || (p >= '0' && p <= '9')) {
+    int64_t v = 0;
+    if (!c.parse_i64(v)) return false;
+    out = std::to_string(v);
+    return true;
+  }
+  return c.skip_value();
+}
+
 bool parse_chat_template_kwargs(Cursor& c, ChatRequest& req) {
   if (!c.consume('{')) return false;
   if (c.try_consume('}')) return true;
   while (true) {
     std::string key;
     if (!c.parse_string(key) || !c.consume(':')) return false;
-    if (key == "enable_thinking") {
+    if (key == "enable_thinking" || key == "thinking") {
       if (c.peek() == 'n') {
         if (!c.skip_value()) return false;
       } else {
         if (!c.parse_bool(req.enable_thinking)) return false;
         req.has_enable_thinking = true;
       }
+    } else if (key == "thinking_mode") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (c.peek() == '"') {
+        std::string mode;
+        if (!c.parse_string(mode)) return false;
+        const std::string lm = lower_copy(mode);
+        if (lm == "chat") {
+          req.enable_thinking = false;
+          req.has_enable_thinking = true;
+        } else if (lm == "thinking") {
+          req.enable_thinking = true;
+          req.has_enable_thinking = true;
+        }
+      } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "reasoning_effort") {
+      if (!parse_reasoning_effort_value(c, req.reasoning_effort)) return false;
     } else if (!c.skip_value()) {
       return false;
     }
@@ -1179,10 +1211,30 @@ bool parse_top_object(Cursor& c, ChatRequest& req) {
     } else if (key == "stop") {
       if (!parse_stop_sequences(c, req.stop_sequences)) return false;
     } else if (key == "reasoning_effort") {
+      if (!parse_reasoning_effort_value(c, req.reasoning_effort)) return false;
+    } else if (key == "thinking") {
+      if (c.peek() == 'n') {
+        if (!c.skip_value()) return false;
+      } else if (c.peek() == 't' || c.peek() == 'f') {
+        if (!c.parse_bool(req.enable_thinking)) return false;
+        req.has_enable_thinking = true;
+      } else if (!c.skip_value()) {
+        return false;
+      }
+    } else if (key == "thinking_mode") {
       if (c.peek() == 'n') {
         if (!c.skip_value()) return false;
       } else if (c.peek() == '"') {
-        if (!c.parse_string(req.reasoning_effort)) return false;
+        std::string mode;
+        if (!c.parse_string(mode)) return false;
+        const std::string lm = lower_copy(mode);
+        if (lm == "chat") {
+          req.enable_thinking = false;
+          req.has_enable_thinking = true;
+        } else if (lm == "thinking") {
+          req.enable_thinking = true;
+          req.has_enable_thinking = true;
+        }
       } else if (!c.skip_value()) {
         return false;
       }
@@ -1491,9 +1543,25 @@ std::string format_qwen4_chatml(const std::vector<ChatMessage>& messages, bool e
 }
 
 std::string deepseek_effort_budget(const std::string& reasoning_effort) {
-  const std::string eff = lower_copy(reasoning_effort);
+  std::string eff = lower_copy(reasoning_effort);
+  while (!eff.empty() && std::isspace(static_cast<unsigned char>(eff.front()))) eff.erase(eff.begin());
+  while (!eff.empty() && std::isspace(static_cast<unsigned char>(eff.back()))) eff.pop_back();
   if (eff == "minimal" || eff == "low") return "50";
   if (eff == "max") return "100";
+  if (eff == "none" || eff == "medium" || eff == "high" || eff == "xhigh") return "75";
+  if (!eff.empty()) {
+    bool all_digits = true;
+    for (char ch : eff) {
+      if (ch < '0' || ch > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits && eff.size() <= 4) {
+      const long v = std::strtol(eff.c_str(), nullptr, 10);
+      if (v >= 1 && v <= 100) return std::to_string(v);
+    }
+  }
   return "75";
 }
 

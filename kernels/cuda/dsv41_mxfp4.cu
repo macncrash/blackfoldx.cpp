@@ -165,6 +165,7 @@ inline int dsv41_w2_col_group(int hidden, int /*n_routed*/ = 384) {
       return 1;
     }
   }
+  if ((hidden % 512) == 0) return 4;
   if ((hidden % 256) == 0) return 2;
   return 1;
 }

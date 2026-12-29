@@ -81,10 +81,10 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    14.20, 15.60, 17.00, 18.80, 20.10, 22.80, 24.80, 26.50,
-    29.00, 31.30, 33.60, 36.00, 38.40, 40.80, 43.20, 45.60,
+    14.20, 16.35, 18.55, 20.90, 22.90, 24.15, 25.15, 27.75,
+    30.20, 32.70, 35.20, 37.90, 40.40, 42.90, 45.40, 47.90,
 };
-constexpr double kDraftMs = 2.40;
+constexpr double kDraftMs = 2.15;
 
 inline double est_batch_verify_ms(size_t r) {
   if (r <= 1) return 15.5;
@@ -9248,17 +9248,20 @@ struct DeepSeekV41Engine::Impl {
             if (gen_sam_on && st.seq.size() > st.prompt_len + 32 &&
                 st.seq.size() < static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
               bf::DualSamQueryResult gres{};
-              const int32_t g_req = std::min<int32_t>(req_k, 11);
+              const int32_t g_req = std::min<int32_t>(req_k, 15);
               const int32_t g_raw = gen_sam.query_and_update(
                   slot_id, st.seq.data(), static_cast<int32_t>(st.seq.size()),
                   /*min_match=*/6, /*max_match=*/64, g_req, /*prompt_bound=*/0, sam_draft, &gres);
               int32_t g_valid = 0;
               while (g_valid < g_raw && !is_stop_token(sam_draft[g_valid], params)) ++g_valid;
               if (gres.match_len >= 6 && g_valid >= 6) {
-                // Snap to cached graph shapes: k=11 (R=12) only on strong >=12-tok verbatim matches
-                // to avoid 47ms R=12 miss penalties; otherwise k=7 (R=8, zero new graph captures).
+                // Snap to cached graph shapes: k=15 (R=16) on >=16-tok verbatim matches,
+                // k=11 (R=12) on >=12-tok matches, else <=7 (R<=8, zero new graph captures).
                 const int32_t snap_k =
-                    (g_valid >= 11 && gres.match_len >= 12) ? 11 : std::min<int32_t>(g_valid, 7);
+                    (g_valid >= 15 && gres.match_len >= 16)
+                        ? 15
+                        : ((g_valid >= 11 && gres.match_len >= 12) ? 11
+                                                                   : std::min<int32_t>(g_valid, 7));
                 k_draft = static_cast<size_t>(snap_k);
                 for (int32_t j = 0; j < snap_k; ++j) {
                   drafts[j] = static_cast<int64_t>(sam_draft[j]);
@@ -9320,7 +9323,7 @@ struct DeepSeekV41Engine::Impl {
             const double v = std::strtod(e, nullptr);
             if (v > 0.0 && v < 1.0) return v;
           }
-          return 0.72;
+          return 0.78;
         }();
         const double p1 = 1.0 / (1.0 + std::exp(-static_cast<double>(confs[0])));
         if (spec_tree_on && w.is_native && steps >= 2 && remaining >= 6 && k_draft >= 1 &&
@@ -9344,7 +9347,7 @@ struct DeepSeekV41Engine::Impl {
               const double v = std::strtod(e, nullptr);
               if (v >= 0.0 && v <= 5.0) return v;
             }
-            return 0.25;
+            return 0.05;
           }();
           // Evaluate k_alt = 1 only across km in {1..4} (only 4 tree graph keys total!)
           for (size_t km = 1; km <= std::min<size_t>(4, steps); ++km) {

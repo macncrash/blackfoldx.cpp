@@ -160,8 +160,9 @@ inline int dsv41_w2_col_group(int hidden, int /*n_routed*/ = 384) {
   if (const char* e = std::getenv("BLACKFOLD_DSV41_W2_COL_GROUP")) {
     if (e[0]) {
       const long v = std::strtol(e, nullptr, 10);
-      if (v >= 4) return 4;
-      if (v >= 2) return 2;
+      if (v >= 8 && (hidden % 1024) == 0) return 8;
+      if (v >= 4 && (hidden % 512) == 0) return 4;
+      if (v >= 2 && (hidden % 256) == 0) return 2;
       return 1;
     }
   }
@@ -10617,6 +10618,80 @@ bool Dsv41NativeKernels::quantize_bf16_to_nvfp4(Stream stream, uint64_t x_bf16, 
   return true;
 }
 
+static bool dsv41_lt_autotune_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("BLACKFOLD_DSV41_LT_AUTOTUNE");
+    return !e || e[0] != '0';
+  }();
+  return on;
+}
+
+static void dsv41_select_best_lt_algo(cublasLtHandle_t lt, cublasLtMatmulDesc_t desc,
+                                      cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lB,
+                                      cublasLtMatrixLayout_t lC, const void* w_words,
+                                      const void* x_q4, void* y_bf16, void* lt_ws, size_t wsb,
+                                      cudaStream_t cu_s, uint32_t m, uint32_t n, uint32_t k,
+                                      cublasLtMatmulAlgo_t& out_algo, bool& out_ok) {
+  cublasLtMatmulPreference_t pref = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb,
+                                       sizeof(wsb));
+  constexpr int kMaxHeur = 12;
+  cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
+  int ret = 0;
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const bool capturing =
+      (cudaStreamIsCapturing(cu_s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+  const int req_n = (dsv41_lt_autotune_enabled() && m >= 512 && !capturing) ? kMaxHeur : 1;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, req_n, heurs, &ret) ==
+          CUBLAS_STATUS_SUCCESS &&
+      ret > 0) {
+    out_algo = heurs[0].algo;
+    out_ok = true;
+    if (req_n > 1 && ret > 1) {
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+        const float alpha = 1.0f, beta = 0.0f;
+        float best_ms = 1e30f;
+        float ms0 = -1.0f;
+        int best_idx = 0;
+        for (int i = 0; i < ret; ++i) {
+          if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+          if (cublasLtMatmul(lt, desc, &alpha, w_words, lA, x_q4, lB, &beta, y_bf16, lC, y_bf16, lC,
+                             &heurs[i].algo, lt_ws, wsb, cu_s) != CUBLAS_STATUS_SUCCESS) {
+            continue;
+          }
+          cudaEventRecord(ev0, cu_s);
+          const bool ok_run =
+              cublasLtMatmul(lt, desc, &alpha, w_words, lA, x_q4, lB, &beta, y_bf16, lC, y_bf16, lC,
+                             &heurs[i].algo, lt_ws, wsb, cu_s) == CUBLAS_STATUS_SUCCESS;
+          cudaEventRecord(ev1, cu_s);
+          if (!ok_run || cudaEventSynchronize(ev1) != cudaSuccess) continue;
+          float ms = 0.0f;
+          cudaEventElapsedTime(&ms, ev0, ev1);
+          if (i == 0) ms0 = ms;
+          if (ms > 0.0f && ms < best_ms) {
+            best_ms = ms;
+            best_idx = i;
+          }
+        }
+        out_algo = heurs[best_idx].algo;
+        static const bool log_at = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_LT_AUTOTUNE_LOG");
+          return e && e[0] == '1';
+        }();
+        if (log_at) {
+          std::fprintf(stderr, "DSV41_LT_AUTOTUNE(m=%u n=%u k=%u): best=%d/%d ms0=%.3f best=%.3f\n",
+                       m, n, k, best_idx, ret, ms0, best_ms);
+        }
+      }
+      if (ev0) cudaEventDestroy(ev0);
+      if (ev1) cudaEventDestroy(ev1);
+    }
+  }
+  cublasLtMatmulPreferenceDestroy(pref);
+}
+
 bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_bf16, size_t ldx,
                                 uint64_t y, size_t ldy, Exl3DType y_dtype, size_t m,
                                 uint64_t ws_w_bf16, const Exl3RopeOut* rope,
@@ -10673,23 +10748,32 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
               CUBLAS_STATUS_SUCCESS &&
           cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, l.n, m, static_cast<int64_t>(ldy)) ==
               CUBLAS_STATUS_SUCCESS;
-      if (lt_ok) {
-        cublasLtMatmulPreference_t pref = nullptr;
-        size_t wsb = MoeWorkspace::kLtWsBytes;
-        cublasLtMatmulHeuristicResult_t heur{};
-        int ret = 0;
-        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                               &wsb, sizeof(wsb));
-          if (cublasLtMatmulAlgoGetHeuristic(cublas_lt_, entry.desc, entry.lA, entry.lB, entry.lC,
-                                             entry.lC, pref, 1, &heur,
-                                             &ret) == CUBLAS_STATUS_SUCCESS &&
-              ret > 0) {
-            entry.algo = heur.algo;
-            entry.ok = true;
-          }
-          cublasLtMatmulPreferenceDestroy(pref);
+      const bool can_reuse_early =
+          reuse_x_q8 && ws_->last_quant_kind == MoeWorkspace::QuantCacheKind::Nvfp4 &&
+          ws_->last_quant_x == x_bf16 && ws_->last_quant_ldx == ldx && ws_->last_quant_m == m &&
+          ws_->last_quant_k == l.k && ws_->last_quant_stream == cu_s;
+      if (lt_ok && !can_reuse_early && dsv41_lt_autotune_enabled() && m >= 512 &&
+          !MoeWorkspace::is_capturing(cu_s)) {
+        if ((m & 127u) != 0) {
+          cudaMemsetAsync(ws_->nvfp4_sf, 0, nv_m_pad128 * nv_kb_pad4, cu_s);
         }
+        launch_quant_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                   static_cast<int64_t>(ldx), ws_->nvfp4_q4, ws_->nvfp4_sf, m,
+                                   static_cast<int>(l.k), cu_s);
+        ws_->last_quant_kind = MoeWorkspace::QuantCacheKind::Nvfp4;
+        ws_->last_quant_x = x_bf16;
+        ws_->last_quant_ldx = ldx;
+        ws_->last_quant_m = m;
+        ws_->last_quant_k = l.k;
+        ws_->last_quant_stream = cu_s;
+      }
+      if (lt_ok) {
+        dsv41_select_best_lt_algo(
+            cublas_lt_, entry.desc, entry.lA, entry.lB, entry.lC,
+            reinterpret_cast<const void*>(l.nvfp4_words), ws_->nvfp4_q4,
+            reinterpret_cast<void*>(y), ws_->lt_ws, MoeWorkspace::kLtWsBytes, cu_s,
+            static_cast<uint32_t>(m), static_cast<uint32_t>(l.n), static_cast<uint32_t>(l.k),
+            entry.algo, entry.ok);
       }
       if (!entry.ok) {
         if (entry.lC) { cublasLtMatrixLayoutDestroy(entry.lC); entry.lC = nullptr; }
@@ -11614,22 +11698,11 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                   cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, nn, r_lt,
                                              static_cast<int64_t>(ldy)) == CUBLAS_STATUS_SUCCESS;
               if (lt_ok) {
-                cublasLtMatmulPreference_t pref = nullptr;
-                size_t wsb = MoeWorkspace::kLtWsBytes;
-                cublasLtMatmulHeuristicResult_t heur{};
-                int ret = 0;
-                if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                  cublasLtMatmulPreferenceSetAttribute(
-                      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
-                  if (cublasLtMatmulAlgoGetHeuristic(cublas_lt_, entry.desc, entry.lA, entry.lB,
-                                                     entry.lC, entry.lC, pref, 1, &heur, &ret) ==
-                          CUBLAS_STATUS_SUCCESS &&
-                      ret > 0) {
-                    entry.algo = heur.algo;
-                    entry.ok = true;
-                  }
-                  cublasLtMatmulPreferenceDestroy(pref);
-                }
+                dsv41_select_best_lt_algo(
+                    cublas_lt_, entry.desc, entry.lA, entry.lB, entry.lC,
+                    reinterpret_cast<const void*>(w_words), ws_->nvfp4_q4,
+                    reinterpret_cast<void*>(y_bf16), ws_->lt_ws, MoeWorkspace::kLtWsBytes, cu_s,
+                    static_cast<uint32_t>(r_lt), nn, kk, entry.algo, entry.ok);
               }
               if (!entry.ok) {
                 if (entry.lC) { cublasLtMatrixLayoutDestroy(entry.lC); entry.lC = nullptr; }
@@ -11915,7 +11988,15 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
         const int cg_cols = cg * kW4A4W2BN;
         dim3 g2(static_cast<uint32_t>(max_tiles),
                 static_cast<uint32_t>((hidden + cg_cols - 1) / cg_cols));
-        if (cg == 4) {
+        if (cg == 8) {
+          launch_mxfp4_prefill_w4a4_w2_direct_bf16<8>(
+              g2, cu_s,
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
+              reinterpret_cast<const uint8_t*>(ex.mxfp4_s2),
+              reinterpret_cast<const uint8_t*>(ws_->w4a4_a_q4), ws_->w4a4_a_s8,
+              ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
+              reinterpret_cast<__nv_bfloat16*>(out_f32), top_k, width, hidden);
+        } else if (cg == 4) {
           launch_mxfp4_prefill_w4a4_w2_direct_bf16<4>(
               g2, cu_s,
               reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),

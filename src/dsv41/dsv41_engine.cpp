@@ -2948,6 +2948,46 @@ struct DeepSeekV41Engine::Impl {
     host_pos.resize(cap);
     host_ids64.resize(cap);
     host_logits.resize(kRoundMaxRows * cfg.vocab);
+    // Pre-warm cuBLASLt NVFP4 heuristic autotuning for standard prefill chunk shapes (8192, 16384)
+    // once at startup so the first cold prefill never pays one-time algorithm selection overhead.
+    if (w.is_native && w.layers.size() > 2 && ch.cap >= 8192 && ch.x && ch.pa) {
+      const auto& lay = w.layers[2];
+      const size_t hl = split.heads(cfg);
+      const size_t hl_stride = std::max<size_t>(hl, 32);
+      const size_t uw = lay.groups * lay.wo_a[0].n;
+      const size_t m_list[2] = {8192, 16384};
+      std::string dummy_err;
+      for (size_t m_pw : m_list) {
+        if (m_pw > ch.cap) continue;
+        const size_t sp_pw = m_pw / static_cast<size_t>(split.world);
+        if (lay.wq_a.nvfp4_words)
+          (void)mm_rows(sp_pw, lay.wq_a, ch.x, cfg.hidden, ch.qa, false, lay.wq_a.n, dummy_err);
+        if (lay.wkv.nvfp4_words)
+          (void)mm_rows(sp_pw, lay.wkv, ch.x, cfg.hidden, ch.kv, false, cfg.head_dim, dummy_err);
+        if (lay.wq_b.nvfp4_words)
+          (void)mm_rows(m_pw, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * cfg.head_dim,
+                        dummy_err);
+        if (lay.idx_wq_b.nvfp4_words)
+          (void)mm_rows(sp_pw, lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, lay.idx_wq_b.n,
+                        dummy_err);
+        if (lay.wo_a[0].nvfp4_words)
+          (void)mm_rows(m_pw, lay.wo_a[0], ch.o, hl_stride * cfg.head_dim, ch.u, false, uw,
+                        dummy_err);
+        if (lay.wo_b.nvfp4_words)
+          (void)mm_rows(sp_pw / 2, lay.wo_b, ch.u, uw, ch.pa, false, cfg.hidden, dummy_err);
+        if (lay.experts.sh_w1.nvfp4_words)
+          (void)mm_rows(m_pw, lay.experts.sh_w1, ch.x, cfg.hidden, ch.pm, false,
+                        lay.experts.sh_w1.n, dummy_err);
+        if (lay.experts.sh_w2.nvfp4_words)
+          (void)mm_rows(m_pw, lay.experts.sh_w2, ch.x, lay.experts.sh_w2.k, ch.pm, false,
+                        cfg.hidden, dummy_err);
+        if (w.layers.size() > 1 && w.layers[1].engram_wkv.nvfp4_words && ch.eb && ch.ek)
+          (void)mm_rows(m_pw, w.layers[1].engram_wkv, ch.eb, w.layers[1].engram_wkv.k, ch.ek, false,
+                        w.layers[1].engram_wkv.n, dummy_err);
+      }
+      native.invalidate_quant_cache();
+      cudaStreamSynchronize(stream);
+    }
     prefix_cache.set_max_checkpoints(bf::auto_kv_checkpoint_slots(bf::detect_host_ram_bytes()));
     loaded = true;
     std::fprintf(stderr,
@@ -6366,12 +6406,46 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_OEA_RENORM");
           return !e || e[0] != '0';
         }();
+        static const float oea_thresh_b1_mid = [] {
+          float v = -1.0f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_MID_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
+        static const int oea_min_k_b1_mid_raw = [] {
+          int v = 2;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_MID_OEA_MIN_K")) {
+            char* end = nullptr;
+            long parsed = std::strtol(e, &end, 10);
+            if (end && end != e) v = static_cast<int>(parsed);
+          }
+          return v;
+        }();
+        static const float oea_thresh_batch_mid = [] {
+          float v = 0.38f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_MID_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
         const bool is_long_b1 = (!rd.is_batched && rd.bucket >= 65536);
+        const bool is_mid_b1 = (!rd.is_batched && !is_long_b1 && l >= 7 && l <= 32 &&
+                                oea_thresh_b1_mid > 0.0f);
+        const bool is_mid_batch = (rd.is_batched && l >= 6 && l <= 33 &&
+                                   oea_thresh_batch_mid > 0.0f);
         const float oea_thresh =
-            rd.is_batched ? oea_thresh_batch : (is_long_b1 ? oea_thresh_long : oea_thresh_b1);
+            rd.is_batched ? (is_mid_batch ? oea_thresh_batch_mid : oea_thresh_batch)
+                          : (is_long_b1 ? oea_thresh_long
+                                        : (is_mid_b1 ? oea_thresh_b1_mid : oea_thresh_b1));
         const int oea_min_k = std::clamp(
             rd.is_batched ? oea_min_k_batch_raw
-                          : (is_long_b1 ? oea_min_k_long_raw : oea_min_k_b1_raw),
+                          : (is_long_b1 ? oea_min_k_long_raw
+                                        : (is_mid_b1 ? oea_min_k_b1_mid_raw : oea_min_k_b1_raw)),
             1, std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&

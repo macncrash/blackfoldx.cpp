@@ -81,8 +81,8 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.90, 18.60, 21.30, 23.81, 25.91, 27.21, 28.95, 30.05,
-    33.00, 35.40, 37.80, 40.50, 42.60, 44.70, 46.80, 48.90,
+    14.60, 17.10, 19.60, 21.80, 23.70, 25.00, 26.50, 27.60,
+    30.30, 32.50, 34.70, 37.20, 39.20, 41.20, 43.20, 45.20,
 };
 constexpr double kDraftMs = 3.05;
 
@@ -3668,7 +3668,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 256;
+      size_t v = 128;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -3692,9 +3692,8 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     const bool prune_idx = !Dsv41NativeKernels::force_exact_moe() && !ch.exact_query_chunk &&
-                           (n > tri::kDecodeRowsDefault) &&
-                           (li >= pf_idx_min_layer && li <= cfg.layers - 2) &&
-                           (n_comp_end >= pf_idx_min_comp) &&
+                           (li < cfg.layers / 2) && (n > tri::kDecodeRowsDefault) &&
+                           (li >= pf_idx_min_layer) && (n_comp_end >= pf_idx_min_comp) &&
                            (pf_idx_topk > 0 && pf_idx_topk < static_cast<size_t>(cfg.index_topk));
     const size_t eff_topk = prune_idx ? pf_idx_topk : static_cast<size_t>(cfg.index_topk);
     const size_t kk = std::min<size_t>(eff_topk, n_comp_end);
@@ -4843,7 +4842,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.58f;
+          float v = 0.55f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -4852,7 +4851,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int prefill_oea_min_k_raw = [] {
-          int v = 3;
+          int v = 2;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_MIN_K")) {
             char* end = nullptr;
             long p = std::strtol(e, &end, 10);
@@ -6066,7 +6065,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         static const float oea_thresh = [] {
-          float v = 0.70f;
+          float v = 0.60f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6075,7 +6074,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int oea_min_k_raw = [] {
-          int v = 3;
+          int v = 2;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);

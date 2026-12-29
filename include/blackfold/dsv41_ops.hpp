@@ -62,6 +62,18 @@ int launch_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows
 //      with bit-exact lowest-index tie-breaking identical to full-vocab launch_argmax_rows_f32.
 int launch_local_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_t rows,
                                  uint64_t out_pair_f32, Stream stream);
+// 0-ULP exact HeadScreen refine: selects top-64 local candidates from screened FP32 logits,
+// evaluates exact FP32 dot product against original BF16 lm_head weights, and writes
+// [exact_max_val_f32, __uint_as_float(local_idx)] into out_pair_f32[rows * 2].
+int launch_local_argmax_refine_bf16(uint64_t logits_f32, size_t ld, size_t n,
+                                    uint64_t x_bf16, size_t ldx, uint64_t head_bf16, size_t d,
+                                    size_t rows, uint64_t out_pair_f32, Stream stream);
+// Pack/unpack (int32 pick, float wt) into 1x uint32 (low 16b = int16 pick, high 16b = bf16 wt)
+// to halve prefill SP router All-Gather bytes and RDMA sync count.
+int launch_pack_route_u32(uint64_t pick_i32, uint64_t wts_f32, uint64_t out_u32, size_t count,
+                          Stream stream);
+int launch_unpack_route_u32(uint64_t in_u32, uint64_t pick_i32, uint64_t wts_f32, size_t count,
+                            Stream stream);
 int launch_reduce_sharded_argmax_f32(uint64_t gathered_pairs_f32, size_t rows,
                                      size_t rank_stride_f32, size_t world, size_t shard_n,
                                      uint64_t out_u32, Stream stream);

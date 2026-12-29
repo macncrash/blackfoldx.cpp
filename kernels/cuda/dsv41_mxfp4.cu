@@ -5093,6 +5093,34 @@ k_mxfp4_moe_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restrict
     const uint4 pk3 = ld_global_nc_na_u4(w3_16 + b);
     const uint32_t w1w[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
     const uint32_t w3w[4] = {pk3.x, pk3.y, pk3.z, pk3.w};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    if (x_vec16) {
+      __half2 bg2 = __float2half2_rn(0.0f);
+      __half2 bu2 = __float2half2_rn(0.0f);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const uint4 xv = x8[b * 4 + q];
+        const __half2 xh0 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.x), bf16_hi_to_f32(xv.x)));
+        const __half2 xh1 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.y), bf16_hi_to_f32(xv.y)));
+        const __half2 xh2 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.z), bf16_hi_to_f32(xv.z)));
+        const __half2 xh3 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.w), bf16_hi_to_f32(xv.w)));
+        const uint32_t p1 = w1w[q], p3 = w3w[q];
+        bg2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p1 & 0xFFu), __NV_E2M1)), xh0, bg2);
+        bg2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 8) & 0xFFu), __NV_E2M1)), xh1, bg2);
+        bg2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 16) & 0xFFu), __NV_E2M1)), xh2, bg2);
+        bg2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 24) & 0xFFu), __NV_E2M1)), xh3, bg2);
+        bu2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p3 & 0xFFu), __NV_E2M1)), xh0, bu2);
+        bu2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 8) & 0xFFu), __NV_E2M1)), xh1, bu2);
+        bu2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 16) & 0xFFu), __NV_E2M1)), xh2, bu2);
+        bu2 = __hfma2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 24) & 0xFFu), __NV_E2M1)), xh3, bu2);
+      }
+      const float2 fg = __half22float2(bg2);
+      const float2 fu = __half22float2(bu2);
+      g = fmaf(fg.x + fg.y, sc1, g);
+      u = fmaf(fu.x + fu.y, sc3, u);
+      continue;
+    }
+#endif
     float w1f[8], w3f[8];
     float bg = 0.0f, bu = 0.0f;
 #pragma unroll
@@ -5222,6 +5250,57 @@ __device__ __forceinline__ void decode_w13_body(
     const uint4 pk3 = ld_global_nc_na_u4(w3_16 + b);
     const uint32_t w1w[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
     const uint32_t w3w[4] = {pk3.x, pk3.y, pk3.z, pk3.w};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    if (x_vec16) {
+      __half2 bg2[kC];
+      __half2 bu2[kC];
+#pragma unroll
+      for (int m = 0; m < kC; ++m) {
+        bg2[m] = __float2half2_rn(0.0f);
+        bu2[m] = __float2half2_rn(0.0f);
+      }
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const uint32_t p1 = w1w[q], p3 = w3w[q];
+        const __half2 w1h0 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p1 & 0xFFu), __NV_E2M1));
+        const __half2 w1h1 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 8) & 0xFFu), __NV_E2M1));
+        const __half2 w1h2 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 16) & 0xFFu), __NV_E2M1));
+        const __half2 w1h3 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p1 >> 24) & 0xFFu), __NV_E2M1));
+        const __half2 w3h0 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(p3 & 0xFFu), __NV_E2M1));
+        const __half2 w3h1 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 8) & 0xFFu), __NV_E2M1));
+        const __half2 w3h2 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 16) & 0xFFu), __NV_E2M1));
+        const __half2 w3h3 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((p3 >> 24) & 0xFFu), __NV_E2M1));
+#pragma unroll
+        for (int m = 0; m < kC; ++m) {
+          if (m < count) {
+            const uint4 xv = reinterpret_cast<const uint4*>(xptrs[m])[b * 4 + q];
+            const __half2 xh0 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.x), bf16_hi_to_f32(xv.x)));
+            const __half2 xh1 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.y), bf16_hi_to_f32(xv.y)));
+            const __half2 xh2 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.z), bf16_hi_to_f32(xv.z)));
+            const __half2 xh3 = __float22half2_rn(make_float2(bf16_lo_to_f32(xv.w), bf16_hi_to_f32(xv.w)));
+            bg2[m] = __hfma2(w1h0, xh0, bg2[m]);
+            bg2[m] = __hfma2(w1h1, xh1, bg2[m]);
+            bg2[m] = __hfma2(w1h2, xh2, bg2[m]);
+            bg2[m] = __hfma2(w1h3, xh3, bg2[m]);
+            bu2[m] = __hfma2(w3h0, xh0, bu2[m]);
+            bu2[m] = __hfma2(w3h1, xh1, bu2[m]);
+            bu2[m] = __hfma2(w3h2, xh2, bu2[m]);
+            bu2[m] = __hfma2(w3h3, xh3, bu2[m]);
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < kC; ++m) {
+        if (m < count) {
+          const float2 fg = __half22float2(bg2[m]);
+          const float2 fu = __half22float2(bu2[m]);
+          g_acc[m] = fmaf(fg.x + fg.y, sc1, g_acc[m]);
+          u_acc[m] = fmaf(fu.x + fu.y, sc3, u_acc[m]);
+        }
+      }
+      continue;
+    }
+#endif
     float w1f[8], w3f[8];
     float bg[kC] = {};
     float bu[kC] = {};
@@ -12268,7 +12347,14 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
                 reinterpret_cast<__nv_bfloat16*>(routed_act),
                 static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
-            if ((width >> 5) <= 20) {
+            static const int w2_subw_cfg = [] {
+              if (const char* e = std::getenv("BLACKFOLD_DSV41_W2_SUBW"); e && e[0]) {
+                const long v = std::strtol(e, nullptr, 10);
+                if (v == 4 || v == 8 || v == 32) return static_cast<int>(v);
+              }
+              return 4;  // 4 threads/row -> 32 rows/CTA (optimal L2 act_in reuse for width=576)
+            }();
+            if ((width >> 5) <= 12 || (w2_subw_cfg == 4 && (width >> 5) <= 20)) {
               dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
               k_mxfp4_decode_w2_accum<4, 4><<<g2, 128, 0, cu_s>>>(
                   reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -12276,7 +12362,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                   reinterpret_cast<const __nv_bfloat16*>(routed_act),
                   ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
                   reinterpret_cast<float*>(out_f32), top_k, width, hidden);
-            } else if ((width >> 5) <= 32) {
+            } else if ((width >> 5) <= 32 && w2_subw_cfg != 32) {
               dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
               k_mxfp4_decode_w2_accum<8, 4><<<g2, 128, 0, cu_s>>>(
                   reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -12304,7 +12390,14 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                 ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
                 reinterpret_cast<__nv_bfloat16*>(routed_act),
                 static_cast<int>(slots), top_k, width, hidden, swiglu_limit);
-            if ((width >> 5) <= 20) {
+            static const int w2_subw_cfg = [] {
+              if (const char* e = std::getenv("BLACKFOLD_DSV41_W2_SUBW"); e && e[0]) {
+                const long v = std::strtol(e, nullptr, 10);
+                if (v == 4 || v == 8 || v == 32) return static_cast<int>(v);
+              }
+              return 4;
+            }();
+            if ((width >> 5) <= 12 || (w2_subw_cfg == 4 && (width >> 5) <= 20)) {
               dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(max_tiles));
               k_mxfp4_decode_w2_accum<4, kDecodeTileM><<<g2, 128, 0, cu_s>>>(
                   reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -12312,7 +12405,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
                   reinterpret_cast<const __nv_bfloat16*>(routed_act),
                   ws_->sorted_pair, ws_->tiles, ws_->num_tiles,
                   reinterpret_cast<float*>(out_f32), top_k, width, hidden);
-            } else if ((width >> 5) <= 32) {
+            } else if ((width >> 5) <= 32 && w2_subw_cfg != 32) {
               dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(max_tiles));
               k_mxfp4_decode_w2_accum<8, kDecodeTileM><<<g2, 128, 0, cu_s>>>(
                   reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -12361,7 +12454,14 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
           static_cast<int>(cr), static_cast<int>(slots), top_k, n_routed, width, hidden,
           swiglu_limit);
 
-      if ((width >> 5) <= 20) {
+      static const int w2_subw_cfg = [] {
+        if (const char* e = std::getenv("BLACKFOLD_DSV41_W2_SUBW"); e && e[0]) {
+          const long v = std::strtol(e, nullptr, 10);
+          if (v == 4 || v == 8 || v == 32) return static_cast<int>(v);
+        }
+        return 4;
+      }();
+      if ((width >> 5) <= 12 || (w2_subw_cfg == 4 && (width >> 5) <= 20)) {
         dim3 g2(static_cast<uint32_t>((hidden + 31) / 32), static_cast<uint32_t>(cP));
         k_mxfp4_moe_w2_accum_sub<4><<<g2, 128, 0, cu_s>>>(
             reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),
@@ -12370,7 +12470,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
             reinterpret_cast<const int32_t*>(pick_off),
             reinterpret_cast<float*>(out_off),
             static_cast<int>(cr), static_cast<int>(slots), top_k, n_routed, width, hidden);
-      } else if ((width >> 5) <= 32) {
+      } else if ((width >> 5) <= 32 && w2_subw_cfg != 32) {
         dim3 g2(static_cast<uint32_t>((hidden + 15) / 16), static_cast<uint32_t>(cP));
         k_mxfp4_moe_w2_accum_sub<8><<<g2, 128, 0, cu_s>>>(
             reinterpret_cast<const uint8_t*>(ex.mxfp4_w2),

@@ -865,8 +865,9 @@ struct Dsv41Engram::Impl {
       }
     }
 
-    // Direct-mapped weight row cache (default 2048 MiB per layer, auto-capped by avail - 8 GiB)
-    size_t per_layer_mb = 2048;
+    // Direct-mapped weight row cache (default 2176 MiB per layer so 2^23 slots = 2048 MiB weights
+    // + 64 MiB tags fits cleanly without rounding down to 2^22 = 1024 MiB, auto-capped by avail - 8 GiB)
+    size_t per_layer_mb = 2176;
     if (const char* env_mb = std::getenv("BLACKFOLD_ENGRAM_CACHE_MB")) {
       long v = std::strtol(env_mb, nullptr, 10);
       if (v >= 0 && v <= 8192) per_layer_mb = static_cast<size_t>(v);

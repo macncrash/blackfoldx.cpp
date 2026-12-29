@@ -5049,12 +5049,32 @@ struct DeepSeekV41Engine::Impl {
                   cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
                   ffn_ag_deferred = false;
                 }
-                if (!rdma.all_gather_f32(ch.pick + ch.sp_r0 * sl * 4ull, ch.pick, ch.sp_n * sl,
-                                         cu_stream(), err))
-                  return false;
-                if (!rdma.all_gather_f32(ch.wts + ch.sp_r0 * sl * 4ull, ch.wts, ch.sp_n * sl,
-                                         cu_stream(), err))
-                  return false;
+                static const bool pack_route_ag_on = [] {
+                  const char* e = std::getenv("BLACKFOLD_DSV41_PACK_ROUTE_AG");
+                  return !e || e[0] != '0';
+                }();
+                if (pack_route_ag_on && cfg.experts <= 32000 &&
+                    !Dsv41NativeKernels::force_exact_moe()) {
+                  if (launch_pack_route_u32(pick_sh, wts_sh, pick_sh, ch.sp_n * sl, cu_stream()) !=
+                      0) {
+                    err = "launch_pack_route_u32 failed";
+                    return false;
+                  }
+                  if (!rdma.all_gather_f32(pick_sh, ch.pick, ch.sp_n * sl, cu_stream(), err))
+                    return false;
+                  if (launch_unpack_route_u32(ch.pick, ch.pick, ch.wts, ch.sp_n * sl * split.world,
+                                              cu_stream()) != 0) {
+                    err = "launch_unpack_route_u32 failed";
+                    return false;
+                  }
+                } else {
+                  if (!rdma.all_gather_f32(ch.pick + ch.sp_r0 * sl * 4ull, ch.pick, ch.sp_n * sl,
+                                           cu_stream(), err))
+                    return false;
+                  if (!rdma.all_gather_f32(ch.wts + ch.sp_r0 * sl * 4ull, ch.wts, ch.sp_n * sl,
+                                           cu_stream(), err))
+                    return false;
+                }
               } else {
                 uint64_t gw_bf16 = gate_w_bf16[li];
                 if (!gw_bf16) {
@@ -6472,9 +6492,19 @@ struct DeepSeekV41Engine::Impl {
 
     if (!dmark(dp_head, [&]() {
           if (!tri::collapse_norm(t, h, pre, w.norm, rd.xc, cfg.eps, R, d, err)) return false;
+          static const bool head_screen_on = [] {
+            const char* e = std::getenv("BLACKFOLD_DSV41_HEAD_SCREEN");
+            return !e || e[0] != '0';
+          }();
+          const bool use_head_screen = head_screen_on && greedy_argmax && amax_dev != 0 &&
+                                       split.world > 1 && R <= 64 && head_draft.present() &&
+                                       head_draft.fp4_words != 0 && head_draft.fp4_scales != 0 &&
+                                       head_bf16.present() && head_bf16.fmt == 2 &&
+                                       !Dsv41NativeKernels::force_exact_moe();
           {
             const Dsv41Linear& head_lin =
-                (R > 64 && head_bf16.present()) ? head_bf16 : w.head;
+                use_head_screen ? head_draft
+                                : ((R > 64 && head_bf16.present()) ? head_bf16 : w.head);
             uint64_t x = rd.xc, out = rd.hl;
             size_t ldx = d, ldo = head_lin.n;
             Exl3DType dt = Exl3DType::F32;
@@ -6482,10 +6512,19 @@ struct DeepSeekV41Engine::Impl {
           }
           if (greedy_argmax && amax_dev != 0) {
             if (split.world > 1) {
-              if (launch_local_argmax_rows_f32(rd.hl, w.head.n, w.head.n, R, rd.logits,
-                                               cu_stream()) != 0) {
-                err = "launch_local_argmax_rows_f32 failed";
-                return false;
+              if (use_head_screen) {
+                if (launch_local_argmax_refine_bf16(rd.hl, w.head.n, w.head.n, rd.xc, d,
+                                                    head_bf16.words, d, R, rd.logits,
+                                                    cu_stream()) != 0) {
+                  err = "launch_local_argmax_refine_bf16 failed";
+                  return false;
+                }
+              } else {
+                if (launch_local_argmax_rows_f32(rd.hl, w.head.n, w.head.n, R, rd.logits,
+                                                 cu_stream()) != 0) {
+                  err = "launch_local_argmax_rows_f32 failed";
+                  return false;
+                }
               }
               const size_t pair_f32 = ((R * 2 + 3) / 4) * 4;
               if (!gather_f32(rd.logits, rd.hg, pair_f32, err)) return false;

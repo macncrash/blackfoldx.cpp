@@ -766,6 +766,152 @@ k_local_argmax_rows_f32(const float* __restrict__ logits, uint64_t ld, int n,
   }
 }
 
+__device__ __forceinline__ float dot_bf16_u4_f32(const uint4& a, const uint4& b, float acc) {
+  auto d2 = [](uint32_t u, uint32_t v, float s) -> float {
+    const float a0 = __uint_as_float((u & 0xFFFFu) << 16);
+    const float a1 = __uint_as_float(u & 0xFFFF0000u);
+    const float b0 = __uint_as_float((v & 0xFFFFu) << 16);
+    const float b1 = __uint_as_float(v & 0xFFFF0000u);
+    return fmaf(a1, b1, fmaf(a0, b0, s));
+  };
+  acc = d2(a.x, b.x, acc);
+  acc = d2(a.y, b.y, acc);
+  acc = d2(a.z, b.z, acc);
+  acc = d2(a.w, b.w, acc);
+  return acc;
+}
+
+__global__ void __launch_bounds__(1024)
+k_local_argmax_refine_bf16(const float* __restrict__ logits, uint64_t ld, int n,
+                           const __nv_bfloat16* __restrict__ x_bf16, uint64_t ldx,
+                           const __nv_bfloat16* __restrict__ w_bf16, int d,
+                           float* __restrict__ out_pair) {
+  const int r = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float* row = logits + uint64_t(r) * ld;
+  const float ninf = -__int_as_float(0x7f800000);
+
+  // Stage 1: Each thread finds its top-2 across stride-1024; each of 32 warps extracts top-2 (64 cands).
+  float bv1 = ninf, bv2 = ninf;
+  int bi1 = 0x7fffffff, bi2 = 0x7fffffff;
+  for (int i = tid; i < n; i += 1024) {
+    const float v = row[i];
+    if (v != v) continue;
+    if (v > bv1 || (v == bv1 && i < bi1)) {
+      bv2 = bv1;
+      bi2 = bi1;
+      bv1 = v;
+      bi1 = i;
+    } else if (v > bv2 || (v == bv2 && i < bi2)) {
+      bv2 = v;
+      bi2 = i;
+    }
+  }
+  float wv = bv1;
+  int wi = bi1;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, wv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, wi, off);
+    if (ov > wv || (ov == wv && oi < wi)) {
+      wv = ov;
+      wi = oi;
+    }
+  }
+  const int best1_i = __shfl_sync(0xffffffffu, wi, 0);
+  __shared__ int scand[64];
+  __shared__ float sval[64];
+  if (lane == 0) scand[warp] = best1_i;
+
+  float wv2 = (bi1 == best1_i) ? bv2 : bv1;
+  int wi2 = (bi1 == best1_i) ? bi2 : bi1;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, wv2, off);
+    const int oi = __shfl_down_sync(0xffffffffu, wi2, off);
+    if (ov > wv2 || (ov == wv2 && oi < wi2)) {
+      wv2 = ov;
+      wi2 = oi;
+    }
+  }
+  if (lane == 0) scand[32 + warp] = wi2;
+
+  // Load x_bf16[r, 0..d-1] into SMEM once (d <= 8192 -> <= 1024 uint4s = 16 KB).
+  __shared__ uint4 sx[1024];
+  const int d8 = d >> 3;
+  const uint4* x4 = reinterpret_cast<const uint4*>(x_bf16 + uint64_t(r) * ldx);
+  for (int k = tid; k < d8; k += 1024) sx[k] = x4[k];
+  __syncthreads();
+
+  // Stage 2: Exact FP32 dot product of 64 candidates against BF16 lm_head (2 passes x 32 warps).
+  for (int pass = 0; pass < 2; ++pass) {
+    const int cid = pass * 32 + warp;
+    const int idx = scand[cid];
+    if (idx >= 0 && idx < n) {
+      const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + uint64_t(idx) * d);
+      float acc = 0.0f;
+      for (int k = lane; k < d8; k += 32) {
+        acc = dot_bf16_u4_f32(sx[k], w4[k], acc);
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+      }
+      if (lane == 0) sval[cid] = acc;
+    } else {
+      if (lane == 0) sval[cid] = ninf;
+    }
+  }
+  __syncthreads();
+
+  // Stage 3: Warp 0 reduces all 64 exact BF16 candidate logits.
+  if (warp != 0) return;
+  float fv = sval[lane];
+  int fi = scand[lane];
+  const float fv2 = sval[32 + lane];
+  const int fi2 = scand[32 + lane];
+  if (fi2 < n && (fv2 > fv || (fv2 == fv && fi2 < fi))) {
+    fv = fv2;
+    fi = fi2;
+  }
+  if (fi >= n) {
+    fv = ninf;
+    fi = 0x7fffffff;
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, fv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, fi, off);
+    if (ov > fv || (ov == fv && oi < fi)) {
+      fv = ov;
+      fi = oi;
+    }
+  }
+  if (lane == 0) {
+    const uint32_t out_i = (fi == 0x7fffffff) ? 0x7fffffffu : static_cast<uint32_t>(fi);
+    out_pair[r * 2 + 0] = (fi == 0x7fffffff) ? ninf : fv;
+    out_pair[r * 2 + 1] = __uint_as_float(out_i);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_pack_route_u32(const int32_t* __restrict__ pick, const float* __restrict__ wts,
+                 uint32_t* __restrict__ out_u32, size_t count) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const uint16_t p16 = static_cast<uint16_t>(static_cast<int16_t>(pick[i]));
+  const uint16_t w16 = __bfloat16_as_ushort(__float2bfloat16_rn(wts[i]));
+  out_u32[i] = (static_cast<uint32_t>(w16) << 16) | static_cast<uint32_t>(p16);
+}
+
+__global__ void __launch_bounds__(256)
+k_unpack_route_u32(const uint32_t* __restrict__ in_u32, int32_t* __restrict__ pick,
+                   float* __restrict__ wts, size_t count) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const uint32_t v = in_u32[i];
+  pick[i] = static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu));
+  wts[i] = __uint_as_float(v & 0xFFFF0000u);
+}
+
 __global__ void __launch_bounds__(64)
 k_reduce_sharded_argmax_f32(const float* __restrict__ gathered_pairs, int rows,
                             size_t rank_stride_f32, int world, uint32_t shard_n,
@@ -1210,6 +1356,41 @@ int launch_local_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_
   k_local_argmax_rows_f32<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
       reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
       reinterpret_cast<float*>(out_pair_f32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_local_argmax_refine_bf16(uint64_t logits_f32, size_t ld, size_t n,
+                                    uint64_t x_bf16, size_t ldx, uint64_t head_bf16, size_t d,
+                                    size_t rows, uint64_t out_pair_f32, Stream stream) {
+  if (rows == 0 || n == 0) return 0;
+  if ((d & 7u) != 0 || d > 8192u) {
+    return launch_local_argmax_rows_f32(logits_f32, ld, n, rows, out_pair_f32, stream);
+  }
+  k_local_argmax_refine_bf16<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
+      reinterpret_cast<const __nv_bfloat16*>(x_bf16), ldx,
+      reinterpret_cast<const __nv_bfloat16*>(head_bf16), static_cast<int>(d),
+      reinterpret_cast<float*>(out_pair_f32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_pack_route_u32(uint64_t pick_i32, uint64_t wts_f32, uint64_t out_u32, size_t count,
+                          Stream stream) {
+  if (count == 0) return 0;
+  const uint32_t grid = static_cast<uint32_t>((count + 255u) / 256u);
+  k_pack_route_u32<<<grid, 256, 0, stream>>>(reinterpret_cast<const int32_t*>(pick_i32),
+                                             reinterpret_cast<const float*>(wts_f32),
+                                             reinterpret_cast<uint32_t*>(out_u32), count);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_unpack_route_u32(uint64_t in_u32, uint64_t pick_i32, uint64_t wts_f32, size_t count,
+                            Stream stream) {
+  if (count == 0) return 0;
+  const uint32_t grid = static_cast<uint32_t>((count + 255u) / 256u);
+  k_unpack_route_u32<<<grid, 256, 0, stream>>>(reinterpret_cast<const uint32_t*>(in_u32),
+                                               reinterpret_cast<int32_t*>(pick_i32),
+                                               reinterpret_cast<float*>(wts_f32), count);
   return static_cast<int>(cudaGetLastError());
 }
 

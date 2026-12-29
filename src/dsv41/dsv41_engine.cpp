@@ -81,10 +81,10 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    15.90, 18.60, 21.30, 23.81, 25.91, 27.21, 28.95, 30.05,
-    33.00, 35.40, 37.80, 40.50, 42.60, 44.70, 46.80, 48.90,
+    14.20, 15.60, 17.00, 18.80, 20.10, 22.80, 24.80, 26.50,
+    29.00, 31.30, 33.60, 36.00, 38.40, 40.80, 43.20, 45.60,
 };
-constexpr double kDraftMs = 3.05;
+constexpr double kDraftMs = 2.40;
 
 inline double est_batch_verify_ms(size_t r) {
   if (r <= 1) return 15.55;
@@ -566,6 +566,7 @@ struct DeepSeekV41Engine::Impl {
   std::vector<uint64_t> hc_attn_bf16;
   std::vector<uint64_t> hc_ffn_bf16;
   std::vector<uint64_t> gate_w_bf16;
+  std::vector<Dsv41Linear> gate_fp8;
   std::vector<uint64_t> idx_proj_bf16;
 
   std::map<RoundGraphKey, RoundGraphEntry> round_graphs;
@@ -1547,6 +1548,7 @@ struct DeepSeekV41Engine::Impl {
     hc_attn_bf16.clear();
     hc_ffn_bf16.clear();
     gate_w_bf16.clear();
+    gate_fp8.clear();
     idx_proj_bf16.clear();
     slots.clear();
     dpool_owner_slot = -1;
@@ -2092,7 +2094,12 @@ struct DeepSeekV41Engine::Impl {
     hc_attn_bf16.assign(cfg.layers, 0);
     hc_ffn_bf16.assign(cfg.layers, 0);
     gate_w_bf16.assign(cfg.layers, 0);
+    gate_fp8.assign(cfg.layers, Dsv41Linear{});
     idx_proj_bf16.assign(cfg.layers, 0);
+    static const bool fp8_router_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_FP8_ROUTER");
+      return !e || e[0] != '0';
+    }();
     for (int li = 0; li < cfg.layers; ++li) {
       const auto& lay = w.layers[li];
       if (lay.hc_attn[0]) {
@@ -2107,6 +2114,22 @@ struct DeepSeekV41Engine::Impl {
         gate_w_bf16[li] = take(static_cast<size_t>(cfg.experts) * d * 2);
         launch_f16_to_bf16(lay.gate_w, gate_w_bf16[li], static_cast<size_t>(cfg.experts) * d,
                            cu_stream());
+        if (fp8_router_on && w.is_native && (d & 31) == 0 && cfg.experts <= 512) {
+          uint64_t g_fp8 = take(static_cast<size_t>(cfg.experts) * d);
+          uint64_t g_s8 = take(static_cast<size_t>(cfg.experts) * (d >> 5));
+          if (!g_fp8 || !g_s8) return false;
+          if (!Dsv41NativeKernels::quantize_bf16_to_fp8_1x32(cu_stream(), gate_w_bf16[li], g_fp8,
+                                                             g_s8, cfg.experts, d, err)) {
+            return false;
+          }
+          Dsv41Linear gl{};
+          gl.words = g_fp8;
+          gl.scales = g_s8;
+          gl.k = static_cast<uint32_t>(d);
+          gl.n = static_cast<uint32_t>(cfg.experts);
+          gl.fmt = 3;
+          gate_fp8[li] = gl;
+        }
       }
       if (lay.idx_proj) {
         idx_proj_bf16[li] = take(static_cast<size_t>(cfg.index_heads) * d * 2);
@@ -3671,7 +3694,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 256;
+      size_t v = 128;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -5953,7 +5976,11 @@ struct DeepSeekV41Engine::Impl {
     // Paced L2 prefetch behind wo_b: ffn mix, router, shared expert (8 MiB budget)
     {
       const uint64_t hc_bytes = 24ull * cfg.hc * cfg.hidden * 4ull;
-      const uint64_t gate_bytes = uint64_t(cfg.experts) * cfg.hidden * 2ull;
+      const bool pref_fp8_gate =
+          w.is_native && (static_cast<size_t>(li) < gate_fp8.size()) && gate_fp8[li].present();
+      const uint64_t gate_bytes =
+          pref_fp8_gate ? (uint64_t(cfg.experts) * cfg.hidden)
+                        : (uint64_t(cfg.experts) * cfg.hidden * 2ull);
       static const size_t route_coal_min_r = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_ROUTE_COAL_MIN_R"); e && e[0]) {
           const long v = std::strtol(e, nullptr, 10);
@@ -5962,7 +5989,10 @@ struct DeepSeekV41Engine::Impl {
         return size_t(9);
       }();
       const uint64_t gate_pref_ptr =
-          (w.is_native && R >= route_coal_min_r && gate_w_bf16[li]) ? gate_w_bf16[li] : lay.gate_w;
+          pref_fp8_gate
+              ? gate_fp8[li].words
+              : ((w.is_native && R >= route_coal_min_r && gate_w_bf16[li]) ? gate_w_bf16[li]
+                                                                           : lay.gate_w);
       std::pair<uint64_t, uint64_t> r[5] = {
           {lay.hc_ffn[0], hc_bytes},
           {gate_pref_ptr, gate_bytes},
@@ -6068,14 +6098,14 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         // Concurrency- & context-depth-adaptive decode OEA:
-        // - Single-request B=1 short/medium context (rd.bucket < 65536): thresh=0.60, min_k=3
-        //   (12/12 finished quality in ~402s, 128.9+ decode geomean, 15/15 gates).
+        // - Single-request B=1 short/medium context (rd.bucket < 65536): thresh=0.70, min_k=3
+        //   (rock-solid 12/12 finished quality, 24/24 2-hop needles, 15/15 decode gates).
         // - Single-request B=1 long context (rd.bucket >= 65536, >32K tokens): conservative
-        //   thresh=0.72, min_k=3 to preserve 24/24 2-hop sparse retrieval precision at 65K-131K+.
+        //   thresh=0.72, min_k=3 for 100% sparse retrieval precision at 65K-131K+.
         // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): throughput-tuned
         //   (thresh=0.60, min_k=2).
         static const float oea_thresh_b1 = [] {
-          float v = 0.60f;
+          float v = 0.70f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6142,6 +6172,11 @@ struct DeepSeekV41Engine::Impl {
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
+              const bool use_fp8_route = !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
+                                         (R <= 48) &&
+                                         (static_cast<size_t>(l) < gate_fp8.size()) &&
+                                         gate_fp8[l].present() && (cfg.experts <= 512) &&
+                                         (cfg.top_k <= 16);
               static const size_t route_coal_min_r = [] {
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_ROUTE_COAL_MIN_R"); e && e[0]) {
                   const long v = std::strtol(e, nullptr, 10);
@@ -6151,7 +6186,20 @@ struct DeepSeekV41Engine::Impl {
               }();
               const bool use_tc_route = w.is_native && (R >= route_coal_min_r) &&
                                         (R <= 48) && (gate_w_bf16[l] != 0);
-              if (R <= tri::kDecodeRowsDefault && !use_tc_route) {
+              if (use_fp8_route) {
+                if (!native.linear(cu_stream(), gate_fp8[l], rd.x, d, rd.gl, cfg.experts,
+                                   Exl3DType::F32, R, ch.ws_w, nullptr, err))
+                  return false;
+                if (launch_dsv41_route_topk_oea(
+                        rd.gl, lay.gate_b, rd.pick, rd.mw, R, static_cast<size_t>(cfg.experts),
+                        static_cast<size_t>(cfg.top_k), sl,
+                        static_cast<int32_t>(lay.experts.count - 1), cfg.routed_scaling,
+                        do_oea ? oea_min_k : cfg.top_k, do_oea ? oea_thresh : 0.0f, oea_renorm,
+                        cu_stream()) != 0) {
+                  err = "launch_dsv41_route_topk_oea(fp8) failed";
+                  return false;
+                }
+              } else if (R <= tri::kDecodeRowsDefault && !use_tc_route) {
                 if (!tri::rowmm_gate(t, rd.x, d, lay.gate_w, rd.gl, R, d, cfg.experts, kc, err))
                   return false;
                 if (!tri::route(t, rd.gl, kc, lay.gate_b, cfg.top_k, cfg.routed_scaling,

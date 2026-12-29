@@ -223,8 +223,58 @@ bool fd_send_all(int fd, const void* data, size_t len, std::string& err) {
 }
 
 bool fd_recv_all(int fd, void* data, size_t len, std::string& err) {
+  static const int spin_ms = [] {
+    if (const char* e = std::getenv("BLACKFOLD_DSV41_CTRL_SPIN_MS"); e && e[0]) {
+      const long v = std::strtol(e, nullptr, 10);
+      if (v >= 0 && v <= 500) return static_cast<int>(v);
+    }
+    return 45;
+  }();
+  using Clock = std::chrono::steady_clock;
+  thread_local Clock::time_point last_rx{};
   auto* p = static_cast<uint8_t*>(data);
   size_t off = 0;
+  if (spin_ms > 0 && len > 0 && last_rx.time_since_epoch().count() != 0) {
+    const auto now0 = Clock::now();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now0 - last_rx).count();
+    if (elapsed_ms < spin_ms) {
+      const auto deadline = now0 + std::chrono::milliseconds(spin_ms - elapsed_ms);
+      while (off < len) {
+        ssize_t n = ::recv(fd, p + off, len - off, MSG_DONTWAIT);
+        if (n > 0) {
+          off += static_cast<size_t>(n);
+          continue;
+        }
+        if (n == 0) {
+          err = "mesh peer closed during recv";
+          return false;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          if (tp_stop_requested()) {
+            err = "mesh recv interrupted by stop signal";
+            return false;
+          }
+          if (Clock::now() >= deadline) break;
+#if defined(__aarch64__)
+          asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+          asm volatile("pause" ::: "memory");
+#endif
+          continue;
+        }
+        if (errno == EINTR) {
+          if (tp_stop_requested()) {
+            err = "mesh recv interrupted by stop signal";
+            return false;
+          }
+          continue;
+        }
+        err = std::string("mesh recv failed: ") + std::strerror(errno);
+        return false;
+      }
+    }
+  }
   while (off < len) {
     ssize_t n = ::recv(fd, p + off, len - off, 0);
     if (n < 0) {
@@ -244,6 +294,7 @@ bool fd_recv_all(int fd, void* data, size_t len, std::string& err) {
     }
     off += static_cast<size_t>(n);
   }
+  last_rx = Clock::now();
 #ifdef TCP_QUICKACK
   int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));

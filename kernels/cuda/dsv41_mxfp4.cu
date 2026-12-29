@@ -11075,18 +11075,28 @@ bool Dsv41NativeKernels::prepare_fused_hc_raw_and_nvfp4(Stream stream, size_t ro
   if (ws_) ws_->reset_quant_cache();
   if (!ws_ || !cublas_lt_ || g_force_exact_moe || !dsv41_hc_fused_quant_enabled() ||
       !dsv41_hc_fused_nvfp4_enabled() || !dsv41_prefill_nvfp4_enabled() ||
-      !dsv41_shared_nvfp4_enabled() || !dsv41_device_is_sm120() || rows < 512 ||
-      (rows & 127u) != 0u || d == 0 || (d & 63u) != 0u) {
+      !dsv41_shared_nvfp4_enabled() || !dsv41_device_is_sm120() || rows < 512 || d == 0 ||
+      (d & 63u) != 0u) {
     return false;
   }
   const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
   const size_t raw_q4_u32 = rows * (d >> 3);
   const size_t raw_s8_b = rows * (d >> 5);
-  const size_t nv_q4_b = rows * (d >> 1);
-  const size_t nv_sf_b = rows * (d >> 4);
+  const size_t r_lt = (rows + 15u) & ~15u;
+  const size_t nv_m_pad128 = (r_lt + 127u) & ~127u;
+  const size_t nv_kb_pad4 = (((d >> 4) + 3u) / 4u) * 4u;
+  const size_t nv_q4_b = r_lt * (d >> 1);
+  const size_t nv_sf_b = nv_m_pad128 * nv_kb_pad4;
   if (!ws_->ensure_w4a4(raw_q4_u32, raw_s8_b, 0, 0, cu_s) ||
       !ws_->ensure_nvfp4(nv_q4_b, nv_sf_b, cu_s)) {
     return false;
+  }
+  if (r_lt > rows) {
+    cudaMemsetAsync(ws_->nvfp4_q4 + rows * (d >> 1), 0, (r_lt - rows) * (d >> 1), cu_s);
+  }
+  if ((rows & 127u) != 0u) {
+    const size_t last_tile_off = (rows >> 7) * 128ull * nv_kb_pad4;
+    cudaMemsetAsync(ws_->nvfp4_sf + last_tile_off, 0, 128ull * nv_kb_pad4, cu_s);
   }
   if (out_raw_q4) *out_raw_q4 = ws_->w4a4_q4;
   if (out_raw_s8) *out_raw_s8 = ws_->w4a4_s8;
@@ -11511,7 +11521,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
         const size_t nv_m_pad128 = ((r_lt + 127) / 128) * 128;
         const size_t nv_kb_max_pad4 = (((max_hw >> 4) + 3) / 4) * 4;
         const bool dual_nv_hit =
-            prequant_dual_nv && (r_lt == r) && (ws_->w4a4_q4 == pre_q4_ptr) &&
+            prequant_dual_nv && ((r_lt == r) || pad16_out_ok) && (ws_->w4a4_q4 == pre_q4_ptr) &&
             (ws_->w4a4_s8 == pre_s8_ptr) && (ws_->nvfp4_q4 == pre_nv_q4_ptr) &&
             (ws_->nvfp4_sf == pre_nv_sf_ptr);
         const bool can_nvfp4_shared =

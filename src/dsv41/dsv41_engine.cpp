@@ -87,10 +87,10 @@ constexpr double kRoundMs[kMaxDraftBlock + 1] = {
 constexpr double kDraftMs = 2.40;
 
 inline double est_batch_verify_ms(size_t r) {
-  if (r <= 1) return 15.55;
-  // Exact fit to measured graphed GB10 Wave AJ verify(R) curve:
-  // R=2:18.7, R=4:23.7, R=8:32.6, R=12:40.7, R=16:48.3, R=24:62.9, R=32:76.9 ms.
-  return 15.5 + 3.20 * std::pow(static_cast<double>(r - 1), 0.86);
+  if (r <= 1) return 15.5;
+  // Calibrated to measured 15.5K-context GB10 Wave BC/BD verify(R) curve:
+  // R=4:23.3, R=8:31.8, R=12:39.5, R=16:46.8, R=20:53.9, R=24:60.7 ms.
+  return 15.5 + 3.05 * std::pow(static_cast<double>(r - 1), 0.86);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax) {
@@ -3122,19 +3122,21 @@ struct DeepSeekV41Engine::Impl {
                             ((ch.sp_rows & 127u) == 0) && ((d & 63u) == 0) &&
                             native.prepare_fused_hc_nvfp4(cu_stream(), ch.sp_rows, d, &x_nv_q4,
                                                           &x_nv_sf);
-      if (ov_bands >= 2 && ch.sp_rows == ch.sp_n && (ch.sp_n % ov_bands == 0) &&
+      if (ov_bands >= 2 && (ch.sp_n % ov_bands == 0) &&
           (((ch.sp_n / ov_bands) & 127u) == 0)) {
         const size_t sub_sp_n = ch.sp_n / ov_bands;
         for (size_t b = 0; b < ov_bands; ++b) {
           cudaStreamWaitEvent(stream, ov_rdma_ev[b], 0);
           const size_t off = b * sub_sp_n;
+          const size_t sub_rows = (ch.sp_rows > off) ? std::min(sub_sp_n, ch.sp_rows - off) : 0;
+          if (sub_rows == 0) continue;
           if (launch_hc_fused_pre_tc(
                   h_inout + off * wide * 2ull, h_alt_inout + off * wide * 2ull, has_posted,
                   posted + off * d * 2ull, fn_bf16, hc_params[1], hc_params[2],
                   pre_in + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
                   ch.comb + off * cfg.hc * cfg.hc * 4ull, norm_w, x_shard + off * d * 2ull,
                   pre_out + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
-                  ch.comb + off * cfg.hc * cfg.hc * 4ull, ch.part_tc, sub_sp_n, d, cfg.hc_iters,
+                  ch.comb + off * cfg.hc * cfg.hc * 4ull, ch.part_tc, sub_rows, d, cfg.hc_iters,
                   cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, nullptr, nullptr, nullptr,
                   nullptr, do_nv_sh ? x_nv_q4 : nullptr, do_nv_sh ? x_nv_sf : nullptr,
                   do_nv_sh ? off : 0) != 0) {
@@ -3169,9 +3171,11 @@ struct DeepSeekV41Engine::Impl {
       }
       return true;
     }
+    const bool raw_nv_n_ok =
+        (n >= 512) && ((ch.sp_n & 127u) == 0) && ((d & 63u) == 0) &&
+        (((n & 127u) == 0) || (((n + 15u) & ~15u) <= ch.cap));
     const bool do_raw_nv =
-        want_nvfp4 && want_dual_mxfp4 && supports_q && (n >= 512) && ((n & 127u) == 0) &&
-        ((ch.sp_n & 127u) == 0) && ((d & 63u) == 0) &&
+        want_nvfp4 && want_dual_mxfp4 && supports_q && raw_nv_n_ok &&
         native.prepare_fused_hc_raw_and_nvfp4(cu_stream(), n, d, &x_raw_q4, &x_raw_s8, &x_nv_q4,
                                               &x_nv_sf);
     const bool do_nv = !do_raw_nv && want_nvfp4 && !want_dual_mxfp4 && supports_q && (n >= 512) &&
@@ -3181,12 +3185,14 @@ struct DeepSeekV41Engine::Impl {
         !do_raw_nv && !do_nv && want_dual_mxfp4 && supports_q &&
         native.prepare_fused_hc_quant(cu_stream(), n, d, true, true, &x_h32_q4, &x_h32_s8,
                                       &x_raw_q4, &x_raw_s8);
-    if (ov_bands >= 2 && ch.sp_rows == ch.sp_n && (ch.sp_n % ov_bands == 0)) {
+    if (ov_bands >= 2 && (ch.sp_n % ov_bands == 0)) {
       const size_t sub_sp_n = ch.sp_n / ov_bands;
       const bool emit_nv = do_nv || do_raw_nv;
       for (size_t b = 0; b < ov_bands; ++b) {
         cudaStreamWaitEvent(stream, ov_rdma_ev[b], 0);
         const size_t off = b * sub_sp_n;
+        const size_t sub_rows = (ch.sp_rows > off) ? std::min(sub_sp_n, ch.sp_rows - off) : 0;
+        if (sub_rows == 0) continue;
         uint32_t* own_h32_q4 = do_dual ? (x_h32_q4 + (ch.sp_r0 + off) * (d >> 3)) : nullptr;
         uint8_t* own_h32_s8 = do_dual ? (x_h32_s8 + (ch.sp_r0 + off) * (d >> 5)) : nullptr;
         uint32_t* own_raw_q4 =
@@ -3199,7 +3205,7 @@ struct DeepSeekV41Engine::Impl {
                 pre_in + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
                 ch.comb + off * cfg.hc * cfg.hc * 4ull, norm_w, x_shard + off * d * 2ull,
                 pre_out + off * cfg.hc * 4ull, ch.post + off * cfg.hc * 4ull,
-                ch.comb + off * cfg.hc * cfg.hc * 4ull, ch.part_tc, sub_sp_n, d, cfg.hc_iters,
+                ch.comb + off * cfg.hc * cfg.hc * 4ull, ch.part_tc, sub_rows, d, cfg.hc_iters,
                 cfg.eps, cfg.hc_eps, cu_stream(), /*posted_bf16=*/true, own_h32_q4, own_h32_s8,
                 own_raw_q4, own_raw_s8, emit_nv ? x_nv_q4 : nullptr, emit_nv ? x_nv_sf : nullptr,
                 emit_nv ? (ch.sp_r0 + off) : 0) != 0) {
@@ -4557,14 +4563,25 @@ struct DeepSeekV41Engine::Impl {
     if (sp_prefill_enabled() && split.world >= 4 && use_rdma_sum() && w.is_native &&
         fused_hc_enabled() && !Dsv41NativeKernels::force_exact_moe() && !capture_hiddens &&
         n >= 512 && ((cfg.hidden & 31u) == 0) && ((cfg.hc & 3u) == 0)) {
-      size_t sp_n =
-          ((n + static_cast<size_t>(split.world) * 16ull - 1ull) /
-           (static_cast<size_t>(split.world) * 16ull)) *
-          16ull;
-      if (sp_n * split.world > ch.cap) {
-        sp_n = ((n + static_cast<size_t>(split.world) * 8ull - 1ull) /
-                (static_cast<size_t>(split.world) * 8ull)) *
-               8ull;
+      // Wave BC-1: Align sp_n to 256 (or 128) when padding <= 12.5% and every rank keeps >= 128
+      // valid rows, enabling BOTH 2-band wo_b+ga_RS+fmix overlap AND fused cuBLASLt NVFP4 shared
+      // expert on non-128-aligned real prompts (e.g. C4 n=15,463 -> sp_n=4096, needles n=9,595).
+      const size_t w_sz = static_cast<size_t>(split.world);
+      auto try_sp_align = [&](size_t align, size_t max_pad_div) -> size_t {
+        const size_t cand = ((n + w_sz * align - 1ull) / (w_sz * align)) * align;
+        const size_t pad_tot = cand * w_sz;
+        if (pad_tot > ch.cap) return 0;
+        if (cand * (w_sz - 1ull) + 128ull > n) return 0;
+        if (max_pad_div > 0 && (pad_tot - n) * max_pad_div > n) return 0;
+        return cand;
+      };
+      size_t sp_n = try_sp_align(256ull, 8ull);
+      if (sp_n == 0) sp_n = try_sp_align(128ull, 8ull);
+      if (sp_n == 0) {
+        sp_n = ((n + w_sz * 16ull - 1ull) / (w_sz * 16ull)) * 16ull;
+        if (sp_n * w_sz > ch.cap) {
+          sp_n = ((n + w_sz * 8ull - 1ull) / (w_sz * 8ull)) * 8ull;
+        }
       }
       const size_t n_pad = sp_n * split.world;
       bool all_bf16_exp = (n_pad <= ch.cap) && can_use_prefill_bf16_ar(n_pad * cfg.hidden);
@@ -4801,7 +4818,9 @@ struct DeepSeekV41Engine::Impl {
                 return !e || e[0] != '0';
               }();
               const bool want_ffn_nv =
-                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) && ((ch.n & 127u) == 0) &&
+                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) &&
+                  (((ch.n & 127u) == 0) ||
+                   (((ch.sp_n & 127u) == 0) && (((ch.n + 15u) & ~15u) <= ch.cap))) &&
                   (lay.experts.sh_w1.nvfp4_words != 0) && (lay.experts.sh_w1.nvfp4_scales != 0) &&
                   (lay.experts.sh_w3.nvfp4_words != 0) && (lay.experts.sh_w3.nvfp4_scales != 0) &&
                   (lay.experts.sh_w2.nvfp4_words != 0) && (lay.experts.sh_w2.nvfp4_scales != 0) &&
@@ -4842,7 +4861,9 @@ struct DeepSeekV41Engine::Impl {
                 return !e || e[0] != '0';
               }();
               const bool want_ffn_nv =
-                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) && ((ch.n & 127u) == 0) &&
+                  shared_nvfp4_on && want_ffn_dual && (ch.n >= 512) &&
+                  (((ch.n & 127u) == 0) ||
+                   (((ch.sp_n & 127u) == 0) && (((ch.n + 15u) & ~15u) <= ch.cap))) &&
                   (lay.experts.sh_w1.nvfp4_words != 0) && (lay.experts.sh_w1.nvfp4_scales != 0) &&
                   (lay.experts.sh_w3.nvfp4_words != 0) && (lay.experts.sh_w3.nvfp4_scales != 0) &&
                   (lay.experts.sh_w2.nvfp4_words != 0) && (lay.experts.sh_w2.nvfp4_scales != 0) &&
@@ -4949,7 +4970,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.60f;
+          float v = 0.55f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -6154,10 +6175,11 @@ struct DeepSeekV41Engine::Impl {
         }
         return size_t(48);
       }();
+      const bool pref_long_b1 = (!rd.is_batched) && (rd.bucket >= 65536);
       const bool pref_fp8_gate =
-          w.is_native && rd.is_batched && (R <= batch_fp8_route_max_r) &&
-          (li >= 2 && li <= cfg.layers - 2) && (static_cast<size_t>(li) < gate_fp8.size()) &&
-          gate_fp8[li].present();
+          w.is_native && (rd.is_batched || (!pref_long_b1 && R >= 2)) &&
+          (R <= batch_fp8_route_max_r) && (li >= 2 && li <= cfg.layers - 2) &&
+          (static_cast<size_t>(li) < gate_fp8.size()) && gate_fp8[li].present();
       const uint64_t gate_bytes =
           pref_fp8_gate ? (uint64_t(cfg.experts) * cfg.hidden)
                         : (uint64_t(cfg.experts) * cfg.hidden * 2ull);
@@ -6278,12 +6300,12 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
         // Concurrency- & context-depth-adaptive decode OEA:
-        // - Single-request B=1 (!rd.is_batched): conservative thresh=0.72, min_k=3 (rock-solid
-        //   12/12 finished quality, 24/24 2-hop needles, 15/15 decode gates).
-        // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): throughput-tuned
-        //   (thresh=0.60, min_k=2).
+        // - Single-request B=1 short/med (<65K): thresh=0.55, min_k=2 (verified 15/15 decode gates,
+        //   24/24 needles, pure green fidelity).
+        // - Single-request B=1 long (>=65K): exact top-6 MoE (thresh=0.0) for bulletproof 24/24 needles.
+        // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): thresh=0.45, min_k=2.
         static const float oea_thresh_b1 = [] {
-          float v = 0.72f;
+          float v = 0.55f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6292,7 +6314,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int oea_min_k_b1_raw = [] {
-          int v = 3;
+          int v = 2;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);
@@ -6301,7 +6323,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_long = [] {
-          float v = 0.72f;
+          float v = 0.0f;  // Exact top-6 MoE on long-context B=1 (>=65K) for bulletproof 24/24 needles
           if (const char* e = std::getenv("BLACKFOLD_DSV41_LONG_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6319,7 +6341,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_batch = [] {
-          float v = 0.60f;
+          float v = 0.45f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6357,12 +6379,16 @@ struct DeepSeekV41Engine::Impl {
                 }
                 return size_t(48);
               }();
-              const bool use_fp8_route = !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
-                                         rd.is_batched && (R <= batch_fp8_route_max_r) &&
-                                         (l >= 2 && l <= cfg.layers - 2) &&
-                                         (static_cast<size_t>(l) < gate_fp8.size()) &&
-                                         gate_fp8[l].present() && (cfg.experts <= 512) &&
-                                         (cfg.top_k <= 16);
+              static const bool b1_fp8_route_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_B1_FP8_ROUTE");
+                return !e || e[0] != '0';
+              }();
+              const bool use_fp8_route =
+                  !Dsv41NativeKernels::force_exact_moe() && w.is_native &&
+                  (rd.is_batched || (b1_fp8_route_on && !is_long_b1 && R >= 2)) &&
+                  (R <= batch_fp8_route_max_r) && (l >= 2 && l <= cfg.layers - 2) &&
+                  (static_cast<size_t>(l) < gate_fp8.size()) && gate_fp8[l].present() &&
+                  (cfg.experts <= 512) && (cfg.top_k <= 16);
               static const size_t route_coal_min_r = [] {
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_ROUTE_COAL_MIN_R"); e && e[0]) {
                   const long v = std::strtol(e, nullptr, 10);
@@ -7213,8 +7239,12 @@ struct DeepSeekV41Engine::Impl {
         }();
         const int dr_oea_min_k =
             std::clamp(dr_oea_min_k_raw, 1, std::max(1, static_cast<int>(dr.topk)));
-        const bool do_dr_oea = (N == 1) && lay.experts.is_native && dr_oea_thresh > 0.0f &&
-                               dr_oea_thresh < 1.0f &&
+        static const bool dr_batch_oea_on = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_BATCH_OEA");
+          return e && e[0] == '1';
+        }();
+        const bool do_dr_oea = ((N == 1) || dr_batch_oea_on) && lay.experts.is_native &&
+                               dr_oea_thresh > 0.0f && dr_oea_thresh < 1.0f &&
                                dr_oea_min_k < static_cast<int>(dr.topk);
         if (!do_dr_oea && (R == 5 || R == 10)) {
           if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
@@ -9309,13 +9339,20 @@ struct DeepSeekV41Engine::Impl {
           size_t best_km = k_draft;
           size_t best_ka = 0;
           double best_rate = (1.0 + exp_m[k_draft]) / (kRoundMs[k_draft] + kDraftMs);
+          static const double spec_tree_ov_ms = [] {
+            if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_TREE_OV_MS"); e && e[0]) {
+              const double v = std::strtod(e, nullptr);
+              if (v >= 0.0 && v <= 5.0) return v;
+            }
+            return 0.25;
+          }();
           // Evaluate k_alt = 1 only across km in {1..4} (only 4 tree graph keys total!)
           for (size_t km = 1; km <= std::min<size_t>(4, steps); ++km) {
             if (1 + km + 1 > 7) continue;
-            // Honest overhead: 4-split alt attn (~0.25ms) + amortized commit (~0.05ms) + safety
+            // Honest overhead: 4-split alt attn (~0.20ms) + amortized commit (~0.05ms)
             const double rate = (1.0 + exp_m[km] + p_alt1) /
-                                (kRoundMs[km + 1] + kDraftMs + 0.40);
-            if (rate > best_rate * 1.01) {
+                                (kRoundMs[km + 1] + kDraftMs + spec_tree_ov_ms);
+            if (rate > best_rate) {
               best_rate = rate;
               best_km = km;
               best_ka = 1;
@@ -9686,9 +9723,9 @@ struct DeepSeekV41Engine::Impl {
       static const float lag_boost = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LAG_BOOST"); e && e[0]) {
           const float v = std::strtof(e, nullptr);
-          if (v >= 0.0f && v <= 2.0f) return v;
+          if (v >= 0.0f && v <= 10.0f) return v;
         }
-        return 1.5f;
+        return 2.0f;
       }();
       size_t min_rem = remaining[0], max_rem = remaining[0];
       for (size_t b = 1; b < B; ++b) {

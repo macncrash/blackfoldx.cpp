@@ -757,13 +757,17 @@ struct DeepSeekV41Engine::Impl {
       st.think_budget_init = true;
       const int total_budget = max_steps + 1;
       if (total_budget >= 512 && total_budget <= 16384) {
-        static const int cap_pct = [] {
+        static const int cap_pct_override = [] {
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_CAP_PCT"); e && e[0]) {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 0 && v <= 100) return static_cast<int>(v);
           }
-          return 85;
+          return -1;
         }();
+        // Short-budget tasks (<=4096, e.g. 2048-token 2-hop lookups) get 80% thinking headroom;
+        // large-budget multi-turn agentic tasks (>4096) cap at 50% (<=8192) to prevent runaway turns.
+        const int cap_pct = (cap_pct_override >= 0) ? cap_pct_override
+                                                    : ((total_budget <= 4096) ? 80 : 50);
         st.think_budget = (cap_pct > 0) ? static_cast<size_t>((total_budget * cap_pct) / 100) : 0;
       }
     }
@@ -3701,6 +3705,14 @@ struct DeepSeekV41Engine::Impl {
       }
       return v;
     }();
+    static const size_t pf_idx_topk_long = [] {
+      size_t v = 256;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK_LONG"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
+      }
+      return v;
+    }();
     static const int pf_idx_min_layer = [] {
       int v = 2;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MIN_LAYER"); e && e[0]) {
@@ -3717,11 +3729,13 @@ struct DeepSeekV41Engine::Impl {
       }
       return v;
     }();
+    const size_t target_topk =
+        (n_comp_end > 24576ull) ? std::max(pf_idx_topk, pf_idx_topk_long) : pf_idx_topk;
     const bool prune_idx = !Dsv41NativeKernels::force_exact_moe() && !ch.exact_query_chunk &&
                            (li < cfg.layers / 2) && (n > tri::kDecodeRowsDefault) &&
                            (li >= pf_idx_min_layer) && (n_comp_end >= pf_idx_min_comp) &&
-                           (pf_idx_topk > 0 && pf_idx_topk < static_cast<size_t>(cfg.index_topk));
-    const size_t eff_topk = prune_idx ? pf_idx_topk : static_cast<size_t>(cfg.index_topk);
+                           (target_topk > 0 && target_topk < static_cast<size_t>(cfg.index_topk));
+    const size_t eff_topk = prune_idx ? target_topk : static_cast<size_t>(cfg.index_topk);
     const size_t kk = std::min<size_t>(eff_topk, n_comp_end);
     static const bool sp_idx_on = [] {
       const char* e = std::getenv("BLACKFOLD_DSV41_SP_IDX");

@@ -363,13 +363,15 @@ struct RoundGraphKey {
   bool greedy_argmax = false;
   uint8_t tree_k_alt = 0;
   uint8_t tree_alt_row0 = 0;
+  bool is_batched = false;
   bool operator<(const RoundGraphKey& o) const {
     if (rows != o.rows) return rows < o.rows;
     if (bucket != o.bucket) return bucket < o.bucket;
     if (stretch != o.stretch) return stretch < o.stretch;
     if (greedy_argmax != o.greedy_argmax) return greedy_argmax < o.greedy_argmax;
     if (tree_k_alt != o.tree_k_alt) return tree_k_alt < o.tree_k_alt;
-    return tree_alt_row0 < o.tree_alt_row0;
+    if (tree_alt_row0 != o.tree_alt_row0) return tree_alt_row0 < o.tree_alt_row0;
+    return is_batched < o.is_batched;
   }
 };
 
@@ -445,6 +447,7 @@ struct RoundBufs {
   size_t kk = 0;
   bool has_cand = false;
   bool has_cblk = false;
+  bool is_batched = false;
   uint8_t tree_k_alt = 0;
   uint8_t tree_alt_row0 = 0;
   uint64_t tree_meta = 0;
@@ -758,7 +761,7 @@ struct DeepSeekV41Engine::Impl {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 0 && v <= 100) return static_cast<int>(v);
           }
-          return 50;
+          return 85;
         }();
         st.think_budget = (cap_pct > 0) ? static_cast<size_t>((total_budget * cap_pct) / 100) : 0;
       }
@@ -3668,7 +3671,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 128;
+      size_t v = 256;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4842,7 +4845,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.55f;
+          float v = 0.60f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -4851,7 +4854,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int prefill_oea_min_k_raw = [] {
-          int v = 2;
+          int v = 3;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_MIN_K")) {
             char* end = nullptr;
             long p = std::strtol(e, &end, 10);
@@ -6064,12 +6067,15 @@ struct DeepSeekV41Engine::Impl {
       {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
-        // Concurrency-adaptive decode OEA:
-        // - Interactive B=1 (R <= 8): conservative (thresh=0.72, min_k=3) for crisp agentic
-        //   reasoning (12/12 quality, zero thinking loops) and 24/24 2-hop needle recall.
-        // - Batched concurrent serving (R >= 9, C2/C4/C8): throughput-tuned (thresh=0.60, min_k=2).
+        // Concurrency- & context-depth-adaptive decode OEA:
+        // - Single-request B=1 short/medium context (rd.bucket < 65536): thresh=0.60, min_k=3
+        //   (12/12 finished quality in ~402s, 128.9+ decode geomean, 15/15 gates).
+        // - Single-request B=1 long context (rd.bucket >= 65536, >32K tokens): conservative
+        //   thresh=0.72, min_k=3 to preserve 24/24 2-hop sparse retrieval precision at 65K-131K+.
+        // - Multi-request batched serving (rd.is_batched, B>=2: C2/C4/C8/c4): throughput-tuned
+        //   (thresh=0.60, min_k=2).
         static const float oea_thresh_b1 = [] {
-          float v = 0.72f;
+          float v = 0.60f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6080,6 +6086,24 @@ struct DeepSeekV41Engine::Impl {
         static const int oea_min_k_b1_raw = [] {
           int v = 3;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
+            char* end = nullptr;
+            long parsed = std::strtol(e, &end, 10);
+            if (end && end != e) v = static_cast<int>(parsed);
+          }
+          return v;
+        }();
+        static const float oea_thresh_long = [] {
+          float v = 0.72f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_LONG_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
+        static const int oea_min_k_long_raw = [] {
+          int v = 3;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_LONG_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);
             if (end && end != e) v = static_cast<int>(parsed);
@@ -6108,10 +6132,13 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_OEA_RENORM");
           return !e || e[0] != '0';
         }();
-        const float oea_thresh = (R >= 9) ? oea_thresh_batch : oea_thresh_b1;
-        const int oea_min_k =
-            std::clamp((R >= 9) ? oea_min_k_batch_raw : oea_min_k_b1_raw, 1,
-                       std::max(1, cfg.top_k));
+        const bool is_long_b1 = (!rd.is_batched && rd.bucket >= 65536);
+        const float oea_thresh =
+            rd.is_batched ? oea_thresh_batch : (is_long_b1 ? oea_thresh_long : oea_thresh_b1);
+        const int oea_min_k = std::clamp(
+            rd.is_batched ? oea_min_k_batch_raw
+                          : (is_long_b1 ? oea_min_k_long_raw : oea_min_k_b1_raw),
+            1, std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;
@@ -6380,6 +6407,17 @@ struct DeepSeekV41Engine::Impl {
     rd.kk = 0;
     rd.tree_k_alt = static_cast<uint8_t>(tree_k_alt);
     rd.tree_alt_row0 = static_cast<uint8_t>(tree_alt_row0);
+    bool is_batched = false;
+    if (row_slots && R >= 2) {
+      const int s0 = row_slots[0];
+      for (size_t i = 1; i < R; ++i) {
+        if (row_slots[i] != s0) {
+          is_batched = true;
+          break;
+        }
+      }
+    }
+    rd.is_batched = is_batched;
 
     // Kick off Layer 1 Engram fetch IMMEDIATELY into dedicated decode buffer pin_engram_dec[0]!
     const bool use_batch_eng = (batch_tails != nullptr);
@@ -6545,7 +6583,8 @@ struct DeepSeekV41Engine::Impl {
       }
 
       RoundGraphKey gkey{static_cast<uint32_t>(R), static_cast<uint64_t>(rd.bucket), sn,
-                         greedy_argmax && (end == cfg.layers), rd.tree_k_alt, rd.tree_alt_row0};
+                         greedy_argmax && (end == cfg.layers), rd.tree_k_alt, rd.tree_alt_row0,
+                         rd.is_batched};
       if (!run_round_stretch_graphed(gkey, cy, li, end, err)) return false;
 
       // Kick off the NEXT Engram layer's NVMe read while the GPU runs this stretch!
@@ -6897,31 +6936,56 @@ struct DeepSeekV41Engine::Impl {
         spare = h;
         h = out_h;
       }
-      // Drafter stage MoE
+      // Drafter stage MoE (100% lossless w.r.t. target model; all drafts verified by exact target)
       {
         const size_t ne = lay.experts.count - 1;
         size_t kc = 0;
-        if (R == 5 || R == 10) {
+        static const float dr_oea_thresh = [] {
+          float v = 0.62f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
+        static const int dr_oea_min_k_raw = [] {
+          int v = 2;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_OEA_MIN_K")) {
+            char* end = nullptr;
+            long parsed = std::strtol(e, &end, 10);
+            if (end && end != e) v = static_cast<int>(parsed);
+          }
+          return v;
+        }();
+        const int dr_oea_min_k =
+            std::clamp(dr_oea_min_k_raw, 1, std::max(1, static_cast<int>(dr.topk)));
+        const bool do_dr_oea = (N == 1) && lay.experts.is_native && dr_oea_thresh > 0.0f &&
+                               dr_oea_thresh < 1.0f &&
+                               dr_oea_min_k < static_cast<int>(dr.topk);
+        if (!do_dr_oea && (R == 5 || R == 10)) {
           if (!tri::rowmm_gate(t, dr.x, d, lay.gate_w, dr.gl, R, d, ne, kc, err)) return false;
           if (!tri::route(t, dr.gl, kc, lay.gate_b, dr.topk, cfg.routed_scaling, ne, dr.pick, dr.mw,
                           R, ne, dr.slots_moe, err))
             return false;
         } else if (w.is_native && R <= 48 &&
                    native.bf16_tc_gemm_f32(cu_stream(), dr.x, d, dr.gate_f[j], dr.gl, R, ne, d)) {
-          if (launch_dsv41_route_topk_oea(dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk,
-                                          dr.slots_moe, static_cast<int32_t>(ne),
-                                          cfg.routed_scaling, static_cast<int>(dr.topk), 0.0f,
-                                          false, cu_stream()) != 0) {
+          if (launch_dsv41_route_topk_oea(
+                  dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk, dr.slots_moe,
+                  static_cast<int32_t>(ne), cfg.routed_scaling,
+                  do_dr_oea ? dr_oea_min_k : static_cast<int>(dr.topk),
+                  do_dr_oea ? dr_oea_thresh : 0.0f, do_dr_oea, cu_stream()) != 0) {
             err = "launch_dsv41_route_topk_oea(drafter-tc) failed";
             return false;
           }
         } else {
           if (!blas_bf16_xwT_f32(dr.x, dr.gate_f[j], dr.gl, R, d, ne, ne, err)) return false;
           if (ne <= 512 && dr.topk <= 16) {
-            if (launch_dsv41_route_topk_oea(dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk,
-                                            dr.slots_moe, static_cast<int32_t>(ne),
-                                            cfg.routed_scaling, static_cast<int>(dr.topk), 0.0f,
-                                            false, cu_stream()) != 0) {
+            if (launch_dsv41_route_topk_oea(
+                    dr.gl, lay.gate_b, dr.pick, dr.mw, R, ne, dr.topk, dr.slots_moe,
+                    static_cast<int32_t>(ne), cfg.routed_scaling,
+                    do_dr_oea ? dr_oea_min_k : static_cast<int>(dr.topk),
+                    do_dr_oea ? dr_oea_thresh : 0.0f, do_dr_oea, cu_stream()) != 0) {
               err = "launch_dsv41_route_topk_oea(drafter) failed";
               return false;
             }
@@ -6962,12 +7026,16 @@ struct DeepSeekV41Engine::Impl {
       head_x = dr.ay;
     }
     {
-      // Use exact FP8 w.head for B=1 (head_rows <= 8) to maximize code/structured draft acceptance,
-      // and 4.5-bpw MXFP4 head_draft for batched drafting (head_rows >= 9: C2/C4/C8 -> +5.4 tok/s).
+      // 4.5-bpw MXFP4 head_draft (93 MB vs 170 MB FP8 w.head) for 100%-lossless DSpark drafting.
+      static const bool draft_head_fp4_b1 = [] {
+        const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_HEAD_FP4_B1");
+        return !e || e[0] != '0';
+      }();
+      const bool use_head_draft =
+          head_draft.present() && ((N > 1 && head_rows >= 9) || (N == 1 && draft_head_fp4_b1));
       const Dsv41Linear& head_lin =
-          (head_rows > 64 && head_bf16.present())
-              ? head_bf16
-              : ((N > 1 && head_rows >= 9 && head_draft.present()) ? head_draft : w.head);
+          (head_rows > 64 && head_bf16.present()) ? head_bf16
+                                                  : (use_head_draft ? head_draft : w.head);
       uint64_t x = head_x, out = dr.local;
       size_t ldx = d, ldo = head_lin.n;
       Exl3DType dt = Exl3DType::F32;

@@ -97,7 +97,7 @@ inline int dsv41_moe_l2_mgroup() {
       return static_cast<int>((v / 128) * 128);
     }
   }
-  return 128;
+  return 256;
 }
 
 inline bool dsv41_hc_fused_quant_enabled() {
@@ -3034,7 +3034,8 @@ k_fp8_1x32_tc_gemm_coal128_sm120(const uint8_t* __restrict__ X_q8,
                                  const uint8_t* __restrict__ X_s8,
                                  const uint8_t* __restrict__ W_q8,
                                  const uint8_t* __restrict__ W_s8,
-                                 void* __restrict__ Y, int64_t ldy, int M, int N, int K) {
+                                 void* __restrict__ Y, int64_t ldy,
+                                 float* __restrict__ part_out, int M, int N, int K) {
   static_assert((kBM % 8) == 0 && kBM >= 16 && kBM <= 64, "kBM must be 16..64 multiple of 8");
   constexpr int kMi = kBM / 8;
 
@@ -3057,6 +3058,11 @@ k_fp8_1x32_tc_gemm_coal128_sm120(const uint8_t* __restrict__ X_q8,
   const int n0 = static_cast<int>(blockIdx.x) * (kN2 * 16);
   const int nb = K >> 5;
   const int nb128 = K >> 7;
+  const int split_k = static_cast<int>(gridDim.y);
+  const int sk_id = static_cast<int>(blockIdx.y);
+  const int bk_per = (nb128 + split_k - 1) / split_k;
+  const int bk_start = sk_id * bk_per;
+  const int bk_end = min(nb128, bk_start + bk_per);
   const int64_t w_stride_u4 = K >> 4;
   const int64_t x_stride_u32 = K >> 2;
   const uint4* w_base = reinterpret_cast<const uint4*>(W_q8);
@@ -3064,7 +3070,7 @@ k_fp8_1x32_tc_gemm_coal128_sm120(const uint8_t* __restrict__ X_q8,
 
   float acc[kN2][kMi][4] = {};
 
-  for (int bk = 0; bk < nb128; ++bk) {
+  for (int bk = bk_start; bk < bk_end; ++bk) {
 #pragma unroll
     for (int ni = 0; ni < kN2; ++ni) {
       const int rr = ni * 16 + lr;
@@ -3152,14 +3158,17 @@ k_fp8_1x32_tc_gemm_coal128_sm120(const uint8_t* __restrict__ X_q8,
         const int m0 = mi * 8 + 2 * t;
         const int m1 = m0 + 1;
         if constexpr (kOutF32) {
-          float* Yf = static_cast<float*>(Y);
+          const bool use_sk = (split_k > 1 && part_out != nullptr);
+          float* Yf = use_sk ? (part_out + static_cast<int64_t>(sk_id) * M * N)
+                             : static_cast<float*>(Y);
+          const int64_t out_ld = use_sk ? static_cast<int64_t>(N) : ldy;
           if (m0 < M) {
-            if (live0) Yf[static_cast<int64_t>(m0) * ldy + row0] = v0;
-            if (live1) Yf[static_cast<int64_t>(m0) * ldy + row1] = v2;
+            if (live0) Yf[static_cast<int64_t>(m0) * out_ld + row0] = v0;
+            if (live1) Yf[static_cast<int64_t>(m0) * out_ld + row1] = v2;
           }
           if (m1 < M) {
-            if (live0) Yf[static_cast<int64_t>(m1) * ldy + row0] = v1;
-            if (live1) Yf[static_cast<int64_t>(m1) * ldy + row1] = v3;
+            if (live0) Yf[static_cast<int64_t>(m1) * out_ld + row0] = v1;
+            if (live1) Yf[static_cast<int64_t>(m1) * out_ld + row1] = v3;
           }
         } else {
           __nv_bfloat16* Yb = static_cast<__nv_bfloat16*>(Y);
@@ -3420,7 +3429,8 @@ k_bf16_tc_gemm_f32_sk(const __nv_bfloat16* __restrict__ X, int64_t ldx,
 
 void launch_fp8_1x32_tc_gemm_sm120(const uint8_t* X_q8, const uint8_t* X_s8, const uint8_t* W_q8,
                                    const uint8_t* W_s8, void* Y, int64_t ldy, bool y_f32, size_t m,
-                                   int N, int K, cudaStream_t cu_s) {
+                                   int N, int K, cudaStream_t cu_s,
+                                   float* sk_buf = nullptr, size_t sk_cap = 0) {
   const int M = static_cast<int>(m);
   const uint32_t g16 = static_cast<uint32_t>((N + 15) / 16);
   const uint32_t g32 = static_cast<uint32_t>((N + 31) / 32);
@@ -3429,37 +3439,67 @@ void launch_fp8_1x32_tc_gemm_sm120(const uint8_t* X_q8, const uint8_t* X_s8, con
                            ((reinterpret_cast<uintptr_t>(X_q8) & 3u) == 0);
   if (use_coal128) {
     if (y_f32) {
+      int split_k = 1;
+      if (sk_buf != nullptr && g16 < 192u && (K >> 7) >= 8) {
+        const int want = (192 + static_cast<int>(g16) - 1) / static_cast<int>(g16);
+        const size_t mn = m * static_cast<size_t>(N);
+        const int max_by_cap = (mn > 0) ? static_cast<int>(sk_cap / mn) : 1;
+        const int max_by_k = std::max(1, (K >> 7) / 4);
+        split_k = std::min({want, max_by_cap, max_by_k, 8});
+        if (split_k < 1) split_k = 1;
+      }
+      if (split_k > 1) {
+        dim3 gsk(g16, static_cast<uint32_t>(split_k));
+        if (M <= 16)
+          k_fp8_1x32_tc_gemm_coal128_sm120<16, 1, true><<<gsk, 128, 0, cu_s>>>(
+              X_q8, X_s8, W_q8, W_s8, Y, ldy, sk_buf, M, N, K);
+        else if (M <= 24)
+          k_fp8_1x32_tc_gemm_coal128_sm120<24, 1, true><<<gsk, 128, 0, cu_s>>>(
+              X_q8, X_s8, W_q8, W_s8, Y, ldy, sk_buf, M, N, K);
+        else if (M <= 32)
+          k_fp8_1x32_tc_gemm_coal128_sm120<32, 1, true><<<gsk, 128, 0, cu_s>>>(
+              X_q8, X_s8, W_q8, W_s8, Y, ldy, sk_buf, M, N, K);
+        else if (M <= 48)
+          k_fp8_1x32_tc_gemm_coal128_sm120<48, 1, true><<<gsk, 128, 0, cu_s>>>(
+              X_q8, X_s8, W_q8, W_s8, Y, ldy, sk_buf, M, N, K);
+        else
+          k_fp8_1x32_tc_gemm_coal128_sm120<64, 1, true><<<gsk, 128, 0, cu_s>>>(
+              X_q8, X_s8, W_q8, W_s8, Y, ldy, sk_buf, M, N, K);
+        const uint32_t rg = static_cast<uint32_t>((M * N + 255) / 256);
+        k_mxfp4_sk_reduce<true, false><<<rg, 256, 0, cu_s>>>(sk_buf, Y, ldy, M, N, split_k);
+        return;
+      }
       if (M <= 16)
         k_fp8_1x32_tc_gemm_coal128_sm120<16, 1, true><<<g16, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 24)
         k_fp8_1x32_tc_gemm_coal128_sm120<24, 1, true><<<g16, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 32)
         k_fp8_1x32_tc_gemm_coal128_sm120<32, 2, true><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 48)
         k_fp8_1x32_tc_gemm_coal128_sm120<48, 2, true><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else
         k_fp8_1x32_tc_gemm_coal128_sm120<64, 2, true><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
     } else {
       if (M <= 16)
         k_fp8_1x32_tc_gemm_coal128_sm120<16, 1, false><<<g16, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 24)
         k_fp8_1x32_tc_gemm_coal128_sm120<24, 1, false><<<g16, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 32)
         k_fp8_1x32_tc_gemm_coal128_sm120<32, 2, false><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else if (M <= 48)
         k_fp8_1x32_tc_gemm_coal128_sm120<48, 2, false><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
       else
         k_fp8_1x32_tc_gemm_coal128_sm120<64, 2, false><<<g32, 128, 0, cu_s>>>(
-            X_q8, X_s8, W_q8, W_s8, Y, ldy, M, N, K);
+            X_q8, X_s8, W_q8, W_s8, Y, ldy, nullptr, M, N, K);
     }
     return;
   }
@@ -6427,13 +6467,15 @@ k_mxfp4_prefill_w4a4_w2_direct_bf16(const uint8_t* __restrict__ W2, const uint8_
       auto issue_cp = [&](int b128, int st) {
         const int b_off = b128 * 64;
         const bool in_k = (b128 * 128 + ld_c * 32 < width);
+        const uint64_t a_evict_hint = (cg == kColGroup - 1) ? l2_evict_first_desc() : 0ull;
         if (a_ptr0 != nullptr && in_k) {
-          cp_async16_cg(&smem.pipe.A[st][ld_r][swz_c0 * 16], a_ptr0 + b_off);
+          cp_async16_cg_hint(&smem.pipe.A[st][ld_r][swz_c0 * 16], a_ptr0 + b_off, a_evict_hint);
         } else {
           *reinterpret_cast<uint4*>(&smem.pipe.A[st][ld_r][swz_c0 * 16]) = make_uint4(0, 0, 0, 0);
         }
         if (a_ptr1 != nullptr && in_k) {
-          cp_async16_cg(&smem.pipe.A[st][ld_r + 64][swz_c1 * 16], a_ptr1 + b_off);
+          cp_async16_cg_hint(&smem.pipe.A[st][ld_r + 64][swz_c1 * 16], a_ptr1 + b_off,
+                             a_evict_hint);
         } else {
           *reinterpret_cast<uint4*>(&smem.pipe.A[st][ld_r + 64][swz_c1 * 16]) =
               make_uint4(0, 0, 0, 0);
@@ -10778,7 +10820,9 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                                     reinterpret_cast<const uint8_t*>(l.words),
                                     reinterpret_cast<const uint8_t*>(l.scales),
                                     reinterpret_cast<void*>(y), static_cast<int64_t>(ldy), y_f32, m,
-                                    static_cast<int>(l.n), static_cast<int>(l.k), cu_s);
+                                    static_cast<int>(l.n), static_cast<int>(l.k), cu_s,
+                                    ws_ ? ws_->sh_gu_f32 : nullptr,
+                                    ws_ ? ws_->sh_gu_cap : 0);
     } else {
       launch_fp8_1x32_gemv_mr(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                               static_cast<int64_t>(ldx), reinterpret_cast<const uint8_t*>(l.words),

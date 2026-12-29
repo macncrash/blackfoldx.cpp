@@ -81,8 +81,8 @@ constexpr int64_t kMarkovCachedTokens[256] = {
 };
 
 constexpr double kRoundMs[kMaxDraftBlock + 1] = {
-    14.60, 17.10, 19.60, 21.80, 23.70, 25.00, 26.50, 27.60,
-    30.30, 32.50, 34.70, 37.20, 39.20, 41.20, 43.20, 45.20,
+    15.90, 18.60, 21.30, 23.81, 25.91, 27.21, 28.95, 30.05,
+    33.00, 35.40, 37.80, 40.50, 42.60, 44.70, 46.80, 48.90,
 };
 constexpr double kDraftMs = 3.05;
 
@@ -6064,8 +6064,12 @@ struct DeepSeekV41Engine::Impl {
       {
         const size_t sl = cfg.top_k + 1;
         size_t kc = 0;
-        static const float oea_thresh = [] {
-          float v = 0.60f;
+        // Concurrency-adaptive decode OEA:
+        // - Interactive B=1 (R <= 8): conservative (thresh=0.72, min_k=3) for crisp agentic
+        //   reasoning (12/12 quality, zero thinking loops) and 24/24 2-hop needle recall.
+        // - Batched concurrent serving (R >= 9, C2/C4/C8): throughput-tuned (thresh=0.60, min_k=2).
+        static const float oea_thresh_b1 = [] {
+          float v = 0.72f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -6073,9 +6077,27 @@ struct DeepSeekV41Engine::Impl {
           }
           return v;
         }();
-        static const int oea_min_k_raw = [] {
-          int v = 2;
+        static const int oea_min_k_b1_raw = [] {
+          int v = 3;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_OEA_MIN_K")) {
+            char* end = nullptr;
+            long parsed = std::strtol(e, &end, 10);
+            if (end && end != e) v = static_cast<int>(parsed);
+          }
+          return v;
+        }();
+        static const float oea_thresh_batch = [] {
+          float v = 0.60f;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_OEA_THRESH")) {
+            char* end = nullptr;
+            float parsed = std::strtof(e, &end);
+            if (end && end != e && std::isfinite(parsed)) v = parsed;
+          }
+          return v;
+        }();
+        static const int oea_min_k_batch_raw = [] {
+          int v = 2;
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);
             if (end && end != e) v = static_cast<int>(parsed);
@@ -6086,7 +6108,10 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_OEA_RENORM");
           return !e || e[0] != '0';
         }();
-        const int oea_min_k = std::clamp(oea_min_k_raw, 1, std::max(1, cfg.top_k));
+        const float oea_thresh = (R >= 9) ? oea_thresh_batch : oea_thresh_b1;
+        const int oea_min_k =
+            std::clamp((R >= 9) ? oea_min_k_batch_raw : oea_min_k_b1_raw, 1,
+                       std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
               const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
                                   oea_thresh > 0.0f && oea_thresh < 1.0f && oea_min_k < cfg.top_k;

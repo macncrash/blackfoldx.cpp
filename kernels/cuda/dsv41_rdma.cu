@@ -436,6 +436,202 @@ __global__ void __launch_bounds__(kCollectThreads)
   }
 }
 
+// 1-kernel fused vectorized FP8-1x32 decode AllReduce (stage + doorbell + wait + sum in 1 launch).
+// Uses <= 32 co-resident CTAs on GB10, 16-elem/thread uint4 hostReg transactions (1 warp shuffle
+// per 32-elem block), and caches own src in registers when n4 <= blocks * 1024 (all B=1 R<=25!).
+__global__ void __launch_bounds__(kCollectThreads)
+    dsv41_rdma_reduce_sum_fused_fp8_kernel(const float4* __restrict__ src, float4* __restrict__ dst,
+                                           int n4, char* send_ring, const char* recv_ring,
+                                           uint64_t* sizes, uint64_t* doorbell,
+                                           const uint64_t* sent, const uint64_t* flags,
+                                           uint64_t* seq, int rank, int world, int slots,
+                                           uint64_t max_bytes, const uint64_t* abort_word,
+                                           uint32_t* staged, int single_rail) {
+  __shared__ uint64_t s_seq;
+  __shared__ int s_last;
+  const int n_half = n4 >> 2;  // Guaranteed even since (n4 & 7) == 0.
+  const size_t scale_off = static_cast<size_t>(n4) * 4ull;
+  const uint64_t wire_bytes = fp8_wire_bytes(n4);
+  const uint64_t meta_sz = wire_bytes | (single_rail ? kRdmaSingleRailFlag : 0ull);
+  if (threadIdx.x == 0) {
+    const uint64_t q = *seq + 1;
+    const int slot = static_cast<int>(q % slots);
+    if (q > static_cast<uint64_t>(slots)) {
+      for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i) {
+        if ((i & 255u) == 0 && load_sys(abort_word)) break;
+        if (i > 16u) rdma_spin_pause(i);
+      }
+    }
+    s_seq = q;
+    if (blockIdx.x == 0) {
+      store_relaxed_sys(sizes + slot, meta_sz);
+    }
+  }
+  __syncthreads();
+  const uint64_t q = s_seq;
+  const int slot = static_cast<int>(q % slots);
+  char* slot_dst = send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes;
+  auto* out_q8_u4 = reinterpret_cast<uint4*>(slot_dst);
+  auto* out_s8 = reinterpret_cast<uint8_t*>(slot_dst + scale_off);
+
+  const int total_threads = gridDim.x * blockDim.x;
+  const int tid_global = blockIdx.x * blockDim.x + threadIdx.x;
+  const bool single_pass = (n_half <= total_threads);
+
+  float4 r0, r1, r2, r3;
+  if (single_pass) {
+    if (tid_global < n_half) {
+      const int i4 = tid_global << 2;
+      r0 = src[i4];
+      r1 = src[i4 + 1];
+      r2 = src[i4 + 2];
+      r3 = src[i4 + 3];
+      const float am0 = fmaxf(fmaxf(fabsf(r0.x), fabsf(r0.y)), fmaxf(fabsf(r0.z), fabsf(r0.w)));
+      const float am1 = fmaxf(fmaxf(fabsf(r1.x), fabsf(r1.y)), fmaxf(fabsf(r1.z), fabsf(r1.w)));
+      const float am2 = fmaxf(fmaxf(fabsf(r2.x), fabsf(r2.y)), fmaxf(fabsf(r2.z), fabsf(r2.w)));
+      const float am3 = fmaxf(fmaxf(fabsf(r3.x), fabsf(r3.y)), fmaxf(fabsf(r3.z), fabsf(r3.w)));
+      float am = fmaxf(fmaxf(am0, am1), fmaxf(am2, am3));
+      const unsigned m = __activemask();
+      am = fmaxf(am, __shfl_xor_sync(m, am, 1));
+      uint8_t sc_u8;
+      float inv_sc;
+      if (am == 0.0f) {
+        sc_u8 = 127u;
+        inv_sc = 0.0f;
+      } else {
+        const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
+        const int exp = max(1, min(254, static_cast<int>((bits + 0x007FFFFFu) >> 23)));
+        sc_u8 = static_cast<uint8_t>(exp);
+        inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
+      }
+      out_q8_u4[tid_global] = make_uint4(
+          pack_f4_to_fp8x4(r0, inv_sc), pack_f4_to_fp8x4(r1, inv_sc),
+          pack_f4_to_fp8x4(r2, inv_sc), pack_f4_to_fp8x4(r3, inv_sc));
+      if ((threadIdx.x & 1) == 0) {
+        out_s8[tid_global >> 1] = sc_u8;
+      }
+    }
+  } else {
+    for (int h = tid_global; h < n_half; h += total_threads) {
+      const int i4 = h << 2;
+      const float4 v0 = src[i4];
+      const float4 v1 = src[i4 + 1];
+      const float4 v2 = src[i4 + 2];
+      const float4 v3 = src[i4 + 3];
+      const float am0 = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+      const float am1 = fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)));
+      const float am2 = fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w)));
+      const float am3 = fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)));
+      float am = fmaxf(fmaxf(am0, am1), fmaxf(am2, am3));
+      const unsigned m = __activemask();
+      am = fmaxf(am, __shfl_xor_sync(m, am, 1));
+      uint8_t sc_u8;
+      float inv_sc;
+      if (am == 0.0f) {
+        sc_u8 = 127u;
+        inv_sc = 0.0f;
+      } else {
+        const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
+        const int exp = max(1, min(254, static_cast<int>((bits + 0x007FFFFFu) >> 23)));
+        sc_u8 = static_cast<uint8_t>(exp);
+        inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
+      }
+      out_q8_u4[h] = make_uint4(pack_f4_to_fp8x4(v0, inv_sc), pack_f4_to_fp8x4(v1, inv_sc),
+                                pack_f4_to_fp8x4(v2, inv_sc), pack_f4_to_fp8x4(v3, inv_sc));
+      if ((threadIdx.x & 1) == 0) {
+        out_s8[h >> 1] = sc_u8;
+      }
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    s_last = (gridDim.x == 1) ? 1 : ((atomicAdd(staged, 1u) == gridDim.x - 1u) ? 1 : 0);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && s_last) {
+    __threadfence_system();
+    if (gridDim.x > 1) *staged = 0;
+    *seq = q;
+    store_sys(doorbell, q);
+  }
+
+  if (threadIdx.x < world && threadIdx.x != rank) {
+    for (uint32_t i = 1; load_sys(flags + static_cast<size_t>(slot) * world + threadIdx.x) < q;
+         ++i) {
+      if ((i & 255u) == 0 && load_sys(abort_word)) break;
+      if (i > 16u) rdma_spin_pause(i);
+    }
+  }
+  __syncthreads();
+
+  if (single_pass) {
+    if (tid_global < n_half) {
+      const unsigned m = __activemask();
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        const char* base = recv_ring + (static_cast<size_t>(slot) * world + p) * max_bytes;
+        const auto* in_q8_u4 = reinterpret_cast<const uint4*>(base);
+        const auto* in_s8 = reinterpret_cast<const uint8_t*>(base + scale_off);
+        const uint4 q4 = __ldcv(in_q8_u4 + tid_global);
+        uint32_t sc_u32 = ((threadIdx.x & 1) == 0)
+                              ? static_cast<uint32_t>(__ldcv(in_s8 + (tid_global >> 1)))
+                              : 0u;
+        const uint32_t sc_peer = __shfl_xor_sync(m, sc_u32, 1);
+        if (threadIdx.x & 1) sc_u32 = sc_peer;
+        const float sc = ue8m0_to_f32(static_cast<uint8_t>(sc_u32));
+        const float4 v0 = unpack_fp8x4_to_f4(q4.x, sc);
+        const float4 v1 = unpack_fp8x4_to_f4(q4.y, sc);
+        const float4 v2 = unpack_fp8x4_to_f4(q4.z, sc);
+        const float4 v3 = unpack_fp8x4_to_f4(q4.w, sc);
+        r0.x += v0.x; r0.y += v0.y; r0.z += v0.z; r0.w += v0.w;
+        r1.x += v1.x; r1.y += v1.y; r1.z += v1.z; r1.w += v1.w;
+        r2.x += v2.x; r2.y += v2.y; r2.z += v2.z; r2.w += v2.w;
+        r3.x += v3.x; r3.y += v3.y; r3.z += v3.z; r3.w += v3.w;
+      }
+      const int i4 = tid_global << 2;
+      dst[i4] = r0;
+      dst[i4 + 1] = r1;
+      dst[i4 + 2] = r2;
+      dst[i4 + 3] = r3;
+    }
+  } else {
+    for (int h = tid_global; h < n_half; h += total_threads) {
+      const int i4 = h << 2;
+      float4 a0 = src[i4];
+      float4 a1 = src[i4 + 1];
+      float4 a2 = src[i4 + 2];
+      float4 a3 = src[i4 + 3];
+      const unsigned m = __activemask();
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        const char* base = recv_ring + (static_cast<size_t>(slot) * world + p) * max_bytes;
+        const auto* in_q8_u4 = reinterpret_cast<const uint4*>(base);
+        const auto* in_s8 = reinterpret_cast<const uint8_t*>(base + scale_off);
+        const uint4 q4 = __ldcv(in_q8_u4 + h);
+        uint32_t sc_u32 =
+            ((threadIdx.x & 1) == 0) ? static_cast<uint32_t>(__ldcv(in_s8 + (h >> 1))) : 0u;
+        const uint32_t sc_peer = __shfl_xor_sync(m, sc_u32, 1);
+        if (threadIdx.x & 1) sc_u32 = sc_peer;
+        const float sc = ue8m0_to_f32(static_cast<uint8_t>(sc_u32));
+        const float4 v0 = unpack_fp8x4_to_f4(q4.x, sc);
+        const float4 v1 = unpack_fp8x4_to_f4(q4.y, sc);
+        const float4 v2 = unpack_fp8x4_to_f4(q4.z, sc);
+        const float4 v3 = unpack_fp8x4_to_f4(q4.w, sc);
+        a0.x += v0.x; a0.y += v0.y; a0.z += v0.z; a0.w += v0.w;
+        a1.x += v1.x; a1.y += v1.y; a1.z += v1.z; a1.w += v1.w;
+        a2.x += v2.x; a2.y += v2.y; a2.z += v2.z; a2.w += v2.w;
+        a3.x += v3.x; a3.y += v3.y; a3.z += v3.z; a3.w += v3.w;
+      }
+      dst[i4] = a0;
+      dst[i4 + 1] = a1;
+      dst[i4 + 2] = a2;
+      dst[i4 + 3] = a3;
+    }
+  }
+}
+
 // Phase 1 of 2-phase RS+AG: pack each peer p's shard (src + p * shard_n4) as BF16 into
 // send_ring[(slot * world + p) * max_bytes], set kRdmaScatterFlag in sizes[slot], ring doorbell.
 // When IoBf16 == true, src is BF16 (uint2 = 4 BF16s = 8B) instead of FP32 (float4 = 16B).
@@ -1906,6 +2102,23 @@ int launch_rdma_gather_fused(const void* src, void* dst, int n4, void* send_ring
       static_cast<const float4*>(src), static_cast<float4*>(dst), n4, static_cast<char*>(send_ring),
       static_cast<const char*>(recv_ring), sizes, doorbell, sent, flags, seq, rank, world, slots,
       max_bytes, abort_word, pdl_i, single_rail ? 1 : 0);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_rdma_reduce_sum_fused_fp8(const void* src, void* dst, int n4, void* send_ring,
+                                     const void* recv_ring, uint64_t* sizes, uint64_t* doorbell,
+                                     const uint64_t* sent, const uint64_t* flags, uint64_t* seq,
+                                     int rank, int world, int slots, uint64_t max_bytes,
+                                     const uint64_t* abort_word, uint32_t* staged, bool pdl,
+                                     Stream stream, bool single_rail) {
+  (void)pdl;
+  if (n4 <= 0 || (n4 & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const int n_half = n4 >> 2;
+  const int blocks = std::clamp((n_half + kCollectThreads - 1) / kCollectThreads, 1, 32);
+  dsv41_rdma_reduce_sum_fused_fp8_kernel<<<blocks, kCollectThreads, 0, stream>>>(
+      static_cast<const float4*>(src), static_cast<float4*>(dst), n4, static_cast<char*>(send_ring),
+      static_cast<const char*>(recv_ring), sizes, doorbell, sent, flags, seq, rank, world, slots,
+      max_bytes, abort_word, staged, single_rail ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

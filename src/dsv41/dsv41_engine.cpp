@@ -5427,25 +5427,49 @@ struct DeepSeekV41Engine::Impl {
                   col += lay.wo_a[g].n;
                 }
               }
-              for (size_t b = 0; b < sp_attn_ov_k; ++b) {
-                const uint64_t pa_band = ch.pa + b * split.world * sub_sp_n * d * 2ull;
-                const uint64_t ga_band = ch.ga + b * sub_sp_n * d * 2ull;
-                for (size_t r = 0; r < split.world; ++r) {
-                  const size_t r0_src = r * ch.sp_n + b * sub_sp_n;
-                  if (!mm_rows(sub_sp_n, lay.wo_b, ch.u + r0_src * uw * 2ull, uw,
-                               pa_band + r * sub_sp_n * d * 2ull, false, d, err)) {
+              static const bool sp_wob_full_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_SP_WOB_FULL");
+                return !e || e[0] != '0';
+              }();
+              if (sp_wob_full_on) {
+                // Single saturated M=n_sp_tot wo_b GEMM (reads wo_b weights ONCE instead of 8x!),
+                // then fire banded ga RS on comm_stream with peer_stride=ch.sp_n*d so fmix overlaps!
+                if (!mm_rows(n_sp_tot, lay.wo_b, ch.u, uw, ch.pa, false, d, err)) return false;
+                cudaEventRecord(ov_comp_ev[0], stream);
+                cudaStreamWaitEvent(comm_stream, ov_comp_ev[0], 0);
+                const size_t peer_stride = ch.sp_n * d;
+                for (size_t b = 0; b < sp_attn_ov_k; ++b) {
+                  const size_t off_elems = b * sub_sp_n * d;
+                  if (!rdma.reduce_scatter_sum_bf16(
+                          ch.pa + off_elems * 2ull, ch.ga + off_elems * 2ull, sub_sp_n * d,
+                          cu_comm_stream(), err, /*overlap_mode=*/true, eff_rs_mode, peer_stride)) {
                     if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
                     return false;
                   }
+                  cudaEventRecord(ov_rdma_ev[b], comm_stream);
                 }
-                cudaEventRecord(ov_comp_ev[b], stream);
-                cudaStreamWaitEvent(comm_stream, ov_comp_ev[b], 0);
-                if (!rdma.reduce_scatter_sum_bf16(pa_band, ga_band, sub_sp_n * d, cu_comm_stream(),
-                                                  err, /*overlap_mode=*/true, eff_rs_mode)) {
-                  cudaStreamWaitEvent(stream, ov_comp_ev[b], 0);
-                  return false;
+              } else {
+                for (size_t b = 0; b < sp_attn_ov_k; ++b) {
+                  const uint64_t pa_band = ch.pa + b * split.world * sub_sp_n * d * 2ull;
+                  const uint64_t ga_band = ch.ga + b * sub_sp_n * d * 2ull;
+                  for (size_t r = 0; r < split.world; ++r) {
+                    const size_t r0_src = r * ch.sp_n + b * sub_sp_n;
+                    if (!mm_rows(sub_sp_n, lay.wo_b, ch.u + r0_src * uw * 2ull, uw,
+                                 pa_band + r * sub_sp_n * d * 2ull, false, d, err)) {
+                      if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
+                      return false;
+                    }
+                  }
+                  cudaEventRecord(ov_comp_ev[b], stream);
+                  cudaStreamWaitEvent(comm_stream, ov_comp_ev[b], 0);
+                  if (!rdma.reduce_scatter_sum_bf16(pa_band, ga_band, sub_sp_n * d,
+                                                    cu_comm_stream(), err, /*overlap_mode=*/true,
+                                                    eff_rs_mode)) {
+                    cudaStreamWaitEvent(stream, ov_comp_ev[b], 0);
+                    return false;
+                  }
+                  cudaEventRecord(ov_rdma_ev[b], comm_stream);
                 }
-                cudaEventRecord(ov_rdma_ev[b], comm_stream);
               }
               if (prof_on && split.rank == 0) {
                 cudaStreamSynchronize(stream);

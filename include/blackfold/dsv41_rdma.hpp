@@ -158,6 +158,15 @@ int launch_rdma_gather_fused(const void* src, void* dst, int n4, void* send_ring
                              const uint64_t* abort_word, bool pdl, Stream stream,
                              bool single_rail = false);
 
+// 1-kernel fused vectorized FP8-1x32 decode AllReduce (stage+doorbell+wait+sum in 1 launch,
+// <= 32 co-resident CTAs on GB10, keeps own src in registers when nb16 <= blocks*256!).
+int launch_rdma_reduce_sum_fused_fp8(const void* src, void* dst, int n4, void* send_ring,
+                                     const void* recv_ring, uint64_t* sizes, uint64_t* doorbell,
+                                     const uint64_t* sent, const uint64_t* flags, uint64_t* seq,
+                                     int rank, int world, int slots, uint64_t max_bytes,
+                                     const uint64_t* abort_word, uint32_t* staged, bool pdl,
+                                     Stream stream, bool single_rail = false);
+
 // 2-phase Reduce-Scatter + All-Gather (BF16 wire, 2x less RDMA traffic on world >= 4):
 int launch_rdma_rs_stage_bf16(const void* src, int shard_n4, void* send_ring, uint64_t* sizes,
                               uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int rank,

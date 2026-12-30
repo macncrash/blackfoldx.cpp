@@ -1358,14 +1358,41 @@ struct Dsv41RdmaRing::Impl {
       err = "RDMA ring failed: " + fail_msg;
       return false;
     }
+    auto* d_seq = static_cast<uint64_t*>(d_scalars);
+    auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
+    static const bool fused_sum_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_FUSED_SUM");
+      return !e || e[0] != '0';
+    }();
+    static const size_t single_rail_sum_max = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_RDMA_1RAIL_SUM_MAX"); e && e[0]) {
+        const long p = std::strtol(e, nullptr, 10);
+        if (p >= 0) return static_cast<size_t>(p);
+      }
+      return size_t(0);
+    }();
+    if (fused_sum_on && !overlap_mode && wire_mode == 2 && ((n4 & 7u) == 0u) && n4 <= 61440u) {
+      const uint64_t wbytes =
+          ((static_cast<uint64_t>(n4) * 4ull + static_cast<uint64_t>(n4 >> 3)) + 15ull) & ~15ull;
+      const bool sr = (wbytes <= single_rail_sum_max);
+      int rc = launch_rdma_reduce_sum_fused_fp8(
+          reinterpret_cast<const void*>(src_dev), reinterpret_cast<void*>(dst_dev),
+          static_cast<int>(n4), send_buf.dev, recv_buf.dev, meta_dev(sizes()),
+          meta_dev(doorbell()), meta_dev(sent()), meta_dev(flags()), d_seq,
+          static_cast<int>(rank), static_cast<int>(world), static_cast<int>(cfg.slots),
+          cfg.max_bytes, meta_dev(abort_word()), d_staged, cfg.pdl, stream, sr);
+      if (rc != 0) {
+        err = "launch_rdma_reduce_sum_fused_fp8 failed (rc=" + std::to_string(rc) + ")";
+        return false;
+      }
+      return true;
+    }
     const uint32_t st_blocks =
         overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.stage_blocks, cfg.overlap_blocks))
                      : cfg.stage_blocks;
     const uint32_t co_blocks =
         overlap_mode ? std::max<uint32_t>(1u, std::min(cfg.collect_blocks, cfg.overlap_blocks))
                      : cfg.collect_blocks;
-    auto* d_seq = static_cast<uint64_t*>(d_scalars);
-    auto* d_staged = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_scalars) + 8);
     int rc = launch_rdma_stage(
         reinterpret_cast<const void*>(src_dev), static_cast<int>(n4), send_buf.dev,
         meta_dev(sizes()), meta_dev(doorbell()), meta_dev(sent()), d_seq, static_cast<int>(rank),

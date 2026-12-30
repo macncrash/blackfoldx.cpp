@@ -3242,6 +3242,7 @@ struct DeepSeekV41Engine::Impl {
         if (lay.wo_b.nvfp4_words) {
           (void)mm_rows(sp_pw / 2, lay.wo_b, ch.u, uw, ch.pa, false, cfg.hidden, dummy_err);
           (void)mm_rows(sp_pw, lay.wo_b, ch.u, uw, ch.pa, false, cfg.hidden, dummy_err);
+          (void)mm_rows(m_pw, lay.wo_b, ch.u, uw, ch.pa, false, cfg.hidden, dummy_err);
         }
         if (lay.ratio == 1 && lay.comp_wkv.nvfp4_words)
           (void)mm_rows(sp_pw, lay.comp_wkv, ch.x, cfg.hidden, ch.lat2, false, cfg.head_dim,
@@ -5427,11 +5428,53 @@ struct DeepSeekV41Engine::Impl {
                   col += lay.wo_a[g].n;
                 }
               }
+              static const bool sp_wob_band_nv_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_SP_WOB_BAND_NV");
+                return !e || e[0] != '0';
+              }();
               static const bool sp_wob_full_on = [] {
                 const char* e = std::getenv("BLACKFOLD_DSV41_SP_WOB_FULL");
                 return !e || e[0] != '0';
               }();
-              if (sp_wob_full_on) {
+              const bool use_wob_band_nv =
+                  sp_wob_band_nv_on && (lay.wo_b.nvfp4_words != 0) &&
+                  (lay.wo_b.nvfp4_scales != 0) && !Dsv41NativeKernels::force_exact_moe() &&
+                  ((split.world * sub_sp_n) >= 512) && (((split.world * sub_sp_n) & 511u) == 0);
+              if (use_wob_band_nv) {
+                // Zero-overhead band-permuted NVFP4 wo_b: 1 saturated M=world*sub_sp_n GEMM per
+                // band so ga RS(band 0) overlaps 100% behind wo_b(band 1) with L2-hot weights!
+                const size_t band_m = split.world * sub_sp_n;
+                for (size_t b = 0; b < sp_attn_ov_k; ++b) {
+                  const uint64_t pa_band = ch.pa + b * band_m * d * 2ull;
+                  const uint64_t ga_band = ch.ga + b * sub_sp_n * d * 2ull;
+                  if (native.quantize_bf16_band_to_cached_nvfp4(cu_stream(), ch.u, uw, uw, ch.sp_n,
+                                                                sub_sp_n, b, split.world)) {
+                    if (!mm_rows(band_m, lay.wo_b, ch.u, uw, pa_band, false, d, err,
+                                 /*reuse_x_q8=*/true)) {
+                      if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
+                      return false;
+                    }
+                  } else {
+                    for (size_t r = 0; r < split.world; ++r) {
+                      const size_t r0_src = r * ch.sp_n + b * sub_sp_n;
+                      if (!mm_rows(sub_sp_n, lay.wo_b, ch.u + r0_src * uw * 2ull, uw,
+                                   pa_band + r * sub_sp_n * d * 2ull, false, d, err)) {
+                        if (b > 0) cudaStreamWaitEvent(stream, ov_rdma_ev[b - 1], 0);
+                        return false;
+                      }
+                    }
+                  }
+                  cudaEventRecord(ov_comp_ev[b], stream);
+                  cudaStreamWaitEvent(comm_stream, ov_comp_ev[b], 0);
+                  if (!rdma.reduce_scatter_sum_bf16(pa_band, ga_band, sub_sp_n * d,
+                                                    cu_comm_stream(), err, /*overlap_mode=*/true,
+                                                    eff_rs_mode)) {
+                    cudaStreamWaitEvent(stream, ov_comp_ev[b], 0);
+                    return false;
+                  }
+                  cudaEventRecord(ov_rdma_ev[b], comm_stream);
+                }
+              } else if (sp_wob_full_on) {
                 // Single saturated M=n_sp_tot wo_b GEMM (reads wo_b weights ONCE instead of 8x!),
                 // then fire banded ga RS on comm_stream with peer_stride=ch.sp_n*d so fmix overlaps!
                 if (!mm_rows(n_sp_tot, lay.wo_b, ch.u, uw, ch.pa, false, d, err)) return false;
@@ -8271,11 +8314,16 @@ struct DeepSeekV41Engine::Impl {
         }();
         const int dr_oea_min_k =
             std::clamp(dr_oea_min_k_raw, 1, std::max(1, static_cast<int>(dr.topk)));
+        static const bool dr_b1_oea_on = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_B1_OEA");
+          return !e || e[0] != '0';
+        }();
         static const bool dr_batch_oea_on = [] {
           const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_BATCH_OEA");
           return !e || e[0] != '0';
         }();
-        const bool do_dr_oea = ((N == 1) || dr_batch_oea_on) && lay.experts.is_native &&
+        const bool do_dr_oea = (((N == 1) && dr_b1_oea_on) || ((N > 1) && dr_batch_oea_on)) &&
+                               lay.experts.is_native &&
                                ((dr_oea_thresh > 0.0f && dr_oea_thresh < 1.0f) ||
                                 (dr_oea_rel > 0.0f && dr_oea_rel < 1.0f)) &&
                                dr_oea_min_k < static_cast<int>(dr.topk);
@@ -8378,8 +8426,12 @@ struct DeepSeekV41Engine::Impl {
       }
     }
     // Wave AL: Fused CUDA-graphed 2nd-best alt_1 + (s1, s2) extraction for B=1 speculative tree!
-    // Zero extra RPC, zero extra GPU sync, <0.10 ms inside the existing draft_pass CUDA graph.
-    if (N == 1 && steps >= 1 && dr.tree_s1 && dr.tree_alt_out) {
+    // Skip completely when BLACKFOLD_DSV41_SPEC_TREE=0 to save ~0.25 ms/round on B=1 draft_pass.
+    static const bool dr_spec_tree_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_TREE");
+      return !e || e[0] != '0';
+    }();
+    if (dr_spec_tree_on && N == 1 && steps >= 1 && dr.tree_s1 && dr.tree_alt_out) {
       cudaMemcpyAsync(reinterpret_cast<void*>(dr.tree_alt_out),
                       reinterpret_cast<const void*>(dr.out), 8, cudaMemcpyDeviceToDevice, stream);
       if (launch_mask_logit_dev_f32(dr.local, dr.mk.n_cols, split.rank, dr.out + 8,

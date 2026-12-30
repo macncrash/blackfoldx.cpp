@@ -137,6 +137,12 @@ class Dsv41NativeKernels {
   bool prepare_fused_hc_nvfp4(Stream stream, size_t rows, size_t d, uint8_t** out_nv_q4,
                               uint8_t** out_nv_sf) const;
   void mark_fused_hc_nvfp4(Stream stream, uint64_t x_bf16, size_t rows, size_t d) const;
+  // Quantize band `band_idx` across all `world` SP ranks from rank-major BF16 [world*sp_n, k]
+  // directly into cached NVFP4 [world*sub_sp_n, k] with zero extra reorder traffic, so the
+  // immediately following linear(reuse_x_q8=true) emits contiguous band rows for overlapped RS.
+  bool quantize_bf16_band_to_cached_nvfp4(Stream stream, uint64_t x_bf16, size_t ldx, size_t k,
+                                          size_t sp_n, size_t sub_sp_n, size_t band_idx,
+                                          size_t world) const;
   bool prepare_fused_hc_raw_and_nvfp4(Stream stream, size_t rows, size_t d, uint32_t** out_raw_q4,
                                       uint8_t** out_raw_s8, uint8_t** out_nv_q4,
                                       uint8_t** out_nv_sf) const;

@@ -796,7 +796,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.05f;
+      float def = 1.15f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -809,7 +809,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.055f;
+      float def = 0.045f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -822,7 +822,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.30f;
+      float def = 0.25f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -944,7 +944,7 @@ struct DeepSeekV41Engine::Impl {
     if (!st.think_budget_init) {
       st.think_budget_init = true;
       const int total_budget = max_steps + 1;
-      if (total_budget >= 512 && total_budget <= 16384) {
+      if (total_budget >= 512 && total_budget <= 32768) {
         static const int cap_pct_override = [] {
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_CAP_PCT"); e && e[0]) {
             const long v = std::strtol(e, nullptr, 10);
@@ -975,6 +975,7 @@ struct DeepSeekV41Engine::Impl {
       if (!is_stop_token(last_tok, params)) {
         out_tokens.back() = kThinkCloseId;
         st.in_think = false;
+        st.answer_start_pos = st.seq.size() + 1;
       }
     }
   }
@@ -2472,14 +2473,14 @@ struct DeepSeekV41Engine::Impl {
         return !e || e[0] != '0';
       }();
       static const int decode_fp4_start = [] {
-        int v = 1;
+        int v = 2;
         if (const char* e = std::getenv("BLACKFOLD_DSV41_DECODE_FP4_START_LAYER")) {
           const long p = std::strtol(e, nullptr, 10);
           if (p >= 1 && p <= 10) v = static_cast<int>(p);
         }
         return v;
       }();
-      for (int li = decode_fp4_start; li <= cfg.layers - 1; ++li) {
+      for (int li = decode_fp4_start; li <= cfg.layers - 2; ++li) {
         auto& lay = w.layers[li];
         if (decode_attn_fp4_on) {
           if (!quant_lin(lay.wq_a)) return false;
@@ -10262,7 +10263,9 @@ struct DeepSeekV41Engine::Impl {
     }
     if (is_dsml_token(input_token)) st.in_dsml = true;
     const bool is_long_s = (bucket_for(base_pos + 16, slot_cap) >= 32768);
-    const uint8_t dec_mode = (st.exact_lock || is_long_s) ? 0u : slot_decode_mode(st);
+    const bool is_opening_s = (base_pos < st.prompt_len + 8u);
+    const uint8_t dec_mode =
+        (st.exact_lock || is_long_s || is_opening_s) ? 0u : slot_decode_mode(st);
     const bool relax_active =
         !is_long_s && (effective_relax_margin(dec_mode, /*is_batched=*/false) > 0.0f);
     const double conf_pow =

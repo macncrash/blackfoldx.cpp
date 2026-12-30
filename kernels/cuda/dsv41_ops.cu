@@ -5432,6 +5432,65 @@ k_dsv41_inject_image_embeds(__nv_bfloat16* __restrict__ h,
   }
 }
 
+__global__ void __launch_bounds__(256)
+k_dsv41_prune_singleton_experts(int32_t* __restrict__ pick, float* __restrict__ wts,
+                                int rows, int slots, int top_k, int n_experts,
+                                float singleton_rel, int renorm) {
+  __shared__ int32_t s_cnt[512];
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int e = tid; e < n_experts; e += 256) s_cnt[e] = 0;
+  __syncthreads();
+  const int total = rows * top_k;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int r = idx / top_k;
+    const int k = idx % top_k;
+    const int32_t e = pick[r * slots + k];
+    if (e >= 0 && e < n_experts) atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+  if (tid < rows) {
+    int32_t* rp = pick + tid * slots;
+    float* rw = wts + tid * slots;
+    float w_max = -1.0f;
+    int best_k = -1;
+    float w_old = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      const int32_t e = rp[k];
+      if (e >= 0 && e < n_experts) {
+        const float w = rw[k];
+        w_old += w;
+        if (w > w_max) {
+          w_max = w;
+          best_k = k;
+        }
+      }
+    }
+    if (best_k >= 0 && w_max > 0.0f) {
+      const float cut = singleton_rel * w_max;
+      float w_new = 0.0f;
+      int dropped = 0;
+      for (int k = 0; k < top_k; ++k) {
+        const int32_t e = rp[k];
+        if (e < 0 || e >= n_experts) continue;
+        const float w = rw[k];
+        if (k != best_k && s_cnt[e] == 1 && w < cut) {
+          rp[k] = -1;
+          rw[k] = 0.0f;
+          ++dropped;
+        } else {
+          w_new += w;
+        }
+      }
+      if (dropped > 0 && renorm != 0 && w_new > 1e-12f && w_old > 0.0f) {
+        const float scale = w_old / w_new;
+        for (int k = 0; k < top_k; ++k) {
+          if (rp[k] >= 0 && rp[k] < n_experts) rw[k] *= scale;
+        }
+      }
+    }
+  }
+}
+
 int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
                                 uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
                                 size_t slots, int32_t shared_id, float routed_scaling,
@@ -5446,6 +5505,20 @@ int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t
       static_cast<int>(rows), static_cast<int>(n_experts), static_cast<int>(top_k),
       static_cast<int>(slots), shared_id, routed_scaling, oea_min_k, oea_thresh,
       oea_renorm ? 1 : 0, rel_thresh);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_dsv41_prune_singleton_experts(uint64_t pick_i32, uint64_t wts_f32, size_t rows,
+                                         size_t slots, size_t top_k, size_t n_experts,
+                                         float singleton_rel, bool renorm, Stream stream) {
+  if (rows < 2 || rows > 256 || n_experts == 0 || n_experts > 512 || top_k < 2 || top_k > 16 ||
+      top_k > slots || singleton_rel <= 0.0f) {
+    return 0;
+  }
+  k_dsv41_prune_singleton_experts<<<1, 256, 0, stream>>>(
+      reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
+      static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k),
+      static_cast<int>(n_experts), singleton_rel, renorm ? 1 : 0);
   return static_cast<int>(cudaGetLastError());
 }
 

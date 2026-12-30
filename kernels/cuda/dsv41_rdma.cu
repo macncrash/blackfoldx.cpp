@@ -1358,7 +1358,37 @@ __global__ void __launch_bounds__(kCollectThreads)
   }
 }
 
+// Helper: pack 16 BF16 elements (2 x uint4) into 1 NVFP4 block (uint2 = 8B E2M1 + uint8_t UE4M3).
+// Zero warp shuffles; 100% coalesced 16B loads and 8B/1B stores on GB10 hostReg UMA.
+__device__ __forceinline__ void rdma_pack_bf16x16_to_nvfp4(uint4 lo8, uint4 hi8, uint2& out_q4,
+                                                           uint8_t& out_sc) {
+  const float4 v0 = unpack_bf16x4_to_f4(make_uint2(lo8.x, lo8.y));
+  const float4 v1 = unpack_bf16x4_to_f4(make_uint2(lo8.z, lo8.w));
+  const float4 v2 = unpack_bf16x4_to_f4(make_uint2(hi8.x, hi8.y));
+  const float4 v3 = unpack_bf16x4_to_f4(make_uint2(hi8.z, hi8.w));
+  float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+  am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+  am = fmaxf(am, fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))));
+  am = fmaxf(am, fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w))));
+  const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
+  const __nv_fp8_storage_t sc_raw = __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+  const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
+  const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+  const uint32_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v0.x * inv_sc, v0.y * inv_sc);
+  const uint32_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v0.z * inv_sc, v0.w * inv_sc);
+  const uint32_t b2 = rdma_sm120_cvt_f32x2_e2m1x2(v1.x * inv_sc, v1.y * inv_sc);
+  const uint32_t b3 = rdma_sm120_cvt_f32x2_e2m1x2(v1.z * inv_sc, v1.w * inv_sc);
+  const uint32_t b4 = rdma_sm120_cvt_f32x2_e2m1x2(v2.x * inv_sc, v2.y * inv_sc);
+  const uint32_t b5 = rdma_sm120_cvt_f32x2_e2m1x2(v2.z * inv_sc, v2.w * inv_sc);
+  const uint32_t b6 = rdma_sm120_cvt_f32x2_e2m1x2(v3.x * inv_sc, v3.y * inv_sc);
+  const uint32_t b7 = rdma_sm120_cvt_f32x2_e2m1x2(v3.z * inv_sc, v3.w * inv_sc);
+  out_q4 = make_uint2(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
+                      b4 | (b5 << 8) | (b6 << 16) | (b7 << 24));
+  out_sc = static_cast<uint8_t>(sc_raw);
+}
+
 // Standalone Reduce-Scatter Stage (1x16 NVFP4 E2M1 + UE4M3 wire, 0.5625 B/elem).
+// Vectorized 16-elem/thread (uint4 BF16 loads, uint2 8B E2M1 + coalesced uint8_t scale stores).
 __global__ void __launch_bounds__(kStageThreads)
     dsv41_rdma_rs_stage_nvfp4_kernel(const uint2* __restrict__ src, int shard_n4,
                                      size_t peer_stride_n4, char* send_ring, uint64_t* sizes,
@@ -1389,31 +1419,22 @@ __global__ void __launch_bounds__(kStageThreads)
   const uint64_t q = s_seq;
   const int slot = static_cast<int>(q % slots);
   const int stride = gridDim.x * blockDim.x;
+  const int nb16 = shard_n4 >> 2;
   const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
-  const int t4 = static_cast<int>(threadIdx.x) & 3;
-  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
   for (int p = 0; p < world; ++p) {
     if (p == rank) continue;
-    const uint2* s_in = src + static_cast<size_t>(p) * peer_stride_n4;
+    const uint4* s_in4 = reinterpret_cast<const uint4*>(src + static_cast<size_t>(p) * peer_stride_n4);
     char* s_base = send_ring + (static_cast<size_t>(slot) * world + p) * max_bytes;
-    auto* out_q4 = reinterpret_cast<uint16_t*>(s_base);
+    auto* out_q4 = reinterpret_cast<uint2*>(s_base);
     auto* out_s8 = reinterpret_cast<uint8_t*>(s_base + scale_off);
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
-      const float4 v = unpack_bf16x4_to_f4(s_in[i]);
-      float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-      am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 1, 4));
-      am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 2, 4));
-      const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
-      const __nv_fp8_storage_t sc_raw =
-          __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
-      const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
-      const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
-      const uint8_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v.x * inv_sc, v.y * inv_sc);
-      const uint8_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v.z * inv_sc, v.w * inv_sc);
-      out_q4[i] = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
-      if (t4 == 0) {
-        out_s8[i >> 2] = static_cast<uint8_t>(sc_raw);
-      }
+    for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nb16; blk += stride) {
+      const uint4 lo8 = s_in4[2 * blk + 0];
+      const uint4 hi8 = s_in4[2 * blk + 1];
+      uint2 q4_8b;
+      uint8_t sc_raw;
+      rdma_pack_bf16x16_to_nvfp4(lo8, hi8, q4_8b, sc_raw);
+      out_q4[blk] = q4_8b;
+      out_s8[blk] = sc_raw;
     }
   }
   if (fence_mode) {
@@ -1444,6 +1465,7 @@ __global__ void __launch_bounds__(kStageThreads)
 }
 
 // Standalone Reduce-Scatter Collect (1x16 NVFP4 E2M1 + UE4M3 wire).
+// Vectorized 16-elem/thread: uint2 __ldcv reads from hostReg UMA (223 GB/s vs 83 GB/s uint16!).
 __global__ void __launch_bounds__(kCollectThreads)
     dsv41_rdma_rs_collect_nvfp4_kernel(const uint2* __restrict__ src, uint2* __restrict__ dst_shard,
                                        int shard_n4, size_t peer_stride_n4, const char* recv_ring,
@@ -1461,37 +1483,46 @@ __global__ void __launch_bounds__(kCollectThreads)
     }
   }
   __syncthreads();
-  const uint2* own_in = src + static_cast<size_t>(rank) * peer_stride_n4;
+  const uint4* own_in4 =
+      reinterpret_cast<const uint4*>(src + static_cast<size_t>(rank) * peer_stride_n4);
+  uint4* dst4 = reinterpret_cast<uint4*>(dst_shard);
   const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
   const int stride = gridDim.x * blockDim.x;
-  const int t4 = static_cast<int>(threadIdx.x) & 3;
-  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
-    float4 acc = unpack_bf16x4_to_f4(own_in[i]);
+  const int nb16 = shard_n4 >> 2;
+  for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nb16; blk += stride) {
+    const uint4 lo8 = own_in4[2 * blk + 0];
+    const uint4 hi8 = own_in4[2 * blk + 1];
+    float4 a0 = unpack_bf16x4_to_f4(make_uint2(lo8.x, lo8.y));
+    float4 a1 = unpack_bf16x4_to_f4(make_uint2(lo8.z, lo8.w));
+    float4 a2 = unpack_bf16x4_to_f4(make_uint2(hi8.x, hi8.y));
+    float4 a3 = unpack_bf16x4_to_f4(make_uint2(hi8.z, hi8.w));
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
       const char* in_base = recv_ring + (static_cast<size_t>(slot1) * world + p) * max_bytes;
-      const uint16_t q4 = __ldcv(reinterpret_cast<const uint16_t*>(in_base) + i);
-      uint32_t sc_u32 =
-          (t4 == 0) ? static_cast<uint32_t>(
-                          __ldcv(reinterpret_cast<const uint8_t*>(in_base + scale_off) + (i >> 2)))
-                    : 0u;
-      sc_u32 = __shfl_sync(sub4_mask, sc_u32, 0, 4);
-      const float sc_q = __half2float(
-          __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_u32), __NV_E4M3));
-      const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
-      acc.x += v.x;
-      acc.y += v.y;
-      acc.z += v.z;
-      acc.w += v.w;
+      const uint2 q4_8b = __ldcv(reinterpret_cast<const uint2*>(in_base) + blk);
+      const uint8_t sc_raw = __ldcv(reinterpret_cast<const uint8_t*>(in_base + scale_off) + blk);
+      const float sc_q =
+          __half2float(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
+      const float4 v0 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.x & 0xFFFFu), sc_q);
+      const float4 v1 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.x >> 16), sc_q);
+      const float4 v2 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.y & 0xFFFFu), sc_q);
+      const float4 v3 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.y >> 16), sc_q);
+      a0.x += v0.x; a0.y += v0.y; a0.z += v0.z; a0.w += v0.w;
+      a1.x += v1.x; a1.y += v1.y; a1.z += v1.z; a1.w += v1.w;
+      a2.x += v2.x; a2.y += v2.y; a2.z += v2.z; a2.w += v2.w;
+      a3.x += v3.x; a3.y += v3.y; a3.z += v3.z; a3.w += v3.w;
     }
-    dst_shard[i] = pack_f4_to_bf16x4(acc);
+    const uint2 p0 = pack_f4_to_bf16x4(a0);
+    const uint2 p1 = pack_f4_to_bf16x4(a1);
+    const uint2 p2 = pack_f4_to_bf16x4(a2);
+    const uint2 p3 = pack_f4_to_bf16x4(a3);
+    dst4[2 * blk + 0] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+    dst4[2 * blk + 1] = make_uint4(p2.x, p2.y, p3.x, p3.y);
   }
 }
 
 // Standalone All-Gather Stage (1x16 NVFP4 E2M1 + UE4M3 wire, 0.5625 B/elem):
-// Quantizes src_shard BF16 [shard_n4 x 4] -> wire E2M1 [shard_n4 x 2B] + UE4M3 [shard_n4 / 4 B].
-// Requires (shard_n4 % 8) == 0.
+// Vectorized 16-elem/thread (uint4 BF16 loads, uint2 8B E2M1 + coalesced uint8_t scale stores).
 __global__ void __launch_bounds__(kStageThreads)
     dsv41_rdma_ag_stage_nvfp4_kernel(const uint2* __restrict__ src_shard,
                                      uint2* __restrict__ own_dst, int shard_n4, char* send_ring,
@@ -1521,31 +1552,26 @@ __global__ void __launch_bounds__(kStageThreads)
   const uint64_t q = s_seq;
   const int slot = static_cast<int>(q % slots);
   const int stride = gridDim.x * blockDim.x;
+  const int nb16 = shard_n4 >> 2;
   char* ag_base = send_ring + (static_cast<size_t>(slot) * world + rank) * max_bytes;
   const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
-  auto* ag_q4 = reinterpret_cast<uint16_t*>(ag_base);
+  auto* ag_q4 = reinterpret_cast<uint2*>(ag_base);
   auto* ag_s8 = reinterpret_cast<uint8_t*>(ag_base + scale_off);
   const bool copy_own = (own_dst != nullptr) && (own_dst != src_shard);
-  const int t4 = static_cast<int>(threadIdx.x) & 3;
-  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
-    const uint2 raw = src_shard[i];
-    if (copy_own) own_dst[i] = raw;
-    const float4 v = unpack_bf16x4_to_f4(raw);
-    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 1, 4));
-    am = fmaxf(am, __shfl_xor_sync(sub4_mask, am, 2, 4));
-    const float sc_f = fminf(am * (1.0f / 6.0f), 448.0f);
-    const __nv_fp8_storage_t sc_raw =
-        __nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
-    const float sc_q = __half2float(__nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3));
-    const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
-    const uint8_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v.x * inv_sc, v.y * inv_sc);
-    const uint8_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v.z * inv_sc, v.w * inv_sc);
-    ag_q4[i] = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
-    if (t4 == 0) {
-      ag_s8[i >> 2] = static_cast<uint8_t>(sc_raw);
+  const uint4* src4 = reinterpret_cast<const uint4*>(src_shard);
+  uint4* own4 = reinterpret_cast<uint4*>(own_dst);
+  for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nb16; blk += stride) {
+    const uint4 lo8 = src4[2 * blk + 0];
+    const uint4 hi8 = src4[2 * blk + 1];
+    if (copy_own) {
+      own4[2 * blk + 0] = lo8;
+      own4[2 * blk + 1] = hi8;
     }
+    uint2 q4_8b;
+    uint8_t sc_raw;
+    rdma_pack_bf16x16_to_nvfp4(lo8, hi8, q4_8b, sc_raw);
+    ag_q4[blk] = q4_8b;
+    ag_s8[blk] = sc_raw;
   }
   if (fence_mode) {
     __syncthreads();
@@ -1575,9 +1601,10 @@ __global__ void __launch_bounds__(kStageThreads)
 }
 
 // Standalone All-Gather Collect (1x16 NVFP4 E2M1 + UE4M3 wire):
-// QuantMode == 0: unpack NVFP4 -> BF16 dst
+// QuantMode == 0: unpack NVFP4 -> BF16 dst (vectorized 16-elem/thread uint2 __ldcv + uint4 store)
 // QuantMode == 1: unpack NVFP4 -> BF16 dst + fused Dual-MXFP4 (Raw + H32) from registers
-// QuantMode == 2: direct zero-requant copy wire NVFP4 -> nv_q4_u16 + swizzled nv_sf, plus BF16 dst
+// QuantMode == 2: direct zero-requant copy wire NVFP4 -> nv_q4 + swizzled nv_sf + BF16 dst (16-elem/thread)
+// QuantMode == 3: fused Raw-MXFP4 (1x32) + direct NVFP4 copy (16-elem/thread, 2-thread amax shuffle!)
 template <int QuantMode = 0>
 __global__ void __launch_bounds__(kCollectThreads)
     dsv41_rdma_ag_collect_nvfp4_kernel(uint2* __restrict__ dst, int shard_n4, size_t peer_stride_n4,
@@ -1598,32 +1625,27 @@ __global__ void __launch_bounds__(kCollectThreads)
   __syncthreads();
   const int stride = gridDim.x * blockDim.x;
   const size_t scale_off = static_cast<size_t>(shard_n4) * 2ull;
-  const int t8 = static_cast<int>(threadIdx.x) & 7;
-  const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
-  const int t4 = static_cast<int>(threadIdx.x) & 3;
-  const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
-  const uint32_t d4_u32 = static_cast<uint32_t>(q_out.d4);
-  for (int p = 0; p < world; ++p) {
-    if (p == rank) continue;
-    const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
-    const auto* in_q4 = reinterpret_cast<const uint16_t*>(in_base);
-    const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
-    uint2* out = dst + static_cast<size_t>(p) * peer_stride_n4;
-    const size_t p_g4_base = static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
-      const uint16_t q4 = __ldcv(in_q4 + i);
-      uint32_t sc_u32 = (t4 == 0) ? static_cast<uint32_t>(__ldcv(in_s8 + (i >> 2))) : 0u;
-      sc_u32 = __shfl_sync(sub4_mask, sc_u32, 0, 4);
-      const uint8_t sc_raw = static_cast<uint8_t>(sc_u32);
-      const float sc_q = __half2float(
-          __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
-      const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
-      if constexpr (QuantMode == 1 || QuantMode == 3) {
+  if constexpr (QuantMode == 1) {
+    const int t8 = static_cast<int>(threadIdx.x) & 7;
+    const uint32_t sub8_mask = 0xFFu << (static_cast<int>(threadIdx.x) & 24);
+    const int t4 = static_cast<int>(threadIdx.x) & 3;
+    const uint32_t sub4_mask = 0xFu << (static_cast<int>(threadIdx.x) & 28);
+    for (int p = 0; p < world; ++p) {
+      if (p == rank) continue;
+      const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
+      const auto* in_q4 = reinterpret_cast<const uint16_t*>(in_base);
+      const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
+      uint2* out = dst + static_cast<size_t>(p) * peer_stride_n4;
+      const size_t p_g4_base = static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4;
+      for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < shard_n4; i += stride) {
+        const uint16_t q4 = __ldcv(in_q4 + i);
+        uint32_t sc_u32 = (t4 == 0) ? static_cast<uint32_t>(__ldcv(in_s8 + (i >> 2))) : 0u;
+        sc_u32 = __shfl_sync(sub4_mask, sc_u32, 0, 4);
+        const uint8_t sc_raw = static_cast<uint8_t>(sc_u32);
+        const float sc_q = __half2float(
+            __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
+        const float4 v = rdma_unpack_e2m1x4_scaled(q4, sc_q);
         if (!q_out.skip_bf16_dst) out[i] = pack_f4_to_bf16x4(v);
-      } else {
-        out[i] = pack_f4_to_bf16x4(v);
-      }
-      if constexpr (QuantMode == 1) {
         const size_t g4 = p_g4_base + static_cast<size_t>(i);
         uint16_t raw_u16 = 0u, h32_u16 = 0u;
         uint8_t raw_sc = 127u, h32_sc = 127u;
@@ -1667,25 +1689,100 @@ __global__ void __launch_bounds__(kCollectThreads)
             q_out.h32_s8[g4 >> 3] = h32_sc;
           }
         }
-      } else if constexpr (QuantMode == 2 || QuantMode == 3) {
-        const size_t g4 = p_g4_base + static_cast<size_t>(i);
+      }
+    }
+    return;
+  }
+
+  // Vectorized 16-elem/thread path for QuantMode in {0, 2, 3}:
+  // 2.67x faster hostReg UMA reads (uint2 __ldcv = 223 GB/s vs uint16 = 83 GB/s) + 8B/16B writes!
+  const int nb16 = shard_n4 >> 2;
+  const uint32_t d16_u32 = static_cast<uint32_t>(q_out.d4 >> 2);
+  const size_t valid_n16 = q_out.valid_n4 >> 2;
+  const int t2 = static_cast<int>(threadIdx.x) & 1;
+  for (int p = 0; p < world; ++p) {
+    if (p == rank) continue;
+    const char* in_base = recv_ring + (static_cast<size_t>(slot2) * world + p) * max_bytes;
+    const auto* in_q4 = reinterpret_cast<const uint2*>(in_base);
+    const auto* in_s8 = reinterpret_cast<const uint8_t*>(in_base + scale_off);
+    uint4* out4 = reinterpret_cast<uint4*>(dst + static_cast<size_t>(p) * peer_stride_n4);
+    const size_t p_g16_base = (static_cast<size_t>(p) * peer_stride_n4 + q_out.stripe_off4) >> 2;
+    auto* raw_q4_u2 = reinterpret_cast<uint2*>(q_out.raw_q4_u16);
+    auto* nv_q4_u2 = reinterpret_cast<uint2*>(q_out.nv_q4_u16);
+    for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nb16; blk += stride) {
+      const uint2 q4_8b = __ldcv(in_q4 + blk);
+      const uint8_t sc_raw = __ldcv(in_s8 + blk);
+      const bool need_unpack =
+          (QuantMode == 0) || (QuantMode == 2) || (QuantMode == 3);
+      if constexpr (QuantMode == 0 || QuantMode == 2 || QuantMode == 3) {
+        (void)need_unpack;
+        const float sc_q = __half2float(
+            __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc_raw), __NV_E4M3));
+        const float4 v0 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.x & 0xFFFFu), sc_q);
+        const float4 v1 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.x >> 16), sc_q);
+        const float4 v2 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.y & 0xFFFFu), sc_q);
+        const float4 v3 = rdma_unpack_e2m1x4_scaled(static_cast<uint16_t>(q4_8b.y >> 16), sc_q);
         if constexpr (QuantMode == 3) {
-          uint16_t raw_u16 = 0u;
-          uint8_t raw_sc = 127u;
-          rdma_quant_e2m1_sub8(v.x, v.y, v.z, v.w, sub8_mask, raw_u16, raw_sc);
-          if (g4 < q_out.valid_n4) {
-            q_out.raw_q4_u16[g4] = raw_u16;
-            if (t8 == 0) q_out.raw_s8[g4 >> 3] = raw_sc;
+          if (!q_out.skip_bf16_dst) {
+            const uint2 p0 = pack_f4_to_bf16x4(v0);
+            const uint2 p1 = pack_f4_to_bf16x4(v1);
+            const uint2 p2 = pack_f4_to_bf16x4(v2);
+            const uint2 p3 = pack_f4_to_bf16x4(v3);
+            out4[2 * blk + 0] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+            out4[2 * blk + 1] = make_uint4(p2.x, p2.y, p3.x, p3.y);
           }
-        }
-        if (g4 < q_out.valid_n4) {
-          q_out.nv_q4_u16[g4] = q4;
-          if (t4 == 0) {
-            const uint32_t g4_u32 = static_cast<uint32_t>(g4);
-            const uint32_t row = g4_u32 / d4_u32;
-            const uint32_t kb = (g4_u32 - row * d4_u32) >> 2;
+          float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+          am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+          am = fmaxf(am, fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))));
+          am = fmaxf(am, fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w))));
+          const uint32_t amask = __activemask();
+          am = fmaxf(am, __shfl_xor_sync(amask, am, 1, 2));
+          uint8_t raw_sc = 127u;
+          float inv_sc = 0.0f;
+          if (am > 0.0f && isfinite(am)) {
+            const uint32_t bits = __float_as_uint(am * (1.0f / 6.0f));
+            int exp = static_cast<int>((bits + 0x007FFFFFu) >> 23);
+            exp = max(1, min(254, exp));
+            raw_sc = static_cast<uint8_t>(exp);
+            inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
+          }
+          const uint32_t b0 = rdma_sm120_cvt_f32x2_e2m1x2(v0.x * inv_sc, v0.y * inv_sc);
+          const uint32_t b1 = rdma_sm120_cvt_f32x2_e2m1x2(v0.z * inv_sc, v0.w * inv_sc);
+          const uint32_t b2 = rdma_sm120_cvt_f32x2_e2m1x2(v1.x * inv_sc, v1.y * inv_sc);
+          const uint32_t b3 = rdma_sm120_cvt_f32x2_e2m1x2(v1.z * inv_sc, v1.w * inv_sc);
+          const uint32_t b4 = rdma_sm120_cvt_f32x2_e2m1x2(v2.x * inv_sc, v2.y * inv_sc);
+          const uint32_t b5 = rdma_sm120_cvt_f32x2_e2m1x2(v2.z * inv_sc, v2.w * inv_sc);
+          const uint32_t b6 = rdma_sm120_cvt_f32x2_e2m1x2(v3.x * inv_sc, v3.y * inv_sc);
+          const uint32_t b7 = rdma_sm120_cvt_f32x2_e2m1x2(v3.z * inv_sc, v3.w * inv_sc);
+          const size_t g16 = p_g16_base + static_cast<size_t>(blk);
+          if (g16 < valid_n16) {
+            raw_q4_u2[g16] = make_uint2(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
+                                        b4 | (b5 << 8) | (b6 << 16) | (b7 << 24));
+            if (t2 == 0) q_out.raw_s8[g16 >> 1] = raw_sc;
+            nv_q4_u2[g16] = q4_8b;
+            const uint32_t g16_u32 = static_cast<uint32_t>(g16);
+            const uint32_t row = g16_u32 / d16_u32;
+            const uint32_t kb = g16_u32 - row * d16_u32;
             q_out.nv_sf[rdma_nvfp4_sf_offset(static_cast<int>(row), static_cast<int>(kb),
                                              q_out.kb_pad4)] = sc_raw;
+          }
+        } else {
+          const uint2 p0 = pack_f4_to_bf16x4(v0);
+          const uint2 p1 = pack_f4_to_bf16x4(v1);
+          const uint2 p2 = pack_f4_to_bf16x4(v2);
+          const uint2 p3 = pack_f4_to_bf16x4(v3);
+          out4[2 * blk + 0] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+          out4[2 * blk + 1] = make_uint4(p2.x, p2.y, p3.x, p3.y);
+          if constexpr (QuantMode == 2) {
+            const size_t g16 = p_g16_base + static_cast<size_t>(blk);
+            if (g16 < valid_n16) {
+              nv_q4_u2[g16] = q4_8b;
+              const uint32_t g16_u32 = static_cast<uint32_t>(g16);
+              const uint32_t row = g16_u32 / d16_u32;
+              const uint32_t kb = g16_u32 - row * d16_u32;
+              q_out.nv_sf[rdma_nvfp4_sf_offset(static_cast<int>(row), static_cast<int>(kb),
+                                               q_out.kb_pad4)] = sc_raw;
+            }
           }
         }
       }

@@ -197,6 +197,14 @@ int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t
                                 uint64_t bias_vl_f32 = 0, uint64_t image_mask_u8 = 0,
                                 float rel_thresh = 0.0f);
 
+// Batch-shared-aware singleton expert pruning (1 CTA, CUDA-graph-capturable):
+// Counts expert occurrences across all `rows` in the verify round; always keeps each row's top-1
+// expert AND every expert shared by >=2 rows (0 extra DRAM bytes), while dropping lonely singleton
+// tail experts (count==1 && w < singleton_rel * w_max) and renormalizing kept routed weights.
+int launch_dsv41_prune_singleton_experts(uint64_t pick_i32, uint64_t wts_f32, size_t rows,
+                                         size_t slots, size_t top_k, size_t n_experts,
+                                         float singleton_rel, bool renorm, Stream stream);
+
 // Overwrites rows [dst_row0 .. dst_row0 + span_rows) of h_bf16 ([N, hc, hidden]) across all hc
 // streams with span_embeds_bf16 ([span_rows, hidden]).
 int launch_dsv41_inject_image_embeds(uint64_t h_bf16, uint64_t span_embeds_bf16, size_t dst_row0,

@@ -704,6 +704,7 @@ struct DeepSeekV41Engine::Impl {
     bool in_think = false;
     bool in_dsml = false;
     bool exact_lock = false;
+    size_t answer_start_pos = 0;
     size_t think_tokens = 0;
     size_t think_budget = 0;
     bool think_budget_init = false;
@@ -730,6 +731,7 @@ struct DeepSeekV41Engine::Impl {
     st.in_think = (!st.seq.empty() && st.seq.back() == kThinkOpenId);
     st.in_dsml = false;
     st.exact_lock = false;
+    st.answer_start_pos = st.seq.size();
     st.think_tokens = 0;
     st.think_budget = 0;
     st.think_budget_init = false;
@@ -737,8 +739,12 @@ struct DeepSeekV41Engine::Impl {
 
   static void note_slot_tokens(SlotState& st, const std::vector<int32_t>& toks) {
     for (int32_t t : toks) {
-      if (t == kThinkOpenId) st.in_think = true;
-      else if (t == kThinkCloseId) st.in_think = false;
+      if (t == kThinkOpenId) {
+        st.in_think = true;
+      } else if (t == kThinkCloseId) {
+        st.in_think = false;
+        st.answer_start_pos = st.seq.size();
+      }
       if (is_dsml_token(t)) st.in_dsml = true;
     }
   }
@@ -790,7 +796,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.15f;
+      float def = 1.05f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -803,7 +809,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.045f;
+      float def = 0.055f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -816,7 +822,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.25f;
+      float def = 0.30f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -7034,7 +7040,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_think = [] {
-          float v = 0.52f;
+          float v = 0.56f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7061,7 +7067,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_think_mid = [] {
-          float v = 0.46f;
+          float v = 0.50f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_MID_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -10248,8 +10254,12 @@ struct DeepSeekV41Engine::Impl {
       }
     }
 
-    if (input_token == kThinkCloseId) st.in_think = false;
-    else if (input_token == kThinkOpenId) st.in_think = true;
+    if (input_token == kThinkCloseId) {
+      st.in_think = false;
+      st.answer_start_pos = base_pos + 1;
+    } else if (input_token == kThinkOpenId) {
+      st.in_think = true;
+    }
     if (is_dsml_token(input_token)) st.in_dsml = true;
     const bool is_long_s = (bucket_for(base_pos + 16, slot_cap) >= 32768);
     const uint8_t dec_mode = (st.exact_lock || is_long_s) ? 0u : slot_decode_mode(st);
@@ -10412,7 +10422,11 @@ struct DeepSeekV41Engine::Impl {
       tmp_seq.push_back(input_token);
       for (size_t j = 0; j < k_draft; ++j) {
         const int32_t dtok = static_cast<int32_t>(drafts[j]);
-        const bool ok_relax = (dtok >= 0 && dtok < 128800 && !is_stop_token(dtok, params) &&
+        const size_t tok_pos = base_pos + j;
+        const bool in_exact_opening = (tok_pos < st.prompt_len + 8u) ||
+                                      (!st.in_think && tok_pos < st.answer_start_pos + 8u);
+        const bool ok_relax = (!in_exact_opening && dtok >= 3 && dtok < 128800 &&
+                               !is_stop_token(dtok, params) &&
                                !is_dsml_token(dtok) && dtok != kThinkOpenId &&
                                dtok != kThinkCloseId &&
                                !has_recent_repeat_4gram(tmp_seq, tmp_seq.size(), dtok, 2048));
@@ -10899,8 +10913,12 @@ struct DeepSeekV41Engine::Impl {
         all_greedy && (relax_margin_cfg() > 0.0f || think_relax_margin_cfg() > 0.0f);
     for (size_t b = 0; b < B; ++b) {
       auto& st = slots[slot_ids[b]];
-      if (input_tokens[b] == kThinkCloseId) st.in_think = false;
-      else if (input_tokens[b] == kThinkOpenId) st.in_think = true;
+      if (input_tokens[b] == kThinkCloseId) {
+        st.in_think = false;
+        st.answer_start_pos = base_pos[b] + 1;
+      } else if (input_tokens[b] == kThinkOpenId) {
+        st.in_think = true;
+      }
       if (is_dsml_token(input_tokens[b])) st.in_dsml = true;
       batch_mode = std::min(batch_mode, slot_decode_mode(st));
     }
@@ -10917,7 +10935,11 @@ struct DeepSeekV41Engine::Impl {
         for (size_t j = 0; j < kd; ++j) {
           const int32_t dtok = static_cast<int32_t>(drafts[b][j]);
           const size_t end_p = base_pos[b] + 1 + j;
-          const bool ok_r = (dtok >= 0 && dtok < 128800 && !is_stop_token(dtok, params[b]) &&
+          const size_t tok_pos = base_pos[b] + j;
+          const bool in_exact_opening = (tok_pos < st.prompt_len + 8u) ||
+                                        (!st.in_think && tok_pos < st.answer_start_pos + 8u);
+          const bool ok_r = (!in_exact_opening && dtok >= 3 && dtok < 128800 &&
+                             !is_stop_token(dtok, params[b]) &&
                              !is_dsml_token(dtok) && dtok != kThinkOpenId &&
                              dtok != kThinkCloseId &&
                              !has_recent_repeat_4gram(st.seq, end_p, dtok, 2048));

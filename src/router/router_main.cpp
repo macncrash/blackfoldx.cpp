@@ -253,6 +253,7 @@ struct OpenAiToolCall {
 struct ChatMessage {
   std::string role;
   std::string content;
+  std::string reasoning_content;
   std::string tool_call_id;
   std::string name;
   std::vector<OpenAiToolCall> tool_calls;
@@ -888,6 +889,16 @@ bool parse_message_object(Cursor& c, ChatMessage& msg, std::vector<std::vector<u
       if (!c.parse_string(msg.role)) return false;
     } else if (key == "content") {
       if (!parse_content_value(c, msg.content, images)) return false;
+    } else if (key == "reasoning_content" || key == "thinking") {
+      if (c.peek() == '"') {
+        std::string rc;
+        if (!c.parse_string(rc)) return false;
+        if (key == "reasoning_content" || msg.reasoning_content.empty()) {
+          msg.reasoning_content = std::move(rc);
+        }
+      } else if (!c.skip_value()) {
+        return false;
+      }
     } else if (key == "tool_calls") {
       if (!parse_openai_message_tool_calls(c, msg.tool_calls)) return false;
     } else if (key == "tool_call_id") {
@@ -1602,7 +1613,7 @@ std::string build_deepseek_tools_block(const std::vector<bf::anthropic::ToolDefi
     s += "}";
   }
   s += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke "
-       "tool calls.";
+       "tool calls.\n";
   if (tool_choice_type == "required" || tool_choice_type == "any") {
     s += "\n\nYou MUST call at least one of the provided tools.";
   } else if ((tool_choice_type == "function" || tool_choice_type == "tool") &&
@@ -1669,6 +1680,17 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
                    : std::string();
   const bool has_leading_sys = !messages.empty() && is_system_role(messages.front().role);
 
+  const bool effective_drop = !inject_tools;
+  size_t last_user = 0;
+  bool has_last_user = false;
+  for (size_t i = has_leading_sys ? 1 : 0; i < messages.size(); ++i) {
+    const auto& mi = messages[i];
+    if (mi.role == "user" || is_system_role(mi.role)) {
+      last_user = i;
+      has_last_user = true;
+    }
+  }
+
   std::string out = "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
   if (enable_thinking || has_leading_sys || inject_tools) {
     out.append("<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
@@ -1686,26 +1708,54 @@ std::string format_deepseek_chat(const std::vector<ChatMessage>& messages, bool 
     }
   }
 
+  std::vector<std::string> last_tool_ids;
   size_t idx = has_leading_sys ? 1 : 0;
   while (idx < messages.size()) {
     const ChatMessage& m = messages[idx];
     if (m.role == "tool") {
-      out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
-      bool first_tool = true;
-      while (idx < messages.size() && messages[idx].role == "tool") {
-        if (!first_tool) out.append("\n\n");
-        first_tool = false;
-        out.append("<tool_result>");
-        out.append(messages[idx].content);
-        out.append("</tool_result>");
-        ++idx;
+      size_t end_t = idx;
+      while (end_t < messages.size() && messages[end_t].role == "tool") ++end_t;
+      std::vector<size_t> order;
+      order.reserve(end_t - idx);
+      for (size_t k = idx; k < end_t; ++k) order.push_back(k);
+      if (order.size() > 1 && !last_tool_ids.empty()) {
+        auto rank_of = [&](size_t mi) -> size_t {
+          const std::string& tid = messages[mi].tool_call_id;
+          if (!tid.empty()) {
+            for (size_t r = 0; r < last_tool_ids.size(); ++r) {
+              if (last_tool_ids[r] == tid) return r;
+            }
+          }
+          return last_tool_ids.size() + mi;
+        };
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return rank_of(a) < rank_of(b); });
       }
+      out.append("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+      for (size_t oi = 0; oi < order.size(); ++oi) {
+        if (oi > 0) out.append("\n\n");
+        out.append("<tool_result>");
+        out.append(messages[order[oi]].content);
+        out.append("</tool_result>");
+      }
+      idx = end_t;
       continue;
     }
     if (m.role == "assistant") {
-      out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>");
+      const bool keep_think =
+          enable_thinking && (!effective_drop || (has_last_user && idx > last_user));
+      out.append("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+      if (keep_think) {
+        out.append("<think>");
+        out.append(m.reasoning_content);
+        out.append("</think>");
+      } else {
+        out.append("</think>");
+      }
       out.append(m.content);
+      last_tool_ids.clear();
       if (!m.tool_calls.empty()) {
+        for (const auto& tc : m.tool_calls) last_tool_ids.push_back(tc.id);
         append_dsml_tool_calls(out, m);
       }
       out.append("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");

@@ -796,7 +796,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.15f;
+      float def = 0.85f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -809,7 +809,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.045f;
+      float def = 0.06f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -822,7 +822,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.25f;
+      float def = 0.35f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -10403,6 +10403,20 @@ struct DeepSeekV41Engine::Impl {
       return true;  // let decode_batch_slots run 1-token step cleanly
     }
 
+    // If any drafted token enters DSML tool-call markup, force exact top-6 MoE & zero relaxation
+    // for this round so tool-call headers (<｜DSML｜ calls> / invoke / parameter) stay exact.
+    uint8_t eff_dec_mode = dec_mode;
+    bool eff_relax_active = relax_active;
+    if (eff_dec_mode != 0u) {
+      for (size_t j = 0; j < k_draft; ++j) {
+        if (is_dsml_token(static_cast<int32_t>(drafts[j]))) {
+          eff_dec_mode = 0u;
+          eff_relax_active = false;
+          break;
+        }
+      }
+    }
+
     const size_t alt_row0 = 1 + k_draft;
     const size_t R = alt_row0 + k_alt;
     int64_t rids[kRoundMaxRows]{};
@@ -10419,7 +10433,7 @@ struct DeepSeekV41Engine::Impl {
     }
 
     uint64_t relax_mask = 0ull;
-    if (relax_active && !used_sam && k_draft > 0) {
+    if (eff_relax_active && !used_sam && k_draft > 0) {
       // Build virtual sequence to guard against 4-gram repetition loops on relaxed draft accepts.
       std::vector<int32_t> tmp_seq;
       const size_t tail_keep = std::min<size_t>(st.seq.size(), 2052);
@@ -10430,7 +10444,7 @@ struct DeepSeekV41Engine::Impl {
         const int32_t dtok = static_cast<int32_t>(drafts[j]);
         const size_t tok_pos = base_pos + j;
         const bool in_exact_opening = (tok_pos < st.prompt_len + 8u) ||
-                                      (!st.in_think && tok_pos < st.answer_start_pos + 8u);
+                                      (!st.in_think && tok_pos < st.answer_start_pos + 16u);
         const bool ok_relax = (!in_exact_opening && dtok >= 3 && dtok < 128800 &&
                                !is_stop_token(dtok, params) &&
                                !is_dsml_token(dtok) && dtok != kThinkOpenId &&
@@ -10470,20 +10484,20 @@ struct DeepSeekV41Engine::Impl {
       int rslots[kRoundMaxRows]{};
       for (size_t i = 0; i < R; ++i) rslots[i] = slot_id;
       if (!send_verify_tree_slot_cmd(slot_id, absorb_dpool, true, k_alt, alt_row0, rids, rpos,
-                                     tails.data(), R, err, dec_mode, relax_mask)) {
+                                     tails.data(), R, err, eff_dec_mode, relax_mask)) {
         return false;
       }
       if (!verify_round_core(nullptr, 0, tails.data(), rslots, rids, rpos, R, false, absorb_dpool,
-                             err, 0, true, k_alt, alt_row0, dec_mode, relax_mask)) {
+                             err, 0, true, k_alt, alt_row0, eff_dec_mode, relax_mask)) {
         return false;
       }
     } else {
       for (size_t j = 0; j < R; ++j) st.seq.push_back(static_cast<int32_t>(rids[j]));
-      if (!send_verify_slot_cmd(slot_id, absorb_dpool, true, st.seq, rids, rpos, R, err, dec_mode,
-                                relax_mask))
+      if (!send_verify_slot_cmd(slot_id, absorb_dpool, true, st.seq, rids, rpos, R, err,
+                                eff_dec_mode, relax_mask))
         return false;
       if (!verify_round(st.seq.data(), st.seq.size(), rids, rpos, R, err, 0, slot_id, false,
-                        absorb_dpool, true, dec_mode, relax_mask)) {
+                        absorb_dpool, true, eff_dec_mode, relax_mask)) {
         return false;
       }
     }

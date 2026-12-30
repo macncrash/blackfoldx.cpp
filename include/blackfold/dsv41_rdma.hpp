@@ -338,7 +338,7 @@ class Dsv41RdmaRing {
   bool all_gather_bf16(uint64_t src_shard_bf16, uint64_t dst_bf16, size_t shard_elems,
                        Stream stream, std::string& err, bool overlap_mode = false,
                        bool fp8_wire = true, const RdmaAgQuantOut* quant_out = nullptr,
-                       bool nvfp4_wire = false);
+                       bool nvfp4_wire = false, size_t peer_stride_elems = 0);
 
   uint32_t num_rails() const;
   uint32_t qps_per_peer() const;

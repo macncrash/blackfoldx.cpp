@@ -892,6 +892,161 @@ k_local_argmax_refine_bf16(const float* __restrict__ logits, uint64_t ld, int n,
   }
 }
 
+__global__ void __launch_bounds__(1024)
+k_local_argmax_refine_bf16_relax(const float* __restrict__ logits, uint64_t ld, int n,
+                                 const __nv_bfloat16* __restrict__ x_bf16, uint64_t ldx,
+                                 const __nv_bfloat16* __restrict__ w_bf16, int d,
+                                 uint32_t rank, const int32_t* __restrict__ relax_drafts,
+                                 float* __restrict__ out_quad) {
+  const int r = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float* row = logits + uint64_t(r) * ld;
+  const float ninf = -__int_as_float(0x7f800000);
+
+  // Stage 1: Each thread finds top-2 across stride-1024; 32 warps extract top-64 candidates.
+  float bv1 = ninf, bv2 = ninf;
+  int bi1 = 0x7fffffff, bi2 = 0x7fffffff;
+  for (int i = tid; i < n; i += 1024) {
+    const float v = row[i];
+    if (v != v) continue;
+    if (v > bv1 || (v == bv1 && i < bi1)) {
+      bv2 = bv1;
+      bi2 = bi1;
+      bv1 = v;
+      bi1 = i;
+    } else if (v > bv2 || (v == bv2 && i < bi2)) {
+      bv2 = v;
+      bi2 = i;
+    }
+  }
+  float wv = bv1;
+  int wi = bi1;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, wv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, wi, off);
+    if (ov > wv || (ov == wv && oi < wi)) {
+      wv = ov;
+      wi = oi;
+    }
+  }
+  const int best1_i = __shfl_sync(0xffffffffu, wi, 0);
+  __shared__ int scand[64];
+  __shared__ float sval[64];
+  __shared__ float s_wsum[32];
+  __shared__ float s_best_v;
+  __shared__ int s_best_i;
+  __shared__ float s_draft_v;
+  if (lane == 0) scand[warp] = best1_i;
+
+  float wv2 = (bi1 == best1_i) ? bv2 : bv1;
+  int wi2 = (bi1 == best1_i) ? bi2 : bi1;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, wv2, off);
+    const int oi = __shfl_down_sync(0xffffffffu, wi2, off);
+    if (ov > wv2 || (ov == wv2 && oi < wi2)) {
+      wv2 = ov;
+      wi2 = oi;
+    }
+  }
+  if (lane == 0) scand[32 + warp] = wi2;
+
+  __shared__ uint4 sx[1024];
+  const int d8 = d >> 3;
+  const uint4* x4 = reinterpret_cast<const uint4*>(x_bf16 + uint64_t(r) * ldx);
+  for (int k = tid; k < d8; k += 1024) sx[k] = x4[k];
+  __syncthreads();
+
+  // Stage 2: Exact FP32 dot product of 64 candidates against BF16 lm_head.
+  for (int pass = 0; pass < 2; ++pass) {
+    const int cid = pass * 32 + warp;
+    const int idx = scand[cid];
+    if (idx >= 0 && idx < n) {
+      const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + uint64_t(idx) * d);
+      float acc = 0.0f;
+      for (int k = lane; k < d8; k += 32) acc = dot_bf16_u4_f32(sx[k], w4[k], acc);
+      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+      if (lane == 0) sval[cid] = acc;
+    } else {
+      if (lane == 0) sval[cid] = ninf;
+    }
+  }
+  // Exact BF16 dot product for the drafted token if owned by this rank's vocab shard.
+  if (warp == 0) {
+    const int32_t d_glob = (relax_drafts != nullptr) ? relax_drafts[r] : -1;
+    const int64_t d_loc = static_cast<int64_t>(d_glob) - static_cast<int64_t>(rank) * n;
+    if (d_glob >= 0 && d_loc >= 0 && d_loc < n) {
+      const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + uint64_t(d_loc) * d);
+      float acc = 0.0f;
+      for (int k = lane; k < d8; k += 32) acc = dot_bf16_u4_f32(sx[k], w4[k], acc);
+      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+      if (lane == 0) s_draft_v = acc;
+    } else {
+      if (lane == 0) s_draft_v = ninf;
+    }
+  }
+  __syncthreads();
+
+  // Stage 3: Warp 0 reduces all 64 exact BF16 candidate logits.
+  if (warp == 0) {
+    float fv = sval[lane];
+    int fi = scand[lane];
+    const float fv2 = sval[32 + lane];
+    const int fi2 = scand[32 + lane];
+    if (fi2 < n && (fv2 > fv || (fv2 == fv && fi2 < fi))) {
+      fv = fv2;
+      fi = fi2;
+    }
+    if (fi >= n) {
+      fv = ninf;
+      fi = 0x7fffffff;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, fv, off);
+      const int oi = __shfl_down_sync(0xffffffffu, fi, off);
+      if (ov > fv || (ov == fv && oi < fi)) {
+        fv = ov;
+        fi = oi;
+      }
+    }
+    if (lane == 0) {
+      s_best_v = (fi == 0x7fffffff) ? ninf : fv;
+      s_best_i = fi;
+    }
+  }
+  __syncthreads();
+
+  // Stage 4: Fast L2-hot local sum_exp centered at s_best_v (skipped if no relaxation candidate).
+  const int32_t d_glob = (relax_drafts != nullptr) ? relax_drafts[r] : -1;
+  float loc_z = 1.0f;
+  if (d_glob >= 0 && s_best_v > -1e20f) {
+    const float mref = s_best_v;
+    float psum = 0.0f;
+    for (int i = tid; i < n; i += 1024) {
+      const float v = row[i];
+      if (v == v && v > mref - 20.0f) {
+        psum += expf(fminf(v - mref, 0.0f));
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, off);
+    if (lane == 0) s_wsum[warp] = psum;
+    __syncthreads();
+    if (warp == 0) {
+      float z = s_wsum[lane];
+      for (int off = 16; off > 0; off >>= 1) z += __shfl_down_sync(0xffffffffu, z, off);
+      if (lane == 0) loc_z = fmaxf(z, 1.0f);
+    }
+  }
+  if (tid == 0) {
+    const uint32_t out_i = (s_best_i == 0x7fffffff) ? 0x7fffffffu : static_cast<uint32_t>(s_best_i);
+    out_quad[r * 4 + 0] = s_best_v;
+    out_quad[r * 4 + 1] = __uint_as_float(out_i);
+    out_quad[r * 4 + 2] = s_draft_v;
+    out_quad[r * 4 + 3] = loc_z;
+  }
+}
+
 __global__ void __launch_bounds__(256)
 k_pack_route_u32(const int32_t* __restrict__ pick, const float* __restrict__ wts,
                  uint32_t* __restrict__ out_u32, size_t count) {
@@ -933,6 +1088,59 @@ k_reduce_sharded_argmax_f32(const float* __restrict__ gathered_pairs, int rows,
     }
   }
   out_u32[r] = (best_global == 0x7fffffffu) ? 0u : best_global;
+}
+
+__global__ void __launch_bounds__(64)
+k_reduce_sharded_argmax_relax_f32(const float* __restrict__ gathered_quads, int rows,
+                                  size_t rank_stride_f32, int world, uint32_t shard_n,
+                                  const int32_t* __restrict__ relax_drafts, float relax_margin,
+                                  float relax_p_min, float relax_ratio_min,
+                                  uint32_t* __restrict__ out_u32) {
+  const int r = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+  if (r >= rows) return;
+  const float ninf = -__int_as_float(0x7f800000);
+  float bv = ninf;
+  uint32_t best_global = 0x7fffffffu;
+  float draft_v = ninf;
+  for (int k = 0; k < world; ++k) {
+    const size_t off = static_cast<size_t>(k) * rank_stride_f32 + static_cast<size_t>(r) * 4u;
+    const float v = gathered_quads[off + 0];
+    const uint32_t li = __float_as_uint(gathered_quads[off + 1]);
+    const float dv = gathered_quads[off + 2];
+    if (dv == dv && dv > draft_v) draft_v = dv;
+    if (li == 0x7fffffffu || v != v) continue;
+    const uint32_t gi = static_cast<uint32_t>(k) * shard_n + li;
+    if (v > bv || (v == bv && gi < best_global)) {
+      bv = v;
+      best_global = gi;
+    }
+  }
+  uint32_t picked = (best_global == 0x7fffffffu) ? 0u : best_global;
+  const int32_t d_glob = (relax_drafts != nullptr) ? relax_drafts[r] : -1;
+  // Never override control/special tokens (BOS=0, EOS=1, PAD=2, <think>, </think>, <｜DSML｜>, >=128800).
+  if (relax_margin > 0.0f && picked >= 3u && picked < 128800u && d_glob >= 3 && d_glob < 128800 &&
+      static_cast<uint32_t>(d_glob) != picked && draft_v > -1e20f && bv > -1e20f) {
+    const float diff = bv - draft_v;
+    if (diff <= relax_margin) {
+      const float ratio = expf(-fmaxf(diff, 0.0f));
+      if (ratio >= relax_ratio_min) {
+        float glob_z = 0.0f;
+        for (int k = 0; k < world; ++k) {
+          const size_t off = static_cast<size_t>(k) * rank_stride_f32 + static_cast<size_t>(r) * 4u;
+          const float lv = gathered_quads[off + 0];
+          const float lz = gathered_quads[off + 3];
+          if (lv > bv - 20.0f && lz == lz && lz > 0.0f) {
+            glob_z += lz * expf(fminf(lv - bv, 0.0f));
+          }
+        }
+        const float p_d = ratio / fmaxf(glob_z, 1.0f);
+        if (p_d >= relax_p_min) {
+          picked = static_cast<uint32_t>(d_glob);
+        }
+      }
+    }
+  }
+  out_u32[r] = picked;
 }
 
 __global__ void __launch_bounds__(256)
@@ -1371,6 +1579,34 @@ int launch_local_argmax_refine_bf16(uint64_t logits_f32, size_t ld, size_t n,
       reinterpret_cast<const __nv_bfloat16*>(x_bf16), ldx,
       reinterpret_cast<const __nv_bfloat16*>(head_bf16), static_cast<int>(d),
       reinterpret_cast<float*>(out_pair_f32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_local_argmax_refine_bf16_relax(uint64_t logits_f32, size_t ld, size_t n,
+                                          uint64_t x_bf16, size_t ldx, uint64_t head_bf16, size_t d,
+                                          size_t rows, uint32_t rank, uint64_t relax_drafts_i32,
+                                          uint64_t out_quad_f32, Stream stream) {
+  if (rows == 0 || n == 0) return 0;
+  k_local_argmax_refine_bf16_relax<<<static_cast<uint32_t>(rows), 1024, 0, stream>>>(
+      reinterpret_cast<const float*>(logits_f32), ld, static_cast<int>(n),
+      reinterpret_cast<const __nv_bfloat16*>(x_bf16), ldx,
+      reinterpret_cast<const __nv_bfloat16*>(head_bf16), static_cast<int>(d), rank,
+      reinterpret_cast<const int32_t*>(relax_drafts_i32), reinterpret_cast<float*>(out_quad_f32));
+  return static_cast<int>(cudaGetLastError());
+}
+
+int launch_reduce_sharded_argmax_relax_f32(uint64_t gathered_quads_f32, size_t rows,
+                                           size_t rank_stride_f32, size_t world, size_t shard_n,
+                                           uint64_t relax_drafts_i32, float relax_margin,
+                                           float relax_p_min, float relax_ratio_min,
+                                           uint64_t out_u32, Stream stream) {
+  if (rows == 0 || world == 0) return 0;
+  const uint32_t grid = static_cast<uint32_t>((rows + 63) / 64);
+  k_reduce_sharded_argmax_relax_f32<<<grid, 64, 0, stream>>>(
+      reinterpret_cast<const float*>(gathered_quads_f32), static_cast<int>(rows), rank_stride_f32,
+      static_cast<int>(world), static_cast<uint32_t>(shard_n),
+      reinterpret_cast<const int32_t*>(relax_drafts_i32), relax_margin, relax_p_min,
+      relax_ratio_min, reinterpret_cast<uint32_t*>(out_u32));
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -3096,7 +3332,8 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
                        const float* __restrict__ bias_vl, const uint8_t* __restrict__ image_mask,
                        int32_t* __restrict__ pick, float* __restrict__ wts,
                        int rows, int n_experts, int top_k, int slots, int32_t shared_id,
-                       float routed_scaling, int oea_min_k, float oea_thresh, int oea_renorm) {
+                       float routed_scaling, int oea_min_k, float oea_thresh, int oea_renorm,
+                       float rel_thresh) {
   const int r = static_cast<int>(blockIdx.x);
   if (r >= rows || top_k <= 0 || top_k > 16 || top_k > slots) return;
 
@@ -3221,7 +3458,9 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
   }
 
   const int eff_min_k = (oea_min_k < 1) ? 1 : ((oea_min_k > top_k) ? top_k : oea_min_k);
-  if (oea_thresh > 0.0f && oea_thresh < 1.0f && eff_min_k < top_k && w_tot > 0.0f) {
+  const bool do_cum = (oea_thresh > 0.0f && oea_thresh < 1.0f);
+  const bool do_rel = (rel_thresh > 0.0f && rel_thresh < 1.0f);
+  if ((do_cum || do_rel) && eff_min_k < top_k && w_tot > 0.0f) {
     int32_t idx[16];
     float val[16];
     for (int k = 0; k < top_k; ++k) {
@@ -3240,13 +3479,15 @@ k_dsv41_route_topk_oea(const float* __restrict__ logits, const float* __restrict
       idx[j + 1] = ki;
       val[j + 1] = kv;
     }
-    const float target = oea_thresh * w_tot;
+    const float target = do_cum ? (oea_thresh * w_tot) : (2.0f * w_tot);
+    const float min_val = do_rel ? (rel_thresh * val[0]) : -1.0f;
     float cum_w = 0.0f;
     int kept = 0;
     for (int i = 0; i < top_k; ++i) {
+      if (kept >= eff_min_k && do_rel && val[i] < min_val) break;
       cum_w += val[i];
       ++kept;
-      if (kept >= eff_min_k && cum_w >= target) break;
+      if (kept >= eff_min_k && do_cum && cum_w >= target) break;
     }
     if (kept < top_k) {
       for (int i = kept; i < top_k; ++i) {
@@ -5195,7 +5436,7 @@ int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t
                                 uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
                                 size_t slots, int32_t shared_id, float routed_scaling,
                                 int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream,
-                                uint64_t bias_vl_f32, uint64_t image_mask_u8) {
+                                uint64_t bias_vl_f32, uint64_t image_mask_u8, float rel_thresh) {
   if (rows == 0 || n_experts == 0 || n_experts > 512 || top_k == 0 || top_k > 16 || top_k > slots)
     return 0;
   k_dsv41_route_topk_oea<<<static_cast<uint32_t>(rows), 128, 0, stream>>>(
@@ -5204,7 +5445,7 @@ int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t
       reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
       static_cast<int>(rows), static_cast<int>(n_experts), static_cast<int>(top_k),
       static_cast<int>(slots), shared_id, routed_scaling, oea_min_k, oea_thresh,
-      oea_renorm ? 1 : 0);
+      oea_renorm ? 1 : 0, rel_thresh);
   return static_cast<int>(cudaGetLastError());
 }
 

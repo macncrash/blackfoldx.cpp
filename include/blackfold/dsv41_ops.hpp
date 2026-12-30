@@ -68,6 +68,12 @@ int launch_local_argmax_rows_f32(uint64_t logits_f32, size_t ld, size_t n, size_
 int launch_local_argmax_refine_bf16(uint64_t logits_f32, size_t ld, size_t n,
                                     uint64_t x_bf16, size_t ldx, uint64_t head_bf16, size_t d,
                                     size_t rows, uint64_t out_pair_f32, Stream stream);
+// HeadScreen + exact BF16 draft-token score + local partition sum_exp for near-max spec verify.
+// Writes [rows, 4] = {local_max_bf16, u32_bits(local_idx), local_draft_bf16, local_sum_exp}.
+int launch_local_argmax_refine_bf16_relax(uint64_t logits_f32, size_t ld, size_t n,
+                                          uint64_t x_bf16, size_t ldx, uint64_t head_bf16, size_t d,
+                                          size_t rows, uint32_t rank, uint64_t relax_drafts_i32,
+                                          uint64_t out_quad_f32, Stream stream);
 // Pack/unpack (int32 pick, float wt) into 1x uint32 (low 16b = int16 pick, high 16b = bf16 wt)
 // to halve prefill SP router All-Gather bytes and RDMA sync count.
 int launch_pack_route_u32(uint64_t pick_i32, uint64_t wts_f32, uint64_t out_u32, size_t count,
@@ -77,6 +83,11 @@ int launch_unpack_route_u32(uint64_t in_u32, uint64_t pick_i32, uint64_t wts_f32
 int launch_reduce_sharded_argmax_f32(uint64_t gathered_pairs_f32, size_t rows,
                                      size_t rank_stride_f32, size_t world, size_t shard_n,
                                      uint64_t out_u32, Stream stream);
+int launch_reduce_sharded_argmax_relax_f32(uint64_t gathered_quads_f32, size_t rows,
+                                           size_t rank_stride_f32, size_t world, size_t shard_n,
+                                           uint64_t relax_drafts_i32, float relax_margin,
+                                           float relax_p_min, float relax_ratio_min,
+                                           uint64_t out_u32, Stream stream);
 int launch_row_target_logprob_f32(uint64_t logits_f32, size_t ld, size_t vocab,
                                   const uint64_t targets_i32, uint64_t out_lp_f32, size_t rows,
                                   Stream stream);
@@ -177,13 +188,14 @@ int launch_oea_prune_pick(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size
                           size_t top_k, int min_k, float cum_thresh, bool renorm, Stream stream);
 
 // Fused DSV4.1 gate sqrt(softplus(logits)) + bias-steered top-k + norm/scale + shared slot
-// + optional in-register OEA pruning (set oea_thresh <= 0.0f || oea_thresh >= 1.0f to disable).
+// + optional in-register OEA & relative-weight tail pruning (val[i] < rel_thresh * val[0]).
 // Optional bias_vl_f32 + image_mask_u8 (1 per image-span row) switches router bias to bias_vl.
 int launch_dsv41_route_topk_oea(uint64_t logits_f32, uint64_t bias_f32, uint64_t pick_i32,
                                 uint64_t wts_f32, size_t rows, size_t n_experts, size_t top_k,
                                 size_t slots, int32_t shared_id, float routed_scaling,
                                 int oea_min_k, float oea_thresh, bool oea_renorm, Stream stream,
-                                uint64_t bias_vl_f32 = 0, uint64_t image_mask_u8 = 0);
+                                uint64_t bias_vl_f32 = 0, uint64_t image_mask_u8 = 0,
+                                float rel_thresh = 0.0f);
 
 // Overwrites rows [dst_row0 .. dst_row0 + span_rows) of h_bf16 ([N, hc, hidden]) across all hc
 // streams with span_embeds_bf16 ([span_rows, hidden]).

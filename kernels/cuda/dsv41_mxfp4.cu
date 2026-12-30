@@ -5381,6 +5381,51 @@ __device__ __forceinline__ void decode_w2_body(
     const float sc2 = ue8m0_to_f32(ld_global_cs_u8(s2_b + b));
     const uint4 pk2 = ld_global_nc_na_u4(w2_16 + b);
     const uint32_t w2w[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    if (a_vec16) {
+      __half2 ba2[kC];
+#pragma unroll
+      for (int m = 0; m < kC; ++m) ba2[m] = __float2half2_rn(0.0f);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const uint32_t p2 = w2w[q];
+        const __half2 w2h0 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>(p2 & 0xFFu), __NV_E2M1));
+        const __half2 w2h1 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>((p2 >> 8) & 0xFFu), __NV_E2M1));
+        const __half2 w2h2 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>((p2 >> 16) & 0xFFu), __NV_E2M1));
+        const __half2 w2h3 = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>((p2 >> 24) & 0xFFu), __NV_E2M1));
+#pragma unroll
+        for (int m = 0; m < kC; ++m) {
+          if (m < count) {
+            const uint4 av = reinterpret_cast<const uint4*>(aptrs[m])[b * 4 + q];
+            const __half2 ah0 =
+                __float22half2_rn(make_float2(bf16_lo_to_f32(av.x), bf16_hi_to_f32(av.x)));
+            const __half2 ah1 =
+                __float22half2_rn(make_float2(bf16_lo_to_f32(av.y), bf16_hi_to_f32(av.y)));
+            const __half2 ah2 =
+                __float22half2_rn(make_float2(bf16_lo_to_f32(av.z), bf16_hi_to_f32(av.z)));
+            const __half2 ah3 =
+                __float22half2_rn(make_float2(bf16_lo_to_f32(av.w), bf16_hi_to_f32(av.w)));
+            ba2[m] = __hfma2(w2h0, ah0, ba2[m]);
+            ba2[m] = __hfma2(w2h1, ah1, ba2[m]);
+            ba2[m] = __hfma2(w2h2, ah2, ba2[m]);
+            ba2[m] = __hfma2(w2h3, ah3, ba2[m]);
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < kC; ++m) {
+        if (m < count) {
+          const float2 fa = __half22float2(ba2[m]);
+          acc[m] = fmaf(fa.x + fa.y, sc2, acc[m]);
+        }
+      }
+      continue;
+    }
+#endif
     float w2f[8];
     float ba[kC] = {};
 #pragma unroll

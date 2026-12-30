@@ -6262,7 +6262,8 @@ struct DeepSeekV41Engine::Impl {
           rids[j] = seq[start + j];
           rpos[j] = static_cast<int64_t>(start + j);
         }
-        if (!verify_round(seq, seq_len, rids, rpos, n, err, 0, 0, true, true)) {
+        if (!verify_round(seq, seq_len, rids, rpos, n, err, 0, 0, true, true,
+                          /*greedy_argmax=*/false, /*decode_mode=*/0u)) {
           clear_prefix_caches();
           return false;
         }
@@ -9686,7 +9687,7 @@ struct DeepSeekV41Engine::Impl {
         rpos[j] = static_cast<int64_t>(start + j);
       }
       if (!verify_round(st.seq.data(), seq_len, rids, rpos, n, err, 0, slot_id, false,
-                        absorb_dpool)) {
+                        absorb_dpool, /*greedy_argmax=*/false, /*decode_mode=*/0u)) {
         if (slot_id == 0) clear_prefix_caches();
         return false;
       }

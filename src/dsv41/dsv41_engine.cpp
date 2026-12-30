@@ -4491,8 +4491,10 @@ struct DeepSeekV41Engine::Impl {
     // AOT RING=1 SPLITS=8 kernels exist only for NBLK in {4, 5, 20} (comp_kk == 0, <= 32, or >= topk).
     // For intermediate comp_kk (33..topk-1), route through ring_mode=false + one_split=true
     // (RING=0, SPLITS=1, FINAL=1), which has every power-of-2 NBLK variant {5, 6, 8, 12, 20}.
+    // Use RING=1 SPLITS=8 only for single-token warm replay (n==1); multi-token short
+    // suffix prefills (n=2..16) route through RING=0 SPLITS=1 (one_split) with padded cidx.
     const bool ring_mode =
-        (n <= kRingExtra) &&
+        (n == 1) &&
         (lay.ratio == 0 || comp_kk <= 32 || comp_kk >= size_t(cfg.index_topk));
     const bool one_split = (!ring_mode && n <= tri::kDecodeRowsDefault);
 

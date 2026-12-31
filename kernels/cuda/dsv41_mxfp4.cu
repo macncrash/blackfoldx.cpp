@@ -5091,13 +5091,29 @@ k_mxfp4_moe_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restrict
   const uint4* x8 = reinterpret_cast<const uint4*>(xrow);
 
   float g = 0.0f, u = 0.0f;
-  for (int b = lane; b < nb; b += 32) {
-    const float sc1 = ue8m0_to_f32(ld_global_cs_u8(s1_b + b));
-    const float sc3 = ue8m0_to_f32(ld_global_cs_u8(s3_b + b));
-    const uint4 pk1 = ld_global_nc_na_u4(w1_16 + b);
-    const uint4 pk3 = ld_global_nc_na_u4(w3_16 + b);
-    const uint32_t w1w[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
-    const uint32_t w3w[4] = {pk3.x, pk3.y, pk3.z, pk3.w};
+  if (lane < nb) {
+    uint8_t s1_cur = ld_global_cs_u8(s1_b + lane);
+    uint8_t s3_cur = ld_global_cs_u8(s3_b + lane);
+    uint4 pk1_cur = ld_global_nc_na_u4(w1_16 + lane);
+    uint4 pk3_cur = ld_global_nc_na_u4(w3_16 + lane);
+    for (int b = lane; b < nb; b += 32) {
+      const int b_next = b + 32;
+      uint8_t s1_nxt = 0u, s3_nxt = 0u;
+      uint4 pk1_nxt{}, pk3_nxt{};
+      if (b_next < nb) {
+        s1_nxt = ld_global_cs_u8(s1_b + b_next);
+        s3_nxt = ld_global_cs_u8(s3_b + b_next);
+        pk1_nxt = ld_global_nc_na_u4(w1_16 + b_next);
+        pk3_nxt = ld_global_nc_na_u4(w3_16 + b_next);
+      }
+      const float sc1 = ue8m0_to_f32(s1_cur);
+      const float sc3 = ue8m0_to_f32(s3_cur);
+      const uint32_t w1w[4] = {pk1_cur.x, pk1_cur.y, pk1_cur.z, pk1_cur.w};
+      const uint32_t w3w[4] = {pk3_cur.x, pk3_cur.y, pk3_cur.z, pk3_cur.w};
+      s1_cur = s1_nxt;
+      s3_cur = s3_nxt;
+      pk1_cur = pk1_nxt;
+      pk3_cur = pk3_nxt;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     if (x_vec16) {
       __half2 bg2 = __float2half2_rn(0.0f);
@@ -5158,6 +5174,7 @@ k_mxfp4_moe_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* __restrict
     }
     g = fmaf(bg, sc1, g);
     u = fmaf(bu, sc3, u);
+    }
   }
   g = warp_sum(g);
   u = warp_sum(u);
@@ -5199,10 +5216,21 @@ k_mxfp4_moe_w2_accum_sub(const uint8_t* __restrict__ W2, const uint8_t* __restri
   const uint4* a8 = reinterpret_cast<const uint4*>(arow);
 
   float acc = 0.0f;
-  for (int b = sub; b < nb; b += kSubW) {
-    const float sc2 = ue8m0_to_f32(ld_global_cs_u8(s2_b + b));
-    const uint4 pk2 = ld_global_nc_na_u4(w2_16 + b);
-    const uint32_t w2w[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+  if (sub < nb) {
+    uint8_t s2_cur = ld_global_cs_u8(s2_b + sub);
+    uint4 pk2_cur = ld_global_nc_na_u4(w2_16 + sub);
+    for (int b = sub; b < nb; b += kSubW) {
+      const int b_next = b + kSubW;
+      uint8_t s2_nxt = 0u;
+      uint4 pk2_nxt{};
+      if (b_next < nb) {
+        s2_nxt = ld_global_cs_u8(s2_b + b_next);
+        pk2_nxt = ld_global_nc_na_u4(w2_16 + b_next);
+      }
+      const float sc2 = ue8m0_to_f32(s2_cur);
+      const uint32_t w2w[4] = {pk2_cur.x, pk2_cur.y, pk2_cur.z, pk2_cur.w};
+      s2_cur = s2_nxt;
+      pk2_cur = pk2_nxt;
     float w2f[8];
     float ba = 0.0f;
 #pragma unroll
@@ -5217,6 +5245,7 @@ k_mxfp4_moe_w2_accum_sub(const uint8_t* __restrict__ W2, const uint8_t* __restri
       }
     }
     acc = fmaf(ba, sc2, acc);
+    }
   }
   const float val = (kSubW == 4) ? sub_sum_4(acc)
                                  : ((kSubW == 8) ? sub_sum_8(acc) : warp_sum(acc));
@@ -5273,13 +5302,29 @@ __device__ __forceinline__ void decode_w13_body(
     u_acc[m] = 0.0f;
   }
 
-  for (int b = lane; b < nb; b += 32) {
-    const float sc1 = ue8m0_to_f32(ld_global_cs_u8(s1_b + b));
-    const float sc3 = ue8m0_to_f32(ld_global_cs_u8(s3_b + b));
-    const uint4 pk1 = ld_global_nc_na_u4(w1_16 + b);
-    const uint4 pk3 = ld_global_nc_na_u4(w3_16 + b);
-    const uint32_t w1w[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
-    const uint32_t w3w[4] = {pk3.x, pk3.y, pk3.z, pk3.w};
+  if (lane < nb) {
+    uint8_t s1_cur = ld_global_cs_u8(s1_b + lane);
+    uint8_t s3_cur = ld_global_cs_u8(s3_b + lane);
+    uint4 pk1_cur = ld_global_nc_na_u4(w1_16 + lane);
+    uint4 pk3_cur = ld_global_nc_na_u4(w3_16 + lane);
+    for (int b = lane; b < nb; b += 32) {
+      const int b_next = b + 32;
+      uint8_t s1_nxt = 0u, s3_nxt = 0u;
+      uint4 pk1_nxt{}, pk3_nxt{};
+      if (b_next < nb) {
+        s1_nxt = ld_global_cs_u8(s1_b + b_next);
+        s3_nxt = ld_global_cs_u8(s3_b + b_next);
+        pk1_nxt = ld_global_nc_na_u4(w1_16 + b_next);
+        pk3_nxt = ld_global_nc_na_u4(w3_16 + b_next);
+      }
+      const float sc1 = ue8m0_to_f32(s1_cur);
+      const float sc3 = ue8m0_to_f32(s3_cur);
+      const uint32_t w1w[4] = {pk1_cur.x, pk1_cur.y, pk1_cur.z, pk1_cur.w};
+      const uint32_t w3w[4] = {pk3_cur.x, pk3_cur.y, pk3_cur.z, pk3_cur.w};
+      s1_cur = s1_nxt;
+      s3_cur = s3_nxt;
+      pk1_cur = pk1_nxt;
+      pk3_cur = pk3_nxt;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     if (x_vec16) {
       __half2 bg2[kC];
@@ -5384,6 +5429,7 @@ __device__ __forceinline__ void decode_w13_body(
         }
       }
     }
+    }
   }
 
 #pragma unroll
@@ -5424,10 +5470,21 @@ __device__ __forceinline__ void decode_w2_body(
 #pragma unroll
   for (int m = 0; m < kC; ++m) acc[m] = 0.0f;
 
-  for (int b = sub; b < nb; b += kSubW) {
-    const float sc2 = ue8m0_to_f32(ld_global_cs_u8(s2_b + b));
-    const uint4 pk2 = ld_global_nc_na_u4(w2_16 + b);
-    const uint32_t w2w[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+  if (sub < nb) {
+    uint8_t s2_cur = ld_global_cs_u8(s2_b + sub);
+    uint4 pk2_cur = ld_global_nc_na_u4(w2_16 + sub);
+    for (int b = sub; b < nb; b += kSubW) {
+      const int b_next = b + kSubW;
+      uint8_t s2_nxt = 0u;
+      uint4 pk2_nxt{};
+      if (b_next < nb) {
+        s2_nxt = ld_global_cs_u8(s2_b + b_next);
+        pk2_nxt = ld_global_nc_na_u4(w2_16 + b_next);
+      }
+      const float sc2 = ue8m0_to_f32(s2_cur);
+      const uint32_t w2w[4] = {pk2_cur.x, pk2_cur.y, pk2_cur.z, pk2_cur.w};
+      s2_cur = s2_nxt;
+      pk2_cur = pk2_nxt;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     if (a_vec16) {
       __half2 ba2[kC];
@@ -5501,6 +5558,7 @@ __device__ __forceinline__ void decode_w2_body(
       for (int m = 0; m < kC; ++m) {
         if (m < count) acc[m] = fmaf(ba[m], sc2, acc[m]);
       }
+    }
     }
   }
 
@@ -11517,7 +11575,7 @@ bool Dsv41NativeKernels::linear_wo_a_batched(Stream stream, const Dsv41Linear* l
         const long v = std::strtol(e, nullptr, 10);
         if (v >= 1 && v <= 8) return static_cast<int>(v);
       }
-      return 3;  // 16 N-tiles * 4 groups * 3 = 192 CTAs (exact 4 CTAs/SM on 48 GB10 SMs)
+      return 6;  // 16 N-tiles * 2 groups * 6 = 192 CTAs (exact 4 CTAs/SM on 48 GB10 SMs)
     }();
     int split_k = 1;
     const size_t total_n = groups * static_cast<size_t>(N);
@@ -12635,7 +12693,15 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
+    static const size_t small_dec_tile_max_r = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_SMALL_DEC_TILE_MAX_R"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 16) return static_cast<size_t>(v);
+      }
+      return size_t(4);  // R=5..8 uses kDecodeTileM=8 to avoid reading hot experts twice
+    }();
+    const bool use_small_dec_tile =
+        !use_tc_prefill && !use_batched_tc && (r <= small_dec_tile_max_r);
     const int tile_m = use_tc_prefill
                            ? kPrefillBM
                            : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));
@@ -12726,7 +12792,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
               const long v = std::strtol(e, nullptr, 10);
               if (v == 4 || v == 8 || v == 32) return static_cast<int>(v);
             }
-            return 4;  // 4 threads/row -> 32 rows/CTA (optimal L2 act_in reuse for width=576)
+            return 8;  // 8 threads/row -> 128B full cache-line burst per subwarp on width=576
           }();
           auto run_dec_moe = [&](auto tag_small, auto tag_f16) {
             constexpr int kMC = decltype(tag_small)::value;

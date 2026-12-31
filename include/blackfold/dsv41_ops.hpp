@@ -238,14 +238,16 @@ int launch_dsv41_sparse_attn_prefill_sm120(
 // CUDA graph capture before capturing decode graphs).
 int init_dsv41_sparse_attn_decode_sm120();
 
-// Native Blackwell SM120a/SM121a single-pass 8-warp Split-D Tensor-Core Sparse Attention Decode
+// Native Blackwell SM120a/SM121a 8-warp Split-D Tensor-Core Sparse Attention Decode
 // (ring-buffer WBASE[r] + compressed FP4 CBASE[r] + fused inverse RoPE on trailing 64 dims).
-// Eliminates 8-split _sparse_attn_merge + partial po_ DRAM traffic + separate rd.o RoPE pass.
+// Supports 1-pass (n_splits=1, R>=16 or window-only) and tile-balanced split-K (n_splits=4..6,
+// R=2..15) using existing rd.pm_/pl_/po_ buffers + fused merge/inv-RoPE epilogue.
 int launch_dsv41_sparse_attn_decode_sm120(
     uint64_t q_bf16, uint64_t ring_bf16, uint64_t wlo_i64, uint64_t wbase_i64,
     uint64_t comp_codes_u8, uint64_t comp_scales_u8, uint64_t cbase_i64, uint64_t idx_i64,
     uint64_t pos_i64, uint64_t sink_f32, uint64_t cos_f32, uint64_t sin_f32, uint64_t out_bf16,
-    float scale, size_t rows, size_t h_stride, size_t ring_rows, size_t n_idx, Stream stream);
+    float scale, size_t rows, size_t h_stride, size_t ring_rows, size_t n_idx, Stream stream,
+    uint64_t pm_f32 = 0, uint64_t pl_f32 = 0, uint64_t po_f32 = 0, size_t n_splits = 1);
 
 // Compact i64 <-> u16/i32 index packing for SP=4 indexer AllGather (-1 <-> 0xFFFF / -1).
 int launch_pack_i64_to_u16(uint64_t src_i64, uint64_t dst_u16, size_t n, Stream stream);

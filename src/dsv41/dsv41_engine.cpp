@@ -6989,19 +6989,31 @@ struct DeepSeekV41Engine::Impl {
       }
       return size_t(4);
     }();
+    static const bool native_dec_sa_split_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_SPLIT");
+      return !e || e[0] != '0';
+    }();
+    const bool use_split_dec_sa =
+        native_dec_sa_split_on && (ratio != 0) && (main_rows >= 2) &&
+        (main_rows < native_dec_sa_min_r) && (rd.pm_ != 0) && (rd.pl_ != 0) && (rd.po_ != 0);
     const bool row_ok_dec_sa =
         (native_dec_sa_min_r > 0 && main_rows >= native_dec_sa_min_r) ||
-        (ratio == 0 && native_dec_sa_win_min_r > 0 && main_rows >= native_dec_sa_win_min_r);
+        (ratio == 0 && native_dec_sa_win_min_r > 0 && main_rows >= native_dec_sa_win_min_r) ||
+        use_split_dec_sa;
     const bool use_native_dec_sa =
         w.is_native && dsv41_ops_device_is_sm120() && row_ok_dec_sa && rd.tree_k_alt == 0 &&
         hl == 16 && hd == 512 && cfg.window == 128 && rd_dim == 64;
     if (use_native_dec_sa) {
+      const size_t dec_sa_splits =
+          use_split_dec_sa ? ((main_rows <= 8) ? size_t(6) : size_t(4)) : size_t(1);
       if (launch_dsv41_sparse_attn_decode_sm120(
               rd.q, ring, rd.zero, rd.g(kWbase),
               (ratio != 0) ? comp.codes : 0ull, (ratio != 0) ? comp.scales : 0ull,
               (ratio != 0) ? cbase : 0ull, (ratio != 0) ? rd.cidx : 0ull, pos, lay.sink,
               rope.cos, rope.sin, rd.o, attn_scale(hd), main_rows, hl_stride, ring_rows,
-              (ratio != 0) ? rd.kk : 0, cu_stream()) != 0) {
+              (ratio != 0) ? rd.kk : 0, cu_stream(),
+              use_split_dec_sa ? rd.pm_ : 0ull, use_split_dec_sa ? rd.pl_ : 0ull,
+              use_split_dec_sa ? rd.po_ : 0ull, dec_sa_splits) != 0) {
         err = "launch_dsv41_sparse_attn_decode_sm120 failed";
         return false;
       }

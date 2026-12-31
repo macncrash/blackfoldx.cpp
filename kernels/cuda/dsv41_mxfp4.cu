@@ -142,7 +142,7 @@ inline size_t dsv41_w4a4_min_r() {
         if (p >= 64) return static_cast<size_t>(p);
       }
     }
-    return size_t(128);
+    return size_t(64);
   }();
   return v;
 }
@@ -5222,7 +5222,12 @@ k_mxfp4_moe_w2_accum_sub(const uint8_t* __restrict__ W2, const uint8_t* __restri
   const float val = (kSubW == 4) ? sub_sum_4(acc)
                                  : ((kSubW == 8) ? sub_sum_8(acc) : warp_sum(acc));
   if (sub == 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    float* dst = &out_f32[static_cast<int64_t>(r) * hidden + h];
+    asm volatile("red.global.add.f32 [%0], %1;" : : "l"(dst), "f"(val) : "memory");
+#else
     atomicAdd(&out_f32[static_cast<int64_t>(r) * hidden + h], val);
+#endif
   }
 }
 
@@ -5506,7 +5511,12 @@ __device__ __forceinline__ void decode_w2_body(
       const float val = (kSubW == 4) ? sub_sum_4(acc[m])
                                      : ((kSubW == 8) ? sub_sum_8(acc[m]) : warp_sum(acc[m]));
       if (sub == 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        float* dst = &out_f32[static_cast<int64_t>(s_r[m]) * hidden + h];
+        asm volatile("red.global.add.f32 [%0], %1;" : : "l"(dst), "f"(val) : "memory");
+#else
         atomicAdd(&out_f32[static_cast<int64_t>(s_r[m]) * hidden + h], val);
+#endif
       }
     }
   }
@@ -5713,7 +5723,7 @@ union W4A4W13Smem {
     uint8_t W1[3][kW4A4BN][64];  // 12288 B
     uint8_t W3[3][kW4A4BN][64];  // 12288 B
   } pipe;                        // 49152 B = 48 KB dynamic SMEM
-  float out_f32[16][65];         // 4160 B
+  float out_f32[kW4A4BM][65];    // 33280 B (single-pass epilogue, fits inside 48 KB pipe union!)
 };
 
 // Single-pass dual quantizer: reads X_bf16 ONCE via uint4 to emit BOTH raw MXFP4 (routed W13)
@@ -6158,62 +6168,66 @@ k_mxfp4_prefill_w4a4_w13_swiglu(const uint8_t* __restrict__ W1, const uint8_t* _
       }
     }
 
+    __syncthreads();
+    if (n_mi > 0) {
 #pragma unroll
-    for (int mi = 0; mi < 8; ++mi) {
-      if (mi >= max_n_mi) break;
-      const int m0 = m_wbase + mi * 8 + 2 * t4;
-      const int m1 = m0 + 1;
-      float wt0 = 0.0f;
-      float wt1 = 0.0f;
-      if (m0 < count) {
-        const int rs0 = sorted_pair[sub_start + m0];
-        const int r0 = s_r[m0];
-        wt0 = wts[r0 * slots + (rs0 - r0 * top_k)];
-      }
-      if (m1 < count) {
-        const int rs1 = sorted_pair[sub_start + m1];
-        const int r1 = s_r[m1];
-        wt1 = wts[r1 * slots + (rs1 - r1 * top_k)];
-      }
-      __syncthreads();
-      if (mi < n_mi) {
-        smem.out_f32[wm * 8 + 2 * t4][r0_loc] =
+      for (int mi = 0; mi < 8; ++mi) {
+        if (mi >= n_mi) break;
+        const int m0 = m_wbase + mi * 8 + 2 * t4;
+        const int m1 = m0 + 1;
+        float wt0 = 0.0f;
+        float wt1 = 0.0f;
+        if (m0 < count) {
+          const int rs0 = sorted_pair[sub_start + m0];
+          const int r0 = s_r[m0];
+          wt0 = wts[r0 * slots + (rs0 - r0 * top_k)];
+        }
+        if (m1 < count) {
+          const int rs1 = sorted_pair[sub_start + m1];
+          const int r1 = s_r[m1];
+          wt1 = wts[r1 * slots + (rs1 - r1 * top_k)];
+        }
+        smem.out_f32[m0][r0_loc] =
             swiglu_f32(g_acc[mi][0], u_acc[mi][0], swiglu_limit) * wt0;
-        smem.out_f32[wm * 8 + 2 * t4 + 1][r0_loc] =
+        smem.out_f32[m1][r0_loc] =
             swiglu_f32(g_acc[mi][1], u_acc[mi][1], swiglu_limit) * wt1;
-        smem.out_f32[wm * 8 + 2 * t4][r1_loc] =
+        smem.out_f32[m0][r1_loc] =
             swiglu_f32(g_acc[mi][2], u_acc[mi][2], swiglu_limit) * wt0;
-        smem.out_f32[wm * 8 + 2 * t4 + 1][r1_loc] =
+        smem.out_f32[m1][r1_loc] =
             swiglu_f32(g_acc[mi][3], u_acc[mi][3], swiglu_limit) * wt1;
       }
-      __syncthreads();
-      const int mg = (q_ml < 8) ? (mi * 8 + q_ml) : (64 + mi * 8 + (q_ml - 8));
-      if (mg < count && g_blk < n_blk_w) {
-        const int c0 = q_blk * 32 + q_sub * 4;
-        const float f0 = smem.out_f32[q_ml][c0 + 0];
-        const float f1 = smem.out_f32[q_ml][c0 + 1];
-        const float f2 = smem.out_f32[q_ml][c0 + 2];
-        const float f3 = smem.out_f32[q_ml][c0 + 3];
-        float am = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-        am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 1, 8));
-        am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 2, 8));
-        am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 4, 8));
-        uint8_t sc_u8 = 127u;
-        float inv_sc = 0.0f;
-        if (am > 0.0f && isfinite(am)) {
-          const uint32_t bits = __float_as_uint(am * (1.0f / 6.0f));
-          int exp = static_cast<int>((bits + 0x007FFFFFu) >> 23);
-          exp = max(1, min(254, exp));
-          sc_u8 = static_cast<uint8_t>(exp);
-          inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
-        }
-        const uint8_t b0 = sm120_cvt_f32x2_e2m1x2(f0 * inv_sc, f1 * inv_sc);
-        const uint8_t b1 = sm120_cvt_f32x2_e2m1x2(f2 * inv_sc, f3 * inv_sc);
-        const int64_t spos = static_cast<int64_t>(sub_start + mg);
-        out_a_q4_u16[spos * (width >> 2) + g_blk * 8 + q_sub] =
-            static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
-        if (q_sub == 0) {
-          out_a_s8[spos * n_blk_w + g_blk] = sc_u8;
+    }
+    __syncthreads();
+    if (g_blk < n_blk_w) {
+      const int c0 = q_blk * 32 + q_sub * 4;
+      for (int rb = 0; rb < count; rb += 16) {
+        const int mg = rb + q_ml;
+        if (mg < count) {
+          const float f0 = smem.out_f32[mg][c0 + 0];
+          const float f1 = smem.out_f32[mg][c0 + 1];
+          const float f2 = smem.out_f32[mg][c0 + 2];
+          const float f3 = smem.out_f32[mg][c0 + 3];
+          float am = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+          am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 1, 8));
+          am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 2, 8));
+          am = fmaxf(am, __shfl_xor_sync(sub8_mask, am, 4, 8));
+          uint8_t sc_u8 = 127u;
+          float inv_sc = 0.0f;
+          if (am > 0.0f && isfinite(am)) {
+            const uint32_t bits = __float_as_uint(am * (1.0f / 6.0f));
+            int exp = static_cast<int>((bits + 0x007FFFFFu) >> 23);
+            exp = max(1, min(254, exp));
+            sc_u8 = static_cast<uint8_t>(exp);
+            inv_sc = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
+          }
+          const uint8_t b0 = sm120_cvt_f32x2_e2m1x2(f0 * inv_sc, f1 * inv_sc);
+          const uint8_t b1 = sm120_cvt_f32x2_e2m1x2(f2 * inv_sc, f3 * inv_sc);
+          const int64_t spos = static_cast<int64_t>(sub_start + mg);
+          out_a_q4_u16[spos * (width >> 2) + g_blk * 8 + q_sub] =
+              static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+          if (q_sub == 0) {
+            out_a_s8[spos * n_blk_w + g_blk] = sc_u8;
+          }
         }
       }
     }
@@ -12534,7 +12548,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 4);
+    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
     const int tile_m = use_tc_prefill
                            ? kPrefillBM
                            : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));

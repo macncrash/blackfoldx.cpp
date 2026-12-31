@@ -418,7 +418,10 @@ struct ChunkBufs {
   uint64_t ids = 0, pos = 0, pos0 = 0;
   uint64_t h = 0, h_alt = 0, x = 0, part = 0, part_tc = 0;
   uint64_t pre = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
-  uint64_t qa = 0, y = 0, qr = 0, q = 0, wsrc = 0, wlo = 0, o = 0, u = 0, pa = 0, ga = 0;
+  uint64_t qa = 0, y = 0, qr = 0, q = 0, wsrc = 0, wsrc_f16 = 0, wlo = 0, o = 0, u = 0, pa = 0, ga = 0;
+  bool o_is_nvfp4 = false;
+  size_t o_nv_rows = 0, o_nv_q4_grp = 0, o_nv_sf_grp = 0;
+  uint64_t o_nv_q4 = 0, o_nv_sf = 0;
   uint64_t neg = 0, ring_idx = 0, rslot = 0, pm_ = 0, pl_ = 0, po_ = 0;
   uint64_t kvc = 0, scc = 0, lat = 0, lat2 = 0, ik = 0, groups = 0, gpos = 0, raw_idx = 0;
   uint64_t iq = 0, iq4 = 0, wl = 0, iw = 0, vis = 0, vis_blk = 0;
@@ -2670,6 +2673,7 @@ struct DeepSeekV41Engine::Impl {
     ch.qr = take(cap * l0.wq_a.n * 2);
     ch.q = take(cap * hl_stride * hd * 2);
     ch.wsrc = take((cfg.window - 1 + cap) * hd * 2);
+    ch.wsrc_f16 = take((cfg.window - 1 + cap) * hd * 2);
     ch.wlo = take(8);
     ch.o = take(cap * hl_stride * hd * 2);
     ch.u = take(cap * groups * o_lora * 2);
@@ -3236,9 +3240,14 @@ struct DeepSeekV41Engine::Impl {
                         dummy_err);
           (void)mm_rows(sp_pw, lay.wkv, ch.x, cfg.hidden, ch.kv, false, cfg.head_dim, dummy_err);
         }
-        if (lay.wq_b.nvfp4_words)
+        if (lay.wq_b.nvfp4_words) {
           (void)mm_rows(m_pw, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * cfg.head_dim,
                         dummy_err);
+          if (hl != hl_stride) {
+            (void)mm_rows(m_pw, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl * cfg.head_dim,
+                          dummy_err);
+          }
+        }
         if (lay.idx_wq_b.nvfp4_words)
           (void)mm_rows(sp_pw, lay.idx_wq_b, ch.qr, lay.wq_a.n, ch.iq, false, lay.idx_wq_b.n,
                         dummy_err);
@@ -4537,6 +4546,26 @@ struct DeepSeekV41Engine::Impl {
         (lay.ratio == 0 || comp_kk <= 32 || comp_kk >= size_t(cfg.index_topk));
     const bool one_split = (!ring_mode && n <= tri::kDecodeRowsDefault);
 
+    static const bool sa_fuse_qrope_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SA_FUSE_QROPE");
+      return !e || e[0] != '0';
+    }();
+    static const bool sa_wsrc_f16_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SA_WSRC_F16");
+      return !e || e[0] != '0';
+    }();
+    static const bool sa_fuse_nvfp4_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_SA_FUSE_NVFP4");
+      return !e || e[0] != '0';
+    }();
+    const bool use_native_sa_pre =
+        native_prefill_sa_enabled() && !Dsv41NativeKernels::force_exact_moe() &&
+        dsv41_ops_device_is_sm120() && !ring_mode && n > tri::kDecodeRowsDefault &&
+        hl == 16 && hd == 512 && rd_dim == 64 && cfg.window == 128;
+    const bool use_sa_qrope = use_native_sa_pre && sa_fuse_qrope_on && w.is_native;
+    const size_t q_h_stride = use_sa_qrope ? hl : hl_stride;
+    ch.o_is_nvfp4 = false;
+
     const size_t win_lo = (start >= size_t(cfg.window - 1)) ? (start - (cfg.window - 1)) : 0;
     const size_t lo = std::max(floor, win_lo);
     const size_t wsrc_rows = ring_mode ? ring_rows : (start - lo + n);
@@ -4606,21 +4635,23 @@ struct DeepSeekV41Engine::Impl {
                                         /*nvfp4_wire=*/false))
                 return false;
             }
-            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, qk, ch.q, false, hl_stride * hd, err)) {
+            if (!mm_rows(n_gemm, lay.wq_b, ch.qr, qk, ch.q, false, q_h_stride * hd, err)) {
               if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
               return false;
             }
-            if (w.is_native && rd_dim <= 512) {
-              if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
-                                         rd_dim, false, cu_stream()) != 0) {
+            if (!use_sa_qrope) {
+              if (w.is_native && rd_dim <= 512) {
+                if (launch_rope_heads_bf16(ch.q, q_h_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
+                                           rd_dim, false, cu_stream()) != 0) {
+                  if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
+                  err = "launch_rope_heads_bf16(ch.q) failed";
+                  return false;
+                }
+              } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
+                                          hl, hd, err, q_h_stride)) {
                 if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
-                err = "launch_rope_heads_bf16(ch.q) failed";
                 return false;
               }
-            } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
-                                        hl, hd, err, hl_stride)) {
-              if (ov_kv_ag) cudaStreamWaitEvent(stream, ov_rdma_ev[0], 0);
-              return false;
             }
             if (start > lo) {
               launch_fill_ring_idx_i64(ch.ring_idx, static_cast<int64_t>(lo),
@@ -4649,17 +4680,19 @@ struct DeepSeekV41Engine::Impl {
           if (!tri::rmsnorm(tctx(), ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, cfg.eps, n,
                             lay.wq_a.n, err))
             return false;
-          if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, hl_stride * hd, err))
+          if (!mm_chunk(lay.wq_b, ch.qr, lay.wq_a.n, ch.q, false, q_h_stride * hd, err))
             return false;
-          if (w.is_native && rd_dim <= 512) {
-            if (launch_rope_heads_bf16(ch.q, hl_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
-                                       rd_dim, false, cu_stream()) != 0) {
-              err = "launch_rope_heads_bf16(ch.q) failed";
+          if (!use_sa_qrope) {
+            if (w.is_native && rd_dim <= 512) {
+              if (launch_rope_heads_bf16(ch.q, q_h_stride, rope.cos, rope.sin, ch.pos, n, hl, hd,
+                                         rd_dim, false, cu_stream()) != 0) {
+                err = "launch_rope_heads_bf16(ch.q) failed";
+                return false;
+              }
+            } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
+                                        hl, hd, err, q_h_stride)) {
               return false;
             }
-          } else if (!tri::rope_heads(tctx(), ch.q, rope.cos, rope.sin, ch.pos, rd_dim, false, n,
-                                      hl, hd, err, hl_stride)) {
-            return false;
           }
 
           if (ring_mode) {
@@ -4747,16 +4780,63 @@ struct DeepSeekV41Engine::Impl {
 
     if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
           const bool use_native_sa =
-              native_prefill_sa_enabled() && !Dsv41NativeKernels::force_exact_moe() &&
-              dsv41_ops_device_is_sm120() && !ring_mode && n > tri::kDecodeRowsDefault &&
-              hl == 16 && hd == 512 && rd_dim == 64 && cfg.window == 128 &&
-              (n_idx == 0 || comp.kind == tri::AttnComp::Kind::Fp4);
+              use_native_sa_pre && (n_idx == 0 || comp.kind == tri::AttnComp::Kind::Fp4);
           if (use_native_sa) {
+            uint64_t wsrc_f16_ptr = 0;
+            if (sa_wsrc_f16_on && ch.wsrc_f16 != 0 && wsrc_rows > 0) {
+              if (launch_convert_bf16_to_f16(ch.wsrc, ch.wsrc_f16, wsrc_rows * hd, cu_stream()) !=
+                  0) {
+                err = "launch_convert_bf16_to_f16(ch.wsrc) failed";
+                return false;
+              }
+              wsrc_f16_ptr = ch.wsrc_f16;
+            }
+            const size_t n_woa_want =
+                skip_out_proj
+                    ? (ch.sp_n * split.world)
+                    : ((ch.sp_active && (((n + 15ull) & ~15ull) <= ch.cap)) ? ((n + 15ull) & ~15ull)
+                                                                            : n);
+            const size_t gk_sa = (lay.groups > 0) ? (hl * hd / lay.groups) : 0;
+            bool all_woa_nv =
+                ((lay.groups == 2 && gk_sa == 4096) || (lay.groups == 4 && gk_sa == 2048));
+            for (size_t g = 0; g < lay.groups && all_woa_nv; ++g) {
+              if (lay.wo_a[g].nvfp4_words == 0 || lay.wo_a[g].nvfp4_scales == 0) all_woa_nv = false;
+            }
+            const bool use_sa_nvfp4 = sa_fuse_nvfp4_on && w.is_native && all_woa_nv &&
+                                      (n > 128) && (n_woa_want >= 128) &&
+                                      ((n_woa_want & 15ull) == 0) && (n <= n_woa_want);
+            uint64_t out_q4 = 0, out_sf = 0;
+            if (use_sa_nvfp4) {
+              const size_t q4_row_bytes = gk_sa >> 1;
+              const size_t q4_grp = n_woa_want * q4_row_bytes;
+              const size_t sf_grp = ((n_woa_want + 127ull) & ~127ull) * (gk_sa >> 4);
+              out_q4 = ch.o;
+              out_sf = ch.o + static_cast<size_t>(lay.groups) * q4_grp;
+              if (n < n_woa_want) {
+                for (size_t g = 0; g < lay.groups; ++g) {
+                  if (!memset8(out_q4 + g * q4_grp + n * q4_row_bytes, 0,
+                               (n_woa_want - n) * q4_row_bytes, err))
+                    return false;
+                }
+                if (!memset8(out_sf, 0, static_cast<size_t>(lay.groups) * sf_grp, err))
+                  return false;
+              } else if ((n_woa_want & 127ull) != 0) {
+                if (!memset8(out_sf, 0, static_cast<size_t>(lay.groups) * sf_grp, err))
+                  return false;
+              }
+              ch.o_is_nvfp4 = true;
+              ch.o_nv_rows = n_woa_want;
+              ch.o_nv_q4 = out_q4;
+              ch.o_nv_sf = out_sf;
+              ch.o_nv_q4_grp = q4_grp;
+              ch.o_nv_sf_grp = sf_grp;
+            }
             if (launch_dsv41_sparse_attn_prefill_sm120(
                     ch.q, ch.wsrc, ch.wlo, (n_idx > 0) ? comp.codes : 0,
                     (n_idx > 0) ? comp.scales : 0, (n_idx > 0) ? ch.cidx : 0, ch.pos, lay.sink,
-                    rope.cos, rope.sin, ch.o, attn_scale(hd), n, hl_stride, wsrc_rows, n_idx,
-                    cu_stream()) != 0) {
+                    rope.cos, rope.sin, ch.o, attn_scale(hd), n, q_h_stride, wsrc_rows, n_idx,
+                    cu_stream(), use_sa_qrope, out_q4, out_sf, wsrc_f16_ptr, hl_stride,
+                    lay.groups, n_woa_want) != 0) {
               err = "launch_dsv41_sparse_attn_prefill_sm120 failed";
               return false;
             }
@@ -4808,12 +4888,20 @@ struct DeepSeekV41Engine::Impl {
       const size_t uw = groups * lay.wo_a[0].n;
       const size_t n_gemm =
           (ch.sp_active && (((n + 15ull) & ~15ull) <= ch.cap)) ? ((n + 15ull) & ~15ull) : n;
-      if (n > 128) {
+      if (n > 128 || (ch.o_is_nvfp4 && ch.o_nv_rows == n_gemm)) {
         size_t col = 0;
         for (size_t g = 0; g < groups; ++g) {
-          if (!mm_rows(n_gemm, lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2,
-                       false, uw, err))
-            return false;
+          if (ch.o_is_nvfp4 && ch.o_nv_rows == n_gemm) {
+            if (!native.linear_nvfp4_prequant(cu_stream(), lay.wo_a[g],
+                                              ch.o_nv_q4 + g * ch.o_nv_q4_grp,
+                                              ch.o_nv_sf + g * ch.o_nv_sf_grp,
+                                              ch.u + col * 2, uw, n_gemm, err))
+              return false;
+          } else {
+            if (!mm_rows(n_gemm, lay.wo_a[g], ch.o + g * gk * 2, hl_stride * hd, ch.u + col * 2,
+                         false, uw, err))
+              return false;
+          }
           col += lay.wo_a[g].n;
         }
       } else {
@@ -5435,15 +5523,23 @@ struct DeepSeekV41Engine::Impl {
               const size_t sub_sp_n = ch.sp_n / sp_attn_ov_k;
               const size_t n_sp_tot = ch.sp_n * split.world;
               const auto t_ga_wo0 = (prof_on && split.rank == 0) ? Clock::now() : Clock::time_point{};
-              // Wave AV-1: Run wo_a[0..groups-1] ONCE at full M=n_sp_tot (4 saturated 256-CTA
-              // launches instead of 32 under-occupied 32-CTA launches — recovers ~19ms/chunk!),
-              // then run banded wo_b (N=5120 -> 640 CTAs even at M=2048!) overlapped with ga RS!
+              // Wave AV-1 / G17: Run wo_a[0..groups-1] ONCE at full M=n_sp_tot (consuming pre-quantized
+              // NVFP4 directly from fused Sparse-Attention epilogue when ch.o_is_nvfp4 is active!),
+              // then run banded wo_b overlapped with ga RS!
               {
                 size_t col = 0;
                 for (size_t g = 0; g < groups; ++g) {
-                  if (!mm_rows(n_sp_tot, lay.wo_a[g], ch.o + g * gk * 2ull, hl_stride * hd,
-                               ch.u + col * 2ull, false, uw, err))
-                    return false;
+                  if (ch.o_is_nvfp4 && ch.o_nv_rows == n_sp_tot) {
+                    if (!native.linear_nvfp4_prequant(cu_stream(), lay.wo_a[g],
+                                                      ch.o_nv_q4 + g * ch.o_nv_q4_grp,
+                                                      ch.o_nv_sf + g * ch.o_nv_sf_grp,
+                                                      ch.u + col * 2ull, uw, n_sp_tot, err))
+                      return false;
+                  } else {
+                    if (!mm_rows(n_sp_tot, lay.wo_a[g], ch.o + g * gk * 2ull, hl_stride * hd,
+                                 ch.u + col * 2ull, false, uw, err))
+                      return false;
+                  }
                   col += lay.wo_a[g].n;
                 }
               }

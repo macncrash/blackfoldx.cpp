@@ -210,14 +210,25 @@ int launch_dsv41_prune_singleton_experts(uint64_t pick_i32, uint64_t wts_f32, si
 int launch_dsv41_inject_image_embeds(uint64_t h_bf16, uint64_t span_embeds_bf16, size_t dst_row0,
                                      size_t span_rows, size_t hidden, size_t hc, Stream stream);
 
+// Fast vectorized BF16 -> FP16 conversion (used to pre-convert prefill sliding-window KV once
+// so Sparse Attention Phase A avoids 128x redundant per-query BF16->FP16 conversions).
+int launch_convert_bf16_to_f16(uint64_t src_bf16, uint64_t dst_f16, size_t n_elems, Stream stream);
+
 // Native Blackwell SM120a/SM121a 8-warp Split-D Tensor-Core Sparse Attention Prefill
 // with fused inverse RoPE on the trailing 64 rope dims (hl=16, hd=512, rd_dim=64, window=128).
 // Supports window-only (n_idx==0) and window + compressed FP4 KV (split-half E2M1 + E4M3FN 1x16).
+// Optional wave-G17 fusions (zero quality loss):
+// - fuse_q_rope: apply forward RoPE on Q dims 448..511 during Q load (skips standalone Q RoPE).
+// - out_nvfp4_q4/sf: emit 4-group NVFP4 E2M1 + 128x4-swizzled UE4M3 scales directly for wo_a[0..3].
+// - wsrc_f16: pre-converted FP16 WSRC buffer enabling cp.async.ca Phase A + 2x FP16-acc win_mq4.
 int launch_dsv41_sparse_attn_prefill_sm120(
     uint64_t q_bf16, uint64_t wsrc_bf16, uint64_t wlo_i64, uint64_t comp_codes_u8,
     uint64_t comp_scales_u8, uint64_t idx_i64, uint64_t pos_i64, uint64_t sink_f32,
     uint64_t cos_f32, uint64_t sin_f32, uint64_t out_bf16, float scale, size_t rows,
-    size_t h_stride, size_t wsrc_rows, size_t n_idx, Stream stream);
+    size_t h_stride, size_t wsrc_rows, size_t n_idx, Stream stream,
+    bool fuse_q_rope = false, uint64_t out_nvfp4_q4 = 0, uint64_t out_nvfp4_sf = 0,
+    uint64_t wsrc_f16 = 0, size_t out_h_stride = 0, size_t out_groups = 2,
+    size_t out_nv_rows = 0);
 
 // Pre-configures dynamic SMEM attribute for launch_dsv41_sparse_attn_decode_sm120 (call outside
 // CUDA graph capture before capturing decode graphs).

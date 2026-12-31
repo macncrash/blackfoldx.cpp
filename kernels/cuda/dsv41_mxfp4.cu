@@ -11300,6 +11300,93 @@ void Dsv41NativeKernels::mark_fused_hc_nvfp4(Stream stream, uint64_t x_bf16, siz
   ws_->last_quant_stream = cu_s;
 }
 
+bool Dsv41NativeKernels::linear_nvfp4_prequant(Stream stream, const Dsv41Linear& l, uint64_t x_q4,
+                                               uint64_t x_sf, uint64_t y, size_t ldy, size_t m,
+                                               std::string& err) const {
+  if (m == 0 || l.n == 0 || l.k == 0) return true;
+  if (g_force_exact_moe || !dsv41_prefill_nvfp4_enabled() || !cublas_lt_ || !ws_ ||
+      l.nvfp4_words == 0 || l.nvfp4_scales == 0 || x_q4 == 0 || x_sf == 0 || m < 128 ||
+      ((m & 15u) != 0) || ((l.k & 63u) != 0) || ((l.n & 31u) != 0) || ((ldy & 15u) != 0) ||
+      !dsv41_device_is_sm120()) {
+    err = "linear_nvfp4_prequant preconditions not met";
+    return false;
+  }
+  const auto cu_s = reinterpret_cast<cudaStream_t>(stream);
+  const uint64_t akey = (static_cast<uint64_t>(m & 0xFFFFu) << 48) ^
+                        (static_cast<uint64_t>(l.n & 0xFFFFu) << 32) ^
+                        (static_cast<uint64_t>(l.k & 0xFFFFu) << 16) ^
+                        static_cast<uint64_t>(ldy & 0xFFFFu);
+  auto it = ws_->lt_algos.find(akey);
+  const void* a_sf = reinterpret_cast<const void*>(l.nvfp4_scales);
+  const void* b_sf = reinterpret_cast<const void*>(x_sf);
+  if (it == ws_->lt_algos.end()) {
+    MoeWorkspace::LtAlgoEntry entry{};
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    bool lt_ok =
+        cublasLtMatmulDescCreate(&entry.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT,
+                                       sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
+                                       sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
+                                       sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
+                                       sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
+                                       sizeof(a_sf)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
+                                       sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&entry.lA, CUDA_R_4F_E2M1, l.k, l.n, l.k) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&entry.lB, CUDA_R_4F_E2M1, l.k, m, l.k) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&entry.lC, CUDA_R_16BF, l.n, m, static_cast<int64_t>(ldy)) ==
+            CUBLAS_STATUS_SUCCESS;
+    if (lt_ok) {
+      dsv41_select_best_lt_algo(
+          cublas_lt_, entry.desc, entry.lA, entry.lB, entry.lC,
+          reinterpret_cast<const void*>(l.nvfp4_words), reinterpret_cast<const void*>(x_q4),
+          reinterpret_cast<void*>(y), ws_->lt_ws, MoeWorkspace::kLtWsBytes, cu_s,
+          static_cast<uint32_t>(m), static_cast<uint32_t>(l.n), static_cast<uint32_t>(l.k),
+          entry.algo, entry.ok);
+    }
+    if (!entry.ok) {
+      if (entry.lC) { cublasLtMatrixLayoutDestroy(entry.lC); entry.lC = nullptr; }
+      if (entry.lB) { cublasLtMatrixLayoutDestroy(entry.lB); entry.lB = nullptr; }
+      if (entry.lA) { cublasLtMatrixLayoutDestroy(entry.lA); entry.lA = nullptr; }
+      if (entry.desc) { cublasLtMatmulDescDestroy(entry.desc); entry.desc = nullptr; }
+    }
+    it = ws_->lt_algos.emplace(akey, entry).first;
+  }
+  const auto& entry = it->second;
+  if (!entry.ok) {
+    err = "cublasLtMatmul(NVFP4 prequant) algo selection failed";
+    return false;
+  }
+  cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf,
+                                 sizeof(a_sf));
+  cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf,
+                                 sizeof(b_sf));
+  const float alpha = 1.0f, beta = 0.0f;
+  cublasStatus_t st = cublasLtMatmul(
+      cublas_lt_, entry.desc, &alpha, reinterpret_cast<const void*>(l.nvfp4_words), entry.lA,
+      reinterpret_cast<const void*>(x_q4), entry.lB, &beta, reinterpret_cast<void*>(y), entry.lC,
+      reinterpret_cast<void*>(y), entry.lC, &entry.algo, ws_->lt_ws, MoeWorkspace::kLtWsBytes,
+      cu_s);
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    err = "cublasLtMatmul(NVFP4 prequant) failed";
+    return false;
+  }
+  cudaError_t ce = cudaGetLastError();
+  if (ce != cudaSuccess) {
+    err = std::string("CUDA error in linear_nvfp4_prequant: ") + cudaGetErrorString(ce);
+    return false;
+  }
+  return true;
+}
+
 bool Dsv41NativeKernels::quantize_bf16_band_to_cached_nvfp4(Stream stream, uint64_t x_bf16,
                                                             size_t ldx, size_t k, size_t sp_n,
                                                             size_t sub_sp_n, size_t band_idx,

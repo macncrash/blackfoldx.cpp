@@ -38,6 +38,12 @@ class Dsv41NativeKernels {
               size_t ldy, Exl3DType y_dtype, size_t m, uint64_t ws_w_bf16,
               const Exl3RopeOut* rope, std::string& err, bool reuse_x_q8 = false) const;
 
+  // Execute cuBLASLt NVFP4 prefill GEMM directly from caller-supplied pre-quantized E2M1 [m, k/2]
+  // + 128x4-swizzled VEC16_UE4M3 scale buffer (e.g. fused Sparse-Attention -> NVFP4 epilogue),
+  // skipping standalone BF16->NVFP4 quantization and intermediate BF16 DRAM traffic.
+  bool linear_nvfp4_prequant(Stream stream, const Dsv41Linear& l, uint64_t x_q4, uint64_t x_sf,
+                             uint64_t y, size_t ldy, size_t m, std::string& err) const;
+
   // Fused multi-group decode-dense MXFP4 TC linear for wo_a[0..groups-1] (groups <= 8, BF16 out):
   // Launches all groups simultaneously in ONE kernel across gridDim.z = groups.
   // Returns true if executed on the fused path, false to cleanly fall back to per-group linear().

@@ -89,8 +89,8 @@ constexpr double kDraftMs = 1.85;
 
 inline double est_batch_verify_ms(size_t r) {
   if (r <= 1) return 14.2;
-  // Calibrated to GB10 Wave G13 verify(R) curve with relative-weight OEA & batch singleton pruning.
-  return 14.2 + 2.55 * std::pow(static_cast<double>(r - 1), 0.78);
+  // Calibrated to GB10 Wave BJ/BL verify(R) curve with relative-weight OEA.
+  return 14.2 + 2.95 * std::pow(static_cast<double>(r - 1), 0.78);
 }
 
 size_t choose_k_single(const float* conf, size_t kmax, double conf_pow = 1.0) {
@@ -7132,7 +7132,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_think = [] {
-          float v = 0.52f;
+          float v = 0.56f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7150,7 +7150,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_rel_think = [] {
-          float v = 0.17f;
+          float v = 0.16f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_OEA_REL")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7159,7 +7159,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_think_mid = [] {
-          float v = 0.46f;
+          float v = 0.50f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_MID_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7168,7 +7168,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_rel_think_mid = [] {
-          float v = 0.21f;
+          float v = 0.20f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_MID_OEA_REL")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7441,7 +7441,7 @@ struct DeepSeekV41Engine::Impl {
                 return v;
               }();
               static const float sp_batch_out = [] {
-                float v = 0.46f;
+                float v = 0.44f;
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_SINGLETON_BATCH_OUT")) {
                   char* end = nullptr;
                   float p = std::strtof(e, &end);
@@ -7450,7 +7450,7 @@ struct DeepSeekV41Engine::Impl {
                 return v;
               }();
               static const float sp_batch_mid = [] {
-                float v = 0.62f;
+                float v = 0.60f;
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_SINGLETON_BATCH_MID")) {
                   char* end = nullptr;
                   float p = std::strtof(e, &end);
@@ -8367,7 +8367,7 @@ struct DeepSeekV41Engine::Impl {
         }
         if (lay.experts.is_native) {
           static const float dr_singleton_rel = [] {
-            float v = 0.55f;
+            float v = 0.0f;
             if (const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_SINGLETON_REL")) {
               char* end = nullptr;
               float p = std::strtof(e, &end);
@@ -10988,7 +10988,7 @@ struct DeepSeekV41Engine::Impl {
         }
         return -1.0f;
       }();
-      const float lag_boost = (lag_boost_cfg >= 0.0f) ? lag_boost_cfg : ((B >= 6) ? 0.0f : 3.0f);
+      const float lag_boost = (lag_boost_cfg >= 0.0f) ? lag_boost_cfg : ((B >= 6) ? 0.0f : 2.0f);
       static const size_t lead_cap_mid = [] {
         if (const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_LEAD_MID"); e && e[0]) {
           const long v = std::strtol(e, nullptr, 10);

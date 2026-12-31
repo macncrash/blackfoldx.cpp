@@ -5687,7 +5687,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.56f;
+          float v = 0.52f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5696,7 +5696,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int prefill_oea_min_k_raw = [] {
-          int v = 3;
+          int v = 2;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_MIN_K")) {
             char* end = nullptr;
             long p = std::strtol(e, &end, 10);
@@ -5705,7 +5705,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_rel_thresh = [] {
-          float v = 0.14f;
+          float v = 0.18f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_REL_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5714,7 +5714,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_mid_thresh = [] {
-          float v = 0.54f;
+          float v = 0.48f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_MID_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5723,7 +5723,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int prefill_mid_min_k_raw = [] {
-          int v = 3;
+          int v = 2;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_MID_OEA_MIN_K")) {
             char* end = nullptr;
             long p = std::strtol(e, &end, 10);
@@ -5732,7 +5732,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_mid_rel = [] {
-          float v = 0.14f;
+          float v = 0.20f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_MID_OEA_REL")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5744,10 +5744,17 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_RENORM");
           return !e || e[0] != '0';
         }();
+        const bool is_pf_long = (ch.total_seq_len > 65536ull);
         const int prefill_oea_min_k =
-            std::clamp(prefill_oea_min_k_raw, 1, std::max(1, cfg.top_k));
+            std::clamp(is_pf_long ? std::max(prefill_oea_min_k_raw, 3) : prefill_oea_min_k_raw, 1,
+                       std::max(1, cfg.top_k));
         const int prefill_mid_min_k =
-            std::clamp(prefill_mid_min_k_raw, 1, std::max(1, cfg.top_k));
+            std::clamp(is_pf_long ? std::max(prefill_mid_min_k_raw, 3) : prefill_mid_min_k_raw, 1,
+                       std::max(1, cfg.top_k));
+        const float pf_outer_th = is_pf_long ? std::max(prefill_oea_thresh, 0.56f) : prefill_oea_thresh;
+        const float pf_mid_th = is_pf_long ? std::max(prefill_mid_thresh, 0.54f) : prefill_mid_thresh;
+        const float pf_outer_rel = is_pf_long ? std::min(prefill_rel_thresh, 0.14f) : prefill_rel_thresh;
+        const float pf_mid_rel = is_pf_long ? std::min(prefill_mid_rel, 0.14f) : prefill_mid_rel;
         if (!pmark(pf_route, [&]() {
               const bool exact_now = Dsv41NativeKernels::force_exact_moe();
               static const bool replay_oea_on = [] {
@@ -5762,8 +5769,8 @@ struct DeepSeekV41Engine::Impl {
               const float eff_oea_thresh =
                   ch.exact_query_chunk
                       ? ((ch.n >= 8192 || is_replay_oea) ? 0.62f : 0.0f)
-                      : (is_pf_mid ? prefill_mid_thresh
-                                   : ((ch.n >= 512) ? prefill_oea_thresh
+                      : (is_pf_mid ? pf_mid_th
+                                   : ((ch.n >= 512) ? pf_outer_th
                                                     : (is_replay_oea ? 0.54f : 0.0f)));
               const int eff_oea_min_k =
                   ch.exact_query_chunk
@@ -5774,8 +5781,8 @@ struct DeepSeekV41Engine::Impl {
               const float eff_rel_thresh =
                   ch.exact_query_chunk
                       ? 0.0f
-                      : (is_pf_mid ? prefill_mid_rel
-                                   : ((ch.n >= 512) ? prefill_rel_thresh
+                      : (is_pf_mid ? pf_mid_rel
+                                   : ((ch.n >= 512) ? pf_outer_rel
                                                     : (is_replay_oea ? 0.16f : 0.0f)));
               static const int prefill_oea_start = [] {
                 int v = 2;
@@ -10472,7 +10479,7 @@ struct DeepSeekV41Engine::Impl {
       static const size_t relax_hot_blk =
           parse_env_size_clamped("BLACKFOLD_DSV41_RELAX_HOT_BLK", 7, kMaxDraftBlock);
       static const size_t answer_hot_blk =
-          parse_env_size_clamped("BLACKFOLD_DSV41_ANSWER_HOT_BLK", 9, kMaxDraftBlock);
+          parse_env_size_clamped("BLACKFOLD_DSV41_ANSWER_HOT_BLK", 7, kMaxDraftBlock);
       const size_t base_blk = (dec_mode == 1u) ? think_base_blk : relax_base_blk;
       const size_t hot_blk = (dec_mode == 2u) ? answer_hot_blk : relax_hot_blk;
       const size_t target_blk =

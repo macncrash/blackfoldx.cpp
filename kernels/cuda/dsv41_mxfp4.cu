@@ -11142,8 +11142,9 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                         static_cast<int>(l.k), cu_s);
   } else if (l.fmt == 3) {
     if (ws_ && !reuse_x_q8) ws_->reset_quant_cache();
-    if (!g_force_exact_moe && m >= 9 && m <= 64 && ((l.k & 31) == 0) && (ws_ != nullptr) &&
-        dsv41_device_is_sm120() &&
+    const size_t fp8_tc_min_m = (l.n <= 1024) ? 5u : 9u;
+    if (!g_force_exact_moe && m >= fp8_tc_min_m && m <= 64 && ((l.k & 31) == 0) &&
+        (ws_ != nullptr) && dsv41_device_is_sm120() &&
         ws_->ensure_mxfp8(m * static_cast<size_t>(l.k), m * static_cast<size_t>(l.k >> 5), cu_s)) {
       dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
       k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
@@ -12547,7 +12548,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 10);
+    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
     const int tile_m = use_tc_prefill
                            ? kPrefillBM
                            : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));

@@ -1369,7 +1369,7 @@ struct Dsv41RdmaRing::Impl {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 0) return static_cast<size_t>(p);
       }
-      return size_t(0);
+      return size_t(131072);
     }();
     if (fused_sum_on && !overlap_mode && wire_mode == 2 && ((n4 & 7u) == 0u) && n4 <= 61440u) {
       const uint64_t wbytes =

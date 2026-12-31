@@ -4724,8 +4724,8 @@ k_dsv41_sparse_attn_prefill_mq4_f16acc_sm120(
         smem.u.attn.s_part_h2[qi][dw][gid][pair] = s_acc[ki][0];
         smem.u.attn.s_part_h2[qi][dw][gid + 8][pair] = s_acc[ki][1];
       }
+      asm volatile("bar.sync %0, 128;" : : "r"(qi + 1) : "memory");
     }
-    __syncthreads();
 
     if (my_tile_active) {
       const bool k_valid = ((my_mask >> k_lane) & 1u) != 0u;
@@ -4768,11 +4768,11 @@ k_dsv41_sparse_attn_prefill_mq4_f16acc_sm120(
           smem.m[qi][h] = m_new;
           smem.l[qi][h] = smem.l[qi][h] * alpha + p_sum;
         }
-        // p_f16 is disjoint from s_part_h2 -> zero extra __syncthreads()!
+        // p_f16 is disjoint from s_part_h2 -> zero extra CTA barrier!
         smem.u.attn.p_f16[qi][h][k_lane] = __float2half_rn(p);
       }
+      asm volatile("bar.sync %0, 128;" : : "r"(qi + 1) : "memory");
     }
-    __syncthreads();
 
     if (my_tile_active) {
       const float a0 = smem.alpha[qi][gid];

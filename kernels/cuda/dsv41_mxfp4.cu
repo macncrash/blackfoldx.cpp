@@ -167,7 +167,6 @@ inline int dsv41_w2_col_group(int hidden, int /*n_routed*/ = 384) {
       return 1;
     }
   }
-  if ((hidden % 512) == 0) return 4;
   if ((hidden % 256) == 0) return 2;
   return 1;
 }
@@ -12548,7 +12547,7 @@ bool Dsv41NativeKernels::experts(Stream stream, const Dsv41Experts& ex, uint64_t
     const bool use_batched_tc =
         !use_tc_prefill && !g_force_exact_moe &&
         (r >= static_cast<size_t>(dsv41_tc_moe_min_r())) && dsv41_device_is_sm120();
-    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 8);
+    const bool use_small_dec_tile = !use_tc_prefill && !use_batched_tc && (r <= 10);
     const int tile_m = use_tc_prefill
                            ? kPrefillBM
                            : (use_batched_tc ? kBatchedTcBM : (use_small_dec_tile ? 4 : kDecodeTileM));

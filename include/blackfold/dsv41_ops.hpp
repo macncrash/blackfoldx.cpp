@@ -116,6 +116,10 @@ int launch_l2_prefetch(const L2PrefetchArgs& args, Stream stream);
 int launch_hc_post_world(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
                          uint64_t comb_f32, uint64_t out_bf16, size_t world, size_t rows,
                          size_t d, Stream stream);
+int launch_hc_post_and_rmsnorm_bf16(uint64_t gathered_f32, uint64_t h_bf16, uint64_t post_f32,
+                                    uint64_t comb_f32, uint64_t h_out_bf16, uint64_t pre_in_f32,
+                                    uint64_t norm_w_bf16, uint64_t out_bf16, size_t world,
+                                    float eps, size_t rows, size_t d, Stream stream);
 int launch_hc_post_bf16(uint64_t summed_bf16, uint64_t h_bf16, uint64_t post_f32,
                         uint64_t comb_f32, uint64_t out_bf16, size_t rows, size_t d,
                         Stream stream);

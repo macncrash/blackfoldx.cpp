@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 #include "blackfold/dsv41_aot.hpp"
@@ -266,27 +267,43 @@ inline bool hc_pre2(const Ctx& t, uint64_t h, uint64_t fn_w, uint64_t scale, uin
                     std::string& err) {
   const bool defer_on = (d % 1024 == 0);
   if (sk.active && ps.active && defer_on) {
-    if (ps.world != 2) {
-      if (launch_hc_post_world(ps.gathered, h, post, comb, ps.h_out, ps.world, rows, d, t.stream) !=
-          0) {
-        err = "launch_hc_post_world (hc_pre2) failed";
+    static const bool fused_dec_hc_norm_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_FUSED_DEC_HC_NORM");
+      return !e || e[0] != '0';
+    }();
+    const bool use_fused_dec_hc_norm =
+        fused_dec_hc_norm_on && (ps.world != 2) && (rows <= 64) && ((d & 7u) == 0) &&
+        (d <= 8192) && ((ps.gathered & 15u) == 0) && ((h & 15u) == 0) && ((ps.h_out & 15u) == 0) &&
+        ((norm_w & 15u) == 0) && ((out & 15u) == 0);
+    if (use_fused_dec_hc_norm) {
+      if (launch_hc_post_and_rmsnorm_bf16(ps.gathered, h, post, comb, ps.h_out, pre_in, norm_w,
+                                          out, ps.world, eps, rows, d, t.stream) != 0) {
+        err = "launch_hc_post_and_rmsnorm_bf16 (hc_pre2) failed";
         return false;
       }
     } else {
-      AotArg a[] = {AotArg::ptr("X", "*bf16", h),
-                    AotArg::ptr("XO", "*bf16", ps.h_out),
-                    AotArg::ptr("G", "*fp32", ps.gathered),
-                    AotArg::i32("RS", static_cast<int32_t>(rows * d)),
-                    AotArg::ptr("POST", "*fp32", post),
-                    AotArg::ptr("COMB", "*fp32", comb)};
-      AotConst c[] = {AotConst::ci("WIDE", 4 * d), AotConst::ci("D", d),
-                      AotConst::ci("KB", 4 * d / kHcBlocks), AotConst::ci("WORLD", ps.world),
-                      t.pdl_const()};
-      if (!t.run("_hc_post_only", u32(rows), u32(kHcBlocks), 1, a, 6, c, 5, err)) return false;
+      if (ps.world != 2) {
+        if (launch_hc_post_world(ps.gathered, h, post, comb, ps.h_out, ps.world, rows, d,
+                                 t.stream) != 0) {
+          err = "launch_hc_post_world (hc_pre2) failed";
+          return false;
+        }
+      } else {
+        AotArg a[] = {AotArg::ptr("X", "*bf16", h),
+                      AotArg::ptr("XO", "*bf16", ps.h_out),
+                      AotArg::ptr("G", "*fp32", ps.gathered),
+                      AotArg::i32("RS", static_cast<int32_t>(rows * d)),
+                      AotArg::ptr("POST", "*fp32", post),
+                      AotArg::ptr("COMB", "*fp32", comb)};
+        AotConst c[] = {AotConst::ci("WIDE", 4 * d), AotConst::ci("D", d),
+                        AotConst::ci("KB", 4 * d / kHcBlocks), AotConst::ci("WORLD", ps.world),
+                        t.pdl_const()};
+        if (!t.run("_hc_post_only", u32(rows), u32(kHcBlocks), 1, a, 6, c, 5, err)) return false;
+      }
+      if (!hc_finish_split(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post,
+                           comb, eps, hc_eps, iters, true, rows, d, err))
+        return false;
     }
-    if (!hc_finish_split(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb,
-                         eps, hc_eps, iters, true, rows, d, err))
-      return false;
     Ctx st = sink_ctx(t, sk);
     Posted no_ps{};
     if (!hc_mix_part(st, ps.h_out, no_ps, post, comb, fn_w, part, rows, d, err)) return false;

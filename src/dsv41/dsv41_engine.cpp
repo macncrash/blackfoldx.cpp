@@ -704,6 +704,7 @@ struct DeepSeekV41Engine::Impl {
     int sam_cooldown = 0;
     bool sam_indexed = false;
     bool dspark_hot = false;
+    size_t answer_full_streak = 0;
     float ema_emit = 3.5f;
     bool in_think = false;
     int dsml_exact_rem = 0;
@@ -733,6 +734,7 @@ struct DeepSeekV41Engine::Impl {
 
   static void reset_slot_think(SlotState& st) {
     st.in_think = (!st.seq.empty() && st.seq.back() == kThinkOpenId);
+    st.answer_full_streak = 0;
     st.ema_emit = 3.5f;
     st.dsml_exact_rem = 0;
     st.exact_lock = false;
@@ -4792,7 +4794,7 @@ struct DeepSeekV41Engine::Impl {
               wsrc_f16_ptr = ch.wsrc_f16;
             }
             const size_t n_woa_want =
-                skip_out_proj
+                (skip_out_proj && ch.sp_active)
                     ? (ch.sp_n * split.world)
                     : ((ch.sp_active && (((n + 15ull) & ~15ull) <= ch.cap)) ? ((n + 15ull) & ~15ull)
                                                                             : n);
@@ -4803,8 +4805,9 @@ struct DeepSeekV41Engine::Impl {
               if (lay.wo_a[g].nvfp4_words == 0 || lay.wo_a[g].nvfp4_scales == 0) all_woa_nv = false;
             }
             const bool use_sa_nvfp4 = sa_fuse_nvfp4_on && w.is_native && all_woa_nv &&
-                                      (n > 128) && (n_woa_want >= 128) &&
-                                      ((n_woa_want & 15ull) == 0) && (n <= n_woa_want);
+                                      (!skip_out_proj || ch.sp_active) && (n > 128) &&
+                                      (n_woa_want >= 128) && ((n_woa_want & 15ull) == 0) &&
+                                      (n <= n_woa_want);
             uint64_t out_q4 = 0, out_sf = 0;
             if (use_sa_nvfp4) {
               const size_t q4_row_bytes = gk_sa >> 1;
@@ -9205,6 +9208,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_plan = {};
       st.sam_cooldown = 0;
       st.dspark_hot = false;
+      st.answer_full_streak = 0;
       st.sam_indexed = false;
       st.rng_seeded = false;
       reset_slot_think(st);
@@ -9873,6 +9877,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_replay = 0;
       st.sam_cooldown = 0;
       st.dspark_hot = false;
+      st.answer_full_streak = 0;
       st.sam_indexed = false;
       st.rng_seeded = false;
       reset_slot_think(st);
@@ -9911,6 +9916,7 @@ struct DeepSeekV41Engine::Impl {
       st.prefill_replay = 0;
       st.sam_cooldown = 0;
       st.dspark_hot = false;
+      st.answer_full_streak = 0;
       st.sam_indexed = false;
       st.rng_seeded = false;
       reset_slot_think(st);
@@ -9972,6 +9978,7 @@ struct DeepSeekV41Engine::Impl {
     st.prefill_replay = (replay_anchor > size_t(cfg.window)) ? (replay_anchor - cfg.window) : 0;
     st.sam_cooldown = 0;
     st.dspark_hot = false;
+    st.answer_full_streak = 0;
     st.sam_indexed = false;
     st.rng_seeded = false;
     reset_slot_think(st);
@@ -10629,8 +10636,18 @@ struct DeepSeekV41Engine::Impl {
           parse_env_size_clamped("BLACKFOLD_DSV41_RELAX_HOT_BLK", 7, kMaxDraftBlock);
       static const size_t answer_hot_blk =
           parse_env_size_clamped("BLACKFOLD_DSV41_ANSWER_HOT_BLK", 7, kMaxDraftBlock);
+      static const size_t answer_super_hot_blk = std::max(
+          answer_hot_blk,
+          parse_env_size_clamped("BLACKFOLD_DSV41_ANSWER_SUPER_HOT_BLK", 11, kMaxDraftBlock));
+      static const size_t answer_super_hot_streak = std::max<size_t>(
+          1, parse_env_size_clamped("BLACKFOLD_DSV41_ANSWER_SUPER_HOT_STREAK", 2, 64));
       const size_t base_blk = (dec_mode == 1u) ? think_base_blk : relax_base_blk;
-      const size_t hot_blk = (dec_mode == 2u) ? answer_hot_blk : relax_hot_blk;
+      const size_t hot_blk =
+          (dec_mode == 2u)
+              ? ((st.dspark_hot && st.answer_full_streak >= answer_super_hot_streak)
+                     ? answer_super_hot_blk
+                     : answer_hot_blk)
+              : relax_hot_blk;
       const size_t target_blk =
           relax_active ? (st.dspark_hot ? hot_blk : base_blk)
                        : (st.dspark_hot ? dspark_hot_block(cfg.dspark_block)
@@ -10896,6 +10913,7 @@ struct DeepSeekV41Engine::Impl {
         return false;
       }
       st.dspark_hot = false;
+      st.answer_full_streak = 0;
     } else {
       if (k_alt > 0) {
         st.seq.push_back(input_token);
@@ -10921,6 +10939,13 @@ struct DeepSeekV41Engine::Impl {
       }
       if (!used_sam) {
         st.dspark_hot = (k_draft >= 5 && accepted == k_draft);
+        if (dec_mode == 2u && k_draft >= 7 && accepted == k_draft) {
+          ++st.answer_full_streak;
+        } else {
+          st.answer_full_streak = 0;
+        }
+      } else if (dec_mode != 2u || accepted < k_draft) {
+        st.answer_full_streak = 0;
       }
       st.seq.resize(base_pos + 1 + accepted);
     }

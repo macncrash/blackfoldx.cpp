@@ -4516,6 +4516,264 @@ void run_cycle4_silicon_microbench(bf::dsv41::Dsv41NativeKernels& nk) {
   cudaEventDestroy(ev1);
 }
 
+bool run_waveG18_hc_post_norm_and_f16_clamp_tests(std::mt19937& rng) {
+  using namespace bf::dsv41;
+  std::uniform_real_distribution<float> uf(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> up(0.1f, 1.2f);
+  const float eps = 1e-6f;
+
+  // (a) Fused launch_hc_post_and_rmsnorm_bf16 vs launch_hc_post_world + exact CPU RMSNorm
+  struct HcCase {
+    int rows;
+    int d;
+    int world;
+  };
+  const std::vector<HcCase> cases = {
+      {1, 5120, 1},  {4, 5120, 1},  {8, 5120, 1},  {12, 5120, 1},
+      {16, 5120, 1}, {32, 5120, 1}, {48, 5120, 1}, {8, 5120, 4},
+      {4, 6144, 1},
+  };
+
+  for (const auto& tc : cases) {
+    const size_t R = static_cast<size_t>(tc.rows);
+    const size_t D = static_cast<size_t>(tc.d);
+    const size_t W = static_cast<size_t>(tc.world);
+
+    std::vector<float> hG(W * R * D);
+    std::vector<__nv_bfloat16> hH(R * 4 * D);
+    std::vector<float> hPost(R * 4);
+    std::vector<float> hComb(R * 16);
+    std::vector<float> hPre(R * 4);
+    std::vector<__nv_bfloat16> hNormW(D);
+
+    for (auto& v : hG) v = uf(rng);
+    for (auto& v : hH) v = f2bf(uf(rng));
+    for (auto& v : hPost) v = up(rng);
+    for (auto& v : hComb) v = uf(rng) * 0.5f;
+    for (auto& v : hPre) v = up(rng);
+    for (auto& v : hNormW) v = f2bf(up(rng));
+
+    void *dG = nullptr, *dH = nullptr, *dPost = nullptr, *dComb = nullptr;
+    void *dPre = nullptr, *dNormW = nullptr;
+    void *dHoutRef = nullptr, *dHoutFused = nullptr, *dOutFused = nullptr;
+    cudaMalloc(&dG, hG.size() * sizeof(float));
+    cudaMalloc(&dH, hH.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&dPost, hPost.size() * sizeof(float));
+    cudaMalloc(&dComb, hComb.size() * sizeof(float));
+    cudaMalloc(&dPre, hPre.size() * sizeof(float));
+    cudaMalloc(&dNormW, hNormW.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&dHoutRef, R * 4 * D * sizeof(__nv_bfloat16));
+    cudaMalloc(&dHoutFused, R * 4 * D * sizeof(__nv_bfloat16));
+    cudaMalloc(&dOutFused, R * D * sizeof(__nv_bfloat16));
+
+    cudaMemcpy(dG, hG.data(), hG.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dH, hH.data(), hH.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(dPost, hPost.data(), hPost.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dComb, hComb.data(), hComb.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dPre, hPre.data(), hPre.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dNormW, hNormW.data(), hNormW.size() * sizeof(__nv_bfloat16),
+               cudaMemcpyHostToDevice);
+    cudaMemset(dHoutRef, 0, R * 4 * D * sizeof(__nv_bfloat16));
+    cudaMemset(dHoutFused, 0, R * 4 * D * sizeof(__nv_bfloat16));
+    cudaMemset(dOutFused, 0, R * D * sizeof(__nv_bfloat16));
+
+    if (launch_hc_post_world(reinterpret_cast<uint64_t>(dG), reinterpret_cast<uint64_t>(dH),
+                             reinterpret_cast<uint64_t>(dPost), reinterpret_cast<uint64_t>(dComb),
+                             reinterpret_cast<uint64_t>(dHoutRef), W, R, D, nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_hc_post_world failed (R=%zu D=%zu W=%zu)\n", R, D, W);
+      return false;
+    }
+    if (launch_hc_post_and_rmsnorm_bf16(
+            reinterpret_cast<uint64_t>(dG), reinterpret_cast<uint64_t>(dH),
+            reinterpret_cast<uint64_t>(dPost), reinterpret_cast<uint64_t>(dComb),
+            reinterpret_cast<uint64_t>(dHoutFused), reinterpret_cast<uint64_t>(dPre),
+            reinterpret_cast<uint64_t>(dNormW), reinterpret_cast<uint64_t>(dOutFused), W, eps, R, D,
+            nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_hc_post_and_rmsnorm_bf16 failed (R=%zu D=%zu W=%zu)\n", R,
+                   D, W);
+      return false;
+    }
+    cudaDeviceSynchronize();
+
+    std::vector<__nv_bfloat16> hHoutRef(R * 4 * D), hHoutFused(R * 4 * D), hOutFused(R * D);
+    cudaMemcpy(hHoutRef.data(), dHoutRef, hHoutRef.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hHoutFused.data(), dHoutFused, hHoutFused.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hOutFused.data(), dOutFused, hOutFused.size() * 2, cudaMemcpyDeviceToHost);
+
+    // 1. h_out must be 100% bit-exact vs launch_hc_post_world
+    size_t h_diffs = 0;
+    for (size_t i = 0; i < hHoutRef.size(); ++i) {
+      uint16_t a = 0, b = 0;
+      std::memcpy(&a, &hHoutRef[i], 2);
+      std::memcpy(&b, &hHoutFused[i], 2);
+      if (a != b) ++h_diffs;
+    }
+    if (h_diffs != 0) {
+      std::fprintf(stderr, "FAIL: WaveG18 hc_post_and_rmsnorm h_out bit diffs=%zu (R=%zu D=%zu W=%zu)\n",
+                   h_diffs, R, D, W);
+      return false;
+    }
+
+    // 2. RMSNorm(sum_o pre_in[r,o] * bf16(h_out[r,o,:]), norm_w, eps) exact CPU reference
+    std::vector<float> ref_bf_f(R * D), got_f(R * D);
+    int max_ulp = 0;
+    for (size_t r = 0; r < R; ++r) {
+      std::vector<double> y(D, 0.0);
+      double ss = 0.0;
+      for (size_t j = 0; j < D; ++j) {
+        double acc = 0.0;
+        for (size_t o = 0; o < 4; ++o) {
+          acc += static_cast<double>(hPre[r * 4 + o]) *
+                 static_cast<double>(bf2f(hHoutRef[(r * 4 + o) * D + j]));
+        }
+        y[j] = acc;
+        ss += acc * acc;
+      }
+      const double rinv = 1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(eps));
+      for (size_t j = 0; j < D; ++j) {
+        const float r_val = static_cast<float>(y[j] * rinv * static_cast<double>(bf2f(hNormW[j])));
+        const __nv_bfloat16 r_bf = f2bf(r_val);
+        const __nv_bfloat16 g_bf = hOutFused[r * D + j];
+        ref_bf_f[r * D + j] = bf2f(r_bf);
+        got_f[r * D + j] = bf2f(g_bf);
+        uint16_t ur = 0, ug = 0;
+        std::memcpy(&ur, &r_bf, 2);
+        std::memcpy(&ug, &g_bf, 2);
+        if (ur != ug) {
+          if ((ur ^ ug) & 0x8000u) {
+            // Different signs only acceptable right at +-0
+            if (std::fabs(ref_bf_f[r * D + j]) > 1e-6f || std::fabs(got_f[r * D + j]) > 1e-6f) {
+              max_ulp = 999;
+            }
+          } else {
+            const int d_ulp = std::abs(static_cast<int>(ur) - static_cast<int>(ug));
+            if (d_ulp > max_ulp) max_ulp = d_ulp;
+          }
+        }
+      }
+    }
+    float ma = 0.0f;
+    const double db = sqnr_db(ref_bf_f, got_f, ma);
+    std::printf(
+        "[WaveG18 Fused HC-Post+RMSNorm] R=%2zu D=%zu W=%zu h_out_diffs=%zu SQNR=%.2f dB "
+        "max_ulp=%d max_abs=%.6f\n",
+        R, D, W, h_diffs, db, max_ulp, ma);
+    if (!(db >= 60.0) || max_ulp > 1) {
+      std::fprintf(stderr, "FAIL: WaveG18 hc_post_and_rmsnorm parity (SQNR=%.2f max_ulp=%d)\n", db,
+                   max_ulp);
+      return false;
+    }
+
+    // 3. CUDA Graph capture & dual replay bit-exact check at R=12, D=5120, W=1
+    if (R == 12 && D == 5120 && W == 1) {
+      cudaStream_t gstream = nullptr;
+      cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking);
+      void *dHg = nullptr, *dOg = nullptr;
+      cudaMalloc(&dHg, R * 4 * D * 2);
+      cudaMalloc(&dOg, R * D * 2);
+      cudaMemset(dHg, 0, R * 4 * D * 2);
+      cudaMemset(dOg, 0, R * D * 2);
+
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      if (cudaStreamBeginCapture(gstream, cudaStreamCaptureModeGlobal) != cudaSuccess ||
+          launch_hc_post_and_rmsnorm_bf16(
+              reinterpret_cast<uint64_t>(dG), reinterpret_cast<uint64_t>(dH),
+              reinterpret_cast<uint64_t>(dPost), reinterpret_cast<uint64_t>(dComb),
+              reinterpret_cast<uint64_t>(dHg), reinterpret_cast<uint64_t>(dPre),
+              reinterpret_cast<uint64_t>(dNormW), reinterpret_cast<uint64_t>(dOg), W, eps, R, D,
+              gstream) != 0 ||
+          cudaStreamEndCapture(gstream, &graph) != cudaSuccess ||
+          cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+        std::fprintf(stderr, "FAIL: WaveG18 CUDA Graph capture failed\n");
+        return false;
+      }
+      for (int rep = 0; rep < 2; ++rep) {
+        cudaMemsetAsync(dHg, 0, R * 4 * D * 2, gstream);
+        cudaMemsetAsync(dOg, 0, R * D * 2, gstream);
+        cudaGraphLaunch(exec, gstream);
+        cudaStreamSynchronize(gstream);
+        std::vector<__nv_bfloat16> gH(R * 4 * D), gO(R * D);
+        cudaMemcpy(gH.data(), dHg, gH.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gO.data(), dOg, gO.size() * 2, cudaMemcpyDeviceToHost);
+        if (std::memcmp(gH.data(), hHoutFused.data(), gH.size() * 2) != 0 ||
+            std::memcmp(gO.data(), hOutFused.data(), gO.size() * 2) != 0) {
+          std::fprintf(stderr, "FAIL: WaveG18 CUDA Graph replay %d not bit-exact\n", rep);
+          return false;
+        }
+      }
+      std::printf("[WaveG18 Fused HC-Post+RMSNorm CUDA-Graph] R=%zu D=%zu dual-replay bit-exact: PASS!\n",
+                  R, D);
+      cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      cudaFree(dHg);
+      cudaFree(dOg);
+      cudaStreamDestroy(gstream);
+    }
+
+    cudaFree(dG);
+    cudaFree(dH);
+    cudaFree(dPost);
+    cudaFree(dComb);
+    cudaFree(dPre);
+    cudaFree(dNormW);
+    cudaFree(dHoutRef);
+    cudaFree(dHoutFused);
+    cudaFree(dOutFused);
+  }
+
+  // (b) Wave G18 BF16 -> FP16 outlier clamp test (launch_convert_bf16_to_f16)
+  {
+    const size_t N = 256;
+    std::vector<__nv_bfloat16> hSrc(N);
+    std::vector<float> hExp(N);
+    const float special[16] = {
+        0.0f,       1.5f,      -3.25f,     65504.0f, -65504.0f, 70000.0f,  -70000.0f,  1e5f,
+        -1e5f,      1e10f,     -1e10f,     1e20f,    -1e20f,    1e35f,     -1e35f,     42.5f};
+    for (size_t i = 0; i < N; ++i) {
+      const float v = (i < 16) ? special[i] : uf(rng) * 100.0f;
+      hSrc[i] = f2bf(v);
+      const float bv = bf2f(hSrc[i]);
+      hExp[i] = std::max(-65504.0f, std::min(65504.0f, bv));
+    }
+    void *dSrc = nullptr, *dDst = nullptr;
+    cudaMalloc(&dSrc, N * sizeof(__nv_bfloat16));
+    cudaMalloc(&dDst, N * sizeof(__half));
+    cudaMemcpy(dSrc, hSrc.data(), N * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemset(dDst, 0, N * sizeof(__half));
+    if (launch_convert_bf16_to_f16(reinterpret_cast<uint64_t>(dSrc),
+                                   reinterpret_cast<uint64_t>(dDst), N, nullptr) != 0) {
+      std::fprintf(stderr, "FAIL: launch_convert_bf16_to_f16 failed\n");
+      return false;
+    }
+    cudaDeviceSynchronize();
+    std::vector<__half> hDst(N);
+    cudaMemcpy(hDst.data(), dDst, N * sizeof(__half), cudaMemcpyDeviceToHost);
+    size_t n_inf = 0, n_nan = 0, n_bad = 0;
+    for (size_t i = 0; i < N; ++i) {
+      const float g = __half2float(hDst[i]);
+      if (std::isinf(g)) ++n_inf;
+      if (std::isnan(g)) ++n_nan;
+      const float e = hExp[i];
+      if (std::fabs(e) >= 65504.0f) {
+        if (g != e) ++n_bad;
+      } else {
+        const float tol = std::max(1e-3f, std::fabs(e) * 2e-3f);
+        if (std::fabs(g - e) > tol) ++n_bad;
+      }
+    }
+    cudaFree(dSrc);
+    cudaFree(dDst);
+    std::printf("[WaveG18 BF16->FP16 Clamp] N=%zu inf=%zu nan=%zu bad=%zu\n", N, n_inf, n_nan,
+                n_bad);
+    if (n_inf != 0 || n_nan != 0 || n_bad != 0) {
+      std::fprintf(stderr, "FAIL: WaveG18 BF16->FP16 outlier clamp test failed\n");
+      return false;
+    }
+  }
+  return true;
+}
+
 int main(int argc, char** argv) {
   using namespace bf::dsv41;
   std::mt19937 rng(42);
@@ -5970,6 +6228,9 @@ int main(int argc, char** argv) {
 
   // 10f. Wave E tests: Fused HC-Pre -> NVFP4 (bit-exact single & 4-band) + Prefill OEA (R=4096, E=384)
   if (!run_waveE_hc_nvfp4_and_prefill_oea_tests(nk, rng)) return 24;
+
+  // 10g. Wave G18 tests: 0-ULP Fused Decode HC-Post+RMSNorm (+ CUDA Graph) & BF16->FP16 outlier clamp
+  if (!run_waveG18_hc_post_norm_and_f16_clamp_tests(rng)) return 25;
 
   // 11. SM121a silicon microbenchmark (H_32 MXFP4 vs MXFP8 dense, W4A4 Pair vs Direct-BF16 MoE)
   run_cycle4_silicon_microbench(nk);

@@ -768,7 +768,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.85f;  // Disclosed outside-<think> near-max draft acceptance
+      float def = 2.00f;  // Disclosed B=1 outside-<think> near-max draft acceptance
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -781,7 +781,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.020f;
+      float def = 0.008f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -794,8 +794,47 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.10f;
+      float def = 0.06f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_RATIO_MIN")) {
+        char* end = nullptr;
+        float p = std::strtof(e, &end);
+        if (end && end != e && std::isfinite(p) && p >= 0.0f) def = p;
+      }
+      return def;
+    }();
+    return v;
+  }
+
+  static float batch_relax_margin_cfg() {
+    static const float v = [] {
+      float def = 1.85f;  // Batched B>=2 C4/CONC calibrated margin
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_MARGIN")) {
+        char* end = nullptr;
+        float p = std::strtof(e, &end);
+        if (end && end != e && std::isfinite(p) && p >= 0.0f) def = p;
+      }
+      return def;
+    }();
+    return v;
+  }
+
+  static float batch_relax_p_min_cfg() {
+    static const float v = [] {
+      float def = 0.020f;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_P_MIN")) {
+        char* end = nullptr;
+        float p = std::strtof(e, &end);
+        if (end && end != e && std::isfinite(p) && p >= 0.0f) def = p;
+      }
+      return def;
+    }();
+    return v;
+  }
+
+  static float batch_relax_ratio_min_cfg() {
+    static const float v = [] {
+      float def = 0.10f;
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
         if (end && end != e && std::isfinite(p) && p >= 0.0f) def = p;
@@ -845,23 +884,25 @@ struct DeepSeekV41Engine::Impl {
   }
 
   static float effective_relax_margin(uint8_t decode_mode, bool is_batched) {
-    if (decode_mode == 2u) return relax_margin_cfg();
+    if (decode_mode == 2u) return is_batched ? batch_relax_margin_cfg() : relax_margin_cfg();
     if (decode_mode == 1u) {
-      if (is_batched && relax_margin_cfg() > 0.0f) return relax_margin_cfg();
+      if (is_batched && batch_relax_margin_cfg() > 0.0f) return batch_relax_margin_cfg();
       if (think_relax_margin_cfg() > 0.0f) return think_relax_margin_cfg();
     }
     return 0.0f;
   }
 
   static float effective_relax_p_min(uint8_t decode_mode, bool is_batched) {
-    if (!is_batched && decode_mode == 1u && think_relax_margin_cfg() > 0.0f) {
+    if (is_batched) return batch_relax_p_min_cfg();
+    if (decode_mode == 1u && think_relax_margin_cfg() > 0.0f) {
       return think_relax_p_min_cfg();
     }
     return relax_p_min_cfg();
   }
 
   static float effective_relax_ratio_min(uint8_t decode_mode, bool is_batched) {
-    if (!is_batched && decode_mode == 1u && think_relax_margin_cfg() > 0.0f) {
+    if (is_batched) return batch_relax_ratio_min_cfg();
+    if (decode_mode == 1u && think_relax_margin_cfg() > 0.0f) {
       return think_relax_ratio_min_cfg();
     }
     return relax_ratio_min_cfg();
@@ -6720,6 +6761,44 @@ struct DeepSeekV41Engine::Impl {
     const bool idx_all = has_idx && (li != cfg.candidate_source) && (nb <= size_t(cfg.index_topk));
     const bool need_iq = has_idx && !idx_all;
 
+    // Pre-decide native SM121a decode sparse attention so forward Q-RoPE can fuse into SA Q-load
+    // (eliminating 40 standalone launch_rope_heads_bf16(rd.q) launches + DRAM passes per round!).
+    const size_t main_rows =
+        (rd.tree_k_alt > 0) ? static_cast<size_t>(rd.tree_alt_row0) : R;
+    static const size_t native_dec_sa_min_r = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_MIN_R"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 64) return static_cast<size_t>(v);
+      }
+      return size_t(16);
+    }();
+    static const size_t native_dec_sa_win_min_r = [] {
+      if (const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_WIN_MIN_R"); e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 0 && v <= 64) return static_cast<size_t>(v);
+      }
+      return size_t(4);
+    }();
+    static const bool native_dec_sa_split_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_SPLIT");
+      return !e || e[0] != '0';
+    }();
+    static const bool dec_sa_fuse_qrope_on = [] {
+      const char* e = std::getenv("BLACKFOLD_DSV41_DEC_SA_FUSE_QROPE");
+      return !e || e[0] != '0';
+    }();
+    const bool use_split_dec_sa =
+        native_dec_sa_split_on && (ratio != 0) && (main_rows >= 2) &&
+        (main_rows < native_dec_sa_min_r) && (rd.pm_ != 0) && (rd.pl_ != 0) && (rd.po_ != 0);
+    const bool row_ok_dec_sa =
+        (native_dec_sa_min_r > 0 && main_rows >= native_dec_sa_min_r) ||
+        (ratio == 0 && native_dec_sa_win_min_r > 0 && main_rows >= native_dec_sa_win_min_r) ||
+        use_split_dec_sa;
+    const bool use_native_dec_sa =
+        w.is_native && dsv41_ops_device_is_sm120() && row_ok_dec_sa && rd.tree_k_alt == 0 &&
+        hl == 16 && hd == 512 && cfg.window == 128 && rd_dim == 64;
+    const bool use_dec_sa_qrope = use_native_dec_sa && dec_sa_fuse_qrope_on;
+
     // 2. q_kv_norm + wq_b (+ idx_wq_b)
     const size_t ring_total_rows = ring_rows * static_cast<size_t>(max_slots);
     if (!amark(attn_prof ? attn_prof->in_ms : dummy_prof_, [&]() -> bool {
@@ -6748,10 +6827,12 @@ struct DeepSeekV41Engine::Impl {
         const Exl3DType dts[2] = {Exl3DType::BF16, Exl3DType::BF16};
         if (native.linear_attn_in_batched(cu_stream(), qls, ys, ldys, dts, 2, rd.qr, lay.wq_a.n,
                                           R)) {
-          if (launch_rope_heads_bf16(rd.q, hl_stride, rope.cos, rope.sin, pos, R, hl, hd, rd_dim,
-                                     false, cu_stream()) != 0) {
-            err = "launch_rope_heads_bf16(rd.q) failed";
-            return false;
+          if (!use_dec_sa_qrope) {
+            if (launch_rope_heads_bf16(rd.q, hl_stride, rope.cos, rope.sin, pos, R, hl, hd, rd_dim,
+                                       false, cu_stream()) != 0) {
+              err = "launch_rope_heads_bf16(rd.q) failed";
+              return false;
+            }
           }
           did_fused_qb = true;
         }
@@ -6760,7 +6841,7 @@ struct DeepSeekV41Engine::Impl {
         Exl3RopeOut qrope{rope.cos, rope.sin, pos, static_cast<uint32_t>(hd),
                           static_cast<uint32_t>(rd_dim), true};
         if (!native.linear(cu_stream(), lay.wq_b, rd.qr, lay.wq_a.n, rd.q, hl_stride * hd,
-                           Exl3DType::BF16, R, ch.ws_w, &qrope, err))
+                           Exl3DType::BF16, R, ch.ws_w, use_dec_sa_qrope ? nullptr : &qrope, err))
           return false;
         if (need_iq) {
           if (!native.linear(cu_stream(), lay.idx_wq_b, rd.qr, lay.wq_a.n, rd.iq, lay.idx_wq_b.n,
@@ -6973,36 +7054,6 @@ struct DeepSeekV41Engine::Impl {
     // 4. Sparse attention
     bool fused_o_rope = false;
     if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
-    const size_t main_rows =
-        (rd.tree_k_alt > 0) ? static_cast<size_t>(rd.tree_alt_row0) : R;
-    static const size_t native_dec_sa_min_r = [] {
-      if (const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_MIN_R"); e && e[0]) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= 64) return static_cast<size_t>(v);
-      }
-      return size_t(16);
-    }();
-    static const size_t native_dec_sa_win_min_r = [] {
-      if (const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_WIN_MIN_R"); e && e[0]) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 0 && v <= 64) return static_cast<size_t>(v);
-      }
-      return size_t(4);
-    }();
-    static const bool native_dec_sa_split_on = [] {
-      const char* e = std::getenv("BLACKFOLD_DSV41_NATIVE_DEC_SA_SPLIT");
-      return !e || e[0] != '0';
-    }();
-    const bool use_split_dec_sa =
-        native_dec_sa_split_on && (ratio != 0) && (main_rows >= 2) &&
-        (main_rows < native_dec_sa_min_r) && (rd.pm_ != 0) && (rd.pl_ != 0) && (rd.po_ != 0);
-    const bool row_ok_dec_sa =
-        (native_dec_sa_min_r > 0 && main_rows >= native_dec_sa_min_r) ||
-        (ratio == 0 && native_dec_sa_win_min_r > 0 && main_rows >= native_dec_sa_win_min_r) ||
-        use_split_dec_sa;
-    const bool use_native_dec_sa =
-        w.is_native && dsv41_ops_device_is_sm120() && row_ok_dec_sa && rd.tree_k_alt == 0 &&
-        hl == 16 && hd == 512 && cfg.window == 128 && rd_dim == 64;
     if (use_native_dec_sa) {
       const size_t dec_sa_splits =
           use_split_dec_sa ? ((main_rows <= 8) ? size_t(6) : size_t(4)) : size_t(1);
@@ -7013,7 +7064,7 @@ struct DeepSeekV41Engine::Impl {
               rope.cos, rope.sin, rd.o, attn_scale(hd), main_rows, hl_stride, ring_rows,
               (ratio != 0) ? rd.kk : 0, cu_stream(),
               use_split_dec_sa ? rd.pm_ : 0ull, use_split_dec_sa ? rd.pl_ : 0ull,
-              use_split_dec_sa ? rd.po_ : 0ull, dec_sa_splits) != 0) {
+              use_split_dec_sa ? rd.po_ : 0ull, dec_sa_splits, use_dec_sa_qrope) != 0) {
         err = "launch_dsv41_sparse_attn_decode_sm120 failed";
         return false;
       }

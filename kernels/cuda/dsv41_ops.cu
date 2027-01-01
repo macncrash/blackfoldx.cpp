@@ -5044,7 +5044,7 @@ k_dsv41_sparse_attn_decode_f16acc_sm120(
     const float* __restrict__ COS, const float* __restrict__ SIN,
     __nv_bfloat16* __restrict__ OUT, float* __restrict__ PM, float* __restrict__ PL,
     float* __restrict__ PO, float scale, int rows, int h_stride, int ring_rows, int n_idx,
-    int n_splits) {
+    int n_splits, int fuse_q_rope) {
   const int r = static_cast<int>(blockIdx.x);
   const int sp = static_cast<int>(blockIdx.y);
   if (r >= rows || sp >= n_splits) return;
@@ -5080,22 +5080,49 @@ k_dsv41_sparse_attn_decode_f16acc_sm120(
     const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&h2u), q_prescale);
     return *reinterpret_cast<const uint32_t*>(&h2);
   };
+  auto bf2_rope_to_f16_scaled = [&](uint32_t bf2, float cs, float sn) -> uint32_t {
+    const float a = __uint_as_float(bf2 << 16);
+    const float b = __uint_as_float(bf2 & 0xFFFF0000u);
+    const float r0 = fmaf(a, cs, -b * sn) * 0.125f;
+    const float r1 = fmaf(b, cs, a * sn) * 0.125f;
+    const __half2_raw hr = __half2_raw(__floats2half2_rn(r0, r1));
+    return static_cast<uint32_t>(hr.x) | (static_cast<uint32_t>(hr.y) << 16);
+  };
 
   uint32_t q_frag[4][4];
   {
     const __nv_bfloat16* q_row =
         Q + static_cast<int64_t>(r) * static_cast<int64_t>(h_stride) * 512;
+    const bool do_fwd_q_rope =
+        (fuse_q_rope != 0) && (wid == 7) && (COS != nullptr) && (SIN != nullptr);
 #pragma unroll
     for (int k16 = 0; k16 < 4; ++k16) {
       const int d_base = wid * 64 + k16 * 16;
-      q_frag[k16][0] = bf2_to_f16_scaled(
-          __ldg(reinterpret_cast<const uint32_t*>(q_row + gid * 512 + d_base + 2 * t4)));
-      q_frag[k16][1] = bf2_to_f16_scaled(
-          __ldg(reinterpret_cast<const uint32_t*>(q_row + (gid + 8) * 512 + d_base + 2 * t4)));
-      q_frag[k16][2] = bf2_to_f16_scaled(
-          __ldg(reinterpret_cast<const uint32_t*>(q_row + gid * 512 + d_base + 8 + 2 * t4)));
-      q_frag[k16][3] = bf2_to_f16_scaled(
-          __ldg(reinterpret_cast<const uint32_t*>(q_row + (gid + 8) * 512 + d_base + 8 + 2 * t4)));
+      const uint32_t raw0 =
+          __ldg(reinterpret_cast<const uint32_t*>(q_row + gid * 512 + d_base + 2 * t4));
+      const uint32_t raw1 =
+          __ldg(reinterpret_cast<const uint32_t*>(q_row + (gid + 8) * 512 + d_base + 2 * t4));
+      const uint32_t raw2 =
+          __ldg(reinterpret_cast<const uint32_t*>(q_row + gid * 512 + d_base + 8 + 2 * t4));
+      const uint32_t raw3 =
+          __ldg(reinterpret_cast<const uint32_t*>(q_row + (gid + 8) * 512 + d_base + 8 + 2 * t4));
+      if (do_fwd_q_rope) {
+        const int64_t t0 = q_pos * 32 + static_cast<int64_t>(k16 * 8 + t4);
+        const int64_t t1 = t0 + 4;
+        const float c0 = __ldg(COS + t0);
+        const float s0 = __ldg(SIN + t0);
+        const float c1 = __ldg(COS + t1);
+        const float s1 = __ldg(SIN + t1);
+        q_frag[k16][0] = bf2_rope_to_f16_scaled(raw0, c0, s0);
+        q_frag[k16][1] = bf2_rope_to_f16_scaled(raw1, c0, s0);
+        q_frag[k16][2] = bf2_rope_to_f16_scaled(raw2, c1, s1);
+        q_frag[k16][3] = bf2_rope_to_f16_scaled(raw3, c1, s1);
+      } else {
+        q_frag[k16][0] = bf2_to_f16_scaled(raw0);
+        q_frag[k16][1] = bf2_to_f16_scaled(raw1);
+        q_frag[k16][2] = bf2_to_f16_scaled(raw2);
+        q_frag[k16][3] = bf2_to_f16_scaled(raw3);
+      }
     }
   }
 
@@ -7823,7 +7850,7 @@ int launch_dsv41_sparse_attn_decode_sm120(
     uint64_t comp_codes_u8, uint64_t comp_scales_u8, uint64_t cbase_i64, uint64_t idx_i64,
     uint64_t pos_i64, uint64_t sink_f32, uint64_t cos_f32, uint64_t sin_f32, uint64_t out_bf16,
     float scale, size_t rows, size_t h_stride, size_t ring_rows, size_t n_idx, Stream stream,
-    uint64_t pm_f32, uint64_t pl_f32, uint64_t po_f32, size_t n_splits) {
+    uint64_t pm_f32, uint64_t pl_f32, uint64_t po_f32, size_t n_splits, bool fuse_q_rope) {
   if (rows == 0) return 0;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
@@ -7850,7 +7877,7 @@ int launch_dsv41_sparse_attn_decode_sm120(
       (eff_splits > 1) ? reinterpret_cast<float*>(pl_f32) : nullptr,
       (eff_splits > 1) ? reinterpret_cast<float*>(po_f32) : nullptr, scale, static_cast<int>(rows),
       static_cast<int>(h_stride), static_cast<int>(ring_rows), static_cast<int>(n_idx),
-      eff_splits);
+      eff_splits, fuse_q_rope ? 1 : 0);
   if (eff_splits > 1) {
     dim3 mgrid(static_cast<uint32_t>(rows), 16u);
     k_dsv41_sparse_attn_decode_merge_rope_sm120<<<mgrid, 256, 0, stream>>>(

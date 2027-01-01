@@ -768,7 +768,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_margin_cfg() {
     static const float v = [] {
-      float def = 2.00f;  // Disclosed B=1 outside-<think> near-max draft acceptance
+      float def = 1.95f;  // Disclosed B=1 outside-<think> near-max draft acceptance
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -781,7 +781,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.007f;
+      float def = 0.010f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -794,7 +794,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.05f;
+      float def = 0.07f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -1013,10 +1013,11 @@ struct DeepSeekV41Engine::Impl {
           }
           return -1;
         }();
-        // Short-budget tasks (<=4096, e.g. 2048-token 2-hop lookups) get 80% thinking headroom;
+        // Short-budget tasks (<=4096, e.g. 2048-token 2-hop lookups) get 92% thinking headroom
+        // (~1884 tokens, leaving 164 tokens for the concise answer) so hard 2-hop needles finish;
         // large-budget multi-turn agentic tasks (>4096) cap at 50% (<=8192) to prevent runaway turns.
         const int cap_pct = (cap_pct_override >= 0) ? cap_pct_override
-                                                    : ((total_budget <= 4096) ? 80 : 50);
+                                                    : ((total_budget <= 4096) ? 92 : 50);
         st.think_budget = (cap_pct > 0) ? static_cast<size_t>((total_budget * cap_pct) / 100) : 0;
       }
     }
@@ -4285,7 +4286,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 192;
+      size_t v = 160;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4317,7 +4318,7 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     static const size_t pf_idx_mid_topk = [] {
-      size_t v = 192;
+      size_t v = 160;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MID_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -5906,7 +5907,7 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_RENORM");
           return !e || e[0] != '0';
         }();
-        const bool is_pf_long = (ch.total_seq_len > 32768ull);
+        const bool is_pf_long = (ch.total_seq_len > 65536ull);
         const int prefill_oea_min_k =
             std::clamp(is_pf_long ? std::max(prefill_oea_min_k_raw, 3) : prefill_oea_min_k_raw, 1,
                        std::max(1, cfg.top_k));

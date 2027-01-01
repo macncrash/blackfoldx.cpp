@@ -296,4 +296,12 @@ int launch_dsv41_commit_alt_kv(uint64_t layers_dev, size_t n_layers, size_t acce
                                int64_t cscratch1, int64_t cscratch2, int64_t rbase,
                                int64_t raw_rows, size_t hd, size_t id, Stream stream);
 
+// Single-kernel fused DSpark confidence projection (replaces 6 launches + 4 temp buffers):
+// conf[s * steps + j] = dot(xc[s * n_stride + j, 0..d), confw[0..d))
+//                     + dot(markov_embed[out_toks[s * ts + j], 0..mrank), confw[d..d+mrank))
+int launch_dsv41_draft_conf_dot_bf16(uint64_t xc_bf16, uint64_t markov_embed_bf16,
+                                     uint64_t out_toks_i64, uint64_t confw_f32, uint64_t conf_f32,
+                                     size_t N, size_t steps, size_t n_stride, size_t ts, size_t d,
+                                     size_t mrank, Stream stream);
+
 }  // namespace bf::dsv41

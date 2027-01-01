@@ -397,6 +397,7 @@ struct Dsv41Engram::Impl {
 
 #if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
   RawUring uring;
+  RawUring uring2;
 #endif
 
   // Persistent worker pool (for pread fallback + parallel FP8->BF16 decoding)
@@ -657,6 +658,7 @@ struct Dsv41Engram::Impl {
       workers.clear();
     }
 #if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+    uring2.shutdown();
     uring.shutdown();
 #endif
     for (int fd : open_fds) {
@@ -939,9 +941,10 @@ struct Dsv41Engram::Impl {
 #if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
     const char* env_ur = std::getenv("BLACKFOLD_ENGRAM_IO_URING");
     if (!env_ur || env_ur[0] != '0') {
-      if (uring.init(kUringDepth)) {
-        std::fprintf(stderr, "blackfold-engram: io_uring O_DIRECT async reader enabled (QD=%u)\n",
-                     kUringDepth);
+      if (uring.init(256)) {
+        const bool dual = uring2.init(256);
+        std::fprintf(stderr, "blackfold-engram: io_uring O_DIRECT async reader enabled (%s, QD=256)\n",
+                     dual ? "2 rings" : "1 ring");
       }
     }
 #endif
@@ -957,10 +960,11 @@ struct Dsv41Engram::Impl {
   }
 
 #if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-  bool read_spans_uring(TableDesc& tab, bool need_scale, std::string& err) {
+  bool read_spans_uring_range(RawUring& ur, TableDesc& tab, bool need_scale, bool fill_cache,
+                              size_t span_lo, size_t span_hi, std::string& err) {
     const int fd = (tab.fd_wd >= 0) ? tab.fd_wd : tab.fd_w;
-    const uint32_t sq_mask = *uring.sq_ring_mask;
-    const uint32_t cq_mask = *uring.cq_ring_mask;
+    const uint32_t sq_mask = *ur.sq_ring_mask;
+    const uint32_t cq_mask = *ur.cq_ring_mask;
     const uint32_t max_in = std::min<uint32_t>(kUringDepth, sq_mask + 1);
 
     // Free slot stack for bounce buffers
@@ -974,29 +978,28 @@ struct Dsv41Engram::Impl {
     InflightMeta inflight[kUringDepth];
     alignas(4096) uint8_t sbounce[3 * kAlign4K];
 
-    size_t next_span = 0;
+    size_t next_span = span_lo;
     uint32_t active = 0;
-    const size_t total_spans = spans.size();
-    const bool has_wcache = !tab.cache_tags.empty();
+    const bool has_wcache = fill_cache && !tab.cache_tags.empty();
 
-    while (next_span < total_spans || active > 0) {
+    while (next_span < span_hi || active > 0) {
       uint32_t to_submit = 0;
-      uint32_t tail = *uring.sq_tail;
-      const uint32_t head = __atomic_load_n(uring.sq_head, __ATOMIC_ACQUIRE);
-      while (next_span < total_spans && n_free > 0 && (tail - head) < max_in) {
+      uint32_t tail = *ur.sq_tail;
+      const uint32_t head = __atomic_load_n(ur.sq_head, __ATOMIC_ACQUIRE);
+      while (next_span < span_hi && n_free > 0 && (tail - head) < max_in) {
         const uint32_t bslot = free_slots[--n_free];
         const ReadSpan& sp = spans[next_span];
         const uint32_t sq_idx = tail & sq_mask;
-        io_uring_sqe& sqe = uring.sqes[sq_idx];
+        io_uring_sqe& sqe = ur.sqes[sq_idx];
         std::memset(&sqe, 0, sizeof(sqe));
         sqe.opcode = IORING_OP_READ;
         sqe.fd = fd;
         sqe.off = sp.page_off;
-        sqe.addr = reinterpret_cast<uint64_t>(uring.bounce_pool +
+        sqe.addr = reinterpret_cast<uint64_t>(ur.bounce_pool +
                                               static_cast<size_t>(bslot) * kMaxCoalesceBytes);
         sqe.len = sp.page_len;
         sqe.user_data = static_cast<uint64_t>(bslot);
-        uring.sq_array[sq_idx] = sq_idx;
+        ur.sq_array[sq_idx] = sq_idx;
         inflight[bslot].span_idx = next_span;
         ++tail;
         ++next_span;
@@ -1004,13 +1007,13 @@ struct Dsv41Engram::Impl {
         ++active;
       }
       if (to_submit > 0) {
-        __atomic_store_n(uring.sq_tail, tail, __ATOMIC_RELEASE);
+        __atomic_store_n(ur.sq_tail, tail, __ATOMIC_RELEASE);
       }
 
       // Wait for at least 1 completion (or batch if pipeline is full)
       const uint32_t min_wait =
-          (next_span >= total_spans) ? active : std::min<uint32_t>(active, 16u);
-      long rc = ::syscall(__NR_io_uring_enter, uring.fd, to_submit, min_wait,
+          (next_span >= span_hi) ? active : std::min<uint32_t>(active, 16u);
+      long rc = ::syscall(__NR_io_uring_enter, ur.fd, to_submit, min_wait,
                           IORING_ENTER_GETEVENTS, nullptr, 0);
       if (rc < 0) {
         if (errno == EINTR) continue;
@@ -1018,13 +1021,13 @@ struct Dsv41Engram::Impl {
         return false;
       }
 
-      uint32_t c_head = *uring.cq_head;
-      const uint32_t c_tail = __atomic_load_n(uring.cq_tail, __ATOMIC_ACQUIRE);
+      uint32_t c_head = *ur.cq_head;
+      const uint32_t c_tail = __atomic_load_n(ur.cq_tail, __ATOMIC_ACQUIRE);
       while (c_head != c_tail) {
-        const io_uring_cqe& cqe = uring.cqes[c_head & cq_mask];
+        const io_uring_cqe& cqe = ur.cqes[c_head & cq_mask];
         const uint32_t bslot = static_cast<uint32_t>(cqe.user_data);
         const ReadSpan& sp = spans[inflight[bslot].span_idx];
-        uint8_t* bbuf = uring.bounce_pool + static_cast<size_t>(bslot) * kMaxCoalesceBytes;
+        uint8_t* bbuf = ur.bounce_pool + static_cast<size_t>(bslot) * kMaxCoalesceBytes;
         ++c_head;
         --active;
 
@@ -1034,7 +1037,7 @@ struct Dsv41Engram::Impl {
           span_ok = pread_all(tab.fd_w, bbuf, sp.need_end, sp.page_off);
         }
         if (!span_ok) {
-          __atomic_store_n(uring.cq_head, c_head, __ATOMIC_RELEASE);
+          __atomic_store_n(ur.cq_head, c_head, __ATOMIC_RELEASE);
           err = "Engram io_uring read failed";
           return false;
         }
@@ -1053,7 +1056,7 @@ struct Dsv41Engram::Impl {
             bool oks = (tab.fd_sd >= 0) ? pread_direct(tab.fd_sd, sbounce, s_tmp, tab.row_s, off_s)
                                         : pread_all(tab.fd_s, s_tmp, tab.row_s, off_s);
             if (!oks) {
-              __atomic_store_n(uring.cq_head, c_head, __ATOMIC_RELEASE);
+              __atomic_store_n(ur.cq_head, c_head, __ATOMIC_RELEASE);
               err = "Engram scale read failed";
               return false;
             }
@@ -1068,9 +1071,41 @@ struct Dsv41Engram::Impl {
         }
         free_slots[n_free++] = bslot;
       }
-      __atomic_store_n(uring.cq_head, c_head, __ATOMIC_RELEASE);
+      __atomic_store_n(ur.cq_head, c_head, __ATOMIC_RELEASE);
     }
     return true;
+  }
+
+  bool read_spans_uring(TableDesc& tab, bool need_scale, std::string& err) {
+    const size_t total_spans = spans.size();
+    if (uring2.ready() && total_spans >= 2048) {
+      const size_t mid = total_spans >> 1;
+      bool ok2 = true;
+      std::string err2;
+      std::thread t2([&]() {
+        ok2 = read_spans_uring_range(uring2, tab, need_scale, /*fill_cache=*/false, mid,
+                                     total_spans, err2);
+      });
+      const bool ok1 =
+          read_spans_uring_range(uring, tab, need_scale, /*fill_cache=*/false, 0, mid, err);
+      t2.join();
+      if (!ok1) return false;
+      if (!ok2) {
+        err = err2;
+        return false;
+      }
+      if (!tab.cache_tags.empty()) {
+        for (const auto& um : umisses) {
+          const uint32_t idx0 = occ_idx[um.first_occ];
+          const size_t cs = cache_slot(tab, um.id);
+          tab.cache_tags[cs] = um.id + 1ull;
+          std::memcpy(tab.cache_w.data() + cs * tab.row_w,
+                      raw_w.data() + static_cast<size_t>(idx0) * tab.row_w, tab.row_w);
+        }
+      }
+      return true;
+    }
+    return read_spans_uring_range(uring, tab, need_scale, /*fill_cache=*/true, 0, total_spans, err);
   }
 #endif
 

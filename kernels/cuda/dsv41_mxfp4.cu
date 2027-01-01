@@ -3819,6 +3819,80 @@ k_fp8_1x32_gemv_mr(const __nv_bfloat16* __restrict__ X, int64_t ldx,
   }
 }
 
+// 1-CTA-per-row 4-warp FP8 (E4M3 + 1x32 UE8M0) -> FP32 GEMV for small-N decode routers
+// (e.g. N=384, K=5120, M=1..8): 384 CTAs saturate all 48 SMs on GB10 in 1 single kernel launch
+// (zero X quant, zero split-K reduce; ~0.51 ms / 40 layers vs ~1.35 ms 3-kernel FP8 TC path).
+template <int kM>
+__global__ void __launch_bounds__(128)
+k_fp8_1x32_gemv_1row_4w(const __nv_bfloat16* __restrict__ X, int64_t ldx,
+                        const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                        float* __restrict__ Y, int64_t ldy, int N, int K) {
+  const int row_n = static_cast<int>(blockIdx.x);
+  if (row_n >= N) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row_n) * K);
+  const uint8_t* srow = S + static_cast<int64_t>(row_n) * (K >> 5);
+  const int n16 = K >> 4;
+
+  float acc[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+
+  for (int v = tid; v < n16; v += 128) {
+    const float sc = ue8m0_to_f32(__ldg(srow + (v >> 1)));
+    const uint4 wpk = __ldg(w16 + v);
+    float wf[8];
+    unpack_fp8x4(wpk.x, sc, wf + 0);
+    unpack_fp8x4(wpk.y, sc, wf + 4);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const uint4 xv0 =
+          __ldg(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * ldx) + 2 * v);
+      acc[m] = dot_bf16x8_f32(xv0, wf, acc[m]);
+    }
+    unpack_fp8x4(wpk.z, sc, wf + 0);
+    unpack_fp8x4(wpk.w, sc, wf + 4);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const uint4 xv1 =
+          __ldg(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * ldx) + 2 * v + 1);
+      acc[m] = dot_bf16x8_f32(xv1, wf, acc[m]);
+    }
+  }
+
+  __shared__ float smem[4][kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = warp_sum(acc[m]);
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < kM; ++m) smem[wid][m] = acc[m];
+  }
+  __syncthreads();
+  if (tid < kM) {
+    Y[static_cast<int64_t>(tid) * ldy + row_n] =
+        smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+  }
+}
+
+void launch_fp8_1x32_gemv_1row_4w(const __nv_bfloat16* X, int64_t ldx, const uint8_t* W,
+                                  const uint8_t* S, float* Y, int64_t ldy, size_t m, int N, int K,
+                                  cudaStream_t cu_s) {
+  const uint32_t grid = static_cast<uint32_t>(N);
+  switch (m) {
+    case 1: k_fp8_1x32_gemv_1row_4w<1><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 2: k_fp8_1x32_gemv_1row_4w<2><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 3: k_fp8_1x32_gemv_1row_4w<3><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 4: k_fp8_1x32_gemv_1row_4w<4><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 5: k_fp8_1x32_gemv_1row_4w<5><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 6: k_fp8_1x32_gemv_1row_4w<6><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    case 7: k_fp8_1x32_gemv_1row_4w<7><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+    default: k_fp8_1x32_gemv_1row_4w<8><<<grid, 128, 0, cu_s>>>(X, ldx, W, S, Y, ldy, N, K); break;
+  }
+}
+
 void launch_fp8_1x32_gemv_mr(const __nv_bfloat16* X, int64_t ldx, const uint8_t* W,
                              const uint8_t* S, void* Y, int64_t ldy, int y_f32, size_t m, int N,
                              int K, cudaStream_t cu_s) {
@@ -11200,10 +11274,17 @@ bool Dsv41NativeKernels::linear(Stream stream, const Dsv41Linear& l, uint64_t x_
                         static_cast<int>(l.k), cu_s);
   } else if (l.fmt == 3) {
     if (ws_ && !reuse_x_q8) ws_->reset_quant_cache();
-    const size_t fp8_tc_min_m = (l.n <= 1024) ? 5u : 9u;
-    if (!g_force_exact_moe && m >= fp8_tc_min_m && m <= 64 && ((l.k & 31) == 0) &&
-        (ws_ != nullptr) && dsv41_device_is_sm120() &&
-        ws_->ensure_mxfp8(m * static_cast<size_t>(l.k), m * static_cast<size_t>(l.k >> 5), cu_s)) {
+    if (y_f32 && l.n <= 1024 && m >= 1 && m <= 8 && ((l.k & 31) == 0)) {
+      launch_fp8_1x32_gemv_1row_4w(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                   static_cast<int64_t>(ldx),
+                                   reinterpret_cast<const uint8_t*>(l.words),
+                                   reinterpret_cast<const uint8_t*>(l.scales),
+                                   reinterpret_cast<float*>(y), static_cast<int64_t>(ldy), m,
+                                   static_cast<int>(l.n), static_cast<int>(l.k), cu_s);
+    } else if (!g_force_exact_moe && m >= 9u && m <= 64 && ((l.k & 31) == 0) &&
+               (ws_ != nullptr) && dsv41_device_is_sm120() &&
+               ws_->ensure_mxfp8(m * static_cast<size_t>(l.k), m * static_cast<size_t>(l.k >> 5),
+                                 cu_s)) {
       dim3 qg(static_cast<uint32_t>(((l.k >> 5) + 15) / 16), static_cast<uint32_t>(m));
       k_quant_bf16_to_fp8_1x32<<<qg, 128, 0, cu_s>>>(
           reinterpret_cast<const __nv_bfloat16*>(x_bf16), static_cast<int64_t>(ldx),

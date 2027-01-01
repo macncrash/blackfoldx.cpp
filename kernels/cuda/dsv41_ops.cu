@@ -8309,7 +8309,66 @@ k_dsv41_commit_alt_kv(const AltCommitLayer* __restrict__ layers, int n_layers, i
   }
 }
 
+__global__ void __launch_bounds__(256)
+k_dsv41_draft_conf_dot_bf16(const __nv_bfloat16* __restrict__ xc,
+                            const __nv_bfloat16* __restrict__ markov_embed,
+                            const int64_t* __restrict__ out_toks,
+                            const float* __restrict__ confw, float* __restrict__ conf,
+                            int N, int steps, int n_stride, int ts, int d, int mrank) {
+  const int idx = static_cast<int>(blockIdx.x);
+  if (idx >= N * steps) return;
+  const int s = idx / steps;
+  const int j = idx - s * steps;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  const __nv_bfloat16* x_row =
+      xc + static_cast<int64_t>(s * n_stride + j) * static_cast<int64_t>(d);
+  const int64_t tok = out_toks[static_cast<int64_t>(s) * ts + j];
+  const __nv_bfloat16* e_row = markov_embed + tok * static_cast<int64_t>(mrank);
+  const float* cw_e = confw + d;
+
+  float acc = 0.0f;
+  for (int c = tid; c < d; c += 256) {
+    acc = fmaf(__bfloat162float(x_row[c]), confw[c], acc);
+  }
+  for (int c = tid; c < mrank; c += 256) {
+    acc = fmaf(__bfloat162float(e_row[c]), cw_e[c], acc);
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+  }
+  __shared__ float wsum[8];
+  if (lane == 0) wsum[warp] = acc;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (tid < 8) ? wsum[tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      tot += __shfl_down_sync(0xFFFFFFFFu, tot, off);
+    }
+    if (lane == 0) conf[idx] = tot;
+  }
+}
+
 }  // namespace
+
+int launch_dsv41_draft_conf_dot_bf16(uint64_t xc_bf16, uint64_t markov_embed_bf16,
+                                     uint64_t out_toks_i64, uint64_t confw_f32, uint64_t conf_f32,
+                                     size_t N, size_t steps, size_t n_stride, size_t ts, size_t d,
+                                     size_t mrank, Stream stream) {
+  const size_t total = N * steps;
+  if (total == 0) return 0;
+  k_dsv41_draft_conf_dot_bf16<<<static_cast<uint32_t>(total), 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(xc_bf16),
+      reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
+      reinterpret_cast<const int64_t*>(out_toks_i64), reinterpret_cast<const float*>(confw_f32),
+      reinterpret_cast<float*>(conf_f32), static_cast<int>(N), static_cast<int>(steps),
+      static_cast<int>(n_stride), static_cast<int>(ts), static_cast<int>(d),
+      static_cast<int>(mrank));
+  return static_cast<int>(cudaGetLastError());
+}
 
 int launch_mask_logit_dev_f32(uint64_t logits_f32, size_t n_cols, size_t rank, uint64_t tok_dev_i64,
                               uint64_t saved_f32, int restore, Stream stream) {

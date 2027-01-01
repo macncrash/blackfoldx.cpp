@@ -768,7 +768,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_margin_cfg() {
     static const float v = [] {
-      float def = 2.00f;  // Disclosed B=1 outside-<think> near-max draft acceptance
+      float def = 1.95f;  // Disclosed B=1 outside-<think> near-max draft acceptance
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -781,7 +781,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.008f;
+      float def = 0.010f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -794,7 +794,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.06f;
+      float def = 0.07f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -846,7 +846,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.30f;
+      float def = 1.60f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -859,7 +859,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.038f;
+      float def = 0.022f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -872,7 +872,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float think_relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.20f;
+      float def = 0.13f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -1093,7 +1093,7 @@ struct DeepSeekV41Engine::Impl {
 
   static double think_relax_conf_pow_cfg() {
     static const double v = [] {
-      double def = 0.62;
+      double def = 0.56;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_THINK_RELAX_CONF_POW")) {
         char* end = nullptr;
         double p = std::strtod(e, &end);
@@ -4276,7 +4276,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 128;
+      size_t v = 160;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4308,7 +4308,7 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     static const size_t pf_idx_mid_topk = [] {
-      size_t v = 128;
+      size_t v = 160;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MID_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4331,7 +4331,7 @@ struct DeepSeekV41Engine::Impl {
       }
       return v;
     }();
-    const bool use_long_topk = (ch.total_seq_len > 65536ull) && (li >= pf_idx_long_min_layer);
+    const bool use_long_topk = ((ch.start + ch.n) > 65536ull) && (li >= pf_idx_long_min_layer);
     const bool use_long_mid_topk = use_long_topk && (li >= 4 && li <= 15);
     const bool use_mid_topk = !use_long_topk && (li >= 4 && li <= 15);
     const size_t target_topk =
@@ -5840,7 +5840,7 @@ struct DeepSeekV41Engine::Impl {
         const size_t sl = cfg.top_k + 1;
         const size_t shared_id = lay.experts.count - 1;
         static const float prefill_oea_thresh = [] {
-          float v = 0.52f;
+          float v = 0.48f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5858,7 +5858,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_rel_thresh = [] {
-          float v = 0.18f;
+          float v = 0.20f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_REL_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5867,7 +5867,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_mid_thresh = [] {
-          float v = 0.48f;
+          float v = 0.44f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_MID_OEA_THRESH")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -5885,7 +5885,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float prefill_mid_rel = [] {
-          float v = 0.20f;
+          float v = 0.22f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_MID_OEA_REL")) {
             char* end = nullptr;
             float p = std::strtof(e, &end);
@@ -7056,7 +7056,9 @@ struct DeepSeekV41Engine::Impl {
     if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
     if (use_native_dec_sa) {
       const size_t dec_sa_splits =
-          use_split_dec_sa ? ((main_rows <= 8) ? size_t(6) : size_t(4)) : size_t(1);
+          use_split_dec_sa ? ((main_rows <= 6) ? size_t(8)
+                                               : ((main_rows <= 8) ? size_t(6) : size_t(4)))
+                           : size_t(1);
       if (launch_dsv41_sparse_attn_decode_sm120(
               rd.q, ring, rd.zero, rd.g(kWbase),
               (ratio != 0) ? comp.codes : 0ull, (ratio != 0) ? comp.scales : 0ull,
@@ -8382,9 +8384,23 @@ struct DeepSeekV41Engine::Impl {
         }
 
         if (w.is_native) {
-          if (!tri::rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, cfg.eps, R,
-                            lay.wq_a.n, err))
-            return false;
+          if (hd <= 1024 && rd_dim <= 512) {
+            if (launch_q_kv_norm_rope(dr.qa, lay.q_norm, dr.qr, lay.wq_a.n, dr.ykv, lay.kv_norm,
+                                      plain_rope.cos, plain_rope.sin, pos, dpool.rings[j],
+                                      dpool.ring * static_cast<size_t>(max_slots), dr.row(5),
+                                      dr.kvb, hd, rd_dim, R, cfg.eps, cu_stream()) != 0) {
+              err = "launch_q_kv_norm_rope(drafter) failed";
+              return false;
+            }
+          } else {
+            if (!tri::rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, cfg.eps, R,
+                              lay.wq_a.n, err))
+              return false;
+            if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
+                                   dpool.rings[j], dpool.ring * static_cast<size_t>(max_slots),
+                                   dr.row(5), cfg.eps, true, rd_dim, dr.kvb, R, hd, err))
+              return false;
+          }
           Exl3RopeOut qrope{plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
                             static_cast<uint32_t>(rd_dim), true};
           if (!native.linear(cu_stream(), lay.wq_b, dr.qr, lay.wq_a.n, dr.q, hl_stride * hd,
@@ -8405,12 +8421,11 @@ struct DeepSeekV41Engine::Impl {
           qc.rope = {plain_rope.cos, plain_rope.sin, pos, static_cast<uint32_t>(hd),
                      static_cast<uint32_t>(rd_dim), true};
           if (!grouped_rotated(R, &qc, 1, err)) return false;
+          if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
+                                 dpool.rings[j], dpool.ring * static_cast<size_t>(max_slots),
+                                 dr.row(5), cfg.eps, true, rd_dim, dr.kvb, R, hd, err))
+            return false;
         }
-
-        if (!tri::kv_norm_rope(t, dr.ykv, lay.kv_norm, plain_rope.cos, plain_rope.sin, pos,
-                               dpool.rings[j], dpool.ring * static_cast<size_t>(max_slots),
-                               dr.row(5), cfg.eps, true, rd_dim, dr.kvb, R, hd, err))
-          return false;
 
         tri::AttnParams ap{};
         ap.q = dr.q;
@@ -8705,17 +8720,12 @@ struct DeepSeekV41Engine::Impl {
     }
 
     const size_t mrank = cfg.markov_rank;
-    const size_t cw = d + mrank;
-    for (size_t i = 0; i < N; ++i) {
-      launch_gather_rows(w.dspark.markov_embed, mrank * 2, dr.out + i * ts * 8,
-                         dr.embs + i * steps * mrank * 2, mrank * 2, mrank * 2, steps, cu_stream());
-      launch_bf16_to_f32(dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d, cu_stream());
+    if (launch_dsv41_draft_conf_dot_bf16(dr.xc, w.dspark.markov_embed, dr.out, dr.confw, dr.conf,
+                                         N, steps, n, ts, d, mrank, cu_stream()) != 0) {
+      err = "launch_dsv41_draft_conf_dot_bf16 failed";
+      return false;
     }
-    launch_bf16_to_f32(dr.embs, dr.ef, N * steps * mrank, cu_stream());
-    launch_copy_rows(dr.xcf, d * 4, dr.conf_in, cw * 4, d * 4, N * steps, cu_stream());
-    launch_copy_rows(dr.ef, mrank * 4, dr.conf_in + d * 4, cw * 4, mrank * 4, N * steps,
-                     cu_stream());
-    return blas_xv(dr.conf_in, dr.confw, dr.conf, N * steps, cw, err);
+    return true;
   }
 
   bool draft_pass(int slot_id, int64_t token, int64_t q0, size_t steps,
@@ -10218,10 +10228,11 @@ struct DeepSeekV41Engine::Impl {
           plan.resume_pos = static_cast<uint32_t>(m.resume_pos);
           plan.ckpt_slot = m.checkpoint_slot;
         }
-        // Preserve 128-row alignment on >=512-token aligned prompts (8K/32K/64K/128K/262K):
-        // splitting at seq_len-2 (e.g. 8190+2) breaks cuBLASLt NVFP4 128-row alignment and forces
-        // an extra 2-token verify_round (~50ms overhead). Checkpoint at end_pos instead!
+        // Preserve 128-row alignment on >=512-token aligned prompts (8K/32K/64K/128K/262K)
+        // AND avoid redundant 2-token split pass (~26ms) on short <4096 prompts (multi-turn chat
+        // hits LiveInPlace directly without a separate pre-tail checkpoint).
         const bool keep_aligned_end =
+            (prompt_ids.size() < 4096) ||
             (prompt_ids.size() >= 512 && (prompt_ids.size() & 127u) == 0);
         const size_t sp = keep_aligned_end
                               ? 0

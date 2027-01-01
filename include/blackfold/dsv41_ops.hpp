@@ -209,6 +209,19 @@ int launch_dsv41_prune_singleton_experts(uint64_t pick_i32, uint64_t wts_f32, si
                                          size_t slots, size_t top_k, size_t n_experts,
                                          float singleton_rel, bool renorm, Stream stream);
 
+// Batch-coherent top-K expert selection (1 CTA, CUDA-graph-capturable):
+// Operates on full exact top-K router picks across all `rows` in a round:
+//   1. Keeps every row's top-1 expert (cnt_top1[e]++).
+//   2. Piggybacks FREE on any expert already loaded as top-1 (w >= free_rel * w_max).
+//   3. Promotes batch-shared experts (cnt_all[e] >= 2, w >= shared_rel * w_max) before paying
+//      for a singleton, ensuring >= min_k (typically 2) genuine top-K experts per row, plus keeps
+//      overwhelmingly strong ties (w >= sing_keep_rel * w_max).
+//   4. Second-pass FREE piggyback on any expert promoted in step 3, then renormalizes weights.
+int launch_dsv41_batch_oea_select(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
+                                  size_t top_k, size_t n_experts, int min_k, float free_rel,
+                                  float shared_rel, float sing_keep_rel, bool renorm,
+                                  Stream stream);
+
 // Overwrites rows [dst_row0 .. dst_row0 + span_rows) of h_bf16 ([N, hc, hidden]) across all hc
 // streams with span_embeds_bf16 ([span_rows, hidden]).
 int launch_dsv41_inject_image_embeds(uint64_t h_bf16, uint64_t span_embeds_bf16, size_t dst_row0,

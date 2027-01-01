@@ -7593,7 +7593,9 @@ k_dsv41_prune_singleton_experts(int32_t* __restrict__ pick, float* __restrict__ 
     int32_t* rp = pick + tid * slots;
     float* rw = wts + tid * slots;
     float w_max = -1.0f;
+    float w_second = -1.0f;
     int best_k = -1;
+    int second_k = -1;
     float w_old = 0.0f;
     for (int k = 0; k < top_k; ++k) {
       const int32_t e = rp[k];
@@ -7601,8 +7603,13 @@ k_dsv41_prune_singleton_experts(int32_t* __restrict__ pick, float* __restrict__ 
         const float w = rw[k];
         w_old += w;
         if (w > w_max) {
+          w_second = w_max;
+          second_k = best_k;
           w_max = w;
           best_k = k;
+        } else if (w > w_second) {
+          w_second = w;
+          second_k = k;
         }
       }
     }
@@ -7614,7 +7621,8 @@ k_dsv41_prune_singleton_experts(int32_t* __restrict__ pick, float* __restrict__ 
         const int32_t e = rp[k];
         if (e < 0 || e >= n_experts) continue;
         const float w = rw[k];
-        if (k != best_k && s_cnt[e] == 1 && w < cut) {
+        // Always preserve top-2 experts per row (min_k >= 2) to prevent 1-expert collapse.
+        if (k != best_k && k != second_k && s_cnt[e] == 1 && w < cut) {
           rp[k] = -1;
           rw[k] = 0.0f;
           ++dropped;
@@ -7660,6 +7668,196 @@ int launch_dsv41_prune_singleton_experts(uint64_t pick_i32, uint64_t wts_f32, si
       reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
       static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k),
       static_cast<int>(n_experts), singleton_rel, renorm ? 1 : 0);
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <int kMaxK>
+__global__ void __launch_bounds__(256)
+k_dsv41_batch_oea_select_t(int32_t* __restrict__ pick, float* __restrict__ wts,
+                           int rows, int slots, int top_k, int n_experts,
+                           int min_k, float free_rel, float shared_rel, float sing_keep_rel,
+                           int renorm) {
+  __shared__ int32_t s_top1[512];
+  __shared__ int32_t s_all[512];
+  __shared__ int32_t s_active[512];
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int e = tid; e < n_experts; e += 256) {
+    s_top1[e] = 0;
+    s_all[e] = 0;
+    s_active[e] = 0;
+  }
+  __syncthreads();
+
+  int32_t my_e[kMaxK];
+  float my_w[kMaxK];
+  uint32_t keep_mask = 0u;
+  int best_k = -1;
+  float w_max = -1.0f;
+  float w_old = 0.0f;
+
+  // Pass 1: Load row picks, find top-1 (by weight), and populate s_top1 & s_all counts.
+  if (tid < rows) {
+    const int32_t* rp = pick + tid * slots;
+    const float* rw = wts + tid * slots;
+#pragma unroll
+    for (int k = 0; k < kMaxK; ++k) {
+      if (k < top_k) {
+        const int32_t e = rp[k];
+        const float w = (e >= 0 && e < n_experts) ? rw[k] : 0.0f;
+        my_e[k] = e;
+        my_w[k] = w;
+        if (e >= 0 && e < n_experts) {
+          w_old += w;
+          atomicAdd(&s_all[e], 1);
+          if (w > w_max) {
+            w_max = w;
+            best_k = k;
+          }
+        }
+      } else {
+        my_e[k] = -1;
+        my_w[k] = 0.0f;
+      }
+    }
+    if (best_k >= 0) {
+      keep_mask |= (1u << best_k);
+      int32_t be = -1;
+#pragma unroll
+      for (int k = 0; k < kMaxK; ++k) {
+        if (k == best_k) be = my_e[k];
+      }
+      if (be >= 0 && be < n_experts) {
+        atomicAdd(&s_top1[be], 1);
+        atomicAdd(&s_active[be], 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Pass 2: Piggyback on s_top1 experts for FREE, then promote shared (s_all >= 2) experts before
+  // paying for singletons, guaranteeing >= min_k active experts per row.
+  if (tid < rows && best_k >= 0 && w_max > 0.0f) {
+    int kept = 1;
+    const float free_cut = free_rel * w_max;
+    const float shared_cut = shared_rel * w_max;
+    const float sing_cut = sing_keep_rel * w_max;
+
+#pragma unroll
+    for (int k = 0; k < kMaxK; ++k) {
+      if (k < top_k && ((keep_mask & (1u << k)) == 0u)) {
+        const int32_t e = my_e[k];
+        if (e >= 0 && e < n_experts && s_top1[e] > 0 && my_w[k] >= free_cut) {
+          keep_mask |= (1u << k);
+          ++kept;
+        }
+      }
+    }
+
+    while (kept < min_k) {
+      int pick_k = -1;
+      int32_t pick_e = -1;
+      float pick_w = -1.0f;
+#pragma unroll
+      for (int k = 0; k < kMaxK; ++k) {
+        if (k < top_k && ((keep_mask & (1u << k)) == 0u)) {
+          const int32_t e = my_e[k];
+          if (e >= 0 && e < n_experts && s_all[e] >= 2 && my_w[k] >= shared_cut && my_w[k] > pick_w) {
+            pick_w = my_w[k];
+            pick_k = k;
+            pick_e = e;
+          }
+        }
+      }
+      if (pick_k < 0) {
+#pragma unroll
+        for (int k = 0; k < kMaxK; ++k) {
+          if (k < top_k && ((keep_mask & (1u << k)) == 0u)) {
+            const int32_t e = my_e[k];
+            if (e >= 0 && e < n_experts && my_w[k] > pick_w) {
+              pick_w = my_w[k];
+              pick_k = k;
+              pick_e = e;
+            }
+          }
+        }
+      }
+      if (pick_k < 0) break;
+      keep_mask |= (1u << pick_k);
+      ++kept;
+      if (pick_e >= 0 && pick_e < n_experts) atomicAdd(&s_active[pick_e], 1);
+    }
+
+    if (sing_keep_rel > 0.0f && sing_keep_rel < 1.0f) {
+#pragma unroll
+      for (int k = 0; k < kMaxK; ++k) {
+        if (k < top_k && ((keep_mask & (1u << k)) == 0u)) {
+          const int32_t e = my_e[k];
+          if (e >= 0 && e < n_experts && my_w[k] >= sing_cut) {
+            keep_mask |= (1u << k);
+            ++kept;
+            atomicAdd(&s_active[e], 1);
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // Pass 3: Second-pass FREE piggyback on any expert promoted in Pass 2, then write & renorm.
+  if (tid < rows && best_k >= 0 && w_max > 0.0f) {
+    const float free_cut = free_rel * w_max;
+    float w_new = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxK; ++k) {
+      if (k < top_k) {
+        const int32_t e = my_e[k];
+        if (((keep_mask & (1u << k)) == 0u) && e >= 0 && e < n_experts && s_active[e] > 0 &&
+            my_w[k] >= free_cut) {
+          keep_mask |= (1u << k);
+        }
+        if ((keep_mask & (1u << k)) != 0u) w_new += my_w[k];
+      }
+    }
+    const float scale = (renorm != 0 && w_new > 1e-12f && w_old > 0.0f) ? (w_old / w_new) : 1.0f;
+    int32_t* rp = pick + tid * slots;
+    float* rw = wts + tid * slots;
+#pragma unroll
+    for (int k = 0; k < kMaxK; ++k) {
+      if (k < top_k) {
+        if ((keep_mask & (1u << k)) != 0u) {
+          rw[k] = my_w[k] * scale;
+        } else {
+          rp[k] = -1;
+          rw[k] = 0.0f;
+        }
+      }
+    }
+  }
+}
+
+int launch_dsv41_batch_oea_select(uint64_t pick_i32, uint64_t wts_f32, size_t rows, size_t slots,
+                                  size_t top_k, size_t n_experts, int min_k, float free_rel,
+                                  float shared_rel, float sing_keep_rel, bool renorm,
+                                  Stream stream) {
+  if (rows < 2 || rows > 256 || n_experts == 0 || n_experts > 512 || top_k < 2 || top_k > 16 ||
+      top_k > slots) {
+    return 0;
+  }
+  const int eff_min_k =
+      (min_k < 1) ? 1 : ((min_k > static_cast<int>(top_k)) ? static_cast<int>(top_k) : min_k);
+  if (top_k <= 6) {
+    k_dsv41_batch_oea_select_t<6><<<1, 256, 0, stream>>>(
+        reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
+        static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k),
+        static_cast<int>(n_experts), eff_min_k, free_rel, shared_rel, sing_keep_rel,
+        renorm ? 1 : 0);
+  } else {
+    k_dsv41_batch_oea_select_t<16><<<1, 256, 0, stream>>>(
+        reinterpret_cast<int32_t*>(pick_i32), reinterpret_cast<float*>(wts_f32),
+        static_cast<int>(rows), static_cast<int>(slots), static_cast<int>(top_k),
+        static_cast<int>(n_experts), eff_min_k, free_rel, shared_rel, sing_keep_rel,
+        renorm ? 1 : 0);
+  }
   return static_cast<int>(cudaGetLastError());
 }
 

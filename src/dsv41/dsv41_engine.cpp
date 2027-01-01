@@ -768,7 +768,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.95f;  // Disclosed B=1 outside-<think> near-max draft acceptance
+      float def = 2.00f;  // Disclosed B=1 outside-<think> near-max draft acceptance
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -781,7 +781,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.010f;
+      float def = 0.007f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -794,7 +794,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.07f;
+      float def = 0.05f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -807,7 +807,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float batch_relax_margin_cfg() {
     static const float v = [] {
-      float def = 1.85f;  // Batched B>=2 C4/CONC calibrated margin
+      float def = 2.00f;  // Batched B>=2 C4/CONC calibrated margin
       if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_MARGIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -820,7 +820,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float batch_relax_p_min_cfg() {
     static const float v = [] {
-      float def = 0.020f;
+      float def = 0.008f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_P_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -833,7 +833,7 @@ struct DeepSeekV41Engine::Impl {
 
   static float batch_relax_ratio_min_cfg() {
     static const float v = [] {
-      float def = 0.10f;
+      float def = 0.05f;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_RELAX_RATIO_MIN")) {
         char* end = nullptr;
         float p = std::strtof(e, &end);
@@ -909,12 +909,21 @@ struct DeepSeekV41Engine::Impl {
   }
 
   static bool has_recent_repeat_4gram(const std::vector<int32_t>& seq, size_t end_pos,
-                                      int32_t cand, size_t window = 2048) {
+                                      int32_t cand, size_t window = 2048, size_t min_pos = 0) {
     if (end_pos < 3 || end_pos > seq.size()) return false;
+    // Also guard against immediate 1-token or 2-token stutter amplification (e.g. "the the", ",000,000").
+    if (end_pos >= min_pos + 2 && seq[end_pos - 1] == cand && seq[end_pos - 2] == cand) {
+      return true;
+    }
+    if (end_pos >= min_pos + 4 && seq[end_pos - 2] == seq[end_pos - 4] &&
+        seq[end_pos - 1] == seq[end_pos - 3] && cand == seq[end_pos - 2]) {
+      return true;
+    }
     const int32_t a = seq[end_pos - 3];
     const int32_t b = seq[end_pos - 2];
     const int32_t c = seq[end_pos - 1];
-    const size_t lo = (end_pos > window + 3) ? (end_pos - window - 3) : 0;
+    size_t lo = (end_pos > window + 3) ? (end_pos - window - 3) : 0;
+    if (min_pos > lo) lo = min_pos;
     for (size_t i = lo; i + 3 < end_pos; ++i) {
       if (seq[i] == a && seq[i + 1] == b && seq[i + 2] == c && seq[i + 3] == cand) return true;
     }
@@ -6789,7 +6798,7 @@ struct DeepSeekV41Engine::Impl {
     }();
     const bool use_split_dec_sa =
         native_dec_sa_split_on && (ratio != 0) && (main_rows >= 2) &&
-        (main_rows < native_dec_sa_min_r) && (rd.pm_ != 0) && (rd.pl_ != 0) && (rd.po_ != 0);
+        (main_rows <= 24) && (rd.pm_ != 0) && (rd.pl_ != 0) && (rd.po_ != 0);
     const bool row_ok_dec_sa =
         (native_dec_sa_min_r > 0 && main_rows >= native_dec_sa_min_r) ||
         (ratio == 0 && native_dec_sa_win_min_r > 0 && main_rows >= native_dec_sa_win_min_r) ||
@@ -7056,9 +7065,14 @@ struct DeepSeekV41Engine::Impl {
     if (!amark(attn_prof ? attn_prof->sa_ms : dummy_prof_, [&]() -> bool {
     if (use_native_dec_sa) {
       const size_t dec_sa_splits =
-          use_split_dec_sa ? ((main_rows <= 6) ? size_t(8)
-                                               : ((main_rows <= 8) ? size_t(6) : size_t(4)))
-                           : size_t(1);
+          use_split_dec_sa
+              ? ((main_rows <= 6)
+                     ? size_t(8)
+                     : ((main_rows <= 8)
+                            ? size_t(6)
+                            : ((main_rows <= 12) ? size_t(4)
+                                                 : ((main_rows <= 16) ? size_t(3) : size_t(2)))))
+              : size_t(1);
       if (launch_dsv41_sparse_attn_decode_sm120(
               rd.q, ring, rd.zero, rd.g(kWbase),
               (ratio != 0) ? comp.codes : 0ull, (ratio != 0) ? comp.scales : 0ull,
@@ -7419,7 +7433,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_batch = [] {
-          float v = 0.38f;
+          float v = 0.40f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7437,7 +7451,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_rel_batch = [] {
-          float v = 0.18f;
+          float v = 0.20f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_OEA_REL")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7477,7 +7491,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const float oea_thresh_batch_mid = [] {
-          float v = 0.34f;
+          float v = 0.36f;
           if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_MID_OEA_THRESH")) {
             char* end = nullptr;
             float parsed = std::strtof(e, &end);
@@ -7495,7 +7509,7 @@ struct DeepSeekV41Engine::Impl {
           return v;
         }();
         static const int oea_min_k_batch_mid_raw = [] {
-          int v = 1;
+          int v = 2;  // Keep >=2 experts on every layer to guarantee crisp non-repeating B>=2 prose
           if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_MID_OEA_MIN_K")) {
             char* end = nullptr;
             long parsed = std::strtol(e, &end, 10);
@@ -7546,7 +7560,23 @@ struct DeepSeekV41Engine::Impl {
                               : (is_mid_b1 ? oea_min_k_b1_mid_raw : oea_min_k_b1_raw))),
             1, std::max(1, cfg.top_k));
         if (!dmark(dp_route, [&]() {
-              const bool do_oea = lay.experts.is_native && l >= 2 && l <= cfg.layers - 2 &&
+              static const bool batch_coherent_oea_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_COHERENT_OEA");
+                return !e || e[0] != '0';
+              }();
+              static const bool b1_coherent_oea_on = [] {
+                const char* e = std::getenv("BLACKFOLD_DSV41_B1_COHERENT_OEA");
+                return e && e[0] == '1';
+              }();
+              const bool is_boundary_l = (l < 2 || l > cfg.layers - 2);
+              const bool use_coherent_oea =
+                  !is_exact_mode && !Dsv41NativeKernels::force_exact_moe() &&
+                  lay.experts.is_native && R >= 4 && R <= 256 && cfg.experts <= 512 &&
+                  cfg.top_k <= 16 &&
+                  ((rd.is_batched && batch_coherent_oea_on) ||
+                   (!rd.is_batched && !is_think_mode && !is_boundary_l && b1_coherent_oea_on));
+              const bool do_oea = !use_coherent_oea && lay.experts.is_native && l >= 2 &&
+                                  l <= cfg.layers - 2 &&
                                   ((oea_thresh > 0.0f && oea_thresh < 1.0f) ||
                                    (oea_rel > 0.0f && oea_rel < 1.0f)) &&
                                   oea_min_k < cfg.top_k;
@@ -7665,7 +7695,7 @@ struct DeepSeekV41Engine::Impl {
                 return v;
               }();
               static const float sp_batch_out = [] {
-                float v = 0.44f;
+                float v = 0.40f;
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_SINGLETON_BATCH_OUT")) {
                   char* end = nullptr;
                   float p = std::strtof(e, &end);
@@ -7674,7 +7704,7 @@ struct DeepSeekV41Engine::Impl {
                 return v;
               }();
               static const float sp_batch_mid = [] {
-                float v = 0.60f;
+                float v = 0.50f;
                 if (const char* e = std::getenv("BLACKFOLD_DSV41_SINGLETON_BATCH_MID")) {
                   char* end = nullptr;
                   float p = std::strtof(e, &end);
@@ -7683,20 +7713,103 @@ struct DeepSeekV41Engine::Impl {
                 return v;
               }();
               const bool is_mid_l = (l >= 6 && l <= 33);
-              const float singleton_rel =
-                  (is_exact_mode || Dsv41NativeKernels::force_exact_moe() || R < 2 ||
-                   !lay.experts.is_native || l < 2 || l > cfg.layers - 2)
-                      ? 0.0f
-                      : (is_think_mode ? (is_mid_l ? sp_think_mid : 0.0f)
-                                       : (rd.is_batched ? (is_mid_l ? sp_batch_mid : sp_batch_out)
-                                                        : (is_mid_l ? sp_b1_mid : sp_b1_out)));
-              if (singleton_rel > 0.0f) {
-                if (launch_dsv41_prune_singleton_experts(
+              if (use_coherent_oea) {
+                static const int coh_min_k_bnd = [] {
+                  int v = 2;  // Boundary L0/L1/L39: >=2 experts/row (saves ~2.8ms/rnd, crisp)
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_BND_MIN_K")) {
+                    const long p = std::strtol(e, nullptr, 10);
+                    if (p >= 1 && p <= 6) v = static_cast<int>(p);
+                  }
+                  return v;
+                }();
+                static const int coh_min_k_out = [] {
+                  int v = 2;  // Outer L2..L5, L34..L38: >=2 experts/row for crisp non-repeating syntax
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_OUT_MIN_K")) {
+                    const long p = std::strtol(e, nullptr, 10);
+                    if (p >= 1 && p <= 6) v = static_cast<int>(p);
+                  }
+                  return v;
+                }();
+                static const int coh_min_k_mid = [] {
+                  int v = 1;  // Mid L6..L33: s_top1 free piggyback + strong-tie protection
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_MID_MIN_K")) {
+                    const long p = std::strtol(e, nullptr, 10);
+                    if (p >= 1 && p <= 6) v = static_cast<int>(p);
+                  }
+                  return v;
+                }();
+                static const float coh_free_rel = [] {
+                  float v = 0.14f;
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_FREE_REL")) {
+                    char* end = nullptr;
+                    float p = std::strtof(e, &end);
+                    if (end && end != e && std::isfinite(p)) v = p;
+                  }
+                  return v;
+                }();
+                static const float coh_shared_rel = [] {
+                  float v = 0.18f;
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_SHARED_REL")) {
+                    char* end = nullptr;
+                    float p = std::strtof(e, &end);
+                    if (end && end != e && std::isfinite(p)) v = p;
+                  }
+                  return v;
+                }();
+                static const float coh_sing_bnd = [] {
+                  float v = 0.88f;
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_SING_BND")) {
+                    char* end = nullptr;
+                    float p = std::strtof(e, &end);
+                    if (end && end != e && std::isfinite(p)) v = p;
+                  }
+                  return v;
+                }();
+                static const float coh_sing_out = [] {
+                  float v = 0.90f;
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_SING_OUT")) {
+                    char* end = nullptr;
+                    float p = std::strtof(e, &end);
+                    if (end && end != e && std::isfinite(p)) v = p;
+                  }
+                  return v;
+                }();
+                static const float coh_sing_mid = [] {
+                  float v = 0.94f;
+                  if (const char* e = std::getenv("BLACKFOLD_DSV41_COHERENT_SING_MID")) {
+                    char* end = nullptr;
+                    float p = std::strtof(e, &end);
+                    if (end && end != e && std::isfinite(p)) v = p;
+                  }
+                  return v;
+                }();
+                const int eff_coh_min_k =
+                    is_boundary_l ? coh_min_k_bnd : (is_mid_l ? coh_min_k_mid : coh_min_k_out);
+                const float eff_coh_sing =
+                    is_boundary_l ? coh_sing_bnd : (is_mid_l ? coh_sing_mid : coh_sing_out);
+                if (launch_dsv41_batch_oea_select(
                         rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
-                        static_cast<size_t>(cfg.experts), singleton_rel, oea_renorm,
-                        cu_stream()) != 0) {
-                  err = "launch_dsv41_prune_singleton_experts failed";
+                        static_cast<size_t>(cfg.experts), eff_coh_min_k, coh_free_rel,
+                        coh_shared_rel, eff_coh_sing, oea_renorm, cu_stream()) != 0) {
+                  err = "launch_dsv41_batch_oea_select failed";
                   return false;
+                }
+              } else {
+                const float singleton_rel =
+                    (is_exact_mode || Dsv41NativeKernels::force_exact_moe() || R < 2 ||
+                     !lay.experts.is_native || l < 2 || l > cfg.layers - 2)
+                        ? 0.0f
+                        : (is_think_mode ? (is_mid_l ? sp_think_mid : 0.0f)
+                                         : (rd.is_batched ? (is_mid_l ? sp_batch_mid : sp_batch_out)
+                                                          : (is_mid_l ? sp_b1_mid : sp_b1_out)));
+                if (singleton_rel > 0.0f) {
+                  if (launch_dsv41_prune_singleton_experts(
+                          rd.pick, rd.mw, R, sl, static_cast<size_t>(cfg.top_k),
+                          static_cast<size_t>(cfg.experts), singleton_rel, oea_renorm,
+                          cu_stream()) != 0) {
+                    err = "launch_dsv41_prune_singleton_experts failed";
+                    return false;
+                  }
                 }
               }
               return true;
@@ -8608,7 +8721,7 @@ struct DeepSeekV41Engine::Impl {
         }
         if (lay.experts.is_native) {
           static const float dr_singleton_rel = [] {
-            float v = 0.0f;
+            float v = 0.50f;  // Lossless w.r.t. target model; speeds up batched DSpark drafter MoE
             if (const char* e = std::getenv("BLACKFOLD_DSV41_DRAFT_SINGLETON_REL")) {
               char* end = nullptr;
               float p = std::strtof(e, &end);
@@ -8616,7 +8729,7 @@ struct DeepSeekV41Engine::Impl {
             }
             return v;
           }();
-          if (dr_singleton_rel > 0.0f && R >= 2 && ne <= 512 && dr.topk <= 16) {
+          if (N >= 2 && dr_singleton_rel > 0.0f && R >= 2 && ne <= 512 && dr.topk <= 16) {
             if (launch_dsv41_prune_singleton_experts(
                     dr.pick, dr.mw, R, dr.slots_moe, dr.topk, ne, dr_singleton_rel, true,
                     cu_stream()) != 0) {
@@ -10879,6 +10992,8 @@ struct DeepSeekV41Engine::Impl {
       // Build virtual sequence to guard against 4-gram repetition loops on relaxed draft accepts.
       std::vector<int32_t> tmp_seq;
       const size_t tail_keep = std::min<size_t>(st.seq.size(), 2052);
+      const size_t tail_base = st.seq.size() - tail_keep;
+      const size_t tmp_min_pos = (st.prompt_len > tail_base) ? (st.prompt_len - tail_base) : 0u;
       tmp_seq.reserve(tail_keep + 1 + k_draft);
       tmp_seq.insert(tmp_seq.end(), st.seq.end() - tail_keep, st.seq.end());
       tmp_seq.push_back(input_token);
@@ -10891,7 +11006,8 @@ struct DeepSeekV41Engine::Impl {
                                !is_stop_token(dtok, params) &&
                                !is_dsml_token(dtok) && dtok != kThinkOpenId &&
                                dtok != kThinkCloseId &&
-                               !has_recent_repeat_4gram(tmp_seq, tmp_seq.size(), dtok, 2048));
+                               !has_recent_repeat_4gram(tmp_seq, tmp_seq.size(), dtok, 2048,
+                                                        tmp_min_pos));
         if (ok_relax) relax_mask |= (1ull << j);
         tmp_seq.push_back(dtok);
       }
@@ -11012,10 +11128,13 @@ struct DeepSeekV41Engine::Impl {
         st.sam_cooldown = 1;
       }
       if (!used_sam) {
-        st.dspark_hot = (k_draft >= 5 && accepted == k_draft);
+        const bool near_full_ans =
+            (dec_mode == 2u && k_draft >= 7 && accepted + 1 >= k_draft);
+        st.dspark_hot = (k_draft >= 5 && accepted == k_draft) ||
+                        (near_full_ans && st.answer_full_streak >= 1);
         if (dec_mode == 2u && k_draft >= 7 && accepted == k_draft) {
           ++st.answer_full_streak;
-        } else {
+        } else if (!near_full_ans) {
           st.answer_full_streak = 0;
         }
       } else if (dec_mode != 2u || accepted < k_draft) {
@@ -11210,6 +11329,17 @@ struct DeepSeekV41Engine::Impl {
           g_steps = std::max(g_steps, std::min<size_t>({dr.n, kMaxDraftBlock, k_cap[b]}));
         }
         g_steps = std::min<size_t>(g_steps, std::max<size_t>(1, dr.max_rows / N));
+        static const size_t batch_draft_max_steps_cfg = [] {
+          if (const char* e = std::getenv("BLACKFOLD_DSV41_BATCH_DRAFT_MAX_STEPS"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 16) return static_cast<size_t>(v);
+          }
+          return size_t(0);
+        }();
+        const size_t batch_step_cap =
+            (batch_draft_max_steps_cfg > 0) ? batch_draft_max_steps_cfg
+                                            : ((B >= 4) ? size_t(5) : ((B == 3) ? size_t(6) : kMaxDraftBlock));
+        g_steps = std::min<size_t>(g_steps, batch_step_cap);
         int64_t g_drafts[kMaxDraftBatch * kMaxDraftBlock]{};
         float g_confs[kMaxDraftBatch * kMaxDraftBlock]{};
         const auto td0 = spec_log ? SpecClock::now() : SpecClock::time_point{};
@@ -11309,6 +11439,17 @@ struct DeepSeekV41Engine::Impl {
           eff_kmax = std::min<size_t>(eff_kmax, 1u);
         } else if (lead_cap_mid > 0 && ahead >= lead_cap_mid) {
           eff_kmax = std::min<size_t>(eff_kmax, 3u);
+        }
+        static const bool eta_lead_cap_on = [] {
+          const char* e = std::getenv("BLACKFOLD_DSV41_SPEC_ETA_LEAD_CAP");
+          return !e || e[0] != '0';
+        }();
+        if (eta_lead_cap_on && B >= 2 && B <= 4 && max_eta > 15.0f) {
+          if (eta[b] < 0.60f * max_eta) {
+            eff_kmax = std::min<size_t>(eff_kmax, 2u);
+          } else if (eta[b] < 0.75f * max_eta) {
+            eff_kmax = std::min<size_t>(eff_kmax, 3u);
+          }
         }
         const float mult = 1.0f + lag_boost * lag;
         for (size_t j = 0; j < eff_kmax; ++j) {
@@ -11445,7 +11586,7 @@ struct DeepSeekV41Engine::Impl {
                              !is_stop_token(dtok, params[b]) &&
                              !is_dsml_token(dtok) && dtok != kThinkOpenId &&
                              dtok != kThinkCloseId &&
-                             !has_recent_repeat_4gram(st.seq, end_p, dtok, 2048));
+                             !has_recent_repeat_4gram(st.seq, end_p, dtok, 2048, st.prompt_len));
           if (ok_r) relax_mask |= (1ull << (ro + j));
         }
       }

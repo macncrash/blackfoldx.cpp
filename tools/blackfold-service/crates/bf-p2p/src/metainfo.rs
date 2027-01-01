@@ -19,6 +19,10 @@ pub struct TorrentFileEntry {
     /// Piece index start in the BEP-52 piece space (each file is piece-aligned in v2).
     pub first_piece_index: usize,
     pub piece_count: usize,
+    /// Number of trailing zero padding bytes (`attr = "p"` BEP-47 pad file) included in the final
+    /// v1 SHA-1 piece of this file in hybrid v1+v2 torrents.
+    #[serde(default)]
+    pub v1_tail_pad: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +37,7 @@ pub struct TorrentMetainfo {
     pub files: Vec<TorrentFileEntry>,
     pub v1_pieces: Vec<[u8; 20]>,
     pub total_length: u64,
+    pub is_multi_file: bool,
     pub raw_bencode: Vec<u8>,
 }
 
@@ -215,6 +220,17 @@ impl TorrentMetainfo {
                 }
             }
 
+            let v1_tail_pad = if merkle.file_len > 0 && abs_path != &collected.last().unwrap().1 {
+                let rem = (merkle.file_len as usize) % piece_length;
+                if rem != 0 {
+                    piece_length - rem
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
             entries.push(TorrentFileEntry {
                 rel_path: rel_path.clone(),
                 length: merkle.file_len,
@@ -226,6 +242,7 @@ impl TorrentMetainfo {
                 piece_layer: merkle.piece_layer,
                 first_piece_index: next_piece_index,
                 piece_count,
+                v1_tail_pad,
             });
             next_piece_index += piece_count;
             total_length = total_length.saturating_add(merkle.file_len);
@@ -284,6 +301,7 @@ impl TorrentMetainfo {
             files: entries,
             v1_pieces: v1_pieces_vec,
             total_length,
+            is_multi_file: true,
             raw_bencode,
         })
     }
@@ -395,9 +413,46 @@ impl TorrentMetainfo {
             }
         }
 
+        // Parse BEP-47 padding lengths from `info.files` (when present in hybrid v1+v2 or padded v1 torrents)
+        // so v1 SHA-1 verification accurately zero-pads the final piece of each padded file.
+        let mut v1_pad_by_path: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(v1_files) = info.dict_get(b"files").and_then(BValue::as_list) {
+            let mut last_real_path: Option<String> = None;
+            for f in v1_files {
+                let is_pad = f.dict_get(b"attr").and_then(BValue::as_str) == Some("p")
+                    || f.dict_get(b"path")
+                        .and_then(BValue::as_list)
+                        .and_then(|l| l.first())
+                        .and_then(BValue::as_str)
+                        == Some(".pad");
+                if is_pad {
+                    if let (Some(prev), Some(pad_len)) = (
+                        last_real_path.as_ref(),
+                        f.dict_get(b"length").and_then(BValue::as_int),
+                    ) {
+                        if pad_len > 0 && (pad_len as usize) < piece_length {
+                            v1_pad_by_path.insert(prev.clone(), pad_len as usize);
+                        }
+                    }
+                    last_real_path = None;
+                } else {
+                    let comps: Vec<String> = f
+                        .dict_get(b"path")
+                        .and_then(BValue::as_list)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|c| c.as_str().map(String::from))
+                        .collect();
+                    last_real_path = Some(comps.join("/"));
+                }
+            }
+        }
+
         let mut files = Vec::new();
         let mut total_length = 0u64;
         let mut next_piece_index = 0usize;
+        let is_multi_file =
+            info.dict_get(b"file tree").is_some() || info.dict_get(b"files").is_some();
 
         if let Some(ft) = info.dict_get(b"file tree").and_then(BValue::as_dict) {
             walk_file_tree(
@@ -409,6 +464,11 @@ impl TorrentMetainfo {
                 &mut total_length,
                 &mut next_piece_index,
             )?;
+            for entry in &mut files {
+                if let Some(&pad) = v1_pad_by_path.get(&entry.rel_path) {
+                    entry.v1_tail_pad = pad;
+                }
+            }
         } else if let Some(v1_files) = info.dict_get(b"files").and_then(BValue::as_list) {
             for f in v1_files {
                 // Skip BEP-47 padding files
@@ -433,6 +493,7 @@ impl TorrentMetainfo {
                 let rel_path = comps.join("/");
                 validate_safe_rel_path(&rel_path)?;
                 let pc = (len as usize).div_ceil(piece_length);
+                let v1_tail_pad = v1_pad_by_path.get(&rel_path).copied().unwrap_or(0);
                 files.push(TorrentFileEntry {
                     rel_path,
                     length: len,
@@ -440,6 +501,7 @@ impl TorrentMetainfo {
                     piece_layer: Vec::new(),
                     first_piece_index: next_piece_index,
                     piece_count: pc,
+                    v1_tail_pad,
                 });
                 next_piece_index += pc;
                 total_length = total_length.saturating_add(len);
@@ -458,6 +520,7 @@ impl TorrentMetainfo {
                 piece_layer: Vec::new(),
                 first_piece_index: 0,
                 piece_count: pc,
+                v1_tail_pad: 0,
             });
             total_length = len;
         }
@@ -488,6 +551,7 @@ impl TorrentMetainfo {
             files,
             v1_pieces,
             total_length,
+            is_multi_file,
             raw_bencode: bytes.to_vec(),
         })
     }
@@ -658,6 +722,7 @@ fn walk_file_tree(
                 piece_layer,
                 first_piece_index: *next_piece_index,
                 piece_count,
+                v1_tail_pad: 0,
             });
             *next_piece_index += piece_count;
             *total_length = total_length.saturating_add(length);

@@ -224,6 +224,148 @@ pub async fn handle_inbound_peer(
     Ok(())
 }
 
+/// Persistent outbound BitTorrent peer connection: handshakes + unchokes ONCE, tracks peer
+/// bitfield / HAVE messages, and streams multiple pieces over the same TCP socket.
+pub struct PeerSession {
+    pub addr: std::net::SocketAddr,
+    stream: TcpStream,
+    bitfield: Option<Vec<u8>>,
+    have_pieces: std::collections::HashSet<u32>,
+}
+
+impl PeerSession {
+    /// Connect, complete BitTorrent handshake, send INTERESTED, and wait for UNCHOKE within `timeout`.
+    pub async fn connect(
+        peer_addr: std::net::SocketAddr,
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, async {
+            let mut stream = TcpStream::connect(peer_addr).await?;
+            let _ = stream.set_nodelay(true);
+            let hs = build_handshake(&info_hash, &peer_id);
+            stream.write_all(&hs).await?;
+            stream.flush().await?;
+
+            let mut reply_hs = [0u8; 68];
+            stream.read_exact(&mut reply_hs).await?;
+            if reply_hs[0] != 19
+                || &reply_hs[1..20] != PROTOCOL_STR
+                || &reply_hs[28..48] != &info_hash
+            {
+                bail!("peer handshake mismatch");
+            }
+
+            write_wire_msg(&mut stream, MSG_INTERESTED, &[]).await?;
+            stream.flush().await?;
+
+            let mut bitfield: Option<Vec<u8>> = None;
+            let mut have_pieces = std::collections::HashSet::new();
+
+            loop {
+                let Some((id, payload)) = read_wire_msg(&mut stream).await? else {
+                    bail!("peer closed before unchoke");
+                };
+                match id {
+                    MSG_BITFIELD => bitfield = Some(payload),
+                    MSG_HAVE if payload.len() == 4 => {
+                        let idx = u32::from_be_bytes(payload[0..4].try_into()?);
+                        have_pieces.insert(idx);
+                    }
+                    MSG_UNCHOKE => break,
+                    _ => {}
+                }
+            }
+
+            Ok(Self {
+                addr: peer_addr,
+                stream,
+                bitfield,
+                have_pieces,
+            })
+        })
+        .await
+        .map_err(|_| anyhow!("peer {peer_addr} connect/unchoke timed out"))?
+    }
+
+    /// Returns true if the peer announced having `piece_index` (or if it sent no bitfield yet).
+    pub fn may_have_piece(&self, piece_index: u32) -> bool {
+        if self.have_pieces.contains(&piece_index) {
+            return true;
+        }
+        let Some(bf) = self.bitfield.as_ref() else {
+            return true;
+        };
+        let byte_idx = (piece_index as usize) / 8;
+        let bit_idx = 7 - ((piece_index as usize) % 8);
+        bf.get(byte_idx)
+            .map(|b| (b & (1u8 << bit_idx)) != 0)
+            .unwrap_or(false)
+    }
+
+    /// Fetch one complete piece (pipelined 16 KiB block requests) over the persistent TCP connection.
+    pub async fn fetch_piece(
+        &mut self,
+        piece_index: u32,
+        expected_len: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>> {
+        if expected_len == 0 || expected_len > 64 * 1024 * 1024 {
+            bail!("invalid expected piece length {expected_len}");
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, async {
+            let mut piece_buf = vec![0u8; expected_len];
+            let mut pending: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            let mut offset = 0usize;
+            while offset < expected_len {
+                let block_len = (expected_len - offset).min(BLOCK_SIZE);
+                let mut req = [0u8; 12];
+                req[0..4].copy_from_slice(&piece_index.to_be_bytes());
+                req[4..8].copy_from_slice(&(offset as u32).to_be_bytes());
+                req[8..12].copy_from_slice(&(block_len as u32).to_be_bytes());
+                write_wire_msg(&mut self.stream, MSG_REQUEST, &req).await?;
+                pending.insert(offset, block_len);
+                offset += block_len;
+            }
+            self.stream.flush().await?;
+
+            while !pending.is_empty() {
+                let Some((id, payload)) = read_wire_msg(&mut self.stream).await? else {
+                    bail!("peer closed mid-piece");
+                };
+                match id {
+                    MSG_PIECE if payload.len() >= 8 => {
+                        let idx = u32::from_be_bytes(payload[0..4].try_into()?);
+                        let begin = u32::from_be_bytes(payload[4..8].try_into()?) as usize;
+                        let data = &payload[8..];
+                        if idx == piece_index {
+                            if let Some(&want_len) = pending.get(&begin) {
+                                if data.len() == want_len && begin + want_len <= expected_len {
+                                    piece_buf[begin..begin + want_len].copy_from_slice(data);
+                                    pending.remove(&begin);
+                                }
+                            }
+                        }
+                    }
+                    MSG_CHOKE => bail!("peer choked mid-piece"),
+                    MSG_HAVE if payload.len() == 4 => {
+                        let idx = u32::from_be_bytes(payload[0..4].try_into()?);
+                        self.have_pieces.insert(idx);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(piece_buf)
+        })
+        .await
+        .map_err(|_| anyhow!("peer {} timed out fetching piece {piece_index}", self.addr))?
+    }
+}
+
 /// Outbound BitTorrent client: fetch one complete piece (split into 16 KiB blocks) from a peer
 /// under an overall deadline with exact block-offset deduplication.
 pub async fn fetch_piece_from_peer(
@@ -233,71 +375,15 @@ pub async fn fetch_piece_from_peer(
     piece_index: u32,
     expected_len: usize,
 ) -> Result<Vec<u8>> {
-    if expected_len == 0 || expected_len > 64 * 1024 * 1024 {
-        bail!("invalid expected piece length {expected_len}");
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    tokio::time::timeout_at(deadline, async {
-        let mut stream = TcpStream::connect(peer_addr).await?;
-        let hs = build_handshake(&info_hash, &peer_id);
-        stream.write_all(&hs).await?;
-        stream.flush().await?;
-
-        let mut reply_hs = [0u8; 68];
-        stream.read_exact(&mut reply_hs).await?;
-        if reply_hs[0] != 19 || &reply_hs[1..20] != PROTOCOL_STR || &reply_hs[28..48] != &info_hash {
-            bail!("peer handshake mismatch");
-        }
-
-        write_wire_msg(&mut stream, MSG_INTERESTED, &[]).await?;
-        stream.flush().await?;
-
-        loop {
-            let Some((id, _)) = read_wire_msg(&mut stream).await? else {
-                bail!("peer closed before unchoke");
-            };
-            if id == MSG_UNCHOKE {
-                break;
-            }
-        }
-
-        let mut piece_buf = vec![0u8; expected_len];
-        let mut pending: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        let mut offset = 0usize;
-        while offset < expected_len {
-            let block_len = (expected_len - offset).min(BLOCK_SIZE);
-            let mut req = [0u8; 12];
-            req[0..4].copy_from_slice(&piece_index.to_be_bytes());
-            req[4..8].copy_from_slice(&(offset as u32).to_be_bytes());
-            req[8..12].copy_from_slice(&(block_len as u32).to_be_bytes());
-            write_wire_msg(&mut stream, MSG_REQUEST, &req).await?;
-            pending.insert(offset, block_len);
-            offset += block_len;
-        }
-        stream.flush().await?;
-
-        while !pending.is_empty() {
-            let Some((id, payload)) = read_wire_msg(&mut stream).await? else {
-                bail!("peer closed mid-piece");
-            };
-            if id == MSG_PIECE && payload.len() >= 8 {
-                let idx = u32::from_be_bytes(payload[0..4].try_into()?);
-                let begin = u32::from_be_bytes(payload[4..8].try_into()?) as usize;
-                let data = &payload[8..];
-                if idx == piece_index {
-                    if let Some(&want_len) = pending.get(&begin) {
-                        if data.len() == want_len && begin + want_len <= expected_len {
-                            piece_buf[begin..begin + want_len].copy_from_slice(data);
-                            pending.remove(&begin);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(piece_buf)
-    })
-    .await
-    .map_err(|_| anyhow!("peer {peer_addr} timed out fetching piece {piece_index}"))?
+    let mut sess = PeerSession::connect(
+        peer_addr,
+        info_hash,
+        peer_id,
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    sess.fetch_piece(piece_index, expected_len, std::time::Duration::from_secs(20))
+        .await
 }
 
 pub fn generate_peer_id() -> [u8; 20] {

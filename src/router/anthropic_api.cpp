@@ -1348,13 +1348,63 @@ std::string Utf8StreamBuffer::feed(std::string_view chunk) {
     pending_.assign(work.data() + hold_from, n - hold_from);
     work.resize(hold_from);
   }
-  return work;
+  // Guarantee valid UTF-8 output (replace any stray/truncated byte sequences with U+FFFD so
+  // strict JSON/SSE clients never fail with UnicodeDecodeError).
+  std::string clean;
+  bool dirty = false;
+  size_t pos = 0;
+  const size_t wn = work.size();
+  while (pos < wn) {
+    const unsigned char c0 = static_cast<unsigned char>(work[pos]);
+    size_t seq_len = 0;
+    bool ok = false;
+    if (c0 < 0x80u) {
+      seq_len = 1;
+      ok = true;
+    } else if (c0 >= 0xC2u && c0 <= 0xDFu && pos + 1 < wn) {
+      const unsigned char c1 = static_cast<unsigned char>(work[pos + 1]);
+      if ((c1 & 0xC0u) == 0x80u) {
+        seq_len = 2;
+        ok = true;
+      }
+    } else if (c0 >= 0xE0u && c0 <= 0xEFu && pos + 2 < wn) {
+      const unsigned char c1 = static_cast<unsigned char>(work[pos + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(work[pos + 2]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u &&
+          !(c0 == 0xE0u && c1 < 0xA0u) && !(c0 == 0xEDu && c1 >= 0xA0u)) {
+        seq_len = 3;
+        ok = true;
+      }
+    } else if (c0 >= 0xF0u && c0 <= 0xF4u && pos + 3 < wn) {
+      const unsigned char c1 = static_cast<unsigned char>(work[pos + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(work[pos + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(work[pos + 3]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u &&
+          !(c0 == 0xF0u && c1 < 0x90u) && !(c0 == 0xF4u && c1 >= 0x90u)) {
+        seq_len = 4;
+        ok = true;
+      }
+    }
+    if (ok) {
+      if (dirty) clean.append(work.data() + pos, seq_len);
+      pos += seq_len;
+    } else {
+      if (!dirty) {
+        dirty = true;
+        clean.reserve(wn + 8);
+        clean.append(work.data(), pos);
+      }
+      clean.append("\xEF\xBF\xBD", 3);
+      ++pos;
+    }
+  }
+  return dirty ? clean : work;
 }
 
 std::string Utf8StreamBuffer::finish() {
-  std::string out = std::move(pending_);
+  if (pending_.empty()) return {};
   pending_.clear();
-  return out;
+  return std::string("\xEF\xBF\xBD", 3);
 }
 
 // ============================================================================

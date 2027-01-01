@@ -4285,7 +4285,7 @@ struct DeepSeekV41Engine::Impl {
       return true;
     }
     static const size_t pf_idx_topk = [] {
-      size_t v = 160;
+      size_t v = 192;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -4317,7 +4317,7 @@ struct DeepSeekV41Engine::Impl {
       return v;
     }();
     static const size_t pf_idx_mid_topk = [] {
-      size_t v = 160;
+      size_t v = 192;
       if (const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_IDX_MID_TOPK"); e && e[0]) {
         const long p = std::strtol(e, nullptr, 10);
         if (p >= 64 && p <= 512) v = static_cast<size_t>(p);
@@ -5906,7 +5906,7 @@ struct DeepSeekV41Engine::Impl {
           const char* e = std::getenv("BLACKFOLD_DSV41_PREFILL_OEA_RENORM");
           return !e || e[0] != '0';
         }();
-        const bool is_pf_long = (ch.total_seq_len > 65536ull);
+        const bool is_pf_long = (ch.total_seq_len > 32768ull);
         const int prefill_oea_min_k =
             std::clamp(is_pf_long ? std::max(prefill_oea_min_k_raw, 3) : prefill_oea_min_k_raw, 1,
                        std::max(1, cfg.top_k));
